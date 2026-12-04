@@ -263,7 +263,7 @@ def add_peer_target(root: Path) -> None:
                              template="mac_test")
     targets_file = root / "build_targets.conf"
     _ = targets_file.write_text(targets_file.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
-        + "kind.peer=ssh\nplatform.peer=macos\nsettings.peer=linux.conf\n")
+        + f"kind.peer=ssh\nplatform.peer=macos\nsettings.peer=linux.conf\nenabled.peer=on\nlanes.peer.{root.name.lower()}=1\n")
 
 
 class RemoteWaitStateTests(VerifyMacOffloadFixture):
@@ -274,7 +274,7 @@ class RemoteWaitStateTests(VerifyMacOffloadFixture):
         settings = self.root / "hana_aws.conf"
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
-            + "kind.peer=ssh\nplatform.peer=linux\nsettings.peer=hana_aws.conf\n")
+            + "kind.peer=ssh\nplatform.peer=linux\nsettings.peer=hana_aws.conf\nenabled.peer=on\nlanes.peer.hana=1\n")
         states = self.root / "step-states"
         _ = (self.root / ".git/config").write_text("[remote \"origin\"]\nurl=https://example.com/team/hana\n")
         git = self.bin_directory / "git"

@@ -152,6 +152,8 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         metadata = write_workspace(self.workspace)
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("lanes.natedev.workspace=unlimited\n")
         self.control = self.root / "control"
         self.control.mkdir()
         self.board = self.root / "board"
@@ -339,7 +341,9 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         targets = self.root / "build_targets.conf"
         order = "natedev,mac" if local_first else "mac,natedev"
         _ = targets.write_text(f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\n"
-                               + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + f"settings.mac={settings.name}\nenabled.mac=on\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + "enabled.natedev=on\nlanes.mac.workspace=1\nlanes.natedev.workspace=unlimited\n"
+                               + "lanes.natedev.fixture=unlimited\n"
                                + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),

@@ -6228,9 +6228,14 @@ class StrictTargetLineTests(unittest.TestCase):
         self.assertEqual(row.reason, admission_records.BehindHead(f"row {pid}", NOW_EPOCH - 100 + pid, f"session-{pid}"))
 
     def test_younger_fit_waits_behind_the_second_row(self) -> None:
+        policy = admission_policy_fixture()
+        limits = policy.repository_runs
+        policy = replace(policy, repository_runs=replace(limits,
+            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": None}))
         for head_uses_gpu in (False, True):
-            with self.subTest(head_uses_gpu=head_uses_gpu), patch.object(
-                    gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True):
+            with (self.subTest(head_uses_gpu=head_uses_gpu),
+                  patch.object(gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True),
+                  patch(f"{__name__}.admission_policy_fixture", return_value=policy)):
                 head = self.waiter(1, 1, repository_name="gpu-project" if head_uses_gpu else "other")
                 rows = self.plan(head, self.waiter(2, 13.9), self.waiter(3, 7.6))
                 self.assert_behind(rows[2], 2)

@@ -13813,6 +13813,26 @@ class VerifyRunSlotTests(unittest.TestCase):
                 self.assertIsInstance(reply, wire.Wait)
                 self.assertNotIn(request.episode, fixture.server.reservations)
 
+    def test_a_missing_local_lane_refuses_new_and_queued_requests(self) -> None:
+        for already_waiting in (False, True):
+            with self.subTest(already_waiting=already_waiting), AdmissionFixture() as fixture:
+                registry = fixture.root / "build_targets.conf"
+                without_lane = "enabled.natedev=on\nlanes.natedev.hana=1\n"
+                request = fixture.request(step="gate")
+                fixture.hold_starts()
+                if not already_waiting:
+                    _ = registry.write_text(without_lane)
+                peer = fixture.connect(request)
+                if already_waiting:
+                    waiting, = peer.replies()
+                    self.assertIsInstance(waiting, wire.Wait)
+                    _ = registry.write_text(without_lane)
+                _ = fixture.server.run_pass()
+                refused, = peer.replies()
+                self.assertEqual(refused, wire.Refused("The local lane is missing. Set lanes.natedev.fixture in build_targets.conf."))
+                self.assertNotIn(request.episode, fixture.server.waiters)
+                self.assertNotIn(request.episode, fixture.server.reservations)
+
     def verify_step(self, fixture: AdmissionFixture, *, unit: str = "", episode: str = "",
                     owner: wire.Owner | None = None) -> wire.PlacementRequest:
         from scripts.build_queue.placement_test_support import local_candidate, placement_request
@@ -13825,6 +13845,18 @@ class VerifyRunSlotTests(unittest.TestCase):
             run=wire.RunIdentity(owner.pid, owner.start_time),
             identity=replace(request.identity, unit=unit, verify=records.VerifyCall("final", "verify final", 1, 2)),
             constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+
+    def test_placement_with_only_an_unnamed_lane_closes_the_request(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "enabled.natedev=on\nlanes.natedev.hana=1\n")
+            request = self.verify_step(fixture)
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual(reply.retry, placement.DoNotRetry(
+                "The lane is missing. Set lanes.natedev.fixture in build_targets.conf."))
+            self.assertNotIn(request.episode, fixture.server.reservations)
 
     def grant(self, fixture: AdmissionFixture, request: wire.PlacementRequest) -> wire.LocalPlacementGranted:
         fixture.allow_next_start()
@@ -15109,6 +15141,7 @@ assert not hasattr(place, 'repository')
         from scripts.build_queue import queue_lines
 
         with AdmissionFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.project=unlimited\n")
             run = fixture.run_owner()
             first = fixture.request(run=run, since=fixture.clock.now() - 600)
             _ = fixture.finish_step(first)
@@ -15449,10 +15482,15 @@ class AdmissionConfigurationTests(unittest.TestCase):
             fixture.free(0)
             fixture.hold_starts()
             _ = fixture.server.handle_request(fixture.request())
-            with mock.patch.object(conf, "read", wraps=conf.read) as reader:
-                _ = fixture.server.run_pass()
-            self.assertEqual(reader.call_args_list, [mock.call("build_admission"), mock.call("build_targets"),
-                                                     mock.call("build_admission"), mock.call("build_admission")])
+            for interval in (3, 7):
+                fixture.configure(running_pass_seconds=interval)
+                with mock.patch.object(conf, "read", wraps=conf.read) as reader:
+                    _ = fixture.server.run_pass()
+                self.assertEqual(reader.call_args_list, [mock.call("build_admission"), mock.call("build_targets"),
+                                                         mock.call("build_admission")])
+                current = fixture.server.last_usable_configuration
+                assert isinstance(current, records.MemoryConfig)
+                self.assertEqual(current.running_pass_seconds, interval)
 
     def test_unusable_config_restart_replays_one_existing_reservation(self) -> None:
         with AdmissionFixture() as fixture:

@@ -217,12 +217,16 @@ def lane_count(limit: LaneLimit) -> int | None:
             return None
 
 
+def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
+    """Name the lane for the target and repository."""
+    key = f"lanes.{target}.{lane_repository_name(repository)}"
+    return f"{key}.gpu_tests" if gpu_tests else key
+
+
 def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False,
                required: bool = False) -> LaneLimit:
     """Read the configured lane. A missing lane is closed."""
-    key = f"lanes.{target}.{lane_repository_name(repository)}"
-    if gpu_tests:
-        key += ".gpu_tests"
+    key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
         if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:

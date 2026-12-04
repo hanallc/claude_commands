@@ -4988,6 +4988,7 @@ class AdmissionServer:
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
         self.last_diagnostics = config.diagnostics
+        self._refuse_missing_local_lanes(policy.repository_runs)
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
@@ -7474,8 +7475,9 @@ done
                           and not evidence.probe_answered):
                         permitted = placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT)
                 try:
-                    if lane_reason := self._lane_exclusion(request, destination):
-                        permitted = placement.TemporaryExclusion(lane_reason)
+                    lane = self._lane_eligibility(request, destination)
+                    if not isinstance(lane, placement.AllowedHost):
+                        permitted = lane
                 except conf.Unusable as error:
                     permitted = placement.EvidenceNeeded(str(error))
             if is_mac_linux_guest(destination):
@@ -7514,7 +7516,8 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
-    def _lane_exclusion(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> str:
+    def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
+                          ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
         from scripts.mac_test.eligibility import KnownRepository
         from scripts.mac_test.claim_state import RepositoryScope
@@ -7523,13 +7526,6 @@ done
         guest = is_mac_linux_guest(destination)
         off = "mac_linux_off" if guest else "off"
         recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
-        try:
-            if (not target_config.target_enabled(registry, destination.target,
-                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch)
-                    and not self._replaces_lost_mac_attempt(request, destination)):
-                return off
-        except conf.Unusable as error:
-            return f"{off}. {error}"
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
         elif destination.provider == "scaler" or guest:
@@ -7538,22 +7534,34 @@ done
             name = KnownRepository(destination.scope.name, destination.scope.key).policy_name
         else:
             name = ""
-        if name and name != "unknown" and not Path(name).is_absolute():
+        known = bool(name) and name != "unknown" and not Path(name).is_absolute()
+        if known:
+            key = target_config.lane_key(destination.target, name)
+            if isinstance(registry.settings, dict) and registry.effective_key(key) not in registry.settings:
+                return placement.FixedExclusion(f"The lane is missing. Set {key} in build_targets.conf.")
+        try:
+            if (not target_config.target_enabled(registry, destination.target,
+                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch)
+                    and not self._replaces_lost_mac_attempt(request, destination)):
+                return placement.TemporaryExclusion(off)
+        except conf.Unusable as error:
+            return placement.TemporaryExclusion(f"{off}. {error}")
+        if known:
             closed = off if guest else placement.LANE_CLOSED
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
-                    return closed
+                    return placement.TemporaryExclusion(closed)
             except conf.Unusable as error:
-                return f"{closed}. {error}"
+                return placement.TemporaryExclusion(f"{closed}. {error}")
         if destination.provider == "scaler":
             from scripts.aws_target.config import lane_spot_limits
 
             try:
                 _ = lane_spot_limits(registry, f"{destination.target}.claude_commands")
             except conf.Unusable as error:
-                return f"AWS prelaunch evidence is unavailable. {error}"
-        return ""
+                return placement.TemporaryExclusion(f"AWS prelaunch evidence is unavailable. {error}")
+        return placement.AllowedHost()
 
     def _can_hold_local_place(self, request: wire.PlacementRequest) -> bool:
         selection, route = request.constraints.selection, request.route
@@ -8603,7 +8611,9 @@ done
         reference = request.claim
         destination = assignment.destination
         try:
-            if lane_reason := self._lane_exclusion(submitted, destination):
+            lane = self._lane_eligibility(submitted, destination)
+            if not isinstance(lane, placement.AllowedHost):
+                lane_reason = lane.reason
                 if destination.provider == "scaler" and lane_reason == "off":
                     lane_reason = "The AWS scaler is off"
                 refused = self._placement_status(assignment, lane_reason)
@@ -10407,15 +10417,34 @@ done
         if connection.parent_gate is not None:
             self._schedule_pass()
 
+    def _refuse_missing_local_lanes(self, limits: records.RepositoryRunLimits) -> None:
+        """End a local wait when the registry has no lane for its repository."""
+        refused = False
+        for episode, waiting in tuple(self.waiters.items()):
+            if episode in self.placement_requests or (isinstance(waiting.request, wire.AdmitRequest)
+                    and isinstance(waiting.request.place, wire.CloudPlace)):
+                continue
+            repository_name = waiting.row.get("repository_name", "")
+            if gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
+                key = limits.local_lane_key(repository_name)
+                self._end_admission_wait(waiting, wire.Refused(
+                    f"The local lane is missing. Set lanes.{key} in build_targets.conf."))
+                refused = True
+        if refused:
+            self._prune_watches()
+
+    def _end_admission_wait(self, waiting: WaitingAdmission, reply: wire.Refused | NoWaitReply) -> None:
+        self._record_left(waiting.request.episode, gate.queue_life_identity(waiting.row), "cancelled")
+        self._end_move(waiting)
+        _ = self.places.pop(_place_key(waiting.request.owner, waiting.row["since"]), None)
+        self._remove_waiter(waiting, reply, claim_disposition=WaiterClaimDisposition.RETURN)
+
     def _detach_admission(self, connection: Connection, reply: wire.Refused | NoWaitReply = NO_WAIT_REPLY) -> bool:
         """End this connection's eligibility before a later pass can grant it."""
         changed = False
-        for episode, waiting in list(self.waiters.items()):
+        for waiting in tuple(self.waiters.values()):
             if waiting.connection is connection:
-                self._record_left(episode, gate.queue_life_identity(waiting.row), "cancelled")
-                self._end_move(waiting)
-                _ = self.places.pop(_place_key(waiting.request.owner, waiting.row["since"]), None)
-                self._remove_waiter(waiting, reply, claim_disposition=WaiterClaimDisposition.RETURN)
+                self._end_admission_wait(waiting, reply)
                 changed = True
         if changed:
             self._schedule_pass()

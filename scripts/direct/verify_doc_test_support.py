@@ -149,6 +149,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.executable(tools / "rustc", '#!/bin/sh\nprintf "rustc fixture\\n"\n')
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "lanes.natedev.workspace=unlimited\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         for name in ("ssh", "rsync", "scp", "gh", "systemd-run"):
             self.executable(tools / name, "#!/bin/sh\nexit 99\n")
@@ -245,7 +246,8 @@ class VerifyDocFixture(unittest.TestCase):
         _ = write_config_fixture(settings, f"linux_only.{self.repo.name}=\n", template="mac_test")
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\nlanes.mac.workspace=1\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         self.environment["MAC_TEST_CONFIG"] = str(settings)
         self.environment["CONF_DIR"] = str(Path(settings).parent)
         self.environment["MAC_IDLE_STATE_DIR"] = str(self.root / "mac-idle")

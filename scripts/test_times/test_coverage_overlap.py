@@ -258,7 +258,10 @@ class CoverageOverlapTests(unittest.TestCase):
                     capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 yield result, output
                 return
-            with AdmissionFixture(root=root / "admission") as admission, admission.serving():
+            admission_root = root / "admission"
+            _ = write_config_fixture(admission_root / "build_targets.conf",
+                                     f"lanes.natedev.{root.name.lower()}=unlimited\n")
+            with AdmissionFixture(root=admission_root) as admission, admission.serving():
                 admitted_env = {**env, **{key: value for key, value in os.environ.items()
                                         if not key.startswith(("GIT_", "NATEST_COVERAGE_"))},
                                 **config_environment(root / "config"), "COVERAGE_OUT": str(output),

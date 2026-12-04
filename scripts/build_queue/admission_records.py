@@ -239,6 +239,18 @@ class RepositoryRunLimits:
     def __post_init__(self) -> None:
         object.__setattr__(self, "by_machine_and_repository", MappingProxyType(dict(self.by_machine_and_repository)))
 
+    @staticmethod
+    def local_lane_key(repository: str) -> str:
+        return f"natedev.{target_config.lane_repository_name(repository)}"
+
+    @staticmethod
+    def _known_repository(repository: str) -> bool:
+        return bool(repository) and repository != "unknown" and not Path(repository).is_absolute()
+
+    def missing_local_lane(self, repository: str) -> bool:
+        return (self.configured and self._known_repository(repository)
+                and self.local_lane_key(repository) not in self.by_machine_and_repository)
+
     def for_step(self, machine: str, repository: str, step: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
         limit = self.for_repository(machine, repository)
         if step not in REPOSITORY_GATE_STEPS and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):
@@ -248,9 +260,9 @@ class RepositoryRunLimits:
     def for_repository(self, machine: str, repository: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
         if not self.enabled:
             return RepositoryRunLimit(0)
-        if self.configured and (not repository or repository == "unknown" or Path(repository).is_absolute()):
+        if self.configured and not self._known_repository(repository):
             return NoRepositoryRunLimit()
-        key = (f"natedev.{target_config.lane_repository_name(repository)}" if self.configured
+        key = (self.local_lane_key(repository) if self.configured
                else f"{conf.host_key_name(machine)}.{repository}")
         maximum = self.by_machine_and_repository.get(key, 0 if self.configured else None)
         return NoRepositoryRunLimit() if maximum is None else RepositoryRunLimit(maximum)
