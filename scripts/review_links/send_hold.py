@@ -71,7 +71,13 @@ class ClosingFile(TypedDict):
     closed_at: float
 
 
-HoldFile = PendingFile | ReleasedFile | UndoneFile | ClosingFile
+class JoinedFile(TypedDict):
+    state: Literal["joined"]
+    hold: str
+    joined_at: float
+
+
+HoldFile = PendingFile | ReleasedFile | UndoneFile | ClosingFile | JoinedFile
 
 
 class BadFile(Enum):
@@ -140,6 +146,13 @@ class HoldState(Enum):
     MISSING = "missing"
 
 
+class ReplayResultTiming(Enum):
+    """Choose when a replay result can leave the server."""
+
+    RELEASE_RESPONSE = "release response"
+    LIST_HANDLER_EXIT = "List handler exit"
+
+
 class UndoResult(Enum):
     UNDONE = "undone"
     ALREADY_SENT = "already sent"
@@ -196,7 +209,7 @@ class Holds:
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
         self._replay_proofs: dict[str, str] = {}
-        self._replay_handlers: set[str] = set()
+        self._replay_handlers: dict[str, ReplayResultTiming] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
@@ -214,7 +227,10 @@ class Holds:
         """Read one hold file, or name it on stderr when it is not a hold."""
         try:
             saved = cast(HoldFile, json.loads(path.read_text(encoding="utf-8")))
-            if saved["state"] in ("pending", "released", "undone", "closing"):
+            if saved["state"] == "joined":
+                if valid_hold_id(saved["hold"]) and saved["hold"] != path.stem:
+                    return saved
+            elif saved["state"] in ("pending", "released", "undone", "closing"):
                 return saved
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
@@ -254,6 +270,26 @@ class Holds:
         path = self._file(hold_id)
         return self._saved(path) if path.exists() else BadFile.UNREADABLE
 
+    def canonical_hold_id(self, hold_id: str) -> str:
+        """Return the original hold ID for a request that joined it."""
+        with self._lock:
+            if hold_id in self._active or hold_id in self._failed:
+                return hold_id
+            saved = self._existing(hold_id)
+            return saved["hold"] if saved is not BadFile.UNREADABLE and saved["state"] == "joined" else hold_id
+
+    def _held_fields(self, hold_id: str) -> HeldFields:
+        timer = self._timers.get(hold_id)
+        seconds = (max(0.0, self._active[hold_id]["due"] - RELEASE_GRACE_SECONDS - time.time())
+                   if timer is not None and not timer.finished.is_set() else 0.0)
+        return {"hold": hold_id, "seconds": seconds}
+
+    def _join(self, request_id: str, hold_id: str) -> HeldFields:
+        """Save the joined request before returning the shared hold."""
+        if request_id:
+            self._write(request_id, {"state": "joined", "hold": hold_id, "joined_at": time.time()})
+        return self._held_fields(hold_id)
+
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
              request_id: str = "", validate_list: Callable[[], None] | None = None) -> HeldFields:
         """Save a send or return its existing hold with the remaining Undo time."""
@@ -265,16 +301,12 @@ class Holds:
             "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
             "due": time.time() + seconds + RELEASE_GRACE_SECONDS}
         with self._lock:
-            if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
-                return {"hold": hold_id, "seconds": 0}
-            timer = self._timers.get(hold_id)
+            if hold_id in self._active or hold_id in self._failed:
+                return self._held_fields(hold_id)
             existing = self._existing(hold_id)
-            if timer is not None:
-                remaining = (max(0.0, existing["due"] - RELEASE_GRACE_SECONDS - time.time())
-                             if existing is not BadFile.UNREADABLE and existing["state"] == "pending"
-                             and not timer.finished.is_set() else 0.0)
-                return {"hold": hold_id, "seconds": remaining}
             if existing is not BadFile.UNREADABLE:
+                if existing["state"] == "joined":
+                    return self._held_fields(existing["hold"])
                 if existing["state"] != "closing":
                     return {"hold": hold_id, "seconds": 0}
                 saved["due"] = time.time()
@@ -298,14 +330,28 @@ class Holds:
                 continue
         return tuple(decoded)
 
-    def take_list_commit(self, hold_id: str, path: str, proof: str) -> bytes | None:
-        """Return the accepted body to its release request once."""
+    @contextmanager
+    def list_commit_handler(self, hold_id: str, path: str, proof: str) -> Generator[bytes | None]:
+        """Give the accepted body to one handler and keep its hold active until it exits."""
+        body = None
         with self._lock:
             commit = self._list_commits.get(hold_id)
-            if commit is None or path != commit.path or not secrets.compare_digest(proof.encode(), commit.proof.encode()):
-                return None
-            del self._list_commits[hold_id]
-            return commit.body
+            if commit is not None and path == commit.path and secrets.compare_digest(proof.encode(), commit.proof.encode()):
+                del self._list_commits[hold_id]
+                self._replay_handlers[hold_id] = ReplayResultTiming.LIST_HANDLER_EXIT
+                body = commit.body
+        try:
+            yield body
+        finally:
+            if body is not None:
+                self._finish_replay_handler(hold_id)
+
+    def _finish_replay_handler(self, hold_id: str) -> None:
+        with self._lock:
+            del self._replay_handlers[hold_id]
+            if hold_id not in self._releasing:
+                del self._active[hold_id]
+                self._lock.notify_all()
 
     @contextmanager
     def replay_handler(self, proof: str) -> Generator[bool]:
@@ -316,15 +362,12 @@ class Holds:
             accepted = expected is not None and secrets.compare_digest(secret.encode(), expected.encode())
             if accepted:
                 del self._replay_proofs[hold_id]
-                self._replay_handlers.add(hold_id)
+                self._replay_handlers[hold_id] = ReplayResultTiming.RELEASE_RESPONSE
         try:
             yield accepted
         finally:
             if accepted:
-                with self._lock:
-                    self._replay_handlers.remove(hold_id)
-                    if hold_id not in self._releasing:
-                        del self._active[hold_id]
+                self._finish_replay_handler(hold_id)
 
     def _schedule(self, hold_id: str, saved: PendingFile) -> None:
         timer = threading.Timer(max(0.0, saved["due"] - time.time()), self._release, (hold_id,))
@@ -351,7 +394,7 @@ class Holds:
             if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
                 return UndoResult.ALREADY_SENT
             saved = self._existing(hold_id)
-        if saved is BadFile.UNREADABLE or saved["state"] == "closing":
+        if saved is BadFile.UNREADABLE or saved["state"] in ("closing", "joined"):
             return UndoResult.MISSING
         return UndoResult.UNDONE if saved["state"] == "undone" else UndoResult.ALREADY_SENT
 
@@ -472,7 +515,8 @@ class Holds:
         """
         deadline = time.monotonic() + wait
         with self._lock:
-            while hold_id in self._timers or hold_id in self._releasing:
+            while (hold_id in self._timers or hold_id in self._releasing
+                   or self._replay_handlers.get(hold_id) is ReplayResultTiming.LIST_HANDLER_EXIT):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return HoldState.PENDING
@@ -490,7 +534,7 @@ class Holds:
                 return HoldState.PENDING
             case "undone":
                 return HoldState.UNDONE
-            case "closing":
+            case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
                 return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]))
@@ -543,6 +587,8 @@ class Holds:
             elif saved["state"] == "released" and saved["released_at"] < oldest:
                 path.unlink(missing_ok=True)
             elif saved["state"] == "undone" and saved["undone_at"] < oldest:
+                path.unlink(missing_ok=True)
+            elif saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"]):
                 path.unlink(missing_ok=True)
             elif saved["state"] == "closing" and saved["closed_at"] < oldest:
                 with self._lock:
