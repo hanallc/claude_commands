@@ -8415,6 +8415,31 @@ window.fetch=async(_path,options={})=>{
   'The restored row returns focus to Park');
  check(requests.length===1,'The browser does not retry a refusal');
 """)
+        key = "question/expired-park"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (prompt, reply), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const item=row(ITEM_NUMBER);
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-feedback-form]');
+ const read=()=>recordDetails(item).querySelector('[value="read"]');
+ check(read(),'The Question has an unread reply.');
+ form.elements.until.value='2026-11-15';
+ form.requestSubmit(form.querySelector('[value="park"]'));
+ await until(()=>recordDetails(item).querySelector('[data-send-status]')?.textContent.includes('Choose a future parking date.'));
+ check(item.dataset.unread==='true' && read(),'The refused Park keeps Mark read.');
+""".replace("ITEM_NUMBER", str(item.number)))
+        self.assertEqual(the_list.load(row.keeper, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_expired_park_draft_keeps_the_calendar_in_the_tab_order(self) -> None:
@@ -9635,6 +9660,31 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIs(saved.state, the_list.ItemState.CLOSED)
         self.assertFalse(the_list.unread_answer_ids(saved))
         self.assertEqual(saved.latest_status, "The labels fit.")
+
+        with self.subTest(change="owner"):
+            question = self.answered_list_question()
+            shown = self.rendered_list_read(question, status)
+            with patch.object(staff, "caller_identity", return_value=MORTY.current_session):
+                self.assertEqual(the_list.main(["update", "--id", question.id, "--source", "morty",
+                                                "--owner", OWNER.id]), 0)
+            current = the_list.load(MORTY.id, question.id)
+            self.assertEqual(current.owner, OWNER.id)
+            self.assertEqual(the_list.unread_update(current), the_list.unread_update(question))
+            words = "Please check the narrow layout."
+            with self.assertRaisesRegex(the_list.ListError,
+                                        r"^The question recipient changed\. Check it again before sending\.$"):
+                _ = list_page.submit(root, urlencode({**shown, "words": words}), status)
+            refused = the_list.load(MORTY.id, question.id)
+            self.assertIs(refused.state, the_list.ItemState.ANSWERED)
+            self.assertEqual(the_list.unread_answer_ids(refused), the_list.unread_answer_ids(question))
+            self.assertNotIn(shown["request"], the_list.feedback_requests(refused))
+            self.assertFalse(the_list.has_mark_read_receipt(refused, shown["request"], words))
+            self.assertEqual(refused, current)
+            _ = list_page.submit(root, urlencode(shown), status)
+            saved = the_list.load(MORTY.id, question.id)
+            self.assertIs(saved.state, the_list.ItemState.CLOSED)
+            self.assertFalse(the_list.unread_answer_ids(saved))
+            self.assertTrue(the_list.has_mark_read_receipt(saved, shown["request"], ""))
 
     def test_answer_returns_a_parked_item_with_its_current_parking(self) -> None:
         root = self.root / "reviews"

@@ -3373,6 +3373,7 @@ The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
+Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.

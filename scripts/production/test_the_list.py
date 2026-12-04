@@ -5900,6 +5900,22 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       OWNER.id if option == "--owner" else before.owner))
                     self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
 
+        _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
+        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        status = "The gate passed."
+        updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
+        before_update = path.read_text().rpartition("\n- ")[0]
+        stamp = updated.log[-1].time.isoformat(sep=" ")
+        for source, keeps_unread in (("nate", True), ("nate 13:20", True), ("nate via Studio", True),
+                                     ("nate via Studio 13:20", True), ("natemerge", False)):
+            with self.subTest(legacy_source=source):
+                _ = path.write_text(f'{before_update}\n- {stamp} Updated latest_status: "{status}" — {source}\n')
+                ask = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
+                                       why="It needs nate.", config=False, requester=row.keeper, source="morty")
+                given = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate").item
+                self.assertEqual(the_list.open_asks(given), ())
+                self.assertEqual(isinstance(given.unread_since, datetime), keeps_unread)
+
     def test_page_item_actions_save_the_notice_in_the_same_write(self) -> None:
         cases: tuple[tuple[Literal["remove", "park"], the_list.Parking], ...] = (
             ("remove", the_list.NoTimestamp.UNSET),

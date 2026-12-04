@@ -381,6 +381,10 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
+class ReadCurrentRecipient(Enum):
+    CURRENT = "current recipient"
+
+
 class NoAdditionalRecipient(Enum):
     ABSENT = "absent"
 
@@ -7817,7 +7821,7 @@ def _staff_field_update(event: LogContent, source: str) -> bool:
     # Producer entries store the fields and the source.
     return (isinstance(event, OwnerUpdateChange)
             or (isinstance(event, FieldChange) and event.action == "Updated"
-                and source != "nate" and not is_page_source(source) and not event.fields.keys() <= {"state"}))
+                and source.split(maxsplit=1)[:1] != ["nate"] and not event.fields.keys() <= {"state"}))
 
 
 def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES, *,
@@ -7930,6 +7934,7 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
+                   signed_recipient: FeedbackRecipient | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
                    ) -> ListEdit:
     """Return the result and the item read under the write lock.
@@ -7937,6 +7942,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
     Mark read of an unread answer keeps the state of an ordinary item.
     A page read clears the Needs me mark when no question or ask waits for nate.
     """
+    recipient = keeper if signed_recipient is LegacyFeedbackRecipient.KEEPER else signed_recipient
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
@@ -7947,6 +7954,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
+                if recipient is not ReadCurrentRecipient.CURRENT and item.owner != recipient:
+                    raise ListError("The question recipient changed. Check it again before sending.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
         linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
         unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
