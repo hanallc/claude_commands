@@ -3572,7 +3572,6 @@ def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, l
 
 
 PICTURE_DELETE_HOLD = "picture-delete"
-PICTURE_DELETES_QUERY = "picture-deletes"
 PICTURE_DELETE_SOURCE = "picture_source"
 
 
@@ -9851,22 +9850,18 @@ function deleteListPicture(button){
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
   }},null),button);
 }
-async function restorePictureDeletes(){
- try{
-  const response=await fetch(actionPath+'?picture-deletes',{cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) return;
-  const {deletes}=await response.json();
-  for(const [picture,{hold,seconds}] of Object.entries(deletes)){
-   if(pendingPictureDeletes.has(picture)) continue;
-   void finishPictureDelete(picture,async()=>{
-    if(seconds>0){
-     const toast=heldFetch.showSaved({hold,seconds,reason:'Picture deleted.'});
-     if(await toast.done.catch(()=>false)) throw new SendUndone();
-    }
-    return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
-   });
-  }
- }catch(_){}
+function restorePictureDeletes(){
+ if(!content.dataset.pictureDeletes) return;
+ for(const [picture,{hold,seconds}] of Object.entries(JSON.parse(content.dataset.pictureDeletes))){
+  if(pendingPictureDeletes.has(picture)) continue;
+  void finishPictureDelete(picture,async()=>{
+   if(seconds>0){
+    const toast=heldFetch.showSaved({hold,seconds,reason:'Picture deleted.'});
+    if(await toast.done.catch(()=>false)) throw new SendUndone();
+   }
+   return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
+  });
+ }
 }
 async function finishPictureDelete(picture,send,button){
  pendingPictureDeletes.add(picture);
@@ -10162,7 +10157,6 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
-void restorePictureDeletes();
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{
@@ -10180,6 +10174,7 @@ addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
+restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;
  refreshAfterListSave(true);

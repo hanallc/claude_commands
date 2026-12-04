@@ -2034,7 +2034,7 @@ class DeliveryReadView:
 
 CHANGE_IMAGE_STYLE = """.change-image{display:block;width:280px;max-width:100%}
 .change-image img{display:block;box-sizing:border-box;width:280px;max-width:100%;max-height:420px;object-fit:cover;object-position:top left;border:1px solid #8886;border-radius:6px}
-main:not(:has(>.page-status)):has(:is(section[data-type="changes"],section[data-change-card])>.change-image){max-width:1056px}
+main:not(:has(>.page-status,>.page-top>.page-status)):has(:is(section[data-type="changes"],section[data-change-card])>.change-image){max-width:1056px}
 :is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
 .change-text{min-width:0}
 [data-showrunner-filter]{max-width:680px}

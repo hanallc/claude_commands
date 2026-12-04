@@ -13236,7 +13236,6 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
                             source="nate", changes={"evidence": link})
         route = studio_page.PAGE_PATH
-        read = f"{route}?{list_page.PICTURE_DELETES_QUERY}"
         first_id, second_id = send_hold.new_hold_id(), send_hold.new_hold_id()
 
         def hold(hold_id: str) -> tuple[int, str, dict[str, object]]:
@@ -13252,14 +13251,16 @@ addEventListener('DOMContentLoaded', async () => {
             status, marker, duplicate = hold(second_id)
             self.assertEqual((status, marker, duplicate["hold"]), (202, "held", first_id))
             self.assertEqual(self.hold_states(), ["pending"])
-            status, _, state = self.held_http("GET", read)
-            self.assertEqual(status, 200)
-            deletes = cast(dict[str, send_hold.HeldFields], state["deletes"])
+            page = self.request(route)
+            self.assertEqual(page.status, 200)
+            state = re.search(rb'<div data-list data-picture-deletes="([^"]+)"', page.body)
+            assert state is not None
+            deletes = cast(dict[str, send_hold.HeldFields], json.loads(html.unescape(state[1].decode())))
             self.assertEqual(deletes[picture["id"]]["hold"], first_id)
             self.assertGreater(deletes[picture["id"]]["seconds"], 0)
             self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{duplicate['hold']}/undo")[::2],
                              (200, {"outcome": "undone"}))
-            self.assertEqual(self.held_http("GET", read)[::2], (200, {"deletes": {}}))
+            self.assertNotIn(b'<div data-list data-picture-deletes=', self.request(route).body)
             self.assertEqual(self.hold_states(), ["undone"])
         self.assertFalse(image_store.is_removed(directory / picture['id']))
 

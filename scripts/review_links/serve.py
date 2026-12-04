@@ -3238,13 +3238,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query == list_page.PICTURE_DELETES_QUERY:
-            refusal = self.tailscale_refusal()
-            if refusal or not self.same_origin():
-                self.json_response(403, {"reason": refusal or "Read the picture deletes from the console page."})
-            else:
-                self.json_response(200, {"deletes": server.send_holds.picture_deletes()})
-            return
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
             return
@@ -3292,7 +3285,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if isinstance(page, studio_cache.StudioPage):
             self.studio_response(page, delivery, conditional="delivery" not in fields)
         else:
-            self.html_response(200, page, delivery_pending=delivery)
+            self.html_response(200, self.studio_picture_deletes(page), delivery_pending=delivery)
+
+    def studio_picture_deletes(self, content: bytes) -> bytes:
+        """Include the active picture holds at the time the server sends the page."""
+        server = cast(ReviewLinksServer, self.server)
+        deletes = server.send_holds.picture_deletes()
+        if not deletes or self.tailscale_refusal() or not self.same_origin():
+            return content
+        state = html.escape(json.dumps(deletes), quote=True)
+        return content.replace(b'<div data-list ', f'<div data-list data-picture-deletes="{state}" '.encode(), 1)
 
     def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
         """Send the current Studio page, its changes, or an empty confirmation."""
@@ -3311,7 +3313,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 and isinstance(delta := page.delta, studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
-        self.send_encoded_response(200, page.body, "text/html; charset=utf-8", headers, page.gzip_body)
+        content = self.studio_picture_deletes(page.body)
+        prepared = page.gzip_body if content is page.body else b""
+        self.send_encoded_response(200, content, "text/html; charset=utf-8", headers, prepared)
 
     def org_chart_document(self, fields: dict[str, list[str]]) -> None:
         """Serve the org chart of the Studio and the queue of the open person (List 1103)."""

@@ -3660,7 +3660,8 @@ The server holds the request for `undo_seconds.remove`, which starts at five sec
 Undo cancels the hold and restores the row.
 The server keeps the hold if the tab closes or reloads. Another delete for the same picture uses that hold.
 The server deletes the picture if any item that joined the hold still shows the picture in its Links box.
-After a reload, the page reads the hold, hides the row, and offers the remaining Undo time.
+The server includes active picture holds in the Studio HTML.
+After a reload, the page hides the row and offers the remaining Undo time.
 Undo in one tab restores the picture in other tabs that track the hold.
 A failed delete restores the row and shows the error.
 An open List overlay refreshes the Links box when its rows change.

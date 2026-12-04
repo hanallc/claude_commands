@@ -1384,7 +1384,8 @@ async function studioUntil(condition,message){
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
                     markup = list_page.render(root, include_counts=False).decode()
-                    self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
+                    content = markup.replace("</body>", probe + "</body>").encode()
+                    self.html_response(200, self.studio_picture_deletes(content))
                     return None
                 return super().send_head()
 
