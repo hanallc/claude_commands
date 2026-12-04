@@ -3000,7 +3000,7 @@ class AccountsTests(unittest.TestCase):
                 assert isinstance(result, accounts.MoveRefused)
                 self.assertIn(f"{name} 0% left, resets unknown", result.reason)
 
-    def test_exec_refuses_fresh_weekly_zero_with_credit_use_off(self) -> None:
+    def test_exec_checks_weekly_credit_only_for_claude_sessions(self) -> None:
         _, reset = self.seed_claude_credit_check()
         local = reset.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %z")
         reason = "accounts: claude3 has credit use off and no weekly usage left. " + f"Weekly usage resets at {local}."
@@ -3009,6 +3009,36 @@ class AccountsTests(unittest.TestCase):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
         shell.assert_not_called()
+
+        _ = (self.home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"emailAddress": "credit-check@example.invalid"}}))
+        named_home = str(self.home / ".claude3")
+        claude = str(self.home / ".local/bin/claude")
+        login_variables = {"CLAUDE_CODE_OAUTH_TOKEN": "fixture-oauth",
+                           "ANTHROPIC_AUTH_TOKEN": "fixture-auth", "ANTHROPIC_API_KEY": "fixture-api-key"}
+        maintenance = ((("auth", "status"), ["auth", "status"]),
+                       (("--version",), ["--version"]), (("--help",), ["--help"]))
+        login = (("login",), ["auth", "login"])
+        for selection, config_dir, cases in (
+            (("claude3",), named_home, (*maintenance, login)),
+            (("claude",), None, (*maintenance, login)),
+            (("--bare", "claude"), named_home, maintenance),
+        ):
+            inherited = {"CLAUDE_CONFIG_DIR": named_home if selection[0] == "--bare" else str(self.root / "inherited")}
+            for arguments, expected_arguments in cases:
+                is_login = arguments == login[0]
+                with (self.subTest(selection=selection, arguments=arguments),
+                      patch.dict(os.environ, {**inherited, **(login_variables if is_login else {})}),
+                      patch.object(sys.stdin, "isatty", return_value=is_login),
+                      patch.object(os, "execvpe") as launch):
+                    self.assertEqual(self.run_cli("exec", *selection, *arguments), (0, "", ""))
+                    launch.assert_called_once()
+                    program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                    self.assertEqual((program, argv), (claude, [claude, *expected_arguments]))
+                    self.assertEqual(environment.get("CLAUDE_CONFIG_DIR"), config_dir)
+                    self.assertNotIn("CLAUDE_SESSION_FOLDER", environment)
+                    for name in login_variables:
+                        self.assertNotIn(name, environment)
 
     def test_exec_checks_the_resolved_numbered_claude_home(self) -> None:
         _ = self.seed_claude_credit_check()
@@ -3279,8 +3309,8 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "expected@example.invalid")
         self.write_identity("claude3", "other@example.invalid")
-        line = ("accounts: ~/.claude3 holds a different login from claude3; run "
-            + f"env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR={shlex.quote(str(accounts.account_dir('claude3')))} claude, then /login as claude3")
+        line = ("accounts: ~/.claude3 holds a different login from claude3; "
+                "Run claude3 login in a terminal.")
         self.assertIsInstance(accounts.account_directory_readiness("claude3"), accounts.AccountDirectoryWrongLogin)
         self.assertEqual(accounts.check("claude3"), [line])
         with patch.object(os, "execvpe") as launch:
@@ -8087,7 +8117,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
                 cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "run claude2 in a terminal, then /login as claude2" if failed else "start a session on it"
+                step = "Run claude2 login in a terminal." if failed else "start a session on it"
                 expected = f"claude2: usage unavailable; {cause}; {step}"
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
@@ -8127,7 +8157,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
         note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
-                "run claude2 in a terminal, then /login as claude2")
+                "Run claude2 login in a terminal.")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("* " + note, output)
