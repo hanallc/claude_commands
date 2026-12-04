@@ -11,7 +11,7 @@ import argparse
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import fcntl
@@ -617,7 +617,9 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     """Suppress the notice when the switch, a hold, or a block stops new work."""
     try:
         with conf.diagnostics(report=False):
-            if not target_config.target_enabled(conf.read("build_targets"), target,
+            # Recover a missing switch from the live checkout's history.
+            registry = replace(conf.read("build_targets"), repository_allowed=False)
+            if not target_config.target_enabled(registry, target,
                                                 missing=conf.UseConfiguredValue.CURRENT, recover_missing=True):
                 return OffOnPurpose(f"enabled.{target}=off")
     except ConfigError:

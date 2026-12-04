@@ -7105,6 +7105,10 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)
         with patch.object(conf, "read", wraps=conf.read) as reader:
+            default_config = admission_records.read_memory_config()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        self.assertEqual(default_config, config)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
             result = gate.read_admission_configuration()
         self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
         assert isinstance(result, gate.UsableAdmissionConfiguration), result

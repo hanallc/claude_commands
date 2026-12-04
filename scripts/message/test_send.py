@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message.test_send_budget import write_configs
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 
 from scripts.lib.checkout_test_support import python_tool_source
 
@@ -9051,6 +9051,31 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(code, 0)
                 self.assertIn("SKIPPED: the Mac is off on purpose (enabled.mac=off)", output)
                 sent.assert_not_called()
+
+    def test_mac_locked_push_uses_live_history_in_a_separate_checkout(self) -> None:
+        _, _, build_targets_conf = self.mac_in_use()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        live_config = root / "live"
+        _ = shutil.copytree(build_targets_conf.parent, live_config)
+        live_registry = live_config / build_targets_conf.name
+        _ = write_config_fixture(live_registry, "enabled.mac=off\n")
+        commit_config_fixture(live_registry)
+        scripts_checkout = root / "scripts-checkout"
+        _ = write_config_fixture(scripts_checkout / "config" / build_targets_conf.name, "enabled.mac=on\n")
+
+        with (mock.patch.dict(os.environ), mock.patch.object(conf, "directory", return_value=live_config),
+              mock.patch.object(conf, "repository_root", return_value=scripts_checkout)):
+            del os.environ["CONF_DIR"]
+            for missing in ("key", "file"):
+                with self.subTest(missing=missing):
+                    if missing == "key":
+                        _ = live_registry.write_text("# The live file has no switch.\n")
+                    else:
+                        live_registry.unlink()
+                    code, output, sent = self.mac_locked_main()
+                    self.assertEqual(code, 0)
+                    self.assertIn("SKIPPED: the Mac is off on purpose (enabled.mac=off)", output)
+                    sent.assert_not_called()
 
     def test_mac_locked_block_holder_still_pushes_and_another_sender_does_not(self) -> None:
         state, _, _ = self.mac_in_use()
