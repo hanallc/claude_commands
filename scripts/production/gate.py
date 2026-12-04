@@ -202,6 +202,7 @@ class GateArguments(argparse.Namespace):
     promote_only: bool = False
     full: bool = False
     nightly: bool = False
+    nightly_copy_commit: str | None = None
     types_only: bool = False
     modules: list[str] = field(default_factory=list)
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
@@ -218,6 +219,15 @@ class GateArguments(argparse.Namespace):
 
 class NightlyRunState(Enum):
     NOT_STARTED = auto()
+
+
+class NightlyChildState(Enum):
+    NOT_STARTED = auto()
+    STARTED = auto()
+    OWNED = auto()
+
+
+_NIGHTLY_START_FD_ENV = "CLAUDE_NIGHTLY_START_FD"
 
 
 @dataclass(frozen=True)
@@ -2183,7 +2193,7 @@ def unwind_aws_gate_on_interrupt() -> Generator[None]:
 
 
 @contextmanager
-def unwind_gate_on_sigterm() -> Generator[None]:
+def unwind_gate_on_sigterm(*, settle_sigint: bool = False) -> Generator[None]:
     """Finish test cleanup before the default action for a stop signal."""
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -2208,7 +2218,7 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         stopped_by = signal.Signals(number)
         _ = _GATE_RECEIVED_SIGTERM.set(stopped_by is signal.SIGTERM)
         interrupted_journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
-        if handlers[stopped_by] is signal.default_int_handler:
+        if stopped_by is signal.SIGINT and (settle_sigint or handlers[stopped_by] is signal.default_int_handler):
             request: SystemExit | KeyboardInterrupt = KeyboardInterrupt()
         elif stopped_by is not signal.SIGTERM and not (
                 stopped_by is signal.SIGINT and _AWS_GATE_SETTLEMENT_REQUIRED.get()):
@@ -2235,7 +2245,8 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         for signum, handler in handlers.items():
             _ = signal.signal(signum, handler)
         _GATE_RECEIVED_SIGTERM.reset(token)
-        if stopped_by is not None and handlers[stopped_by] is signal.SIG_DFL:
+        if (stopped_by is not None and handlers[stopped_by] is signal.SIG_DFL
+                and (stopped_by is not signal.SIGINT or not settle_sigint)):
             signal.raise_signal(stopped_by)
 
     try:
@@ -4353,66 +4364,147 @@ def _nightly_unit(args: GateArguments) -> str:
     return admission_records.checked_owner(str(units[0].id))
 
 
-def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
-    from scripts.build_queue import first_step
+@contextmanager
+def _stop_nightly_child_on_error(child: subprocess.Popen[bytes]) -> Generator[None]:
+    try:
+        yield
+    except BaseException as error:
+        if child.returncode is None:
+            signum = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(child.pid, signum)
+            _ = child.wait()
+        raise
+
+
+def launch_nightly(args: GateArguments) -> int:
+    """Hold the tested copy until its gate process exits."""
     from scripts.production import nightly_run
     unit = _nightly_unit(args)
-    run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
-    result_sent = False
+    state = NightlyChildState.NOT_STARTED
+    status: int | None = None
+
+    def report_not_run(reason: BaseException) -> None:
+        if not _GATE_RECEIVED_SIGTERM.get():
+            try:
+                nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
+            finally:
+                _sweep_nightly_build_folders()
+
     try:
         repo = Path(args.repo).expanduser().resolve()
-        _ = nightly_git(repo, "check-ref-format", f"refs/heads/{args.merge_branch}")
-        _ = nightly_git(repo, "fetch", "origin",
-                        f"+refs/heads/{args.merge_branch}:refs/remotes/origin/{args.merge_branch}")
-        commit = checked_git(repo, "rev-parse", f"refs/remotes/origin/{args.merge_branch}")
-        owner = nightly_owner(args)
-        with gate_cleanup_scope() as cleanup:
-            clone = cleanup.enter_context(copies.standing(unit, repo, copies.CommittedSource(commit), step="test-nightly"))
-            tree = checked_git(clone, "rev-parse", "HEAD^{tree}")
-            try:
-                with gate_suite_target(args, clone, target) as assigned:
-                    run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                          full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                          daily_limit=daily_limit_scope(args.daily_limit_words),
-                                          pin=gate_pin(args.box_type_pin, args.region_pin))
-            except GatePlacementIncomplete:
-                raise
-            except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
-                print(f"Nightly suite runner failed: {error}", flush=True)
-                run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
-                                            kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
-            marker = gate_state_dir() / "full-required"
-            if run.passed:
-                marker.unlink(missing_ok=True)
-                result_sent = True
-                push_nightly_result(args, run)
-                record_main_red(clone, run)
-                return 0
-            type_failures, failed = nightly_failures(run)
-            if failed or not type_failures:
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as output:
-                    pending = Path(output.name)
+        with scratch.copy_lock(repo), admission_records.default_owner(unit):
+            _ = nightly_git(repo, "check-ref-format", f"refs/heads/{args.merge_branch}")
+            _ = nightly_git(repo, "fetch", "origin",
+                            f"+refs/heads/{args.merge_branch}:refs/remotes/origin/{args.merge_branch}")
+            commit = checked_git(repo, "rev-parse", f"refs/remotes/origin/{args.merge_branch}")
+            with copies.standing(unit, repo, copies.CommittedSource(commit), step="test-nightly") as clone:
+                script = clone / "scripts/production/gate.py"
+                if not script.is_file():
+                    raise GateRefused(f"Nightly gate script not found: {script}")
+                command = [str(python_shim(clone)), str(script), *args.command[1:],
+                           "--nightly-copy-commit", commit]
+                with ExitStack() as handshake:
+                    with cancellation.deferred_stops():
+                        read_fd, write_fd = os.pipe()
+                        _ = handshake.callback(os.close, read_fd)
+                        confirm = handshake.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+                        os.set_blocking(read_fd, False)
                     try:
-                        _ = output.write(json.dumps({"tree": tree, "at": datetime.now(UTC).isoformat(),
-                                                      "failed_modules": failed}) + "\n")
-                        output.close()
-                        _ = pending.replace(marker)
+                        with ExitStack() as running:
+                            with cancellation.deferred_stops():
+                                environment = {**os.environ, _NIGHTLY_START_FD_ENV: str(write_fd)}
+                                child = subprocess.Popen(command, cwd=clone, env=environment, start_new_session=True,
+                                                         pass_fds=(*copies.COMMAND_LOCKS.get(), write_fd))
+                                _ = running.enter_context(_stop_nightly_child_on_error(child))
+                                state = NightlyChildState.STARTED
+                                confirm.close()
+                            status = child.wait()
                     finally:
-                        pending.unlink(missing_ok=True)
-            else:
-                marker.unlink(missing_ok=True)
+                        if state is NightlyChildState.STARTED:
+                            with suppress(BlockingIOError):
+                                if os.read(read_fd, 1) == b"1":
+                                    state = NightlyChildState.OWNED
+    except (Exception, KeyboardInterrupt) as error:
+        if status is None or isinstance(error, KeyboardInterrupt):
+            if state is not NightlyChildState.OWNED:
+                reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
+                report_not_run(reason)
+            raise
+        print(f"Nightly copy cleanup failed: {error}", file=sys.stderr, flush=True)
+    assert status is not None
+    status = status if status >= 0 else 128 - status
+    if state is not NightlyChildState.OWNED:
+        report_not_run(GateRefused(f"The nightly child exited with status {status} before it confirmed startup"))
+    return status
+
+
+def nightly(args: GateArguments, clone: Path) -> int:
+    """Run the nightly from the checkout that contains this gate."""
+    from scripts.build_queue import first_step
+    from scripts.production import nightly_run
+    commit = checked_git(clone, "rev-parse", "HEAD")
+    if commit != args.nightly_copy_commit:
+        raise GateRefused(f"Nightly checkout HEAD is {commit}, expected {args.nightly_copy_commit}")
+    run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
+    result_sent = False
+    owns_nightly = False
+    try:
+        with cancellation.deferred_stops():
+            if descriptor := os.environ.pop(_NIGHTLY_START_FD_ENV, ""):
+                with os.fdopen(int(descriptor), "wb", buffering=0) as confirm:
+                    _ = confirm.write(b"1")
+            owns_nightly = True
+        tree = checked_git(clone, "rev-parse", "HEAD^{tree}")
+        owner = nightly_owner(args)
+        target = checked_gate_target(args)
+        try:
+            with gate_suite_target(args, clone, target) as assigned:
+                run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
+                                      full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
+                                      daily_limit=daily_limit_scope(args.daily_limit_words),
+                                      pin=gate_pin(args.box_type_pin, args.region_pin))
+        except GatePlacementIncomplete:
+            raise
+        except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
+            print(f"Nightly suite runner failed: {error}", flush=True)
+            run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
+                                        kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+        marker = gate_state_dir() / "full-required"
+        if run.passed:
+            marker.unlink(missing_ok=True)
             result_sent = True
-            report_nightly_red(args, clone, commit, tree, run, owner)
-            record_main_red(clone, run, owner_told=True)
-            return 1
+            push_nightly_result(args, run)
+            record_main_red(clone, run)
+            return 0
+        type_failures, failed = nightly_failures(run)
+        if failed or not type_failures:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as output:
+                pending = Path(output.name)
+                try:
+                    _ = output.write(json.dumps({"tree": tree, "at": datetime.now(UTC).isoformat(),
+                                                  "failed_modules": failed}) + "\n")
+                    output.close()
+                    _ = pending.replace(marker)
+                finally:
+                    pending.unlink(missing_ok=True)
+        else:
+            marker.unlink(missing_ok=True)
+        result_sent = True
+        report_nightly_red(args, clone, commit, tree, run, owner)
+        record_main_red(clone, run, owner_told=True)
+        return 1
     except (Exception, KeyboardInterrupt) as error:
         if not result_sent and isinstance(run, GateRun) and run.passed:
             push_nightly_result(args, run)
-        elif not result_sent and not isinstance(run, GateRun):
+        elif owns_nightly and not result_sent and not isinstance(run, GateRun):
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
             nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
+    finally:
+        if owns_nightly and not _GATE_RECEIVED_SIGTERM.get():
+            _sweep_nightly_build_folders()
 
 
 def add_suite_arguments(parser: argparse.ArgumentParser, *, repo_default: str) -> None:
@@ -5034,6 +5126,7 @@ def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
     from scripts.message import send_budget, session_send
+    from scripts.worktree import worktree_records
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":
@@ -5041,10 +5134,12 @@ def _sweep_nightly_build_folders() -> None:
                     raise RuntimeError("the build folder sweep failed")
             else:
                 scripts = Path(__file__).resolve().parents[1]
+                # The queue checks the installed script path.
+                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
                 caller, lifetime = os.pipe()
                 with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
                     _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
-                                        sys.executable, str(scripts / "mac_test/mac_queue_run.py"),
+                                        sys.executable, str(mac_queue_run),
                                         "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
                                         # The queue requires a repository. Nightly runs from the home directory.
                                         "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
@@ -5052,19 +5147,23 @@ def _sweep_nightly_build_folders() -> None:
                                        check=True, capture_output=True, text=True,
                                        pass_fds=(caller,), start_new_session=True)
         except (Exception, KeyboardInterrupt) as error:
-            detail = f"Nightly build folder sweep on {machine} failed: " + " ".join(str(error).splitlines())
+            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
+            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
             if isinstance(error, subprocess.CalledProcessError):
                 # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
                 detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
             print(detail, flush=True)
-            if not switch.allowed(NIGHTLY_SWEEP_ALERT):
-                continue
-            try:
-                _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
-                                   check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-            except (Exception, KeyboardInterrupt) as notice_error:
-                print(f"Nightly build folder sweep on {machine}: notice failed: "
-                      + " ".join(str(notice_error).splitlines()), flush=True)
+            if switch.allowed(NIGHTLY_SWEEP_ALERT):
+                try:
+                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+                except (Exception, KeyboardInterrupt) as notice_error:
+                    print(f"Nightly build folder sweep on {machine}: notice failed: "
+                          + " ".join(str(notice_error).splitlines()), flush=True)
+                    if isinstance(notice_error, KeyboardInterrupt):
+                        raise
+            if isinstance(error, KeyboardInterrupt):
+                raise
 
 
 class NightlyArguments(argparse.Namespace):
@@ -5098,6 +5197,7 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--tests-only", action="store_true")
     _ = parser.add_argument("--affected", action="store_true", help="run affected tests in a temporary test folder")
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
+    _ = parser.add_argument("--nightly-copy-commit", help=argparse.SUPPRESS)
     _ = parser.add_argument("--types-only", action="store_true",
                             help="type check this checkout of <merge-branch> and run no test module")
     _ = parser.add_argument("--promote-only", action="store_true",
@@ -5113,6 +5213,8 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")
     if args.promote_only and not args.merge_branch:
         parser.error("--promote-only needs --merge-branch")
+    if args.nightly_copy_commit is not None and not args.nightly:
+        parser.error("--nightly-copy-commit needs --nightly")
     if args.nightly and not args.merge_branch:
         parser.error("--nightly needs --merge-branch")
     if args.nightly and not (args.unit or args.production):
@@ -5220,7 +5322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.types_only:
             with unwind_gate_on_sigterm():
                 return type_check(args, Path(args.repo).expanduser().resolve(), partial(checked_gate_target, args))
-        target = checked_gate_target(args)
+        target = NO_GATE_ASSIGNMENT if args.nightly else checked_gate_target(args)
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
                 if args.promote_only:
@@ -5229,7 +5331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
-            with unwind_gate_on_sigterm() if not checkpoint else nullcontext():
+            with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)
     except GatePlacementIncomplete as error:
         print(error, file=sys.stderr, flush=True)
@@ -5250,19 +5352,14 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
             return run_tests_only(args, mode, assigned)
     try:
         if args.nightly:
-            args.unit = _nightly_unit(args)
-        document = gate_production(args) if not args.nightly else None
+            if args.nightly_copy_commit is None:
+                return launch_nightly(args)
+            return nightly(args, Path(__file__).resolve().parents[2])
+        document = gate_production(args)
         checkout = Path(args.main_repo if args.promote_only and not args.enrolled else args.repo).expanduser().resolve()
-        if not (args.nightly or args.promote_only):
+        if not args.promote_only:
             with gate_cleanup_scope(scratch.copy_lock(checkout), gate_recovery(checkout)):
                 return merge_checkpoint(args, target)
-        if args.nightly:
-            with gate_cleanup_scope(scratch.copy_lock(checkout), admission_records.default_owner(args.unit)):
-                try:
-                    return nightly(args, target)
-                finally:
-                    if not _GATE_RECEIVED_SIGTERM.get():
-                        _sweep_nightly_build_folders()
         with scratch.copy_lock(checkout):
             promote(args)
             production, review_list = change_review_list(args, document)
@@ -5272,6 +5369,8 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
     except GatePlacementIncomplete:
         raise
     except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        if args.nightly and isinstance(error, KeyboardInterrupt):
+            return 128 + signal.SIGINT
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1
 

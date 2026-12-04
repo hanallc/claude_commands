@@ -57,7 +57,9 @@ from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import (
+    FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
+)
 from scripts.production.test_gate_default_placement import placed
 from scripts.test_times.gate_record import GateTimeLimit
 
@@ -1913,6 +1915,130 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(code, 0, output.getvalue())
         self.assertIn("style sync: invalid production", output.getvalue())
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "integration"))
+
+
+@final
+class NightlyCheckoutTests(MergeGateFixture):
+    def test_nightly_runs_the_fetched_copy_or_reports_a_start_failure(self) -> None:
+        module = self.checkout / "scripts/production/nightly_fixture.py"
+        self.write(module, 'RESULT = "result from the fetched commit"\n')
+        script = self.checkout / "scripts/production/gate.py"
+        fetched = dedent("""\
+            import os
+            from scripts.production.nightly_fixture import RESULT
+
+            with os.fdopen(int(os.environ["CLAUDE_NIGHTLY_START_FD"]), "wb", buffering=0) as confirm:
+                confirm.write(b"1")
+            print(RESULT)
+            raise SystemExit(7)
+            """)
+        old_parser = dedent("""\
+            import argparse
+
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--nightly", action="store_true")
+            for name in ("repo", "merge-branch", "unit-branch", "checkpoint", "previous-checkpoint",
+                         "unit", "phase", "body", "main-repo", "ssh", "production"):
+                parser.add_argument(f"--{name}")
+            parser.parse_args()
+            """)
+        shim = self.checkout / "scripts/lib/py"
+        normal_shim = shim.read_text()
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.copies import copies
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_source_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    Path({str(module)!r}).write_text('RESULT = "result from the promoted source"\\n')
+                    yield clone
+
+            copies.standing = change_source_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        cases = (
+            ("started", 7, "result from the fetched commit"),
+            ("permission", 1, "Permission denied"),
+            ("shim", 127, "status 127 before it confirmed startup"),
+            ("parser", 2, "status 2 before it confirmed startup"),
+        )
+        for stage, status, detail in cases:
+            with self.subTest(stage=stage):
+                self.write(script, old_parser if stage == "parser" else fetched)
+                self.write(shim, "#!/bin/sh\nexit 127\n" if stage == "shim" else normal_shim)
+                shim.chmod(0o644 if stage == "permission" else 0o755)
+                _ = self.commit(self.checkout, "Set up the nightly child")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(detail, output)
+                if stage == "started":
+                    self.assertNotIn("result from the promoted source", output)
+                    self.assertNotIn("Nightly notice:", output)
+                    self.assertNotIn("Fixture build folder sweep", output)
+                else:
+                    self.assertEqual(output.count("Nightly notice:"), 1, output)
+                    self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+                if stage == "parser":
+                    self.assertIn("unrecognized arguments: --nightly-copy-commit", output)
+
+    def test_nightly_child_refuses_a_different_head(self) -> None:
+        write_nightly_child_program(self.checkout, dedent("""\
+            from scripts.production import nightly_run
+
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            nightly_run.tell_not_run = lambda *args: print("Fixture child notice")
+            raise SystemExit(gate.main())
+            """))
+        base = self.commit(self.checkout, "Add the nightly child fixture")
+        self.write(self.checkout / "subject.txt", "fetched\n")
+        checkpoint = self.commit(self.checkout, "Set the nightly checkpoint")
+        _ = self.git(self.checkout, "push", "origin", "integration")
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = gate.copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_head_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    gate.checked_git(clone, "reset", "--hard", {base!r})
+                    yield clone
+
+            gate.copies.standing = change_head_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        result = self.run_gate("--nightly", "--checkout", str(self.unit), own_process=True, preamble=preamble)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Nightly checkout HEAD is {base}, expected {checkpoint}", output)
+        self.assertEqual(output.count("Nightly notice:"), 1, output)
+        self.assertIn("status 1 before it confirmed startup", output)
+        self.assertNotIn("Fixture child notice", output)
+        self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+        self.assertEqual(self.module_events(), [])
 
 
 @final
