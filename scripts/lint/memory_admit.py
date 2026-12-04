@@ -654,7 +654,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
             peak_history_share_percent = settings.whole("peak_history_share_percent")
             progress_profile_sweep_seconds = settings.number("progress_profile_sweep_seconds")
             remote_start_hold_seconds = settings.whole("remote_start_hold_seconds")
-        config = records.read_memory_config(report=False, registry=registry)
+        config = records.read_memory_config(report=False, settings=settings, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
             cloud_gate_slots, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,

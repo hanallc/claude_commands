@@ -298,6 +298,7 @@ class BuildBudgetTests(unittest.TestCase):
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
+        _ = write_config_fixture(self.config.with_name("build_targets.conf"))
         commit_config_fixture(self.config)
 
 
@@ -7035,6 +7036,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
     def test_unavailable_key_refuses_without_recovery_and_accepts_the_repaired_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "build_admission.conf"
+            _ = write_config_fixture(config.with_name("build_targets.conf"))
             for key in ("estimate_refresh_seconds", "slot_gap_seconds", "program_first_peak_gib.cargo",
                         "peak_history_share_percent", "progress_profile_sweep_seconds"):
                 invalid_values = (None, "invalid", "70") if key == "peak_history_share_percent" else (None, "invalid")
@@ -7093,14 +7095,20 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
     def test_one_config_read_supplies_slot_timing_pressure_and_service_intervals(self) -> None:
         self.write_config(estimate_refresh_seconds="321", slot_gap_seconds="12",
                           recovery_start_seconds="7", full_pressure_limit="9", running_pass_seconds="3")
+        registry = conf.read("build_targets")
         with patch.object(conf, "read", wraps=conf.read) as reader:
-            config = admission_records.read_memory_config()
+            config = admission_records.read_memory_config(registry=registry)
         reader.assert_called_once_with("build_admission")
         self.assertEqual(config.policy.timing.estimate_refresh_seconds, 321)
         self.assertEqual(config.policy.timing.slot_gap_seconds, 12)
         self.assertEqual(config.policy.timing.recovery_start_seconds, 7)
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
+            result = gate.read_admission_configuration()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        assert isinstance(result, gate.UsableAdmissionConfiguration), result
+        self.assertEqual(result.config, config)
 
     def test_program_first_peaks_are_private_bytes_and_reload_at_use(self) -> None:
         self.write_config(**{"program_first_peak_gib.rust-analyzer": "18",

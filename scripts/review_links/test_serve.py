@@ -7863,7 +7863,7 @@ addEventListener('DOMContentLoaded', async () => {
         panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
         assert panel is not None
         self.assertIn('value="read">Mark read</button>', panel[1])
-        fields = {key: html.unescape(value) for key, value in re.findall(
+        fields = {field[1]: html.unescape(field[2]) for field in re.finditer(
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
@@ -18029,10 +18029,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             publish.assert_called_once_with()
 
     def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
-        document = "build_admission"
+        document = "build_targets"
         config = conf.path(document)
-        key = "gpu_test_slots"
-        initial = "# whole: 1..\ngpu_test_slots=4\n# whole: 1..\ncloud_gate_slots=8\n"
+        key = "lanes.natedev.hana.gpu_tests"
+        cloud_key = "lanes.claude-aws.claude_commands"
+        initial = f"# whole: 1..\n{key}=4\n# whole: 1..\n{cloud_key}=8\n"
         _ = config.write_text(initial, encoding="utf-8")
         self.addCleanup(config.unlink, missing_ok=True)
         origin = f"http://127.0.0.1:{self.port}"
@@ -18040,7 +18041,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         def save(args: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
             if args[5] == "5":
                 return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="3 123.0")
-            _ = config.write_text(initial.replace("gpu_test_slots=4", "gpu_test_slots=3"), encoding="utf-8")
+            _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
         form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
@@ -18052,6 +18053,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             token = cast(dict[str, str], json.loads(reply.body))["token"]
             for fields, expected in ((form, 403), ({**form, "token": token, "value": "0"}, 400),
                     ({**form, "token": token, "key": "max_runs.natedev.bevy_brp"}, 400),
+                    ({**form, "token": token, "key": "lanes.natedev.bevy_brp"}, 400),
+                    ({**form, "token": token, "key": "gpu_test_slots"}, 400),
                     ({**form, "token": token, "key": "gpu_test_repositories"}, 400)):
                 status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
                 self.assertEqual(status, expected)
@@ -18071,8 +18074,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(conflict["live_value"], "3")
             self.assertIsInstance(conflict["live_read_at"], float)
             self.assertEqual(publish.call_count, 2)
-            self.assertIn("gpu_test_slots=3", config.read_text())
-            self.assertIn("cloud_gate_slots=8", config.read_text())
+            self.assertIn(f"{key}=3", config.read_text())
+            self.assertIn(f"{cloud_key}=8", config.read_text())
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"

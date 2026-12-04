@@ -90,6 +90,8 @@ class RemoteEntryTests(unittest.TestCase):
         _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
         cls.case_environment = private_copy_config(cls.case_root).environment
+        registry = Path(cls.case_environment["CONF_DIR"]) / "build_targets.conf"
+        _ = write_config_fixture(registry, "lanes.mac.origin=1\n")
         # These tests cover the per-unit Mac mirrors, so the Mac keeps the per-unit build folder form.
         settings = Path(cls.case_environment["CONF_DIR"]) / "build_folders.conf"
         text = settings.read_text()

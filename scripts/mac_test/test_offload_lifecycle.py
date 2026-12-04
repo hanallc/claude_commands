@@ -149,9 +149,7 @@ elif "--no-run" not in sys.argv:
                 paths.directory.mkdir()
                 (root / "mac_test.conf").touch()
                 _ = write_config_fixture(root / "build_targets.conf",
-                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE,
-                    encoding="utf-8",
-                )
+                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                 owner = process_identity.process_start(os.getpid())
                 if not isinstance(owner, process_identity.Started):
                     self.fail("The test process has no checked start identity")

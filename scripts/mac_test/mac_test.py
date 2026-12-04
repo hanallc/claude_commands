@@ -618,7 +618,7 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     try:
         with conf.diagnostics(report=False):
             if not target_config.target_enabled(conf.read("build_targets"), target,
-                                                missing=conf.UseConfiguredValue.CURRENT):
+                                                missing=conf.UseConfiguredValue.CURRENT, recover_missing=True):
                 return OffOnPurpose(f"enabled.{target}=off")
     except ConfigError:
         pass

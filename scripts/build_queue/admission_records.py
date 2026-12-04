@@ -2103,10 +2103,11 @@ class StepRequestWithoutLocalLanes(_FieldlessTag):
 
 
 def read_memory_config(*, report: bool = True,
+                       settings: conf.ConfigRead | None = None,
                        registry: conf.ConfigRead | StepRequestWithoutLocalLanes | None = None) -> MemoryConfig:
     """Resolve the live configuration for one admission decision."""
     with conf.diagnostics(report=False) as messages:
-        settings_read = conf.read("build_admission")
+        settings_read = conf.read("build_admission") if settings is None else settings
         keys = settings_read.settings
         values = keys if isinstance(keys, dict) else settings_read.values()
 
