@@ -2065,7 +2065,7 @@ def replay(limit: int = 0) -> int:
 
 
 def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
-    """Read final text replies; older replies remain available as context."""
+    """Read final text replies and keep older replies as context."""
     replies: list[TranscriptReply] = []
     previous = ""
     seen: set[str] = set()
@@ -2083,7 +2083,7 @@ def transcript_replies(path: Path, since: datetime) -> list[TranscriptReply]:
                     continue
                 blocks = [_object(block) for block in cast(list[object], content)]
                 text = "\n".join(_text(block, "text") for block in blocks if block.get("type") == "text").strip()
-                if not text:
+                if text in {"", "-"}:
                     continue
                 stamp = datetime.fromisoformat(_text(record, "timestamp").replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
