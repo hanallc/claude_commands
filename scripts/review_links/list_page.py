@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
@@ -30,7 +30,7 @@ from scripts.production import change_review, delivery_state, footer_counts, rep
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
+from scripts.review_links import image_store, images, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -73,7 +73,7 @@ class ItemUrlMatch(NamedTuple):
     address: SplitResult
 
 
-def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
+def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
     if "://" not in text:
         return
     boundaries = ITEM_URL_BOUNDARY.finditer(text)
@@ -100,17 +100,39 @@ def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
             yield ItemUrlMatch(start, url, address)
 
 
+def has_item_link_text(text: str) -> bool:
+    return '://' in text or has_picture_link_text(text)
+
+
+def has_picture_link_text(text: str) -> bool:
+    return (picture_links.PAGE_LINK in text or picture_links.CONSOLE_LINK in text
+            or html.escape(picture_links.CONSOLE_LINK) in text)
+
+
+def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
+    http = http_item_url_matches(text)
+    if not has_picture_link_text(text):
+        yield from http
+        return
+    pictures = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in picture_links.relative_picture_links(text))
+    end = 0
+    for link in sorted((*http, *pictures), key=lambda match: match.start):
+        if link.start >= end:
+            yield link
+            end = link.start + len(link.text)
+
+
 def item_url_html(url: str, label: str, css: str = "item-url") -> str:
     return (f'<a class="{css}" href="{html.escape(url)}" target="_blank" rel="noopener">'
             + html.escape(label) + '</a>')
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
-    """Escape the text and render HTTP and HTTPS links."""
+    """Escape the text and render web links and picture links."""
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
-    if "://" not in text:
+    if not has_item_link_text(text):
         return render(text)
     links: dict[str, str] = {}
     parts: list[str] = []
@@ -720,8 +742,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
-            if ("://" in markup or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
-                    and "://" in content.ask.why):
+            if (has_item_link_text(markup) or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
+                    and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
         answer = question.answer
@@ -1596,10 +1618,10 @@ class ItemLinkSource(NamedTuple):
 def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
     for field, value in fields.items():
         if isinstance(value, str):
-            if "://" in value:
+            if has_item_link_text(value):
                 yield FIELD_LABELS[field], value
         elif isinstance(value, (the_list.CheckCondition, the_list.EtaDescription)):
-            if "://" in value.text:
+            if has_item_link_text(value.text):
                 yield FIELD_LABELS[field], value.text
         elif isinstance(value, the_list.ScheduledRun):
             yield FIELD_LABELS["next_step"], value.words
@@ -1610,7 +1632,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
                     yield FIELD_LABELS["next_step"], exception.run.words
         elif field == "blocked_by":
             for dependency in cast(tuple[the_list.ItemDependency, ...], value):
-                if "://" in dependency.condition:
+                if has_item_link_text(dependency.condition):
                     yield FIELD_LABELS[field], dependency.condition
 
 
@@ -1630,25 +1652,26 @@ def log_link_text(content: the_list.LogContent) -> Iterable[tuple[str, str]]:
         yield "Note", content
 
 
-def item_link_sources(item: the_list.ListItem, log: ItemLog, displayed_next_step: str) -> Iterable[ItemLinkSource]:
-    for change in log.url_candidates:
+def item_link_sources(item: the_list.ListItem, log_candidates: Iterable[the_list.ItemChange],
+                      displayed_next_step: str) -> Iterable[ItemLinkSource]:
+    for change in log_candidates:
         content = change.what
         for field, text in log_link_text(content):
-            if "://" in text:
+            if has_item_link_text(text):
                 source_time = (datetime.fromisoformat(content.question.asked_at).astimezone(UTC)
                                if isinstance(content, the_list.QuestionClosed) else change.time)
                 yield ItemLinkSource(source_time, field, text)
     for question in item.questions:
-        if "://" in question.words:
+        if has_item_link_text(question.words):
             asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
             yield ItemLinkSource(asked, "Question", question.words)
-        if question.answer is not None and "://" in question.answer.text:
+        if question.answer is not None and has_item_link_text(question.answer.text):
             answered = datetime.fromisoformat(question.answer.answered_at).astimezone(UTC)
             yield ItemLinkSource(answered, "Answer", question.answer.text)
     for ask in item.asks:
-        if "://" in ask.what:
+        if has_item_link_text(ask.what):
             yield ItemLinkSource(ask.opened, "What", ask.what)
-        if "://" in ask.why:
+        if has_item_link_text(ask.why):
             yield ItemLinkSource(ask.opened, "Why", ask.why)
     fields = {"title": item.title, "blocked_by": item.blocked_by, "next_check": item.next_check, "eta": item.eta,
               "next_step": item.next_step, "latest_status": item.latest_status, "evidence": item.evidence,
@@ -1656,7 +1679,7 @@ def item_link_sources(item: the_list.ListItem, log: ItemLog, displayed_next_step
     updated = item.updated if isinstance(item.updated, datetime) else datetime.max.replace(tzinfo=UTC)
     for field, text in field_link_text(fields):
         yield ItemLinkSource(updated, field, text)
-    if displayed_next_step != item.next_step and "://" in displayed_next_step:
+    if displayed_next_step != item.next_step and has_item_link_text(displayed_next_step):
         yield ItemLinkSource(updated, FIELD_LABELS["next_step"], displayed_next_step)
 
 
@@ -1690,25 +1713,114 @@ def item_url_label(address: SplitResult) -> str:
     return console_item_label(destination) or address.netloc.rsplit("@", 1)[-1] + address.path
 
 
-def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -> str:
+@dataclass(frozen=True)
+class PictureLinkStore:
+    root: Path
+    links: picture_links.ConsolePictureLinks = field(default_factory=picture_links.ConsolePictureLinks)
+
+
+@dataclass(frozen=True)
+class PictureLinkAccess:
+    store: PictureLinkStore
+    form_secret: str
+
+
+class ListPictureLinks(Enum):
+    ADDRESSES_ONLY = "the panel has no picture store or signed actions"
+
+
+class PlainItemLink(Enum):
+    ADDRESS = "show the address without a picture"
+
+
+@dataclass(frozen=True)
+class ItemLinkRow:
+    match: ItemUrlMatch
+    field: str
+    picture: image_store.ImageRecord | PlainItemLink
+
+
+def item_link_rows(item: the_list.ListItem, log: ItemLog, displayed_next_step: str,
+                   pictures: PictureLinkStore | ListPictureLinks) -> Iterable[ItemLinkRow]:
+    """Select the Links box rows in source order."""
+    seen_urls: set[str] = set()
+    seen_pictures: set[str] = set()
+    for source in sorted(item_link_sources(item, log.url_candidates, displayed_next_step), key=lambda source: source.time):
+        for match in item_url_matches(source.text):
+            if match.text in seen_urls:
+                continue
+            seen_urls.add(match.text)
+            if (isinstance(pictures, PictureLinkStore)
+                    and isinstance(identity := pictures.links.picture_id(match.text, match.address), str)):
+                try:
+                    record = images.list_link_picture(pictures.root, identity)
+                except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                    pass
+                else:
+                    if isinstance(record, image_store.PictureUnavailable) or record["id"] in seen_pictures:
+                        continue
+                    seen_pictures.add(record["id"])
+                    yield ItemLinkRow(match, source.field, record)
+                    continue
+            yield ItemLinkRow(match, source.field, PlainItemLink.ADDRESS)
+
+
+def linked_picture_version(pictures: PictureLinkStore, entry: ListRecord, today: datetime, names: staff_names.StaffNames,
+                           next_step: str) -> tuple[tuple[str, tuple[tuple[str, str], ...], str], ...]:
+    """Record the pictures that can change without an edit to the List item."""
+    item = entry.item
+    if not any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, next_step)):
+        return ()
+    log = item_log(entry, today, names, frozenset())
+    return tuple((row.picture["id"], images.shown_files(row.picture), row.picture["title"])
+                 for row in item_link_rows(item, log, next_step, pictures)
+                 if not isinstance(row.picture, PlainItemLink))
+
+
+def picture_thumbnails(record: image_store.ImageRecord) -> str:
+    files = images.shown_files(record)
+    thumbnails = ''.join(change_page.change_thumbnail(images.image_path(record, file),
+                         f'{label} · {record["title"]}' if label else record["title"]) for label, file in files)
+    group = ' data-image-zoom-group' if len(files) > 1 else ''
+    return f'<div class="item-picture-thumbnails"{group}>{thumbnails}</div>'
+
+
+def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
+                    pictures: PictureLinkAccess | ListPictureLinks) -> str:
     item = entry.item
     blockers = [
         f'<li><a data-record-jump href="{html.escape(item_link(entry.keeper, link.number))}">#{link.number}</a>'
         + ' — ' + item_text_html(link.condition) + '</li>' for link in item.blocked_by
         if link.condition != the_list.AFTER_CONDITION  # Linked items shows each After link.
     ]
-    links: dict[str, str] = {}
-    for source in sorted(item_link_sources(item, log, displayed_next_step), key=lambda source: source.time):
-        for match in item_url_matches(source.text):
-            url = match.text
-            if url in links:
-                continue
-            links[url] = ('<li>' + item_url_html(url, item_url_label(match.address), "item-link-label")
-                          + f'<span class="item-link-field">{source.field}</span>'
-                          + f'<span class="item-link-address">{html.escape(url)}</span></li>')
+    links: list[str] = []
+    has_pictures = False
+    store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
+    for link in item_link_rows(item, log, displayed_next_step, store):
+        match, field, record = link.match, link.field, link.picture
+        url = match.text
+        row, delete, thumbnails = '<li>', '', ''
+        if not isinstance(record, PlainItemLink):
+            has_pictures = True
+            row = f'<li data-list-picture="{record["id"]}">'
+            delete = ('<span class="picture-delete-slot"><button type="button" data-delete-picture'
+                      + ' aria-label="Delete picture" aria-description="Delete picture">'
+                      + page_frame.icon_svg("trash") + '</button></span>')
+            thumbnails = picture_thumbnails(record)
+        links.append(row + item_url_html(url, item_url_label(match.address), "item-link-label")
+                     + f'<span class="item-link-field">{field}</span>{delete}'
+                     + f'<span class="item-link-address">{html.escape(url)}</span>{thumbnails}</li>')
     if not blockers and not links:
         return ""
-    return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
+    signed = failure = ''
+    if has_pictures and isinstance(pictures, PictureLinkAccess):
+        request, token = signed_item_request(entry, pictures.form_secret)
+        signed = f' data-request="{html.escape(request, quote=True)}" data-token="{token}"'
+        failure = page_frame.action_failure(None)
+    rows = ''.join(blockers) + ''.join(links)
+    revision = hashlib.sha256(rows.encode()).hexdigest()[:24]
+    return ('<section class="item-links"><h3>Links</h3>' + f'<ul data-links-revision="{revision}"{signed}>' + rows
+            + '</ul>' + failure + '</section>')
 
 
 def linked_numbers(item: the_list.ListItem) -> tuple[int, ...]:
@@ -2226,7 +2338,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
-                 links: ListLinks | None = None) -> str:
+                 links: ListLinks | None = None,
+                 pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -2271,7 +2384,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     report = (review_page.list_report_details(
         item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
         if isinstance(item.report, the_list.ListReport) else '')
-    item_links = item_links_html(entry, log, progress.next_step)
+    item_links = item_links_html(entry, log, progress.next_step, pictures)
     exchanges = ''.join(card.markup for card in shown_cards)
     lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
@@ -2616,12 +2729,13 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
             unread_answers: frozenset[the_list.UnreadAnswerId], *, parking_label: str,
             schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress,
-            routing: the_list.ListQuestionRouting, linked_items: str = "", changes_html: str = '',
+            routing: the_list.ListQuestionRouting, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
+            linked_items: str = "", changes_html: str = '',
             change_keys: frozenset[str] = NO_CHANGE_KEYS, change_read: str = '', links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is the_list.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, unread_answers, progress, linked_items=linked_items,
+        return closed_detail(entry, today, secret, names, unread_answers, progress, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links)
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
@@ -2642,12 +2756,14 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
         schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret), links=links)
+        description=description_section(entry, secret), links=links,
+        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress,
-                  *, reviews: ReviewRecords, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  *, root: Path | ListPictureLinks, reviews: ReviewRecords, linked_items: str = "",
+                  links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     can_read = the_list.question_can_mark_read(item, unread_answers)
@@ -2656,7 +2772,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
             entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
-                        linked_items=linked_items, description=description_section(entry, secret), links=links)
+                        linked_items=linked_items, description=description_section(entry, secret), links=links,
+                        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -2682,7 +2799,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     body = details(entry, today, secret, reviews, names, visibility, list_answer_ids(item, changes.keys),
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
-                   progress=item_progress(item, names, schedule), routing=routing,
+                   progress=item_progress(item, names, schedule), routing=routing, root=root,
                    linked_items=single_linked_items_html(entry, secret, links), links=links,
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     change_answers, names.members),
@@ -2761,7 +2878,7 @@ OPEN_TAG_EDITOR_TEMPLATE = (
 )
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
-              reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
+              reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, asked_after_park: bool = False, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
               schedule: DisplayedSchedule, mark: TopPriorityMark, selected_tags: frozenset[str],
@@ -2890,7 +3007,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                               else tuple(reviews[key] for key in keys if key in reviews))
     sequence = ItemSequence.of(item, links)
     version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
-                    linked_review_versions, change_read, change_versions)
+                    linked_review_versions, change_read, change_versions,
+                    linked_picture_version(pictures, entry, today, names, progress.next_step))
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
@@ -3152,7 +3270,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                 reviews = review_records
     if read_closed:
         saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
-                                             names, unread_answers, progress, reviews=reviews)
+                                             names, unread_answers, progress, root=reading.root, reviews=reviews)
     if has_detail:
         secret = form_secret(reading.root)
         entry = ListRecord(owner, item)
@@ -3166,7 +3284,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         body = details(entry, local_today, secret, reviews, names,
                        visibility, list_answer_ids(item, changes.keys), parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
-                       routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys,
+                       routing=the_list.ListQuestionRouting(members), root=reading.root,
+                       changes_html=changes_html, change_keys=changes.keys,
                        change_read=change_read_data(change_answers))
         if waiting:
             saved["waiting_details_html"] = body
@@ -3439,20 +3558,80 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
 _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
 
 
-def list_action_fields(body: str) -> dict[str, list[str]]:
+def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
+    joined_sources: set[str] = (
+        {PICTURE_DELETE_SOURCE} if accepted_hold and fields.get("action") == ["delete-picture"] else set())
     if (not required <= fields.keys()
-            or fields.keys() - required - _SCHEDULE_FORM_FIELDS - {"change_read"}
+            or fields.keys() - required - _SCHEDULE_FORM_FIELDS - {"change_read"} - joined_sources
             or ("change_read" in fields and fields.get("action") != ["read"])
-            or any(len(values) != 1 for values in fields.values())):
+            or any(len(values) != 1 for name, values in fields.items() if name not in joined_sources)):
         raise question_record.AnswerRefused("use the form on this page")
     return fields
 
 
+PICTURE_DELETE_HOLD = "picture-delete"
+PICTURE_DELETES_QUERY = "picture-deletes"
+PICTURE_DELETE_SOURCE = "picture_source"
+
+
 def validate_held_action(root: Path, body: str) -> None:
     """Check the token before the server accepts the hold."""
-    _ = _signed_list_request(root, list_action_fields(body))
+    fields = list_action_fields(body)
+    _ = _signed_list_request(root, fields)
+    if fields["action"] == ["delete-picture"]:
+        raise question_record.AnswerRefused("Use the picture delete button in the Links box.")
+
+
+@dataclass(frozen=True)
+class SignedPictureDelete:
+    picture: str
+    item_key: str
+
+
+def validate_held_picture_delete(root: Path, body: str) -> SignedPictureDelete:
+    fields = list_action_fields(body)
+    keeper, identity, _, _ = _signed_list_request(root, fields)
+    if fields["action"] != ["delete-picture"]:
+        raise question_record.AnswerRefused("Use the picture delete button in the Links box.")
+    picture = fields["words"][0]
+    if not image_store.IDENTITY.fullmatch(picture):
+        raise question_record.AnswerRefused("Use the picture shown in the Links box.")
+    return SignedPictureDelete(picture, f"{keeper}/{identity}")
+
+
+def delete_list_picture(root: Path, entry: ListRecord, picture: str) -> None:
+    if not image_store.IDENTITY.fullmatch(picture):
+        raise question_record.AnswerRefused("Use the picture shown in the Links box.")
+    item = entry.item
+    names = staff_names.read()
+    progress = item_progress(item, names, schedule_display(item))
+    log = item_log(entry, the_list.now().astimezone(user_zone()), names, frozenset())
+    for row in item_link_rows(item, log, progress.next_step, PictureLinkStore(root)):
+        if not isinstance(row.picture, PlainItemLink) and row.picture["id"] == picture:
+            images.delete(root, picture)
+            return
+    raise question_record.AnswerRefused("The picture is no longer in this item's Links box.")
+
+
+def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]) -> None:
+    refusal: ValueError | OSError = question_record.AnswerRefused("The picture is no longer in this item's Links box.")
+    for key in sources:
+        keeper_id, identity = key.split("/", 1)
+        keeper = staff.StaffId(keeper_id)
+        try:
+            item = the_list.load(keeper, identity)
+        except (OSError, the_list.ListError) as error:
+            refusal = error
+            continue
+        try:
+            delete_list_picture(root, ListRecord(keeper, item), picture)
+        except question_record.AnswerRefused as error:
+            refusal = error
+        else:
+            return
+    raise refusal
 
 
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
@@ -3460,7 +3639,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                 include_detail: bool = False, accepted_hold: bool = False,
                 top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action after the server checks its token."""
-    fields = list_action_fields(body)
+    fields = list_action_fields(body, accepted_hold=accepted_hold)
     keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
@@ -3483,6 +3662,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
+    if action == "delete-picture":
+        delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
+        return change_page.NoMessageDelivery(), None
     if edits_tags:
         tag = the_list.Tag(fields["words"][0])
         if action == ListTagAction.ADD:
@@ -4253,18 +4435,23 @@ def closed_filter_rows(closed: list[ListRecord],
     return json.dumps(rows, ensure_ascii=False)
 
 
-def closed_version(filter_rows: str, today: datetime) -> str:
+def closed_version(filter_rows: str, today: datetime, *, pictures: PictureLinkStore, closed: list[ListRecord],
+                   names: staff_names.StaffNames) -> str:
     """Change when the Closed items or the day change, so a refresh keeps the rows it already read."""
-    return hashlib.sha256(f"{today.date()}\n{filter_rows}".encode()).hexdigest()[:24]
+    picture_versions = tuple((entry.key, version) for entry in closed if (
+        version := linked_picture_version(pictures, entry, today, names,
+            item_progress(entry.item, names, schedule_display(entry.item)).next_step)))
+    return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{picture_versions!r}".encode()).hexdigest()[:24]
 
 
 def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
                linked_records: Mapping[tuple[Path, int], ListRecord],
                selected_tags: frozenset[str],
-               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks) -> str:
+               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks,
+               pictures: PictureLinkStore) -> str:
     owner_cell, owner_sort, _ = owner_display(entry.item.owner)
     return item_rows(
-        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, owner_cell=owner_cell, owner_sort=owner_sort,
+        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, selected_tags=selected_tags, hidden=True,
@@ -4291,7 +4478,8 @@ def render_closed_rows(root: Path) -> bytes:
     secret = form_secret(root)
     owner_display = owner_displays(names)
     folder_links = ListLinks.of_records(snapshot)
-    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret,
+    pictures = PictureLinkStore(root)
+    return ''.join(closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                               linked_records=linked_records, selected_tags=frozenset(), owner_display=owner_display,
                               links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS))
                    for index, entry in enumerate(closed_entries(snapshot))).encode()
@@ -4312,6 +4500,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "") -> bytes:
     """Render the Studio page."""
     started, read_at = time.perf_counter(), time.time()
+    pictures = PictureLinkStore(root)
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
@@ -4422,7 +4611,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
-        row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
+        row = item_rows(entry, names, today, index, secret, row_reviews, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
                         open_question=open_question, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark, selected_tags=selection.tags,
@@ -4452,7 +4641,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             tag_totals[tag] += counted
         # A Related to link opens its closed item before the Closed rows load.
         if the_list.destination_key(entry.destination) in linked_records:
-            rows.append(closed_row(entry, index, names=names, today=today, secret=secret,
+            rows.append(closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    linked_records=linked_records, selected_tags=selection.tags,
                                    owner_display=owner_display,
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
@@ -4516,7 +4705,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
-               + f' data-closed-version="{closed_version(closed_rows, today)}"'
+               + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, names=names)}"'
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
@@ -4858,10 +5047,10 @@ font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)
 .link-table .not-yet{color:var(--ink-3)}
 .link-table .list-state{font-size:11px;padding:1px 7px}
 .link-table>li>:last-child{justify-self:end}
-[data-unlink-item]{display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;border:0;
+:is([data-unlink-item],[data-delete-picture]){display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;border:0;
 background:none;color:var(--ink-3);cursor:pointer}
-[data-unlink-item] svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-[data-unlink-item]:hover{color:#e5675c}
+:is([data-unlink-item],[data-delete-picture]) svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+:is([data-unlink-item],[data-delete-picture]):hover{color:#e5675c}
 .link-table>li.link-undo{display:block;grid-column:1/-1;padding:6px 0;color:var(--ink-2)}
 .link-undo .list-tag-notice{padding:0;min-height:0;border:0;background:none;box-shadow:none}
 [data-unlink-error]{color:var(--error);font-size:13px}
@@ -4946,7 +5135,6 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
 .studio-change-card .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--ink-3);font-size:13px}
 .studio-change-card .change-open{color:var(--warning);border-color:currentColor}
-.studio-change-card .change-image img{display:block;width:min(100%,280px);height:auto;border-radius:6px}
 .studio-change-card>.list-log-panel{contain:none;margin-block:14px 8px;min-height:0}
 .studio-change-card :is(.review-source,[data-change-exchange] time){color:var(--ink-3);font-size:13px}
 .studio-change-card [data-change-exchange]{border-block:1px solid var(--line);padding-block:4px 8px;margin-block:12px}
@@ -4962,6 +5150,10 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
+.item-picture-thumbnails{display:flex;gap:8px;margin-top:8px}
+.item-picture-thumbnails .change-image{min-width:0}
+.picture-delete-slot{position:relative;display:inline-block;width:26px;height:0;margin-inline-start:8px;vertical-align:middle}
+.picture-delete-slot>button[data-delete-picture]{position:absolute;transform:translateY(-50%)}
 .list-actions{position:relative}
 :is(.list-tell,.list-actions,.list-parking-actions,[data-title-editor])>button,.list-park [data-later-toggle]{
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
@@ -4976,7 +5168,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
  .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
 [data-feedback-form] button[value="read"][aria-description]{position:relative}
-[data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
+:is([data-feedback-form] button[value="read"],[data-delete-picture])[aria-description]:is(:hover,:focus-visible)::after{
  content:attr(aria-description);position:absolute;z-index:3;right:0;bottom:calc(100% + 6px);
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
  border:1px solid var(--ink-3);border-radius:6px;font-size:13px;font-weight:normal;pointer-events:none
@@ -6595,6 +6787,7 @@ function installListDetail(item,view=tableView){
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  hidePendingPictureRows(detail);
   const form=detail.querySelector('[data-feedback-form]');
   mountTagEditor(item);
   if(!form) bindActionWordsRetries(item,form);
@@ -6714,17 +6907,20 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(snapshot){
   const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
+  const previousLinks=itemLinksBox(shown),nextLinks=itemLinksBox(incoming);
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
   const replaceDetails=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
-  if(!replaceDetails && !changesChanged) return;
+  const linksChanged=previousLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision!==
+                     nextLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision;
+  if(!replaceDetails && !changesChanged && !linksChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
    return true;
   };
   if(deferForPark()) return;
-  if(next){
+  if(next && (replaceDetails || changesChanged)){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
    await Promise.all([...next.querySelectorAll('[data-studio-change]')]
@@ -6735,8 +6931,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
-  const restoreFocus=(replaceDetails ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
-  const revision=replaceDetails ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
+  const focusChanged=replaceDetails ? shown.contains(focused) :
+   (changesChanged && previous?.contains(focused)) || (linksChanged && previousLinks?.contains(focused));
+  const restoreFocus=focusChanged ? restoreFocusAfterRefresh() : null;
+  const revision=replaceDetails || linksChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
   view.installOwnItemResult(request,revision,(row,detail)=>{
    restoreLinkedChanges(next,openLinkedChanges(previous));
    if(replaceDetails){
@@ -6755,6 +6953,16 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     installListDetail(row,view);
     return;
    }
+   if(linksChanged){
+    row.dataset.detailRevision=revision;
+    row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+    if(previousLinks) previousLinks.remove();
+    if(nextLinks){
+     detail.querySelector('[data-list-item-content]')?.before(nextLinks);
+     hidePendingPictureRows(nextLinks);
+    }
+   }
+   if(!changesChanged) return;
    if(!next){previous.remove();return;}
    if(previous) previous.replaceWith(next);
    else detail.querySelector('.list-item-fields')?.after(next);
@@ -7085,6 +7293,7 @@ function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
  const sequence=retainLinkedItems ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
+ hidePendingPictureRows(detail);
  keepOpenLogs(detail);
  restoreLinkedChanges(detail,opened);
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
@@ -9609,6 +9818,81 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  }
  return saved;
 }
+const pendingPictureDeletes=new Set();
+function itemLinksBox(root){return root.querySelector('.item-links:not([data-linked-items])');}
+function setPictureRow(row,hidden,message=''){
+ row.hidden=hidden;
+ const box=row.closest('.item-links');
+ box.hidden=!row.parentElement.querySelector(':scope>li:not([hidden])');
+ showActionFailure(box.querySelector('.action-failure'),message);
+}
+function hidePendingPictureRows(root){
+ for(const row of root.querySelectorAll('[data-list-picture]')){
+  if(pendingPictureDeletes.has(row.dataset.listPicture)) setPictureRow(row,true);
+ }
+}
+function setPictureRows(picture,hidden,message=''){
+ const rows=document.querySelectorAll('[data-list-picture="'+CSS.escape(picture)+'"]');
+ for(const row of rows) setPictureRow(row,hidden,message);
+ return rows;
+}
+function deleteListPicture(button){
+ const key=recordFromDetail(button)?.dataset.key;
+ const row=button.closest('[data-list-picture]'),picture=row.dataset.listPicture;
+ if(!key || pendingPictureDeletes.has(picture)) return;
+ const [keeper,id]=key.split('/');
+ const {request,token}=row.parentElement.dataset;
+ const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
+  action:'delete-picture',words:picture,until:''});
+ void finishPictureDelete(picture,()=>heldFetch(actionPath,{method:'POST',body,
+  headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
+  releaseOnClose:false,undoText:seconds=>{
+   const remaining=Math.ceil(seconds);
+   return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
+  }},null),button);
+}
+async function restorePictureDeletes(){
+ try{
+  const response=await fetch(actionPath+'?picture-deletes',{cache:'no-store',signal:listRequestSignal()});
+  if(!response.ok) return;
+  const {deletes}=await response.json();
+  for(const [picture,{hold,seconds}] of Object.entries(deletes)){
+   if(pendingPictureDeletes.has(picture)) continue;
+   void finishPictureDelete(picture,async()=>{
+    if(seconds>0){
+     const toast=heldFetch.showSaved({hold,seconds,reason:'Picture deleted.'});
+     if(await toast.done.catch(()=>false)) throw new SendUndone();
+    }
+    return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
+   });
+  }
+ }catch(_){}
+}
+async function finishPictureDelete(picture,send,button){
+ pendingPictureDeletes.add(picture);
+ setPictureRows(picture,true);
+ startListSave();
+ let saved=false;
+ const failure='The picture could not be deleted. Try again.';
+ try{
+  const response=await send();
+  if(!response.ok){
+   const result=await response.json().catch(()=>null);
+   setPictureRows(picture,false,result?.reason || failure);
+   return;
+  }
+  for(const line of setPictureRows(picture,true)) line.remove();
+  saved=true;
+ }catch(error){
+  const undone=error instanceof SendUndone;
+  setPictureRows(picture,false,undone ? '' : failure);
+  if(undone) button?.focus({preventScroll:true});
+ }finally{
+  pendingPictureDeletes.delete(picture);
+  saving--;
+  refreshAfterListSave(saved);
+ }
+}
 /** Item 1084: the log is folded under the buttons; one click opens or folds it. */
 const openLogs=new Set();
 function showItemLog(button,open){
@@ -9805,6 +10089,8 @@ document.addEventListener('click',event=>{
  if(titleButton && !event.defaultPrevented && event.button===0){showTitleEditor(titleButton);return;}
  const unlink=event.target instanceof Element && event.target.closest('[data-unlink-item]');
  if(unlink && !event.defaultPrevented && event.button===0){void unlinkListItem(unlink);return;}
+ const picture=event.target instanceof Element && event.target.closest('[data-delete-picture]');
+ if(picture && !event.defaultPrevented && event.button===0){void deleteListPicture(picture);return;}
  const linkAdd=event.target instanceof Element && event.target.closest('[data-link-add-submit],[data-link-add-number]');
  if(linkAdd && !event.defaultPrevented && event.button===0){
   void linkListItem(linkAdd.closest('[data-link-add]'),linkAdd.matches('[data-link-add-number]') ? linkAdd : null);return;
@@ -9876,6 +10162,7 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
+void restorePictureDeletes();
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{

@@ -4857,6 +4857,135 @@ window.fetch=()=>new Promise(resolve=>{
         anchors = ElementTree.fromstring(f"<section>{section}</section>").findall("ul/li/a")
         self.assertEqual([anchor.get("href") for anchor in anchors], [url])
 
+    def test_item_links_show_picture_thumbnails_and_omit_removed_pictures(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        root = self.root / "reviews"
+        shot = self.root / "picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(root)
+        single = image_store.register_file(shot, directory, "Overview")
+        pair = image_store.register_file(shot, directory, "Details", before=shot)
+        removed = image_store.register_file(shot, directory, "Old picture")
+        origin = "http://console.test:8765"
+        single_link = f"{images.PAGE_PATH}#image={single['id']}"
+        pair_link = picture_links.console_link(origin, pair["id"])
+        removed_link = f"{origin}{images.PAGE_PATH}#image={removed['id']}"
+        ordinary = "https://example.test/layout"
+        item = self.add("Check the picture", evidence=f"{single_link} {pair_link} {removed_link} {ordinary}")
+        images.delete(root, removed["id"])
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                                 status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(links.count('<li data-list-picture='), 2)
+        self.assertNotIn(removed_link, links)
+        self.assertNotIn('(picture deleted)', links)
+        self.assertIn(removed_link, detail)
+        self.assertIn(f'href="{single_link}"', links)
+        for record, files in ((single, ('image.png',)), (pair, ('before.png', 'after.png'))):
+            with self.subTest(files=files):
+                row = links.split(f'data-list-picture="{record["id"]}"', 1)[1].split('</li>', 1)[0]
+                self.assertEqual(row.count('data-delete-picture'), 1)
+                self.assertIn('class="lucide lucide-trash"', row)
+                self.assertIn('aria-description="Delete picture"', row)
+                self.assertLess(row.index('item-link-field'), row.index('data-delete-picture'))
+                self.assertLess(row.index('data-delete-picture'), row.index('item-link-address'))
+                self.assertLess(row.index('item-link-address'), row.index('item-picture-thumbnails'))
+                self.assertEqual(row.count('data-image-zoom class="change-image"'), len(files))
+                self.assertEqual('data-image-zoom-group' in row, len(files) > 1)
+                self.assertEqual(re.findall(r'<img src="([^"]+)"', row),
+                                 [images.image_path(record, file) for file in files])
+        self.assertIn(list_page.item_url_html(ordinary, "example.test/layout", "item-link-label")
+                      + '<span class="item-link-field">Evidence</span>'
+                      + f'<span class="item-link-address">{ordinary}</span></li>', links)
+
+    def test_foreign_picture_links_stay_plain_and_cannot_authorize_delete(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("Local picture")
+        picture = relative.rsplit("=", 1)[1]
+        for address in (f"http://foreign.test:8765{relative}", f"http://console.test:9999{relative}"):
+            with self.subTest(address=address), patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+                entry = list_page.ListRecord(MORTY.id, self.add("Check the link", evidence=address))
+                detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                     review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+                links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+                self.assertIn(f'href="{address}"', links)
+                self.assertNotIn('data-list-picture', links)
+                with self.assertRaisesRegex(question_record.AnswerRefused, "no longer in this item's Links box"):
+                    list_page.delete_list_picture(root, entry, picture)
+                self.assertFalse(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_picture_delete_uses_the_same_log_selection_as_the_links_box(self) -> None:
+        root = self.root / "reviews"
+        hidden, visible = self.register_picture_links("Hidden in the log", "Shown in Links")
+        item = the_list.add(MORTY.id, "Check the log", owner=OWNER.id, source="nate",
+                            changes={"description": hidden, "evidence": visible})
+        hidden_event = the_list.ItemChange(NOW, the_list.FieldChange("Updated", {"description": hidden}), "nate")
+        question = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, "")
+        item = replace(item, native_question=question, item_type=the_list.ItemType.QUESTION, log=(hidden_event,))
+        self.assertIn(hidden, list_page.asked_words(item))
+        entry = list_page.ListRecord(MORTY.id, item)
+        detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn(hidden, links)
+        self.assertIn(visible, links)
+        with self.assertRaisesRegex(question_record.AnswerRefused, "no longer in this item's Links box"):
+            list_page.delete_list_picture(root, entry, hidden.rsplit("=", 1)[1])
+        picture = visible.rsplit("=", 1)[1]
+        list_page.delete_list_picture(root, entry, picture)
+        self.assertTrue(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_links_box_matches_the_console_host_without_case(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("One picture")
+        picture = relative.rsplit("=", 1)[1]
+        url = f"http://CoNsOlE.TeSt:8765{relative}"
+        entry = list_page.ListRecord(MORTY.id, self.add("Check the console host", evidence=url))
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            self.assertIn(f'data-list-picture="{picture}"', detail)
+            list_page.delete_list_picture(root, entry, picture)
+        self.assertTrue(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_studio_reads_the_console_host_once_for_all_picture_links(self) -> None:
+        first, second, third = self.register_picture_links("First picture", "Second picture", "Third picture")
+        origin = "http://console.test:8765"
+        _ = self.add("Two pictures", evidence=f"{origin}{first} {origin}{second}")
+        closed = self.add("A closed item with one picture", evidence=origin + third)
+        _ = the_list.close(MORTY.id, closed.id, "Checked.", source="nate")
+        with patch.object(review_link, "link_host", return_value="console.test") as console_host:
+            _ = list_page.render(self.root / "reviews", include_counts=False)
+        console_host.assert_called_once_with()
+
+    def test_unavailable_console_authority_has_its_own_state(self) -> None:
+        relative = f"{images.PAGE_PATH}#image=22950000a001"
+        url = f"http://console.test:8765{relative}"
+        matcher = picture_links.ConsolePictureLinks()
+        with patch.object(review_link, "link_host", side_effect=OSError("The console address is unavailable.")):
+            self.assertIs(matcher.authority, picture_links.ConsoleAuthorityUnavailable.UNAVAILABLE)
+            self.assertIs(matcher.picture_id(url, urlsplit(url)), picture_links.NoPictureLink.ABSENT)
+            self.assertEqual(matcher.picture_id(relative, urlsplit(relative)), "22950000a001")
+
+    def test_links_box_keeps_the_first_url_for_one_picture(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("One picture")
+        picture = relative.rsplit("=", 1)[1]
+        first = picture_links.console_link("", picture)
+        second = f"http://console.test:8765{relative}"
+        entry = list_page.ListRecord(MORTY.id, self.add("Check the picture", evidence=f"{first} {second}"))
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(links.count(f'data-list-picture="{picture}"'), 1)
+        self.assertEqual(links.count('data-delete-picture'), 1)
+        self.assertIn(f'href="{html.escape(first)}"', links)
+        self.assertNotIn(second, links)
+
     def test_links_include_the_scheduled_next_step(self) -> None:
         urls = ["https://one.test/check", "https://two.test/check"]
         run = the_list.ScheduledRun(NOW + timedelta(days=1), ",".join(urls))

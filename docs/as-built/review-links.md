@@ -3639,6 +3639,22 @@ The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
 The Mockups page and the waiting count skip records whose folders have this file.
 The server keeps the picture's record and files. Links in items still open the picture, even if the tab has a retry draft.
+The Links box shows one thumbnail for a picture or two side by side for a pair.
+The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
+The Links box shows one row per picture. The first link to that picture supplies the row.
+Relative Mockups links and absolute links to the configured console host and port can show pictures.
+The host match ignores letter case.
+Links to other servers stay plain links.
+The trash button hides the row and sends the signed delete request to the server at once.
+The server holds the request for `undo_seconds.remove`, which starts at five seconds.
+Undo cancels the hold and restores the row.
+The server keeps the hold if the tab closes or reloads. Another delete for the same picture uses that hold.
+The server deletes the picture if any item that joined the hold still shows the picture in its Links box.
+After a reload, the page reads the hold, hides the row, and offers the remaining Undo time.
+Undo in one tab restores the picture in other tabs that track the hold.
+A failed delete restores the row and shows the error.
+An open List overlay refreshes the Links box when its rows change.
+The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
@@ -4612,6 +4628,7 @@ When the last try leaves recipients, `review_links/delivery_stops.py` writes one
 It names the send and counts the recipients not reached.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
+Each picture delete reads `undo_seconds.remove`. It accepts 1 to 60 seconds and starts at 5.
 `undo_seconds_slider_min` and `undo_seconds_slider_max` set the Settings slider range, from 1 to 60 seconds; they start at 1 and 10.
 The minimum must be below the maximum. Otherwise Settings shows an error, and each send uses `undo_seconds`.
 A saved time outside the range also uses `undo_seconds`. `undo_seconds_choices` has no reader.

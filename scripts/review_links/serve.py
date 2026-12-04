@@ -7,6 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import base64
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
@@ -2251,19 +2252,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path.startswith(send_hold.HOLD_PATH + "/"):
             self.undo_post(route)
             return
-        if self.headers.get(send_hold.HOLD_HEADER) == "1" and self.held_send_path(route.path):
+        hold_kind = self.headers.get(send_hold.HOLD_HEADER)
+        picture_delete = hold_kind == list_page.PICTURE_DELETE_HOLD and route.path in LIST_ACTION_PATHS
+        if picture_delete or (hold_kind == "1" and self.held_send_path(route.path)):
             request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
             if request_ids and (len(request_ids) != 1 or not send_hold.valid_hold_id(request_ids[0])):
                 self.hold_admission_refusal(route.path, 400, "The send has no valid request ID.")
                 return
             request_id = request_ids[0] if request_ids else ""
-            seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+            settings = conf.read("review_links")
+            seconds = (settings.whole("undo_seconds.remove") if picture_delete else
+                       settings_page.undo_seconds(server.store_folder, settings))
             if seconds or (request_id and server.send_holds.has_hold(request_id)):
-                attempt = (self.review_save_attempt()
-                           if route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS else '')
+                attempt = (self.review_save_attempt() if not picture_delete and
+                           (route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS) else '')
                 with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
-                        self.hold_post(route, seconds, request_id, attempt)
+                        self.hold_post(route, seconds, request_id, attempt, picture_delete=picture_delete)
                     else:
                         self.review_attempt_reply(admission, hold_admission=True)
                 return
@@ -3233,6 +3238,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
+        if query == list_page.PICTURE_DELETES_QUERY:
+            refusal = self.tailscale_refusal()
+            if refusal or not self.same_origin():
+                self.json_response(403, {"reason": refusal or "Read the picture deletes from the console page."})
+            else:
+                self.json_response(200, {"deletes": server.send_holds.picture_deletes()})
+            return
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
             return
@@ -4404,6 +4416,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         repair_feedback = action == the_list.ReportVerdict.NOT_FIXED
         has_words = isinstance(submission, list_page.ListActionWithWords)
         state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved", "clear-top": "saved",
+                 "delete-picture": "saved",
                  list_page.ListTagAction.ADD: "saved", list_page.ListTagAction.REMOVE: "saved"}.get(action, "sent")
         reply = {"state": state, "delivery_pending": pending, **saved_fields}
         if action == "read":
@@ -4767,7 +4780,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS else None
         self.json_response(status, fields, hold=marker)
 
-    def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str) -> None:
+    def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str, *,
+                  picture_delete: bool = False) -> None:
         """Hold a marked send for Undo."""
         server = cast(ReviewLinksServer, self.server)
         if not self.same_origin(required=True) or route.query:
@@ -4795,20 +4809,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         original = body
 
-        def validate_list() -> None:
+        def list_body() -> str:
             if size > 100000:
                 raise ValueError("invalid List request size")
-            list_page.validate_held_action(server.root, original.decode("utf-8"))
+            return original.decode("utf-8")
+
+        def validate_list() -> None:
+            list_page.validate_held_action(server.root, list_body())
 
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
+
+        def submit(hold_id: str) -> send_hold.HeldFields:
+            headers = dict(self.headers.items())
+            if picture_delete:
+                delete = list_page.validate_held_picture_delete(server.root, list_body())
+                return server.send_holds.hold_picture_delete(delete, route.path, headers, body, seconds, hold_id)
+            return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
+                validate_list=validate_list if route.path in LIST_ACTION_PATHS else None)
+
         try:
             # A restart waits until the browser has the hold id, so it can read the result from the next server.
             with server.list_store_access(), server.send_holds.answering():
-                held = server.review_attempts.hold(review_attempt, request_id, lambda hold_id: server.send_holds.hold(
-                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id,
-                    validate_list=validate_list if route.path in LIST_ACTION_PATHS else None))
+                held = server.review_attempts.hold(review_attempt, request_id, submit)
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
@@ -4940,7 +4964,56 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
-class FixtureSendHolds(send_hold.Holds):
+class ConsoleSendHolds(send_hold.Holds):
+    """Use one active hold for each picture delete."""
+
+    def picture_deletes(self) -> dict[str, send_hold.HeldFields]:
+        """Read the active picture deletes and their remaining Undo time."""
+        with self._lock:
+            now = time.time()
+            deletes: dict[str, send_hold.HeldFields] = {}
+            for hold_id, saved in self._active.items():
+                if saved["path"] not in LIST_ACTION_PATHS or not saved.get("accepted_list"):
+                    continue
+                try:
+                    fields = parse_qs(base64.b64decode(saved["body"]).decode("utf-8"))
+                except ValueError:
+                    continue
+                if fields.get("action") != ["delete-picture"] or not (words := fields.get("words")):
+                    continue
+                timer = self._timers.get(hold_id)
+                seconds = (max(0.0, saved["due"] - send_hold.RELEASE_GRACE_SECONDS - now)
+                           if timer is not None and not timer.finished.is_set() else 0.0)
+                deletes[words[0]] = {"hold": hold_id, "seconds": seconds}
+            return deletes
+
+    def hold_picture_delete(self, delete: list_page.SignedPictureDelete, path: str, headers: Mapping[str, str], body: bytes,
+                            seconds: int, hold_id: str) -> send_hold.HeldFields:
+        with self._lock:
+            if pending := self.picture_deletes().get(delete.picture):
+                pending_id = pending["hold"]
+                saved = self._active[pending_id]
+                original = base64.b64decode(saved["body"])
+                fields = list_page.list_action_fields(original.decode(), accepted_hold=True)
+                first_key = f'{fields["keeper"][0]}/{fields["id"][0]}'
+                sources = fields.get(list_page.PICTURE_DELETE_SOURCE, ())
+                if delete.item_key != first_key and delete.item_key not in sources:
+                    if pending_id not in self._timers:
+                        raise ValueError("The picture delete is finishing. Try again.")
+                    joined = urlencode({list_page.PICTURE_DELETE_SOURCE: delete.item_key}).encode()
+                    updated = saved.copy()
+                    updated["body"] = base64.b64encode(original + b"&" + joined).decode("ascii")
+                    try:
+                        self._write(pending_id, updated)
+                    except atomic_file.AtomicDurabilityUnconfirmed as error:
+                        print(f"review-links send hold {pending_id}: warning: {error}", file=sys.stderr)
+                    self._active[pending_id] = updated
+                return pending
+            # Admission already checked the signed form. Replay it as an accepted List action.
+            return self.hold(path, headers, body, seconds, request_id=hold_id, validate_list=lambda: None)
+
+
+class FixtureSendHolds(ConsoleSendHolds):
     """Protect hold writes from fixture removal."""
 
     def __init__(self, server: ReviewLinksServer, replay: send_hold.Replay) -> None:
@@ -5081,11 +5154,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
         super().__init__(address, ReviewLinksHandler)
         self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
         replay = send_hold.replay_to(self.bound_address, self.server_port)
-        self.send_holds: send_hold.Holds
+        self.send_holds: ConsoleSendHolds
         if mode is ServerMode.LIST_FIXTURE:
             self.send_holds = FixtureSendHolds(self, replay)
         else:
-            self.send_holds = send_hold.Holds(
+            self.send_holds = ConsoleSendHolds(
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()

@@ -1,5 +1,6 @@
 """Test The List page in the shared Firefox."""
 from __future__ import annotations
+import base64
 import io
 import json
 import os
@@ -24,7 +25,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import change_review, change_routing, delivery_state, investigation, repeat_rule, staff, the_list
 from scripts.review_links import console, list_page, page_frame, serve, studio_page
-from scripts.review_links import change_page, new_item_dialog
+from scripts.review_links import change_page, image_store, images, new_item_dialog, send_hold
 from scripts.review_links import review_items, review_page, search_fold
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
@@ -439,6 +440,184 @@ class ListPageFirefoxTests(ListPageFixture):
  check(!detail().querySelector('[data-link-add-input]').value,'The saved link clears the field.');
 ''', open_number=2)
         self.assertEqual(the_list.load(MORTY.id, item.id).related_to, (1, 3))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_list_picture_delete_waits_for_undo_and_restores_a_refusal(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        root = self.root / "reviews"
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(root)
+        overview = image_store.register_file(shot, directory, "Overview")
+        pair = image_store.register_file(shot, directory, "Details and revised", before=shot)
+        picture = image_store.register_file(shot, directory, "Layout")
+        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair, picture)]
+        _ = self.add("Check the layout", number=1, evidence=" ".join((*links, "https://example.test/layout")))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=7\n")
+        self.check_list_browser_actions(r'''
+ const picture=()=>recordDetails(row()).querySelector('[data-list-picture="DELETED_PICTURE"]');
+ const box=()=>recordDetails(row()).querySelector('.item-links');
+ const remainingPictures=()=>[...box().querySelectorAll('[data-list-picture]:not([hidden])')];
+ const keptPictures=()=>remainingPictures().map(line=>line.querySelectorAll('img').length).join(',')==='1,2';
+ const toast=()=>document.querySelector('[data-send-undo]');
+ const reloadHold=sessionStorage.getItem('picture-delete-reload');
+ if(reloadHold==='saved'){
+  check(!picture(),'The reloaded page omits the deleted picture.');
+  check(keptPictures(),'The two earlier picture rows stay visible.');
+  check(box().querySelector('li:last-child .item-link-label').textContent==='example.test/layout','The ordinary link stays.');
+ }else if(reloadHold){
+  check(!sessionStorage.getItem('picture-delete-release'),'Reload leaves the hold on the server.');
+  const {hold,undo}=JSON.parse(reloadHold);
+  await wait(()=>picture()?.hidden);
+  check(keptPictures(),'Only the third picture row stays hidden after reload.');
+  if(undo){
+   await wait(()=>toast()?.querySelector('button'));
+   toast().querySelector('button').click();
+   await wait(()=>!picture().hidden);
+   const result=await fetch(HOLD_PATH+'/'+hold);
+   check(result.status===404 && result.headers.get('X-Send-Hold-Outcome')==='undone',
+         'Undo after reload cancels the original hold.');
+   const fetchPage=window.fetch;
+   window.fetch=async(url,options)=>{
+    const response=await fetchPage(url,options);
+    if(options?.body?.get?.('action')==='delete-picture'){
+     const next=await response.clone().json();
+     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false}));
+    }
+    return response;
+   };
+   picture().querySelector('[data-delete-picture]').click();
+   await wait(()=>toast());
+   if(failures.length) throw Error(failures.join(' '));
+   history.replaceState(null,'',location.pathname);
+   location.reload();
+   return;
+  }
+  const result=await heldFetch.resume(hold);
+  if(!result.ok || (await result.json()).state!=='saved') throw Error('The server did not complete the held delete.');
+  if(failures.length) throw Error(failures.join(' '));
+  sessionStorage.setItem('picture-delete-reload','saved');
+  history.replaceState(null,'',location.pathname);
+  location.reload();
+  return;
+ }else{
+ const tokens=[],undos=[];
+ let currentHold;
+ const fetchPage=window.fetch;
+ window.fetch=async(url,options)=>{
+  if(options?.body?.get?.('action')==='delete-picture'){
+   tokens.push(options.body.get('token'));
+   if(tokens.length===1) return Response.json({reason:'Delete refused.'},
+                                             {status:400,headers:{'X-Send-Hold':'refused'}});
+   const response=await fetchPage(url,options);
+   currentHold=await response.clone().json();
+   return response;
+  }
+  if(options?.method==='POST' && String(url).startsWith(HOLD_PATH)){
+   if(String(url).endsWith('/undo')) undos.push(url);
+   if(String(url).endsWith('/send')) sessionStorage.setItem('picture-delete-release','yes');
+  }
+  return fetchPage(url,options);
+ };
+ const click=()=>picture().querySelector('[data-delete-picture]').click();
+ click();
+ check(picture().hidden && tokens.length===1,'The first click hides the row and posts at once.');
+ await wait(()=>box().querySelector('.action-failure').textContent==='Delete refused.');
+ check(!picture().hidden,'The refusal restores the picture row.');
+ click();
+ await wait(()=>toast());
+ check(keptPictures(),'Only the third picture row hides during Undo. The pair keeps both thumbnails.');
+ check(toast().querySelector('span').textContent==='Picture deleted. 7 seconds left.' &&
+       toast().getAnimations()[0].effect.getTiming().duration===7000 && currentHold.seconds===7,
+       'The browser and server use the configured 7 seconds.');
+ toast().querySelector('button').click();
+ await wait(()=>!picture().hidden && !toast());
+ check(undos.length===1 && undos[0]===HOLD_PATH+'/'+currentHold.hold+'/undo','Undo cancels the held request.');
+ click();
+ await wait(()=>toast());
+ check(tokens.length===3 && tokens.every(token=>/^[a-f0-9]{64}$/.test(token)),
+       'Each click sends one signed delete to Studio.');
+ if(failures.length) throw Error(failures.join(' '));
+ sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true}));
+ history.replaceState(null,'',location.pathname);
+ location.reload();
+ return;
+ }
+'''.replace('HOLD_PATH', json.dumps(send_hold.HOLD_PATH)).replace('DELETED_PICTURE', picture['id']), open_number=1)
+        self.assertTrue(image_store.is_removed(directory / picture['id']))
+        self.assertEqual((directory / picture['id'] / picture['file']).read_bytes(), shot.read_bytes())
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_picture_undo_in_one_page_restores_the_other_page_without_an_error(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        shot = self.root / "shared-picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root / "reviews")
+        picture = image_store.register_file(shot, directory, "Shared picture")
+        _ = self.add("Check the picture", number=1, evidence=f"{images.PAGE_PATH}#image={picture['id']}")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=5\n")
+        self.check_list_browser_actions(r'''
+ if(window!==top) return;
+ const frame=document.createElement('iframe');
+ frame.src=location.pathname;
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ document.body.append(frame);
+ await loaded;
+ const child=frame.contentDocument;
+ const parentPicture=()=>document.querySelector('[data-list-picture]');
+ const childPicture=()=>child.querySelector('[data-list-picture]');
+ const waitForChild=ready=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(read);
+  const timer=setTimeout(()=>{observer.disconnect();reject(Error('The other page did not update.'));},8000);
+  function read(){if(ready()){observer.disconnect();clearTimeout(timer);resolve();}}
+  observer.observe(child.body,{attributes:true,childList:true,subtree:true,characterData:true});read();
+ });
+ await waitForChild(childPicture);
+ const toasts=()=>document.querySelectorAll('[data-send-undo] button');
+ parentPicture().querySelector('button').click();
+ await wait(()=>toasts().length===1);
+ childPicture().querySelector('button').click();
+ await wait(()=>toasts().length===2);
+ check(parentPicture().hidden && childPicture().hidden,'Both pages hide the picture while the hold runs.');
+ toasts()[0].click();
+ await wait(()=>!parentPicture().hidden);
+ await waitForChild(()=>!childPicture().hidden);
+ const error=childPicture().closest('.item-links').querySelector('.action-failure');
+ check(error.hidden && !error.textContent,'Undo on the first page restores the second page without an error.');
+''', open_number=1)
+        self.assertFalse(image_store.is_removed(directory / picture['id']))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_refresh_updates_the_links_box_in_an_open_overlay(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        shot = self.root / "overlay.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        picture = image_store.register_file(shot, images.images_root(self.root / "reviews"), "Picture in overlay")
+        link = f"{images.PAGE_PATH}#image={picture['id']}"
+        item = self.add("Linked item with a picture", number=2, evidence=link)
+        _ = the_list.add(MORTY.id, "Open the linked item", owner=OWNER.id, number=3, source="nate",
+                         changes={"related_to": (item.number,)})
+        self.check_list_browser_actions(r'''
+ const link=recordDetails(row()).querySelector('[data-list-linked-card]');
+ link.click();
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const picture=()=>overlay.querySelector('[data-list-picture]');
+ await wait(picture);
+ const form=overlay.querySelector('[data-feedback-form]');
+ const item=recordFromDetail(picture()),[keeper,id]=item.dataset.key.split('/');
+ const {request,token}=picture().parentElement.dataset;
+ const words=picture().dataset.listPicture;
+ const body=new URLSearchParams({keeper,id,request,token,action:'delete-picture',words,until:''});
+ const response=await fetch(document.querySelector('[data-list]').dataset.listPath,{method:'POST',body});
+ check(response.ok,'The other request saves the delete.');
+ document.dispatchEvent(new Event('visibilitychange'));
+ await wait(()=>!picture());
+ check(!overlay.hidden && overlay.contains(item),'The refresh keeps the overlay open.');
+ check(overlay.querySelector('[data-feedback-form]')===form,'The refresh keeps the existing action form.');
+''', open_number=3)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_success_clears_an_older_queued_error(self) -> None:

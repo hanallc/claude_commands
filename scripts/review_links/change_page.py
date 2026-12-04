@@ -2032,13 +2032,20 @@ class DeliveryReadView:
         return read_change_delivery(path, sources=sources)
 
 
-CHANGE_IMAGE_STYLE = """main:not(:has(>.page-status)):has(.change-image){max-width:1056px}
-:is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
-.change-text{min-width:0}.change-image{display:block;width:280px;max-width:100%}
+CHANGE_IMAGE_STYLE = """.change-image{display:block;width:280px;max-width:100%}
 .change-image img{display:block;box-sizing:border-box;width:280px;max-width:100%;max-height:420px;object-fit:cover;object-position:top left;border:1px solid #8886;border-radius:6px}
+main:not(:has(>.page-status)):has(:is(section[data-type="changes"],section[data-change-card])>.change-image){max-width:1056px}
+:is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
+.change-text{min-width:0}
 [data-showrunner-filter]{max-width:680px}
-@media(max-width:999px){:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){display:block;max-width:680px}.change-image{margin-top:24px}}
+@media(max-width:999px){:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){display:block;max-width:680px}:is(section[data-type="changes"],section[data-change-card])>.change-image{margin-top:24px}}
 """
+
+
+def change_thumbnail(path: str, alt: str) -> str:
+    url = html.escape(path, quote=True)
+    return (f'<a data-image-zoom class="change-image" href="{url}" target="_blank" rel="noopener">'
+            + f'<img src="{url}" alt="{html.escape(alt, quote=True)}"></a>')
 
 
 def change_content(row: dict[str, str], content: str) -> str:
@@ -2046,9 +2053,7 @@ def change_content(row: dict[str, str], content: str) -> str:
     path = change_review.image_path(row.get(change_review.IMAGE, ""))
     if not path:
         return content
-    alt = html.escape("Screenshot: " + row.get("Change", "Change preview"), quote=True)
-    thumbnail = (f'<a data-image-zoom class="change-image" href="{path}" target="_blank" rel="noopener">'
-                 + f'<img src="{path}" alt="{alt}"></a>')
+    thumbnail = change_thumbnail(path, "Screenshot: " + row.get("Change", "Change preview"))
     return '<div class="change-text">' + content + '</div>' + thumbnail
 
 

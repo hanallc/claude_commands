@@ -381,7 +381,7 @@ ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efb
 
 
 def icon_svg(name: str) -> str:
-    """Read a vendored Lucide icon without a path outside the icon folder."""
+    """Read a Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
         raise ValueError(f"unsupported console icon: {name}")
     source = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
@@ -1432,7 +1432,7 @@ const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function trackHeldRequest(key,id){
+function trackHeldRequest(key,id,releaseOnClose=true){
  const view=sendUndoHost().defaultView || window;
  const started=Date.now(),elapsed=performance.now();
  const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
@@ -1446,7 +1446,7 @@ function trackHeldRequest(key,id){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
-  fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
+  if(releaseOnClose) fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
    {method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true}).catch(()=>{});
  }
  view.addEventListener('pagehide',close);
@@ -1600,14 +1600,14 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,releaseOnClose=true,onPending,onRequestId,undoText='',...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
- if(allowUndo) headers.set('X-Undo-Hold','1');
+ if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
- const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnClose);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
@@ -1635,7 +1635,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  let undo=false;
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
-  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
+  const shown=showSendUndo(request,seconds,receiver,{reason,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -1680,10 +1681,13 @@ async function readHeldResult(hold,request,undo,resumable,
      }else if(nextRead) signal=nextRead();
      continue;
     }
+    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
+     request?.closeToast?.();
+     request?.finish();
+     throw new SendUndone();
+    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
-    if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
-     throw new SendUndone();
     return response;
    }catch(error){
     if(error instanceof SendUndone || ++failures>=30) throw error;

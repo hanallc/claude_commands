@@ -6,20 +6,22 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 from itertools import zip_longest
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlencode
+from urllib.parse import SplitResult, urlencode
 
+from scripts.lib import conf
 from scripts.production import change_routing
-from scripts.review_links import image_store
+from scripts.review_links import image_store, review_link
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 
 PAGE_NAME = "images.html"
 PAGE_PATH = f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 PAGE_LINK = f"{PAGE_PATH}#image="
 CONSOLE_LINK = f"/{CONSOLE_FOLDER}/?" + urlencode({"page": "images", "at.images": PAGE_LINK})
-_LINK_PREFIX = rf"(?:https?://[^/\s()<>\"']+(?:{re.escape(CONSOLE_LINK)}|{re.escape(PAGE_LINK)})|{re.escape(PAGE_LINK)})"
+_LINK_PREFIX = rf"(?:https?://[^/\s()<>\"']+)?(?:{re.escape(CONSOLE_LINK)}|{re.escape(PAGE_LINK)})"
 _LINK = re.compile(rf"{_LINK_PREFIX}(?P<identity>{image_store.IDENTITY.pattern})"
                    + rf"(?:(?!\w)|(?={_LINK_PREFIX}{image_store.IDENTITY.pattern}))")
 _FIRST_LINK = re.compile(r"(?<![\w/])" + _LINK.pattern)
@@ -29,6 +31,32 @@ _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 class PictureWordsUnavailable(ValueError):
     """The picture state needed to compare request words could not be read."""
+
+
+class NoPictureLink(Enum):
+    ABSENT = "the address does not name a Mockups picture"
+
+
+class ConsoleAuthorityUnavailable(Enum):
+    UNAVAILABLE = "the console host or port could not be read"
+
+
+class ConsolePictureLinks:
+    """Match picture links against the console address for one read."""
+
+    @cached_property
+    def authority(self) -> str | ConsoleAuthorityUnavailable:
+        try:
+            return f"{review_link.link_host().lower()}:{conf.read('review_links').whole('server_port')}"
+        except review_link.SNAPSHOT_ERRORS:
+            return ConsoleAuthorityUnavailable.UNAVAILABLE
+
+    def picture_id(self, address: str, parsed: SplitResult) -> str | NoPictureLink:
+        match = _LINK.fullmatch(address)
+        if match is not None and (address.startswith("/") or
+                                  (parsed.scheme == "http" and parsed.netloc.lower() == self.authority)):
+            return match["identity"]
+        return NoPictureLink.ABSENT
 
 
 def console_link(origin: str, identity: str) -> str:
@@ -51,6 +79,10 @@ def _links(text: str) -> Iterator[re.Match[str]]:
 def picture_ids(text: str) -> Iterator[str]:
     """Yield the IDs in the picture links that cleanup can change."""
     return (link["identity"] for link in _links(text))
+
+
+def relative_picture_links(text: str) -> Iterator[tuple[int, str]]:
+    return ((link.start(), link[0]) for link in _links(text) if link[0].startswith('/'))
 
 
 def _replace_links(text: str, replacement: Callable[[re.Match[str]], str]) -> str:

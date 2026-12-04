@@ -114,6 +114,20 @@ def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
     return ("", record["file"]),
 
 
+def list_link_picture(root: Path, identity: str) -> image_store.ImageRecord | image_store.PictureUnavailable:
+    """Read the picture a List link opens if it still belongs in the Links box."""
+    directory = images_root(root)
+    destination = image_store.picture_link_destination(directory, identity)
+    if isinstance(destination, image_store.PictureUnavailable):
+        return destination
+    folder = directory / destination.identity
+    # Read the folder so the Studio cache detects a change to the marker.
+    with os.scandir(folder) as entries:
+        if any(entry.name == image_store.REMOVED for entry in entries):
+            return image_store.PictureUnavailable.DELETED
+    return image_store.read_record(folder)
+
+
 def records(root: Path, *, include_removed: bool = False,
             unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
     """Read registered images in order. Report unreadable records and skip them."""

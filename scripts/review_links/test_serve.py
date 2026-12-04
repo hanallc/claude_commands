@@ -177,6 +177,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "# whole: 1..8192\nnew_item.max_page_url_chars=8192\n"
         + f"# whole: 1..{FIXTURE_CAPTURE_LIMIT}\npage_capture.max_active={FIXTURE_CAPTURE_LIMIT}\n"
         + "undo_seconds_slider_min=1\nundo_seconds_slider_max=10\n"
+        + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
         "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -13158,6 +13159,224 @@ addEventListener('DOMContentLoaded', async () => {
         finally:
             connection.close()
 
+    def test_studio_picture_delete_uses_the_item_token_and_keeps_the_file(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, 'Layout')
+        other = image_store.register_file(shot, directory, 'Unlinked picture')
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, 'Check the layout', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={'evidence': link})
+        request = uuid4().hex
+        token = list_page.request_token(self.root, keeper.id, item.id, request)
+        fields = {'keeper': keeper.id, 'id': item.id, 'request': request, 'token': token,
+                  'action': 'delete-picture', 'words': picture['id'], 'until': ''}
+        with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'):
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'token': 'bad'}))
+            self.assertEqual(status, 400, body)
+            self.assertIn(b'the List token does not match this page', body)
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}))
+            self.assertEqual(status, 400, body)
+            self.assertFalse(image_store.is_removed(directory / other['id']))
+            self.assertFalse(image_store.is_removed(directory / picture['id']))
+            status, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(status, 200, body)
+            self.assertIn(b'"state": "saved"', body)
+            self.assertTrue(image_store.is_removed(directory / picture['id']))
+            self.assertNotIn(f'data-image="{picture["id"]}"'.encode(), self.request(images.PAGE_PATH).body)
+            self.assertEqual(self.request(images.image_path(picture)).body, shot.read_bytes())
+            saved = self.request(images.PAGE_PATH + '?' + urlencode({'image': picture['id']}))
+            self.assertIn(f'id="image-{picture["id"]}"'.encode(), saved.body)
+            self.assertIn(b'data-linked-picture>', saved.body)
+        self.assertEqual(the_list.load(keeper.id, item.id), item)
+
+    def test_studio_refresh_changes_the_detail_version_after_picture_removal(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        picture = image_store.register_file(shot, images.images_root(self.root), "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        route = studio_page.PAGE_PATH
+        detail_route = route + '?' + urlencode({"item": f"{keeper.id}/{item.id}", "detail": 1})
+        def version(body: bytes) -> bytes:
+            row = re.search(rb'<tbody data-list-item data-key="' + re.escape(f"{keeper.id}/{item.id}".encode())
+                            + rb'"[^>]* data-detail-revision="([^"]+)"', body)
+            assert row is not None, body[:500]
+            return row[1]
+
+        with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'):
+            before = self.request(route)
+            self.assertEqual(before.status, 200)
+            picture_row = f'data-list-picture="{picture["id"]}"'.encode()
+            self.assertIn(picture_row, self.request(detail_route).body)
+            images.delete(self.root, picture["id"])
+            after = self.request(route, headers={"If-None-Match": before.headers["etag"]})
+            self.assertEqual(after.status, 200)
+            self.assertNotEqual(version(before.body), version(after.body))
+            self.assertNotIn(picture_row, self.request(detail_route).body)
+        self.assertEqual(the_list.load(keeper.id, item.id), item)
+
+    def test_studio_picture_delete_holds_join_and_share_undo(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        route = studio_page.PAGE_PATH
+        read = f"{route}?{list_page.PICTURE_DELETES_QUERY}"
+        first_id, second_id = send_hold.new_hold_id(), send_hold.new_hold_id()
+
+        def hold(hold_id: str) -> tuple[int, str, dict[str, object]]:
+            request = uuid4().hex
+            token = list_page.request_token(self.root, keeper.id, item.id, request)
+            body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                              "action": "delete-picture", "words": picture['id'], "until": ""}).encode()
+            return self.held_http("POST", route, body, headers={send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD,
+                send_hold.REQUEST_HEADER: hold_id, "Content-Type": "application/x-www-form-urlencoded"})
+
+        with patch.object(self.server, "verified_tailscale_address", self.server.bound_address):
+            self.assertEqual(hold(first_id), (202, "held", {"hold": first_id, "seconds": 5}))
+            status, marker, duplicate = hold(second_id)
+            self.assertEqual((status, marker, duplicate["hold"]), (202, "held", first_id))
+            self.assertEqual(self.hold_states(), ["pending"])
+            status, _, state = self.held_http("GET", read)
+            self.assertEqual(status, 200)
+            deletes = cast(dict[str, send_hold.HeldFields], state["deletes"])
+            self.assertEqual(deletes[picture["id"]]["hold"], first_id)
+            self.assertGreater(deletes[picture["id"]]["seconds"], 0)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{duplicate['hold']}/undo")[::2],
+                             (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("GET", read)[::2], (200, {"deletes": {}}))
+            self.assertEqual(self.hold_states(), ["undone"])
+        self.assertFalse(image_store.is_removed(directory / picture['id']))
+
+    def test_studio_picture_delete_uses_the_remove_undo_setting(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        request = uuid4().hex
+        token = list_page.request_token(self.root, keeper.id, item.id, request)
+        body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                          "action": "delete-picture", "words": picture['id'], "until": ""}).encode()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=7\n")
+        with patch.object(self.server, "verified_tailscale_address", self.server.bound_address):
+            status, marker, held = self.held_http("POST", studio_page.PAGE_PATH, body, headers={
+                send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD,
+                "Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual((status, marker, held.get("seconds")), (202, "held", 7), held)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{held['hold']}/undo")[::2],
+                             (200, {"outcome": "undone"}))
+        self.assertFalse(image_store.is_removed(directory / picture['id']))
+
+    def joined_picture_delete_forms(self) -> tuple[Path, dict[str, str], dict[str, str]]:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        first, second = (the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+                         for title in ("First item", "Second item"))
+        for item in (first, second):
+            _ = the_list.refresh_evidence(keeper.id, item.id, link)
+
+        def fields(item: the_list.ListItem) -> dict[str, str]:
+            request = uuid4().hex
+            return {"keeper": keeper.id, "id": item.id, "request": request,
+                    "token": list_page.request_token(self.root, keeper.id, item.id, request),
+                    "action": "delete-picture", "words": picture['id'], "until": ""}
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=60\n")
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        return directory / picture['id'], fields(first), fields(second)
+
+    def post_picture_delete_hold(self, fields: dict[str, str]) -> tuple[int, str, dict[str, object]]:
+        return self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers={
+            send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_studio_held_picture_delete_uses_a_joined_items_link(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, joined = self.post_picture_delete_hold(second)
+        self.assertEqual((status, joined.get("hold")), (202, original["hold"]))
+        self.assertEqual(self.hold_states(), ["pending"])
+        _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
+        route = studio_page.PAGE_PATH
+        status, reason = self.post(route, urlencode(first))
+        self.assertEqual(status, 400, reason)
+        self.assertIn(b"no longer in this item", reason)
+        supplied_source = {**first, list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}
+        status, _ = self.post(route, urlencode(supplied_source))
+        self.assertEqual(status, 400)
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_studio_held_picture_delete_skips_an_unreadable_source(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, joined = self.post_picture_delete_hold(second)
+        self.assertEqual((status, joined.get("hold")), (202, original["hold"]))
+
+        load = the_list.load
+
+        def load_source(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+            if (keeper, identity) == (first["keeper"], first["id"]):
+                raise PermissionError("The first item cannot be read.")
+            return load(keeper, identity, sources=sources)
+
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        with patch.object(the_list, "load", side_effect=load_source):
+            self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+            status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_studio_picture_delete_confirms_a_join_when_folder_sync_fails(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        with patch.object(atomic_file, "sync_folder", side_effect=OSError("The hold folder sync failed.")) as sync:
+            status, marker, joined = self.post_picture_delete_hold(second)
+        sync.assert_called_once_with(self.root / send_hold.HOLD_FOLDER)
+        self.assertEqual((status, marker, joined.get("hold")), (202, "held", original["hold"]), joined)
+
+        _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
     def test_the_disks_measure_returns_its_state_and_sessions(self) -> None:
         from scripts.disks import disks_page, sessions
 
@@ -18866,7 +19085,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_attachment_retry = 105.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
-        server.send_holds = send_hold.Holds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
+        server.send_holds = serve.ConsoleSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
         server.review_attempts = serve.ReviewSaveAttempts(root / "attempts")
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0
