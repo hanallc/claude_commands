@@ -4294,8 +4294,10 @@ class StagedRemoval:
         return {"removal_stage": self.name, "copy_device": self.device, "copy_inode": self.inode}
 
     def recover(self, source: Path, *, parent: AuthorizedRemovalParent | None = None,
-                delete: RemovalTreeAction | None = None) -> bool:
-        return recover_staged_folder(source, self.name, self.device, self.inode, parent=parent, delete=delete)
+                delete: RemovalTreeAction | None = None,
+                check_absent: Callable[[], None] | None = None) -> bool:
+        return recover_staged_folder(source, self.name, self.device, self.inode, parent=parent, delete=delete,
+                                     check_absent=check_absent)
 
 
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
@@ -5483,9 +5485,16 @@ def staff_home_output_use(path: Path, root: Path) -> str:
     return _output_folder_protection().staff_home_output_use(path, root)
 
 
+def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
+    """Check use after the numbered copy removal leases are held."""
+    return _output_folder_protection().copy_removal_use(paths, root, held, ignored_fds)
+
+
 class _OutputFolderProtection(Protocol):
     def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
     def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
+    def copy_removal_use(self, paths: tuple[Path, ...], root: Path, held: ExitStack,
+                         ignored_fds: frozenset[int], /) -> str: ...
 
 
 def _output_folder_protection() -> _OutputFolderProtection:
@@ -5984,24 +5993,28 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
 
 def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
                           parent: AuthorizedRemovalParent | None = None,
-                          delete: RemovalTreeAction | None = None) -> bool:
+                          delete: RemovalTreeAction | None = None,
+                          check_absent: Callable[[], None] | None = None) -> bool:
     """Resolve the staging folder recorded in the source removal intent."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
     if parent is not None:
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete)
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+                                      check_absent=check_absent)
     with ExitStack() as parents:
         try:
             parent = parents.enter_context(authorized_removal_parent(path))
         except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
             return False
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete)
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+                                      check_absent=check_absent)
 
 
 def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait: bool,
                            identity: tuple[int, int] | None = None, source: Path | None = None,
-                           delete: RemovalTreeAction | None = None) -> bool:
+                           delete: RemovalTreeAction | None = None,
+                           check_absent: Callable[[], None] | None = None) -> bool:
     """Hold the staging lock through deletion of the matching folder."""
     parent = parent.for_target(path)
     directory = parent.directory
@@ -6012,7 +6025,11 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
             _check_removal_sidecars(path, parent)
             stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
             if isinstance(stage, UnreservedRemovalFolder):
-                return not _folder_exists(path, directory) and not _folder_exists(lease_path(path), directory)
+                if _folder_exists(path, directory) or _folder_exists(lease_path(path), directory):
+                    return False
+                if check_absent is not None:
+                    check_absent()
+                return True
             if not isinstance(stage, HeldFolderRemovalLease):
                 return False
             lock_name = path.name + ".lock"
@@ -6055,6 +6072,8 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
         if (_folder_exists(path, directory)
                 or not build_folder_lock.lock_current(path, directory, stage.descriptor)):
             return False
+        if original is None and check_absent is not None:
+            check_absent()
         _unlink_metadata(path, directory, mount=parent.mount)
         return True
 
