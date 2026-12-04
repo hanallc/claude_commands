@@ -300,6 +300,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
     InternalLiteral(
+        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
+        "Bound a List page request; the CLI keeps each saved description editable within it.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),

@@ -3,13 +3,30 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
+A unit or showrunner can use `the_list.py update` on its own item (List 1674).
+It can change only the latest status, next step and ETA.
+The List checks the saved owner under the write lock and names the caller in the log.
+If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
+The owner update counts links to the same folder once.
+It reads and saves the item with the physical folder's keeper.
+When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
+The owner cannot select a folder with `--keeper`.
+An owner update preserves the unread state and the unread entry.
+The List sends no message for this update.
+The item producer can also update the other fields that `the_list.py update` permits for producers.
+Morty can update any item with its full set of update fields.
+Producers and Morty must use `--keeper` to update an item in a legacy folder.
+Use `the_list.py update --description "<text>"` to save the Description as the item's producer or Morty (List 2272).
+The command trims the text and refuses an empty Description.
+The CLI checks the text and uses the character limit for the latest status.
+Studio and the CLI save line breaks as LF.
+The CLI checks that the encoded Studio form can hold the saved Description and a one-character replacement.
+The update logs the producer's name or Morty's `--source`.
+Only nate can change a Description that he saved in Studio.
+Before the first save, Description shows the report words or the words that filed the item.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-Use `the_list.py update --description "<text>"` to save the Description and log the change.
-The CLI checks the text and uses the character limit for the latest status.
-Only nate can change a Description that he saved in Studio.
-Before the first save, Description shows the report words or the words that filed the item.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
