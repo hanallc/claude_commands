@@ -1134,8 +1134,94 @@ class CopyGuardDispatchTests(IsolatedHookTests):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(parsed_output(result.stdout), {"systemMessage": "fixture.py hook error: Invalid hook report."})
 
+    def test_invalid_deadline_reports_an_error_and_runs_the_next_hook(self) -> None:
+        driver = textwrap.dedent("""
+            import os, sys
+            from scripts.hooks import hook_dispatch as dispatch
+
+            invalid = sys.argv.pop().encode()
+
+            def report(path, payload, output, timeout, deadline):
+                if path.name == "fixture.py":
+                    output.write(invalid + b"\\n")
+                    output.flush()
+                else:
+                    dispatch._write_frame(output, [0, '{"additionalContext":"next hook ran"}', ""])
+                os._exit(0)
+
+            dispatch._report_hook = report
+            spec = dispatch.HookSpec("fixture.py", None)
+            dispatch.EVENTS["stop"] = (
+                dispatch.replace(spec, resolve_timeout_in_child=True), dispatch.HookSpec("next.py", None),
+            )
+            dispatch.main()
+        """)
+        for invalid in ("{", '"soon"'):
+            with self.subTest(deadline=invalid):
+                result = self.run_python(["-c", driver, "stop", invalid], {})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(parsed_output(result.stdout), {
+                    "systemMessage": "fixture.py hook error: Invalid hook report.",
+                    "additionalContext": "next hook ran",
+                })
+
 
 class ShowrunnerGuardDispatchTests(GuardFixture):
+    def test_alternate_staff_host_uses_local_enrollment_and_titles_without_ssh(self) -> None:
+        record = self.home / ".local/state/staff/staff.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_bytes(Path(self.environment["STAFF_FILE"]).read_bytes())
+        config = Path(self.environment["CONF_DIR"]) / "machines.conf"
+        _ = write_config_fixture(config)
+        _ = config.write_text(config.read_text().replace("natedev.hosts=natedev", "natedev.hosts=natedev staff-alternate"))
+        driver = textwrap.dedent("""
+            import json, os, sys
+            from unittest.mock import patch
+            from scripts.agents import remote
+            from scripts.hooks import herdr_tab_title, showrunner_guard_deadline as quick
+            from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+            from scripts.production import staff
+
+            os.environ.pop("STAFF_FILE")
+            session = json.load(sys.stdin)["session_id"]
+            environment = {"HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": "agents"}
+            with (
+                patch.object(remote, "local_machine", return_value="staff-alternate"),
+                patch.object(staff, "_remote", side_effect=OSError("SSH unavailable")) as ssh,
+                patch.object(herdr_tab_title.herdr, "shared_session", return_value="agents"),
+                patch.object(herdr_tab_title.herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
+                patch.object(herdr_tab_title.herdr.Herdr, "retitle", return_value=True) as retitle,
+            ):
+                assert staff.is_owner()
+                row = staff.by_current_session(session)
+                assert row is not None and row.kind == "showrunner", row
+                member = quick.local_guard_candidate(session)
+                assert isinstance(member, quick.MatchingShowrunner), member
+                assert staff.StaffRow.from_json(member.fields) == row
+                assert herdr_tab_title.sync({"session_id": session}, environment)
+                retitle.assert_called_once_with("w1:p1", row.name, tab=True)
+                ssh.assert_not_called()
+        """)
+        result = self.run_fixture(["-c", driver], {"session_id": self.session_id})
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), result.stderr)
+
+    def test_local_guard_defers_malformed_rows_to_the_authority(self) -> None:
+        record = Path(self.environment["STAFF_FILE"])
+        document = cast(dict[str, object], json.loads(record.read_text()))
+        original = cast(list[dict[str, object]], document["rows"])
+        legacy = next(row for row in original if row["current_session"] == self.legacy_session)
+        for invalid, error in (
+            ({"kind": "unit"}, "staff row must contain id, kind, name and parent"),
+            ({**legacy, "parent": 1}, "invalid staff parent id"),
+        ):
+            with self.subTest(row=invalid):
+                remaining = [row for row in original if row["id"] != invalid.get("id")]
+                _ = record.write_text(json.dumps({**document, "rows": [*remaining, invalid]}))
+                result = self.run_front("dispatch", "Edit", {"file_path": str(self.main / "source.py")},
+                                        session_id=self.legacy_session)
+                self.assert_unknown(result, "identity")
+                self.assertIn(error, result.stderr)
+
     def test_guard_child_faults_refuse_only_calls_with_known_protected_scope(self) -> None:
         driver = textwrap.dedent("""
             import os, sys, time
@@ -1229,7 +1315,7 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
         with self.subTest(fault="alarm during cleanup"):
             driver = textwrap.dedent("""
                 import json, signal, sys
-                from scripts.hooks import showrunner_guard_writes as guard
+                from scripts.hooks import showrunner_guard_deadline as guard
                 from scripts.hooks.showrunner_guard_deadline import can_set_alarm
 
                 setitimer = signal.setitimer

@@ -20,15 +20,15 @@ The Claude dispatcher also checks the scope after a PreToolUse child fault and a
 It uses the configured policy timeout for this check.
 Clients outside the staff host skip the guard when the machine configuration identifies the staff host.
 If the machine configuration is unreadable, the guard uses the full staff authority check.
-Both clients use `hook_io_overhead_seconds` to bound the enrollment and discovery reads.
+Claude uses `hook_io_overhead_seconds` to bound its local enrollment check.
+Codex uses the same setting for one absolute deadline across enrollment and discovery.
 The local check reads the schema and scans the rows for a showrunner with the current session ID.
 It can prove that a session is unenrolled without importing `staff.py`.
-Claude also checks whether a matching showrunner's live document declares a merge checkout.
+Both clients check whether a matching showrunner's live document declares a merge checkout.
 The full staff check runs when the quick check cannot decide.
 Claude also skips the guard child and its capture files.
-Codex retains one staff file read for enrollment and makes a fresh read when protected checkout discovery starts.
-Its enrollment check uses the production resolver to read the document.
-Both phases use one deadline.
+Codex skips the policy import when the local check proves no enrollment.
+It retains one staff file read for enrollment and makes a fresh read when protected checkout discovery starts.
 `scripts/hooks/showrunner_guard_deadline.py` reads the enrollment fields and controls the read deadline.
 If discovery reaches the deadline, the guard applies policy to the roots it found.
 A denial takes precedence over an unknown target.
@@ -49,7 +49,9 @@ It records observed writes in `~/.local/state/showrunner/<staff-id>/guard-writes
 
 Run the restore from `~/.claude`.
 Use the saved `launch.json`, the current live document path, and the Herdr session name.
-The command checks the current binding before it restores the saved binding and pane entry.
+Save the Herdr session name as `herdr_session` with the `staff` and `pane` fields.
+Older backups use the configured shared Herdr session.
+The command checks the session name, pane ID, staff identity and current document binding before the restore.
 Retry the resume after the restore.
 
 ```sh
@@ -81,6 +83,7 @@ Devtools records `<pre-guard-revision>` from `git -C "$HOME/.claude" rev-parse H
 Run the command from `~/.claude` in a regular terminal.
 Supply each affected managed session name.
 Use `--check` to print the actions without applying them.
+The check disables Git clean filters and reads only local or saved account routes.
 
 ```sh
 scripts/lib/py -B scripts/hooks/showrunner_guard.py recover <session> ...
@@ -143,22 +146,11 @@ Set `pre_guard_revision` and `recovery_dir` to the printed values before the rev
    ```
 
 7. Reapply the saved local edits after the clean main check.
-   Apply the index patch first to restore its staged and working copies.
-   Apply the working tree patch second to restore the unstaged edits.
-   Review conflicts before applying either patch if its check fails.
+   The command checks both patches in order against the index before it applies them.
+   Add `--check` to check the patches without applying them to the checkout.
 
    ```sh
-   (
-       set -e
-       if test -s "$recovery_dir/index.patch"; then
-           git -C "$HOME/.claude" apply --check --index "$recovery_dir/index.patch"
-           git -C "$HOME/.claude" apply --index "$recovery_dir/index.patch"
-       fi
-       if test -s "$recovery_dir/worktree.patch"; then
-           git -C "$HOME/.claude" apply --check "$recovery_dir/worktree.patch"
-           git -C "$HOME/.claude" apply "$recovery_dir/worktree.patch"
-       fi
-   )
+   scripts/lib/py -B scripts/hooks/showrunner_guard.py replay-recovery "$recovery_dir"
    ```
 
 Keep new production creation paused until devtools completes the guard proof again.

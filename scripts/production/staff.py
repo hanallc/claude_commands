@@ -39,6 +39,10 @@ from scripts.hooks.showrunner_guard_deadline import (
     GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
     GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
     GuardMembership as GuardMembership,
+    Kind as Kind,
+    STAFF_KINDS as _KINDS,
+    UNIT_TYPES as UNIT_TYPES,
+    UnitType as UnitType,
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
@@ -51,11 +55,7 @@ if TYPE_CHECKING:
 
 OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
-Kind = Literal["showrunner", "unit", "worker", "producer", "session"]
-_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session")
 PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
-UnitType = Literal["direct", "merge", "style"]
-UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 
 
 @dataclass(frozen=True)
@@ -149,12 +149,7 @@ BACKEND_UNAVAILABLE = BackendUnavailable()
 
 
 def _valid_id(value: str) -> bool:
-    try:
-        _ = native_id(value)
-        return True
-    except StaffRefused:
-        # Transitional records are readable only so the one-time migration can run.
-        return bool(re.fullmatch(r"s[a-z0-9]{11}", value))
+    return showrunner_guard_deadline.valid_staff_id(value)
 
 
 def caller_identity() -> str:
@@ -772,56 +767,24 @@ class StaffRow:
 
     @classmethod
     def from_json(cls, value: object) -> StaffRow:
-        if not isinstance(value, dict):
-            raise StaffUnreadable("staff row must be an object")
+        try:
+            checked = showrunner_guard_deadline.staff_row_fields(value)
+        except ValueError as error:
+            raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
-        if not {"id", "kind", "name", "parent"} <= set(fields):
-            raise StaffUnreadable("staff row must contain id, kind, name and parent")
-        staff_id, kind, name, parent = (fields[key] for key in ("id", "kind", "name", "parent"))
-        if not isinstance(staff_id, str) or not _valid_id(staff_id):
-            raise StaffUnreadable("invalid staff id")
-        if not isinstance(kind, str) or kind not in _KINDS:
-            raise StaffUnreadable("invalid staff kind")
-        unit_type: UnitDetails | NotUnit = NotUnit()
-        if kind == "unit":
-            raw_type = fields.get("unit_type", "direct")
-            if raw_type not in UNIT_TYPES:
-                raise StaffUnreadable("invalid unit_type")
-            unit_type = UnitDetails(raw_type)
-        if not isinstance(name, str):
-            raise StaffUnreadable("staff name must be a string")
-        if parent is not None and (not isinstance(parent, str) or not _valid_id(parent)):
-            raise StaffUnreadable("invalid staff parent id")
-        current = fields.get("current_session", staff_id)
-        if not isinstance(current, str) or not _valid_id(current):
-            raise StaffUnreadable("invalid current session")
-        run = fields.get("run")
-        if "run" in fields and (not isinstance(run, str) or not run):
-            raise StaffUnreadable("staff run must be a nonempty path string")
+        staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
+        unit_type = UnitDetails(checked.get("unit_type", "direct")) if kind == "unit" else NotUnit()
+        current = checked.get("current_session", staff_id)
+        run = checked.get("run")
         role, home = fields.get("role"), fields.get("home")
         parsed_role = (KnownWorkerRole(role)
                        if isinstance(role, str) and role in WORKER_ROLES else WorkerRoleUnknown())
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
-        former_names: list[str] = []
-        if "former_names" in fields:
-            raw_names = fields["former_names"]
-            if not isinstance(raw_names, list):
-                raise StaffUnreadable("invalid former_names")
-            for former_name in cast(list[object], raw_names):
-                if not isinstance(former_name, str):
-                    raise StaffUnreadable("invalid former_names")
-                former_names.append(former_name)
         design_claim: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
         if "design_claim" in fields:
-            raw_claim = fields["design_claim"]
-            if kind != "worker" or not isinstance(raw_claim, str):
-                raise StaffUnreadable("invalid design worker claim")
-            try:
-                design_claim = DesignWorkerClaim.parse(raw_claim)
-            except StaffRefused as error:
-                raise StaffUnreadable("invalid design worker claim") from error
+            design_claim = DesignWorkerClaim.parse(cast(str, fields["design_claim"]))
             known_fields.add("design_claim")
         retirement: RetiredProducer | Active = Active()
         profile = fields.get(LEGACY_PRODUCER_MARK)
@@ -830,25 +793,14 @@ class StaffRow:
             known_fields.add(LEGACY_PRODUCER_MARK)
         top_item: TopItem | NoTopItem = NoTopItem()
         if "top_item" in fields:
-            number = fields["top_item"]
-            if kind != "producer" or not isinstance(number, int) or isinstance(number, bool) or number < 1:
-                raise StaffUnreadable("invalid producer top item")
-            try:
-                revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
-            except StaffRefused as error:
-                raise StaffUnreadable(str(error)) from error
-            top_item = TopItem(number, revision)
+            revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
+            top_item = TopItem(cast(int, fields["top_item"]), revision)
         clone_of: ProducerClone | NotAClone = NotAClone()
         if "clone_of" in fields:
-            source = fields["clone_of"]
-            if kind != "producer" or not isinstance(source, str) or not _valid_id(source) or source == staff_id:
-                raise StaffUnreadable("invalid producer clone source")
-            clone_of = ProducerClone(StaffId(source))
+            clone_of = ProducerClone(StaffId(cast(str, fields["clone_of"])))
             known_fields.add("clone_of")
         code_mode: CodeMode | NoCodeMode = NoCodeMode()
         if "code_mode" in fields:
-            if kind not in {"unit", "showrunner"} or fields["code_mode"] is not True:
-                raise StaffUnreadable("invalid code_mode")
             code_mode = CodeMode()
             known_fields.add("code_mode")
         invalid: list[str] = []
@@ -860,16 +812,10 @@ class StaffRow:
         if invalid:
             # _clean_parse finds this print from the data; a new parse print must update it too.
             print(f"anomaly: {staff_id}: unknown staff fields: {', '.join(invalid)}", file=sys.stderr)
-        worktree, doc = _row_locations(kind, fields)
+        worktree, doc = _row_locations(fields)
         showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED
         if "showrunner_log" in fields:
-            raw_log = fields["showrunner_log"]
-            if kind != "showrunner" or not isinstance(raw_log, str):
-                raise StaffUnreadable("invalid showrunner_log")
-            try:
-                showrunner_log = ShowrunnerLog(Path(raw_log))
-            except StaffRefused as error:
-                raise StaffUnreadable(str(error)) from error
+            showrunner_log = ShowrunnerLog(Path(cast(str, fields["showrunner_log"])))
             known_fields.add("showrunner_log")
         launch_folder: SessionLaunchFolder | NoSessionLaunchFolder = NoSessionLaunchFolder()
         if kind == "session":
@@ -884,7 +830,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
-                   former_names=tuple(former_names), unknown_fields=_unknown_fields(fields, known_fields))
+                   former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
 
 
 def unit_command(unit: StaffRow | UnitType) -> str:
@@ -898,44 +844,28 @@ def unit_command(unit: StaffRow | UnitType) -> str:
     return f"/unit:{unit}"
 
 
-def _row_locations(kind: str, fields: dict[str, object]) -> tuple[PresentWorktree | RemovedWorktree | WorktreeUnfilled, LiveDoc | WrappedDoc | DocUnfilled]:
+def _row_locations(fields: dict[str, object]) -> tuple[PresentWorktree | RemovedWorktree | WorktreeUnfilled, LiveDoc | WrappedDoc | DocUnfilled]:
     worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WorktreeUnfilled()
     doc: LiveDoc | WrappedDoc | DocUnfilled = DocUnfilled()
     for key in ("worktree", "doc"):
         if key not in fields:
             continue
-        if kind not in ("producer", "unit" if key == "worktree" else "showrunner"):
-            raise StaffUnreadable(f"{kind} cannot hold {key}")
-        raw = fields[key]
-        if not isinstance(raw, dict):
-            raise StaffUnreadable(f"{key} must be an object")
-        location = cast(dict[str, object], raw)
-        required = {"machine", "path", "state"}
-        if not required <= location.keys():
-            raise StaffUnreadable(f"{key} requires machine, path and state")
-        machine, path, state = (location.get(item) for item in ("machine", "path", "state"))
-        if not isinstance(machine, str) or not isinstance(path, str):
-            raise StaffUnreadable(f"invalid {key} location")
-        known = required | {"branch"} if key == "worktree" and state == "removed" else required
+        location = cast(dict[str, object], fields[key])
+        machine = cast(str, location["machine"])
+        path = Path(cast(str, location["path"]))
+        state = location["state"]
+        known = {"machine", "path", "state"}
+        if key == "worktree" and state == "removed":
+            known.add("branch")
         unknown_fields = _unknown_fields(location, known)
-        try:
-            if key == "worktree" and state in ("present", "removed"):
-                if state == "present":
-                    worktree = PresentWorktree(machine, Path(path), unknown_fields=unknown_fields)
-                else:
-                    branch: ParkedBranch | BranchUnrecorded = BranchUnrecorded()
-                    if "branch" in location:
-                        raw_branch = location["branch"]
-                        if not isinstance(raw_branch, str):
-                            raise StaffUnreadable("worktree.branch must be a string")
-                        branch = ParkedBranch(raw_branch)
-                    worktree = RemovedWorktree(machine, Path(path), branch, unknown_fields=unknown_fields)
-            elif key == "doc" and state in ("live", "wrapped"):
-                doc = LiveDoc(machine, Path(path), unknown_fields=unknown_fields) if state == "live" else WrappedDoc(machine, Path(path), unknown_fields=unknown_fields)
-            else:
-                raise StaffUnreadable(f"invalid {key} state: {state!r}")
-        except StaffRefused as error:
-            raise StaffUnreadable(str(error)) from error
+        if key == "doc":
+            factory = LiveDoc if state == "live" else WrappedDoc
+            doc = factory(machine, path, unknown_fields=unknown_fields)
+        elif state == "present":
+            worktree = PresentWorktree(machine, path, unknown_fields=unknown_fields)
+        else:
+            branch = ParkedBranch(cast(str, location["branch"])) if "branch" in location else BranchUnrecorded()
+            worktree = RemovedWorktree(machine, path, branch, unknown_fields=unknown_fields)
     return worktree, doc
 
 
@@ -1356,7 +1286,12 @@ def is_owner() -> bool:
     """An explicit STAFF_FILE is local state owned by this process."""
     from scripts.agents import remote
 
-    return bool(_file_override()) or remote.local_machine().casefold() == OWNER_MACHINE
+    if _file_override():
+        return True
+    try:
+        return remote.is_staff_host()
+    except (OSError, ValueError):
+        return False
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -4777,7 +4712,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
             if location is not None:
                 machine, path, state = location
                 value[key] = {"machine": machine, "path": path, "state": state}
-        worktree, doc = _row_locations(arguments.kind, value)
+        try:
+            showrunner_guard_deadline.validate_staff_locations(value, arguments.kind)
+        except ValueError as error:
+            raise StaffUnreadable(str(error)) from error
+        worktree, doc = _row_locations(value)
         return ensure(arguments.kind, name=arguments.name, parent=_parent(arguments.parent),
                       worktree=worktree, doc=doc, runtime_id=arguments.runtime_id, unit_type=arguments.unit_type,
                       showrunner_log=arguments.log_binding())

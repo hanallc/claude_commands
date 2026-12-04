@@ -16,6 +16,7 @@ from typing import Literal, TypedDict, final
 from scripts.lib.machines import MachineAlias as MachineAlias, MachineNameRefused as MachineNameRefused
 from scripts.lib.machines import machine_alias as machine_alias, other_machine as other_machine
 from scripts.lib.machines import this_machine as this_machine
+from scripts.lib import conf
 
 
 class TimeLimit(TypedDict):
@@ -30,12 +31,23 @@ class WhileLinkAlive(TypedDict):
 RemoteCallLimit = TimeLimit | WhileLinkAlive
 STANDARD_TIME_LIMIT: TimeLimit = {"kind": "time limit", "seconds": 120.0}
 STATUS_STAFF_STDIN = "AGENTS_STATUS_STAFF_STDIN"
+STAFF_OWNER = "natedev"
 
 
 def local_machine() -> str:
     """Return this machine's shutdown-record name."""
     name = socket.gethostname().split(".", 1)[0]
     return name or this_machine()
+
+
+def is_staff_host() -> bool:
+    """Identify the staff host without contacting another machine."""
+    name = local_machine()
+    if name.casefold() == STAFF_OWNER:
+        return True
+    with conf.diagnostics(report=False):
+        owner = machine_alias(name)
+    return isinstance(owner, MachineAlias) and owner.alias == STAFF_OWNER
 
 
 @final

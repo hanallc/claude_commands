@@ -885,7 +885,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                                        ["claude", "-n", owner.name, "--model", "opus"])
             pane_record.write("agents", entry)
             raw_entry = pane_launch.read_entries(pane_record.record_path("agents"))[entry["pane_id"]]
-            _ = backup.write_text(json.dumps({"pane": raw_entry, "staff": owner.to_json()}))
+            _ = backup.write_text(json.dumps({"herdr_session": "agents", "pane": raw_entry, "staff": owner.to_json()}))
         return owner
 
     def rehearse_resume_rollback(self, owner: staff.StaffRow, legacy: Path, live_doc: Path) -> None:
@@ -929,13 +929,32 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             client = herdr.Herdr("agents")
             record_path = pane_record.record_path(client.session)
             changed_entry = {**old_entry, "model": "sonnet"}
-            _ = record_path.write_text(json.dumps({pane: changed_entry}))
+            other_pane = "w1:p2"
+            other_launch = pane_launch.launch(other_pane, self.other_session, str(self.other_main),
+                                             self.environment, ["claude"])
+            other_entry = pane_launch.retained_launch(other_launch, staff.snapshot())
+            _ = record_path.write_text(json.dumps({pane: changed_entry, other_pane: other_entry}))
             _ = staff.set_doc(owner.id, new_binding, expected=owner.doc)
             failed = stop_resume.resume(owner.name, client=client, keep_workers=True)
             assert isinstance(failed, stop_resume.ResumeFailed), failed
             self.assertEqual((failed.session_id, failed.reason),
                              (owner.current_session, "Fixture launch failed in main."), failed.reason)
             self.assertEqual(pane_launch.read_entries(record_path)[pane], changed_entry)
+            wrong_session = pane_record.record_path("unrelated")
+            _ = wrong_session.write_text(json.dumps({pane: {**other_entry, "pane_id": pane}}))
+            before = wrong_session.read_bytes(), record_path.read_bytes()
+            refused = subprocess.run(
+                ["scripts/lib/py", "scripts/hooks/showrunner_guard.py", "restore-sdlc",
+                 str(backup), str(live_doc), "unrelated"],
+                cwd=self.main, env=environment, capture_output=True, text=True, check=False,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("does not name this Herdr session and sdlc pane", refused.stderr)
+            self.assertEqual((wrong_session.read_bytes(), record_path.read_bytes()), before)
+            current_owner = staff.by_id(owner.id)
+            assert current_owner is not None
+            self.assertEqual(current_owner.doc, new_binding)
             restored = subprocess.run(
                 ["scripts/lib/py", "scripts/hooks/showrunner_guard.py", "restore-sdlc",
                  str(backup), str(live_doc), client.session],
@@ -944,7 +963,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             )
             self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
             self.assertEqual(staff.by_id(owner.id), owner)
-            self.assertEqual(pane_launch.read_entries(record_path)[pane], old_entry)
+            self.assertEqual(pane_launch.read_entries(record_path), {pane: old_entry, other_pane: other_entry})
             resumed = stop_resume.resume(owner.name, client=client, keep_workers=True)
             self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)
             self.assertEqual(cast(stop_resume.ClaudeUp, resumed).session_id, owner.current_session)
@@ -1303,12 +1322,12 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
         }}) + "\n")
         self.write(self.promote, dispatcher, installed + """
 
-from scripts.hooks import showrunner_guard_writes as fixture_guard_writes
+from scripts.hooks import showrunner_guard_deadline as fixture_enrollment
 
 def fixture_check_local_enrollment(session):
-    return fixture_guard_writes.GuardEnrollmentCheck.NEEDS_GUARD
+    return fixture_enrollment.GuardEnrollmentCheck.NEEDS_GUARD
 
-fixture_guard_writes.check_local_enrollment = fixture_check_local_enrollment
+fixture_enrollment.check_local_enrollment = fixture_check_local_enrollment
 """)
         self.write(self.promote, policy, healthy + "\n\ndef claude_front(payload):\n"
                    + '    return Deny("Defective guard blocked the serving merge unit.")\n')

@@ -33,12 +33,12 @@ from typing import Literal, Protocol, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
 from scripts.hooks import showrunner_guard_deadline, showrunner_guard_writes
+from scripts.hooks.showrunner_guard_deadline import CODEX_TOOLS as CODEX_TOOLS, CodexEnrollmentProbe
 from scripts.hooks.showrunner_guard_writes import SESSION_ID
 from scripts.lib import git_files
 
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
 CLAUDE_TOOLS = frozenset(CLAUDE_MATCHER.split("|"))
-CODEX_TOOLS = frozenset(("Bash", "apply_patch"))
 PUBLICATION = frozenset(("merge_checkpoint.py", "land_main.py", "main_publish.py"))
 READ_ONLY_GIT = frozenset(("status", "log", "diff", "show", "rev-parse", "grep", "ls-files", "cat-file",
                           "ls-tree", "ls-remote", "rev-list", "describe", "show-ref", "for-each-ref",
@@ -297,10 +297,10 @@ def _transcript(payload: dict[str, object], session: str, home: Path) -> Path | 
     return NoTranscript()
 
 
-def _staff_read_phase(local_first: bool) -> Callable[[], AbstractContextManager[None]]:
+def _staff_read_phase(local_first: bool, probe: CodexEnrollmentProbe | None) -> Callable[[], AbstractContextManager[None]]:
     if not local_first:
         return nullcontext
-    deadline = time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
+    deadline = probe.deadline if probe is not None else time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
 
     @contextmanager
     def read() -> Generator[None]:
@@ -313,6 +313,7 @@ def _staff_read_phase(local_first: bool) -> Callable[[], AbstractContextManager[
 
 def _enrollment(
     payload: dict[str, object], resolver: Resolver, *, local_first: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
@@ -320,7 +321,10 @@ def _enrollment(
     try:
         member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership
         member = showrunner_guard_deadline.GuardMembership.NEEDS_AUTHORITY
-        if local_first:
+        if probe is not None:
+            member = probe.member
+            probe.retain_staff_text()
+        elif local_first:
             try:
                 member = showrunner_guard_deadline.local_guard_candidate(session)
             except Exception:
@@ -1623,6 +1627,7 @@ def evaluate(
     tools: frozenset[str] = CLAUDE_TOOLS | CODEX_TOOLS,
     record_writes: bool = False,
     check_local_enrollment: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> Decision:
     try:
         payload = _object(cast(object, json.loads(raw)))
@@ -1634,9 +1639,9 @@ def evaluate(
     if tool not in tools:
         return Allow()
     try:
-        read_staff = _staff_read_phase(check_local_enrollment)
+        read_staff = _staff_read_phase(check_local_enrollment, probe)
         with read_staff():
-            enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment)
+            enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment, probe=probe)
     except showrunner_guard_deadline.EnrollmentDeadline as error:
         return after_child_fault(raw, str(error), tools=tools, resolver=resolver)
     except Exception as error:
@@ -1735,21 +1740,23 @@ def codex_front(
     resolver: Resolver = resolve_production_paths,
     policy: Policy = decide,
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
-                    tools=CODEX_TOOLS, record_writes=True, check_local_enrollment=True)
+                    tools=CODEX_TOOLS, record_writes=True, check_local_enrollment=True, probe=probe)
 
 
 def post_tool_front(
     raw: str, *, resolver: Resolver = resolve_production_paths, tools: frozenset[str] = CLAUDE_TOOLS,
     check_local_enrollment: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> int:
     try:
         payload = _object(cast(object, json.loads(raw)))
         tool = payload.get("tool_name")
         if isinstance(tool, str) and tool in tools:
-            with _staff_read_phase(check_local_enrollment)():
-                enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment)
+            with _staff_read_phase(check_local_enrollment, probe)():
+                enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment, probe=probe)
             if isinstance(enrollment, Enrolled):
                 showrunner_guard_writes.compare(payload, enrollment.session_id, enrollment.staff_id,
                                                 enrollment.claude_home)
@@ -2034,14 +2041,16 @@ def _pre_guard_revision(checkout: Path) -> str:
     return git("rev-parse", f"{registration[0]}^")
 
 
-def _account_homes() -> list[Path]:
+def _account_homes(*, check: bool) -> list[Path]:
     from scripts.accounts import accounts
+    from scripts.accounts.role_map import stored_role_map
     from scripts.whoami import agent_accounts
 
     home = accounts.accounts_home()
     numbered = sorted(accounts.codex_setup_home(path.name[1:]) for path in home.glob(".codex*")
                       if re.fullmatch(r"\.codex[1-9][0-9]*", path.name) and path.is_dir())
-    workers = agent_accounts.observe_workers_home()
+    with stored_role_map() if check else nullcontext():
+        workers = agent_accounts.observe_workers_home()
     return list(dict.fromkeys((home / ".codex", *numbered, agent_accounts.codex_home().absolute(),
                                *((workers,) if isinstance(workers, Path) else ()))))
 
@@ -2053,7 +2062,8 @@ def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", str(checkout), *args], env=_git_environment(), timeout=30,
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout), *args],
+            env=_git_environment(), timeout=30,
         )
 
     proof = state_root() / "guard-ready.json"
@@ -2071,9 +2081,10 @@ def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
     for path in CLAUDE_RECOVERY_FILES:
         _ = git("cat-file", "-e", f"{revision}:{path}")
     diff = ("diff", "--binary", "--no-ext-diff", "--no-textconv")
-    working = git(*diff, "--", *CLAUDE_RECOVERY_FILES)
+    overrides = showrunner_guard_writes.git_filter_overrides(checkout, _git_environment(), time.monotonic() + 30) if check else []
+    working = git(*overrides, *diff, "--", *CLAUDE_RECOVERY_FILES)
     staged = git(*diff, "--cached", "--", *CLAUDE_RECOVERY_FILES)
-    homes = _account_homes()
+    homes = _account_homes(check=check)
     print(f"Invalidate {proof}.")
     print(f"Save worktree.patch and index.patch ({len(working)} and {len(staged)} bytes).")
     print(f"Restore {', '.join(CLAUDE_RECOVERY_FILES)} from {revision}.")
@@ -2124,15 +2135,58 @@ def restore_sdlc(backup: Path, live_doc: Path, session: str) -> None:
     pane_id = pane.get("pane_id")
     if not isinstance(pane_id, str) or not pane_id:
         raise ValueError("The backup must contain a pane ID.")
+    if "herdr_session" in saved:
+        saved_session = saved["herdr_session"]
+    else:
+        from scripts.herdr import herdr
+
+        saved_session = herdr.shared_session()
+    if session != saved_session or pane_launch.reference_id(pane) not in (owner.id, owner.current_session):
+        raise ValueError("The backup does not name this Herdr session and sdlc pane.")
     path = pane_record.record_path(session)
     with pane_launch.locked(path):
         entries = pane_launch.read_entries(path)
+        if pane_id in entries:
+            current = _object(entries[pane_id])
+            if current.get("pane_id") != pane_id or pane_launch.reference_id(current) not in (owner.id, owner.current_session):
+                raise ValueError("The Herdr session pane belongs to another member.")
         try:
             _ = staff.set_doc(owner.id, owner.doc, expected=staff.LiveDoc(owner.doc.machine, live_doc))
         except staff.StaffRefused as error:
             raise ValueError(str(error)) from error
         entries[pane_id] = pane
         write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+
+
+def replay_recovery(checkout: Path, backup: Path, *, check: bool) -> None:
+    """Check both patches in order before applying them to the checkout."""
+    env = _git_environment()
+    index_patch = backup.absolute() / "index.patch"
+    worktree_patch = backup.absolute() / "worktree.patch"
+
+    def git(root: Path, *args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+            env=env, timeout=30,
+        )
+
+    def apply(root: Path, patch: Path, *options: str) -> None:
+        if patch.stat().st_size:
+            _ = git(root, "apply", *options, str(patch))
+
+    filters = showrunner_guard_writes.git_filter_overrides(checkout, env, time.monotonic() + 30)
+    apply(checkout, index_patch, "--check", "--cached")
+    tracked = git(checkout, "ls-files", "-z", "--", *CLAUDE_RECOVERY_FILES)
+    paths = [os.fsdecode(name) for name in tracked.split(b"\0") if name]
+    with tempfile.TemporaryDirectory(prefix="showrunner-guard-replay-") as directory:
+        trial = Path(directory)
+        if paths:
+            _ = git(checkout, *filters, "checkout-index", f"--prefix={trial}/", "--", *paths)
+        apply(trial, index_patch)
+        apply(trial, worktree_patch, "--check")
+    if not check:
+        apply(checkout, index_patch, "--index")
+        apply(checkout, worktree_patch)
 
 
 class RecoveryOptions(Protocol):
@@ -2154,11 +2208,17 @@ def _recovery_command(arguments: Sequence[str]) -> int:
     _ = restore.add_argument("backup", type=Path)
     _ = restore.add_argument("live_doc", type=Path)
     _ = restore.add_argument("session")
+    replay = commands.add_parser("replay-recovery")
+    _ = replay.add_argument("--check", action="store_true")
+    _ = replay.add_argument("backup", type=Path)
     options = cast(RecoveryOptions, cast(object, parser.parse_args(arguments)))
     try:
         if options.action == "recover":
             return recover(Path.home() / ".claude", options.sessions, check=options.check)
-        restore_sdlc(options.backup, options.live_doc, options.session)
+        if options.action == "replay-recovery":
+            replay_recovery(Path.home() / ".claude", options.backup, check=options.check)
+        else:
+            restore_sdlc(options.backup, options.live_doc, options.session)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"showrunner guard: {options.action}: {error}", file=sys.stderr)
         return 1
@@ -2173,7 +2233,7 @@ def main(
 ) -> int:
     if sys.argv[1:] == ["record-ready"]:
         return _record_installed_guard()
-    if sys.argv[1:2] in (["recover"], ["restore-sdlc"]):
+    if sys.argv[1:2] in (["recover"], ["restore-sdlc"], ["replay-recovery"]):
         return _recovery_command(sys.argv[1:])
     emit(claude_front(sys.stdin.read(), resolver=resolver, policy=policy,
                       policy_timeout_seconds=policy_timeout_seconds))

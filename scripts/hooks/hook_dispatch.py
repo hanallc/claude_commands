@@ -41,6 +41,7 @@ import gc
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import selectors
@@ -349,26 +350,28 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
             if callable(timeout):
                 budget = _read_hook_report(reader, deadline, pending)
                 if budget:
-                    report = _read_hook_report(reader, cast(float, json.loads(budget)), pending)
+                    child_deadline = cast(object, json.loads(budget))
+                    if not isinstance(child_deadline, (int, float)) or isinstance(child_deadline, bool) or not math.isfinite(child_deadline):
+                        raise ValueError("Invalid hook deadline.")
+                    report = _read_hook_report(reader, child_deadline, pending)
             else:
                 report = _read_hook_report(reader, deadline, pending)
+            if report:
+                code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
+                if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+                    raise ValueError("Invalid hook result.")
+                return HookResult(path.name, code, stdout, stderr)
         except HookDeadlineExpired:
             if missing_report_is_fault:
                 return HookResult(path.name, 1, "", "The hook exceeded its deadline.")
             return HookResult(path.name, 0, "", "")
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            return HookResult(path.name, 1, "", "Invalid hook report.")
         finally:
             if not report:
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
-    if report:
-        try:
-            code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
-            if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
-                raise ValueError("Invalid hook report.")
-        except (TypeError, ValueError, RecursionError):
-            return HookResult(path.name, 1, "", "Invalid hook report.")
-        return HookResult(path.name, code, stdout, stderr)
     code = os.waitstatus_to_exitcode(status)
     if code == 0 and missing_report_is_fault:
         return HookResult(path.name, 1, "", "The hook exited without a report.")
@@ -585,18 +588,17 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
         results: list[HookResult] = []
         for spec in hooks:
             if spec.check_enrollment:
-                from scripts.hooks import showrunner_guard_deadline
-                from scripts.hooks import showrunner_guard_writes as guard_writes
+                from scripts.hooks import showrunner_guard_deadline as enrollment_check
 
-                enrollment = guard_writes.check_local_enrollment(session)
-                if enrollment is guard_writes.GuardEnrollmentCheck.UNENROLLED:
+                enrollment = enrollment_check.check_local_enrollment(session)
+                if enrollment is enrollment_check.GuardEnrollmentCheck.UNENROLLED:
                     continue
-                if enrollment is guard_writes.GuardEnrollmentCheck.TIMED_OUT:
-                    detail = showrunner_guard_deadline.ENROLLMENT_TIMEOUT
+                if enrollment is enrollment_check.GuardEnrollmentCheck.TIMED_OUT:
+                    detail = enrollment_check.ENROLLMENT_TIMEOUT
                     if spec.missing_report_is_fault:
                         result = _showrunner_result(HookResult(spec.filename, 1, "", detail), payload)
                     else:
-                        result = HookResult(spec.filename, 0, "", guard_writes.GUARD_REPORT_PREFIX + detail)
+                        result = HookResult(spec.filename, 0, "", enrollment_check.GUARD_REPORT_PREFIX + detail)
                     results.append(replace(result, show_diagnostics=spec.show_diagnostics))
                     continue
             timeout = (lambda spec=spec: spec.timeout) if spec.resolve_timeout_in_child else spec.timeout

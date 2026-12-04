@@ -12,17 +12,17 @@ import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
-from enum import Enum
 from pathlib import Path
 from typing import TypedDict, cast
 from uuid import uuid4
 
-from scripts.hooks import showrunner_guard_deadline
+from scripts.hooks.showrunner_guard_deadline import (
+    GUARD_REPORT_PREFIX as GUARD_REPORT_PREFIX,
+    SESSION_ID as SESSION_ID,
+)
 from scripts.lib import git_files
 from scripts.lib.showrunner_state import state_root
 
-GUARD_REPORT_PREFIX = "showrunner guard report: "
-SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _RUNTIME_FOLDERS = frozenset(("debug", "telemetry", "cache", "backups", "jobs"))
 _RUNTIME_FILES = frozenset(("stats-cache.json", "daemon.log"))
@@ -31,33 +31,6 @@ _CONFIG_FILES = frozenset(("config/showrunners.json", "config/showrunners.lock",
                            "config/accounts.json", "config/accounts.lock"))
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-
-
-class GuardEnrollmentCheck(Enum):
-    UNENROLLED = "unenrolled"
-    NEEDS_GUARD = "needs guard"
-    TIMED_OUT = "timed out"
-
-
-def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
-    """Skip only when the local record proves the session has no enrollment."""
-    if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
-        return GuardEnrollmentCheck.NEEDS_GUARD
-    if not showrunner_guard_deadline.can_set_alarm():
-        return GuardEnrollmentCheck.NEEDS_GUARD
-    try:
-        deadline = time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
-        with showrunner_guard_deadline.enrollment_read_limit(deadline):
-            member = showrunner_guard_deadline.local_guard_candidate(session)
-            if (member is showrunner_guard_deadline.GuardMembership.UNENROLLED
-                    or isinstance(member, showrunner_guard_deadline.MatchingShowrunner)
-                    and showrunner_guard_deadline.legacy_showrunner(member)):
-                return GuardEnrollmentCheck.UNENROLLED
-    except showrunner_guard_deadline.EnrollmentDeadline:
-        return GuardEnrollmentCheck.TIMED_OUT
-    except Exception:
-        return GuardEnrollmentCheck.NEEDS_GUARD
-    return GuardEnrollmentCheck.NEEDS_GUARD
 
 
 class CheckoutSnapshot(TypedDict):
@@ -130,14 +103,19 @@ def _entries(output: bytes) -> Generator[str]:
     return (os.fsdecode(entry) for entry in output.split(b"\0") if entry)
 
 
-def _status(root: Path, env: dict[str, str], deadline: float) -> bytes:
+def git_filter_overrides(root: Path, env: dict[str, str], deadline: float) -> list[str]:
     # The settings clean filter writes a local file. Keep all external filters off.
     keys = _git(root, env, deadline, "config", "--null", "--name-only", "--get-regexp",
-                r"^filter\..*\.(clean|process|required)$", no_config_match=True)
+                r"^filter\..*\.(clean|smudge|process|required)$", no_config_match=True)
     overrides: list[str] = []
     for key in _entries(keys):
         value = "false" if key.endswith(".required") else ""
         overrides.extend(("-c", f"{key}={value}"))
+    return overrides
+
+
+def _status(root: Path, env: dict[str, str], deadline: float) -> bytes:
+    overrides = git_filter_overrides(root, env, deadline)
     return _git(root, env, deadline, *overrides, "status", "--porcelain=v1", "-z", "--no-renames",
                 "--untracked-files=all", "--ignore-submodules=dirty")
 

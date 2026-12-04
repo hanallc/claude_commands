@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
@@ -457,6 +458,28 @@ class GuardFixture(unittest.TestCase):
 class ShowrunnerGuardTests(GuardFixture):
     codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
 
+    def test_unenrolled_codex_fronts_skip_the_policy_import(self) -> None:
+        driver = textwrap.dedent("""
+            import builtins, runpy, sys
+
+            read_import = builtins.__import__
+
+            def refuse_policy(name, *args, **kwargs):
+                if name == "scripts.hooks.showrunner_guard":
+                    raise AssertionError("The unenrolled hook imported the policy.")
+                return read_import(name, *args, **kwargs)
+
+            builtins.__import__ = refuse_policy
+            runpy.run_path(sys.argv[1], run_name="__main__")
+        """)
+        for event in ("pre", "post"):
+            path = ROOT / f"scripts/hooks/{event}-tool-use-showrunner-guard-codex.py"
+            for session in (self.legacy_session, "unregistered-session"):
+                with self.subTest(event=event, session=session):
+                    self.assert_allow(self.run_fixture(["-B", "-c", driver, str(path)], {
+                        "session_id": session, "tool_name": "apply_patch",
+                    }))
+
     def test_recovery_check_finds_the_revision_and_leaves_files_unchanged(self) -> None:
         self.create_main()
         settings = self.main / "settings.json"
@@ -473,6 +496,7 @@ class ShowrunnerGuardTests(GuardFixture):
                      "commit", "-am", "Register the guard")
         _ = settings.write_text("{}\n\n")
         _ = self.git("add", "settings.json")
+        _ = settings.write_text('{"local": true}\n\n')
         with dispatcher.open("a") as stream:
             _ = stream.write("# Local edit.\n")
         proof = Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "guard-ready.json"
@@ -483,9 +507,23 @@ class ShowrunnerGuardTests(GuardFixture):
         for home in (self.codex_home, numbered):
             _ = (home / "hooks.json").write_text("{}\n")
 
+        marker = self.main / "settings.local-keys.json"
+        _ = (self.main / ".gitattributes").write_text("settings.json filter=fixture\n")
+        _ = self.git("config", "filter.fixture.clean", f'tee "{marker}"')
+        _ = self.git("config", "filter.fixture.required", "true")
         before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
         command = str(ROOT / "scripts/hooks/showrunner_guard.py")
-        result = self.run_fixture(["-B", command, "recover", "--check", "sdlc"])
+        driver = textwrap.dedent("""
+            import runpy, sys
+            from unittest.mock import patch
+            from scripts.accounts import role_map
+
+            sys.argv.pop(0)
+            with (patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=AssertionError("Remote role map read"))):
+                runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        result = self.run_fixture(["-B", "-c", driver, command, "recover", "--check", "sdlc"])
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertIn(f"Invalidate {proof}.", result.stdout)
         self.assertIn(f"Restore settings.json, scripts/hooks/hook_dispatch.py from {revision}.", result.stdout)
@@ -493,7 +531,36 @@ class ShowrunnerGuardTests(GuardFixture):
         self.assertIn(f"Remove the Codex guard entries from {numbered}.", result.stdout)
         self.assertIn("Stop and resume sdlc.", result.stdout)
         self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
+        self.assertFalse(marker.exists())
         print(result.stdout, end="")
+
+    def test_replay_recovery_checks_both_patches_without_changing_the_checkout(self) -> None:
+        self.create_main()
+        settings = self.main / "settings.json"
+        initial = '{"initial": true}\n'
+        staged = '{"staged": true}\n'
+        working = '{"working": true}\n'
+        _ = settings.write_text(initial)
+        _ = self.git("add", "settings.json")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-m", "Add the settings")
+        _ = settings.write_text(staged)
+        _ = self.git("add", "settings.json")
+        _ = settings.write_text(working)
+        backup = self.root / "patches"
+        backup.mkdir()
+        _ = (backup / "index.patch").write_text(self.git("diff", "--binary", "--cached") + "\n")
+        _ = (backup / "worktree.patch").write_text(self.git("diff", "--binary") + "\n")
+        _ = self.git("restore", "--staged", "--worktree", "settings.json")
+        before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
+        command = str(ROOT / "scripts/hooks/showrunner_guard.py")
+        result = self.run_fixture(["-B", command, "replay-recovery", "--check", str(backup)])
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
+        result = self.run_fixture(["-B", command, "replay-recovery", str(backup)])
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(settings.read_text(), working)
+        self.assertEqual(self.git("show", ":settings.json"), staged.strip())
 
     def test_hook_io_allowance_uses_the_current_configuration(self) -> None:
         config = Path(self.environment["CONF_DIR"]) / "showrunner_write_guard.conf"
