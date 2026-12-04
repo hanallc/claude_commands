@@ -2474,21 +2474,23 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
     return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
-def _checkpoint_work_items(merge: str, ancestry: Mapping[str, tuple[str, ...]],
+def _checkpoint_work_items(repo: Path, merge: str, ancestry: Mapping[str, tuple[str, ...]],
                            checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, WorkListItem | NoWorkListItem]:
-    """Find the nearest recorded checkpoint along the parent edges in the merge range."""
+    """Find the nearest recorded checkpoint on each first-parent line in the merge range."""
     carried = {sha: checkpoints[sha].work_item for sha in reversed(tuple(ancestry)) if sha in checkpoints}
     pending = deque(carried)
+    merge_line: list[str] = []
+    if merge in checkpoints:
+        carried[merge] = checkpoints[merge].work_item
+        pending.append(merge)
+        if ancestry:
+            merge_line = _git(repo, "show", "-s", "--format=%P", merge, "--").split()[1:2]
     while pending:
         child = pending.popleft()
-        for parent in ancestry[child]:
+        for parent in (merge_line if child == merge else ancestry[child][:1]):
             if parent in ancestry and parent not in carried:
                 carried[parent] = carried[child]
                 pending.append(parent)
-    if merge in checkpoints:
-        carried[merge] = checkpoints[merge].work_item
-        for sha in ancestry:
-            _ = carried.setdefault(sha, carried[merge])
     return carried
 
 
@@ -2544,6 +2546,53 @@ def merge_commits(repo: Path, merge: str, *, excluded_refs: Sequence[str] = (),
         if include_merges or len(parents) < 2:
             commits.append(Commit(sha, message.split("\n", 1)[0], message, (), int(stamp), ancestry))
     return commits
+
+
+def _carrying_merge(repo: Path, commit: str, production: Path) -> str:
+    """Find where the merge branch first received the commit from a second parent."""
+    try:
+        branch = session_staff.production_merge_git(production, production.read_text(encoding="utf-8").splitlines()).branch
+    except (OSError, UnicodeError, Refusal):
+        branch = "main"
+    ref = f"refs/remotes/origin/{branch}"
+    if branch != "main" and subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", ref],
+                                          capture_output=True, check=False).returncode:
+        ref = "refs/remotes/origin/main"
+    history = _git(repo, "rev-list", "--topo-order", "--ancestry-path", "--parents", f"{commit}..{ref}", "--")
+    ancestry = {sha: parents for sha, *parents in map(str.split, history.splitlines())}
+    current = next(iter(ancestry), commit)
+    while parents := ancestry.get(current):
+        first, *incoming = parents
+        if first == commit:
+            break
+        if first not in ancestry:
+            if incoming and (incoming[0] == commit or incoming[0] in ancestry):
+                return current
+            break
+        current = first
+    return commit
+
+
+def _with_merged_work_item(repo: Path, merged: str, production: Path, item: Visible,
+                           record: staff.StaffSnapshot) -> Visible:
+    """Use the fields and checkpoint of the commit that carries the row."""
+    sha, message = _git(repo, "show", "-s", "--format=%H%x1f%B", merged, "--").split("\x1f", 1)
+    carrying = _carrying_merge(repo, sha, production)
+    commits = merge_commits(repo, carrying)
+    ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
+    checkpoint_items = _checkpoint_work_items(repo, carrying, ancestry, _recorded_checkpoints(record))
+    if carrying == sha and item.change not in checkpoint_changes(message):
+        matches = [commit for commit in commits if item.change in checkpoint_changes(commit.message)]
+        if len(matches) == 1:
+            sha, message = matches[0].sha, matches[0].message
+    if isinstance(item.work_item, NoWorkListItem):
+        named = {entry.work_item for entry in entries(message) if isinstance(entry, Visible)
+                 and entry.change == item.change and isinstance(entry.work_item, WorkListItem)}
+        if len(named) > 1:
+            raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
+        if named:
+            item = replace(item, work_item=next(iter(named)))
+    return _with_work_defaults(item, message, checkpoint_items.get(sha, NoWorkListItem.UNNAMED))
 
 
 def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
@@ -5451,7 +5500,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     producers[checkpoint] = checkpoint_owner
                 parents = ancestry[checkpoint]
                 checkpoint = parents[0] if parents else ""
-        checkpoint_items = _checkpoint_work_items(merge, ancestry, checkpoints)
+        checkpoint_items = _checkpoint_work_items(repo, merge, ancestry, checkpoints)
         for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
                                           recorded_producers=producers, checkpoint_items=checkpoint_items):
             readiness = change.item.readiness
@@ -5982,29 +6031,12 @@ def _run(options: CommandLine) -> int:
                 _require_main(repo, merged)
             path = _list(options)
             item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
-            work_item = NoWorkListItem.UNNAMED
-            message = ""
-            phase: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
             record = staff.snapshot()
-            if merged:
-                sha, message = _git(repo, "show", "-s", "--format=%H%x1f%B", merged, "--").split("\x1f", 1)
-                commits = merge_commits(repo, sha)
-                ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
-                checkpoint_items = _checkpoint_work_items(sha, ancestry, _recorded_checkpoints(record))
-                if item.change not in checkpoint_changes(message) and _WORK_ITEM_LINE.search(message) is None:
-                    matches = [commit for commit in commits if item.change in checkpoint_changes(commit.message)]
-                    if len(matches) == 1:
-                        sha, message = matches[0].sha, matches[0].message
-                phase = checkpoint_items.get(sha, NoWorkListItem.UNNAMED)
+            production = production_doc(options.production, record=record)
             if options.item:
-                work_item = _work_item(options.item.strip(), "--item")
-            elif merged:
-                named = {entry.work_item for entry in entries(message) if isinstance(entry, Visible)
-                         and entry.change == item.change and isinstance(entry.work_item, WorkListItem)}
-                if len(named) > 1:
-                    raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
-                work_item = next(iter(named)) if named else NoWorkListItem.UNNAMED
-            item = _with_work_defaults(replace(item, work_item=work_item), message, phase)
+                item = replace(item, work_item=_work_item(options.item.strip(), "--item"))
+            if merged:
+                item = _with_merged_work_item(repo, merged, production, item, record)
             automatic_image = ""
             if options.image or options.output:
                 if options.request_id:
@@ -6013,7 +6045,7 @@ def _run(options: CommandLine) -> int:
                     identity, automatic_image = _register_automatic_image(options.image, options.output)
                 item = replace(item, image=identity)
             stamp = now()
-            rows = append_rows(path, [item], stamp.date(), merged, production_doc(options.production), rank,
+            rows = append_rows(path, [item], stamp.date(), merged, production, rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image)
             row = row_id(rows[0])

@@ -1926,6 +1926,68 @@ class ReadyListTests(ProducerFixture):
                 else:
                     self.assertEqual(warning, "")
 
+        tree = self.git("rev-parse", "HEAD^{tree}")
+
+        def commit(message: str, *parents: str) -> str:
+            return self.git("commit-tree", tree, *(arg for parent in parents for arg in ("-p", parent)), "-m", message)
+
+        for finding, title, command, expected in (
+            ("F001", "Change on a side branch", "list-ready", ""),
+            ("F002", "Closer outer checkpoint", "list-ready", work.id),
+            ("F003", "Add by the row commit", "add", work.id),
+            ("F004", "Explicit item on the inner row", "add", work.id),
+        ):
+            with self.subTest(finding=finding):
+                base = self.git("rev-parse", "HEAD")
+                cell = f" | item {work.id}" if finding == "F004" else ""
+                row_commit = commit(pictured_review_lines(
+                    f"fix(panel): {title}\n\nChange-Review: {title} | Read | Ready{cell}"), base)
+                if finding == "F001":
+                    other = commit("Change the other unit", base)
+                    tip = checkpoint = commit("Merge the side branch", other, row_commit)
+                elif finding == "F002":
+                    side = commit("First side change", row_commit)
+                    side = commit("Second side change", side)
+                    checkpoint = commit("Save the side checkpoint", side)
+                    tip = commit("Merge the side changes", row_commit, checkpoint)
+                else:
+                    tip = checkpoint = commit("Save the phase", row_commit)
+                merge_message = f"Merge {finding} into integration"
+                if finding == "F004":
+                    merge_message += f"\n\nChange-Review-Item: {separate.id}"
+                merge = commit(merge_message, base, tip)
+                phases = [(checkpoint, separate.id if finding in ("F001", "F002") else work.id)]
+                if finding == "F002":
+                    phases.append((merge, work.id))
+                for sha, identity in phases:
+                    self.record_unit_commit(sha, "old-branch")
+                    history = Path(os.environ["UNIT_HISTORY_DIR"]) / "runs" / f"{sha}.jsonl"
+                    event = cast(dict[str, object], json.loads(history.read_text()))
+                    event["phase_id"] = identity
+                    _ = history.write_text(json.dumps(event) + "\n")
+                _ = self.git("merge", "--ff-only", merge)
+                _ = self.git("push", "origin", "integration")
+                self.promote()
+                if command == "add":
+                    _ = self.git("fetch", "origin", "main")
+                    merged = row_commit if finding == "F003" else merge
+                    code, _, warning = run("add", "--production", "top", "--repo", str(self.repo),
+                                           "--merged", merged, "--change", title, "--check", "Read",
+                                           "--see", "Ready", "--image", image)
+                else:
+                    code, _, warning = self.ready()
+                self.assertEqual((code, warning), (0, ""))
+                row = change_review.pending(self.listing)[-1]
+                self.assertEqual(row["Change"], title)
+                item = the_list.load(KEEPER_ID, row[change_review.ITEM])
+                key = f"top/{row['#']}"
+                if expected:
+                    self.assertEqual(item.id, expected)
+                    self.assertIn(key, item.reviews)
+                else:
+                    self.assertNotIn(item.id, (work.id, separate.id))
+                    self.assertEqual(item.reviews, (key,))
+
     def test_fast_track_reasons_route_each_published_change_to_its_work_item(self) -> None:
         first = the_list.add(KEEPER_ID, "First request", owner=self.unit.id, source="test", changes={})
         second = the_list.add(KEEPER_ID, "Second request", owner=self.unit.id, source="test", changes={})

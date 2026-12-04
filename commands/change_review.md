@@ -113,7 +113,8 @@ commit holds the change. The Merged cell holds the date and time of the add, in 
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
 Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
-Publication then tries `Change-Review-Item`, the digits in the commit subject scope, and the item of the nearest recorded checkpoint that carries the commit.
+Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
+`add --merged` finds the merge that carries a supplied row commit.
 One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
 Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
