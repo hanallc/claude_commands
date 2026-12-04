@@ -152,7 +152,9 @@ It also holds the last observed end for each machine and account, plus the key a
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
-Each attempt is `renewed`, `failed` or `refused`. `refused` means the launch check refused the probe: credit use is off and no weekly usage is left. Only `failed` gives the /login step and the blocked-move "Log in by hand" line.
+Each attempt is `renewed`, `failed` or `refused`.
+The launch check records `refused` when credit use is off and no weekly usage is left.
+Only a `failed` attempt adds the step `Run <label> login in a terminal.` to the blocked move line.
 With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
@@ -226,7 +228,8 @@ It refuses an unknown conflicting file rather than deleting private data.
 `PreparedAccount` carries the launch environment and variables to remove.
 `AccountRefused` carries the reason a launch cannot proceed.
 Launch preparation and preview refuse current weekly zero with credit use off.
-The Claude exec paths, native staff restart, and producer admission apply the same check to the launch home.
+The Claude exec paths apply the same check to the launch home when Claude starts a session.
+Native staff restart and producer admission also check the launch home.
 The refusal shows the reset in the user zone, and login renewal reports the probe refusal.
 Claude move checks use the saved Claude balance only when credit use is on.
 Fresh zero with an unknown reset blocks a move when credits cannot pay.
@@ -1401,7 +1404,7 @@ A fault that comes back while its bug is open takes up its count again and rewri
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
-Its step gives the command: `run <label> in a terminal, then /login as <label>`.
+Its step says `Run <label> login in a terminal.`
 A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.
