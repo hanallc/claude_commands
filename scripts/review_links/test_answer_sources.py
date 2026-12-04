@@ -1466,13 +1466,14 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"marks": before.marks}))
         errors = io.StringIO()
         with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(errors):
-            self.assertEqual(the_list.main(["start", before.id, "--eta", "Waiting for nate"]), 1)
+            self.assertEqual(the_list.main(["start", before.id, "--eta", "No ETA yet"]), 1)
         self.assertEqual(errors.getvalue(), "the_list: You cannot set a question's state directly.\n")
         _ = self.native("answered-after-filing", {**fields, "review_log": encode((
             ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))}, status="closed")
         self.assertEqual(self.migrate(apply=True)[0], 0)
         after, = the_list.records(KEEPER.id)
         self.assertIs(after.state, the_list.ItemState.WORKING)
+        self.assertIs(after.eta, the_list.EtaStatus.NO_ETA_YET)
         self.assertFalse(after.marks)
         self.assertEqual(after.log[len(before.log):][-1].what, the_list.FieldChange("Updated", {"state": after.state}))
         self.assertIn(the_list.FieldChange("Updated", {"marks": frozenset()}),

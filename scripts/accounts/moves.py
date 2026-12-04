@@ -1278,7 +1278,8 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str]) -> None:
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
                 account = saved.request.target if saved.request.explicit_group_scope else target
-                request = LatestMoveRequest(uuid4().hex, account, explicit_group_scope=True)
+                request = replace(saved.request, request_id=uuid4().hex, target=account,
+                                  explicit_group_scope=True, owner=None)
                 write_latest_request(identity, request, name=saved.member.name)
 
 
@@ -1571,6 +1572,7 @@ class LatestMoveRequest:
     explicit_group_scope: bool = False
     # The user command that wrote the claim; None for an automatic move or a plain request.
     owner: ClaimOwner | None = field(default=None, compare=False)
+    source_account: str = field(default="", compare=False)
 
 
 class NoLatestMoveRequest:
@@ -1979,6 +1981,8 @@ def write_latest_request(native_session: str, request: LatestMoveRequest, *, nam
         fields["explicit_group_scope"] = True
     if request.owner is not None:
         fields["pid"], fields["start"] = request.owner.pid, request.owner.start
+    if request.source_account:
+        fields["source_account"] = request.source_account
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
 
 
@@ -1996,19 +2000,32 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
         pid, start = fields.get("pid"), fields.get("start")
         owner = ClaimOwner(pid, start) if isinstance(pid, int) and isinstance(start, str) else None
         native_session, name = fields.get("native_session"), fields.get("name")
+        source_account = fields.get("source_account", "")
         if (isinstance(request_id, str) and request_id and isinstance(target, str) and target
                 and (not target.startswith("group:") or target[6:] in role_map.CLAUDE_GROUPS)
                 and isinstance(native_session, str) and native_session and latest_request_path(native_session) == path
                 and isinstance(name, str) and name and isinstance(explicit_group_scope, bool)
+                and isinstance(source_account, str)
                 and (owner is not None or pid is None and start is None)):
             return PendingMoveRequest(MoveMember(native_session, name),
-                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner))
+                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner, source_account))
     raise ValueError("invalid latest move request")
 
 
 def read_latest_request(native_session: str) -> LatestMoveRequest | NoLatestMoveRequest:
     saved = _read_move_request(latest_request_path(native_session))
     return saved if isinstance(saved, NoLatestMoveRequest) else saved.request
+
+
+def record_move_source(native_session: str, request_id: str, source_account: str) -> bool:
+    """Save the first known source only if this request still owns the move."""
+    with claim_lock():
+        saved = _read_move_request(latest_request_path(native_session))
+        if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
+            return False
+        if not saved.request.source_account and source_account:
+            write_latest_request(native_session, replace(saved.request, source_account=source_account), name=saved.member.name)
+        return True
 
 
 def pending_move_requests() -> tuple[PendingMoveRequest, ...]:

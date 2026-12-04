@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Buffer, Callable, Generator, Iterator, Mapping
+from collections.abc import Buffer, Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -32,7 +32,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, Thread, local
+from threading import Barrier, Event, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -3225,7 +3225,8 @@ class StopResumeTests(unittest.TestCase):
                                  "agent_session": {"kind": "id", "value": "sid-beta"}})
         pane_record.write("agents", second)
 
-    def alive_until_kill(self, _pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+    def alive_until_kill(self, _pid: int, _generation: str, **_limits: float
+                        ) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
 
@@ -4332,7 +4333,9 @@ class StopResumeTests(unittest.TestCase):
                 self.live.return_value = sessions.SessionNotLive()
                 self.process.return_value = sessions.SessionNotLive()
         self.kill.side_effect = signal_delivered
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        group = review_hold.BatchRecipientKey.director(self.entry["session_id"])
+        with review_hold.pause_lock(staff.StaffId(group.value)):
+            before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         with patch.object(limit_stops, "record") as stop:
             self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
         stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
@@ -4566,6 +4569,212 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
         self.assertGreater(self.process.call_count, 4)
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+
+    def test_account_move_releases_the_director_group_after_the_process_exits(self) -> None:
+        identity = self.entry["session_id"]
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+
+        def release(session: str, *, force: bool = False, stopped: bool = False) -> send.Result:
+            self.assertEqual(session, identity)
+            self.assertTrue(force)
+            self.assertTrue(stopped)
+            self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+            self.start.assert_not_called()
+            return send.Result("queued", "fixture offline queue")
+
+        with patch.object(send, "release_director_batch", side_effect=release) as flush:
+            result = stop_resume.move("alpha", "claude4", why="limit")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        flush.assert_called_once_with(identity, force=True, stopped=True)
+
+    def test_stop_queues_the_director_group_after_exit(self) -> None:
+        identity = self.entry["session_id"]
+        director = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        relay_state = self.root / "message-state"
+        with (patch.object(review_hold, "_run_timer", return_value=True),
+              patch.object(send, "STATE", relay_state),
+              patch.object(send, "relay") as relay, redirect_stderr(io.StringIO()) as errors):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                                                  director_owner=director.id)
+            address = send.staff_queue_key(director.id)
+            queue = send.queue_path(address)
+
+            def signal_process(_pid: int, _number: int) -> None:
+                self.assertFalse(queue.exists())
+
+            self.kill.side_effect = signal_process
+            self.assertEqual(stop_resume.stop(identity), stop_resume.Stopped(identity, 123))
+            self.assertTrue(queue.exists(), errors.getvalue())
+            entry, = send.read_queue(queue)
+        relay.assert_not_called()
+        self.assertEqual(entry["to"], address)
+        self.assertIn("Saved report.", entry["text"])
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+        with self.subTest(timer_holds_group=True):
+            self.kill.reset_mock()
+            self.clock.elapsed = 0
+            _ = write_config_fixture(self.root / "configuration/send.conf")
+            timer_has_lock, stop_finished = Event(), Event()
+            results: list[send.Result] = []
+            mailbox = send.ConversationRecipient(send.machine(), identity)
+            replacement = send.ClaudeDeliveryAttempt(mailbox, 124, "generation-2", str(self.root / "replacement.sock"))
+            plan = send.RelayAttempt(send.Message(f"uds:{replacement.socket}", "", "", "", None,
+                                                  claude_attempt=replacement))
+            replacement_record: sessions.SessionRecord = {
+                "sessionId": identity, "pid": replacement.pid, "procStart": replacement.started,
+                "name": "selected", "messagingSocketPath": replacement.socket, "updatedAt": 1,
+                "tmux": "", "formerNames": [],
+            }
+
+            def process_started(pid: int) -> str:
+                return replacement.started if pid == replacement.pid else "generation-1"
+
+            with (patch.object(send, "STATE", relay_state), patch.object(send, "relay") as relay,
+                  patch.object(send, "relay_plan", return_value=plan) as selected_plan,
+                  patch.object(send, "resolve_recipient", return_value=send.ClaudeRecipient(mailbox.address)),
+                  patch.object(sessions, "live_sessions", return_value=[replacement_record]),
+                  patch.object(sessions, "process_start", side_effect=process_started),
+                  patch.object(unit_lookup, "current_claude_record", return_value=replacement_record),
+                  patch.object(review_hold, "_run_timer", return_value=True),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(send.pending(mailbox.address).count("Saved report."), 1)
+                _ = review_hold.keep_producer_message(
+                    key, review_hold.ReviewMessage("fixture", 1, "Report for the original process."),
+                    urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                    generation=review_hold.DirectorBatchGeneration(123, "generation-1"), director_owner=director.id)
+
+                def timer() -> None:
+                    with review_hold.pause_lock(staff.StaffId(key.value)):
+                        timer_has_lock.set()
+                        if stop_finished.wait(5):
+                            results.append(send.release_director_batch(identity, force=True))
+
+                thread = Thread(target=timer)
+                thread.start()
+                try:
+                    self.assertTrue(timer_has_lock.wait(2))
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 0.5)
+                    self.assertEqual(errors.getvalue().count(f"director group for {identity}:"), 1)
+                    self.assertFalse(queue.exists())
+                finally:
+                    stop_finished.set()
+                    thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual([result.outcome for result in results], ["queued"], results)
+                selected_plan.assert_called_once()
+                relay.assert_not_called()
+                self.assertEqual(send.pending(mailbox.address).count("Report for the original process."), 1)
+                self.assertEqual(send.pending(mailbox.address), "")
+
+    def test_failed_director_release_does_not_block_stop_resume_or_account_move(self) -> None:
+        identity = self.entry["session_id"]
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        failure = send.Result("failed", "fixture director release failed")
+        with (patch.object(send, "release_director_batch", return_value=failure) as release,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped(identity, 123))
+            self.assertIsInstance(stop_resume.resume("alpha"), stop_resume.ClaudeUp)
+            self.kill.reset_mock()
+            self.launched.clear()
+            self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ClaudeUp)
+        self.assertEqual(release.call_args_list, [
+            call(identity, force=True, stopped=True), call(identity, force=True), call(identity, force=True, stopped=True),
+        ])
+        self.assertEqual(errors.getvalue().count(f"director group for {identity}: {failure.detail}"), 3)
+        self.kill.assert_any_call(123, signal.SIGTERM)
+
+    def test_stop_continues_when_a_sender_holds_the_director_lock(self) -> None:
+        identity = self.entry["session_id"]
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        locked, release = Event(), Event()
+
+        def sender() -> None:
+            with review_hold.pause_lock(staff.StaffId(key.value)):
+                locked.set()
+                _ = release.wait(5)
+
+        thread = Thread(target=sender)
+        thread.start()
+        try:
+            self.assertTrue(locked.wait(2))
+            began = time.monotonic()
+            with patch.object(send, "release_director_batch") as flush:
+                result = stop_resume.stop("alpha", deadline=began + 0.5)
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertEqual(result, stop_resume.Stopped(identity, 123))
+            self.kill.assert_any_call(123, signal.SIGTERM)
+            flush.assert_not_called()
+        finally:
+            release.set()
+            thread.join(timeout=2)
+
+    def test_stop_keeps_the_group_when_the_batch_state_or_key_state_lock_is_busy(self) -> None:
+        identity = self.entry["session_id"]
+        _ = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        state = self.root / "message-state"
+        state.mkdir()
+        _ = write_config_fixture(self.root / "configuration/send.conf")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        with patch.object(review_hold, "_run_timer", return_value=True):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            for lock_path in (key.state_path.with_suffix(".lock"), state / ".lock"):
+                with (self.subTest(lock=lock_path.name), lock_path.open("a") as lock,
+                      patch.object(send, "STATE", state), redirect_stderr(io.StringIO()) as errors):
+                    self.kill.reset_mock()
+                    self.clock.elapsed = 0
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 1)
+                    self.assertIn(lock_path.name, errors.getvalue())
+                    self.kill.assert_any_call(123, signal.SIGTERM)
+                self.assertTrue(review_hold.has_producer_batch(key))
+                self.assertIn("Saved report.", key.state_path.read_text())
+        self.assertFalse((state / "queue").exists())
+
+    def test_stop_locks_out_the_first_director_group_until_after_the_signal(self) -> None:
+        identity = self.entry["session_id"]
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.assertFalse(key.state_path.exists())
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        admitted: list[bool] = []
+
+        def send_report() -> None:
+            with review_hold.try_pause_lock(staff.StaffId(key.value)) as acquired:
+                admitted.append(acquired)
+                if acquired:
+                    _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "New report."),
+                                                          urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+
+        def signal_process(_pid: int, number: int) -> None:
+            if number == signal.SIGTERM:
+                sender = Thread(target=send_report)
+                sender.start()
+                sender.join(timeout=5)
+                self.assertFalse(sender.is_alive())
+
+        with patch.object(review_hold, "_run_timer", return_value=True):
+            self.kill.side_effect = signal_process
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped(identity, 123))
+        self.assertEqual(admitted, [False])
+        self.assertFalse(key.state_path.exists())
 
     def test_move_waits_for_exit_when_term_removes_the_registry_before_cleanup_finishes(self) -> None:
         identity = self.entry["session_id"]
@@ -6377,6 +6586,56 @@ class StopResumeTests(unittest.TestCase):
                                           "HERDR_PANE_ID": "w1:p2" if same_pane else ""})):
                 self._check_move_with_pending_takeover(same_pane=same_pane, replacement_live=replacement_live,
                                                        restore_fails=restore_fails)
+        with self.subTest(case="paused unit with a stopped unbound replacement"), ExitStack() as scope:
+            case = set_up_fixture(scope.callback, StopResumeTests())
+            case.check_paused_move_starts_takeover()
+
+    def check_paused_move_starts_takeover(self) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        home = self.root / ".claude3"
+        row = staff.set_code_mode(self.paused_move_unit(home).id)
+        source = home / "projects/fixture" / f"{row.current_session}.jsonl"
+        _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        abandoned = staff.native_id(fixture_runtime_id("stopped-paused-move-takeover"))
+        replacement = staff.native_id(fixture_runtime_id("started-paused-move-takeover"))
+        pane = self.entry["pane_id"]
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(source))
+        with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
+              self.assertRaises(InterruptedError)):
+            _ = opening.before_prompt(herdr.SessionTranscript(home, abandoned))
+
+        def launch(session: str, destination: herdr.ExistingPane | herdr.NewTab,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   notice: herdr.OpeningPrompt, timeout: int, **options: object) -> herdr.AgentLaunched:
+            self.assertEqual((session, kind, options["agent"]), ("agents", "claude", row.current_session))
+            self.assertNotIn("--resume", arguments)
+            self.assertGreater(timeout, 0)
+            self.assertIsInstance(destination, (herdr.ExistingPane, herdr.NewTab))
+            selected_home = Path(prepared.env["CLAUDE_CONFIG_DIR"])
+            transcript = herdr.SessionTranscript(selected_home, replacement)
+            _ = notice.before_prompt(transcript)
+            self.launched.add(replacement)
+            return herdr.AgentLaunched(pane, self.client.submit_opening_prompt(
+                pane, notice, datetime.now(timezone.utc), timeout))
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(restart, "_restore_workers", return_value=()) as restore,
+              patch.object(restart_support, "send_message") as continuation):
+            result = stop_resume.move(row.id, "claude4", why="account move")
+        self.assertEqual(result, stop_resume.ClaudeUp(replacement, pane, "claude4"), repr(result))
+        started.assert_called_once()
+        [(opened, confirmed)] = self.client.prompts
+        self.assertEqual(opened, pane)
+        self.assertEqual(confirmed.text, opening.text)
+        self.assertTrue(confirmed.text.endswith("Messages held for the pause stay held."))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=replacement,
+                                                      home=staff.SessionHome(self.root / ".claude4")))
+        restore.assert_not_called()
+        continuation.assert_not_called()
 
     def _check_move_with_pending_takeover(self, *, same_pane: bool, replacement_live: bool, restore_fails: bool) -> None:
         moves.store_file().unlink(missing_ok=True)
@@ -6461,6 +6720,291 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("exec") + 1], "claude4")
         self.assertEqual(command[command.index("--resume") + 1], row.current_session)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
+
+        for backend, source, target, route in (
+                ("claude", "claude3", "claude4", "move"),
+                ("claude", "claude3", "claude4", "same pane"),
+                ("claude", "claude3", "claude4", "new move with retry reason"),
+                ("claude", "claude3", "claude4", "new group move with retry reason"),
+                ("claude", "claude3", "claude4", "retry"),
+                ("claude", "claude3", "claude4", "retry after exit"),
+                ("claude", "claude3", "claude4", "retry after timeout"),
+                ("claude", "claude3", "claude4", "retry after target refusal"),
+                ("claude", "claude3", "claude4", "retry delivered prompt"),
+                ("claude", "claude3", "claude4", "retry from its own session after timeout"),
+                ("claude", "claude3", "claude3", "move"),
+                ("codex", "codex2", "codex1", "move"),
+                ("codex", "codex2", "codex1", "retry refused prompt"),
+                ("codex", "codex2", "codex1", "retry refused prompt on busy row"),
+                ("codex", "codex2", "codex1", "retry after Accounts timeout"),
+                ("codex", "codex2", "codex1", "retry delivered prompt"),
+                ("codex", "codex2", "codex1", "transcript")):
+            with self.subTest(backend=backend, target=target, route=route), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_paused_move_prompt(backend, source, target, route)
+
+    def paused_move_unit(self, home: Path) -> staff.StaffRow:
+        parent = fixture_member("showrunner", name="demo")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        _ = staff.set_home(row.id, staff.SessionHome(home))
+        return staff.pause(row.id, "review the change")
+
+    def check_paused_move_prompt(self, backend: str, source: str, target: str, route: str) -> None:
+        from scripts.lib.script_envelope import script_prompt
+        from scripts.production import worker
+
+        home = self.root / f".{source}"
+        destination = self.root / f".{target}"
+        refused_prompt_routes = ("retry refused prompt", "retry refused prompt on busy row", "retry after Accounts timeout")
+        delivered_prompt_routes = ("retry delivered prompt", "retry from its own session after timeout")
+        if backend == "codex" and (route in refused_prompt_routes or route in delivered_prompt_routes):
+            runner = self._code_mode_move_director()
+            _ = staff.set_home(runner.id, staff.SessionHome(home))
+            row = staff.pause(runner.id, "review the change")
+        else:
+            row = self.paused_move_unit(home)
+        child = fixture_worker("impl", row.id)
+        hold = review_hold.director_pause(row, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("reviewer", 0.0, "Review is ready."),), 0.0)
+        held = hold.path.read_bytes()
+        pane = "w2:p1" if route == "transcript" else self.entry["pane_id"]
+        if backend == "codex":
+            write_codex_account(home, self.root / "notes", source)
+            fixture_session(row.current_session, staff.CodexBackend(home))
+            _ = write_registry(self.root / "configuration/models.conf",
+                {"production.codex": {"showrunner" if row.kind == "showrunner" else "director": "gpt-test:high"}}, update=True)
+            self.entry.update(kind="codex", environment={"CODEX_HOME": str(home)})
+            pane_record.write("agents", self.entry)
+            if route == "transcript":
+                pane_record.save("agents", {})
+                _ = (home / "sessions" / f"{row.current_session}.jsonl").rename(
+                    home / "sessions" / f"rollout-fixture-{row.current_session}.jsonl")
+
+        def open_tab(space: str, title: str, cwd: str, environment: dict[str, str]) -> str:
+            self.assertEqual((space, title, cwd), ("demo", row.name, str(self.root)))
+            self.assertEqual(environment["CODEX_HOME"], str(destination))
+            self.client.rows.append({"pane_id": pane, "workspace_id": "w2", "tab_id": "w2:t1",
+                                     "terminal_id": "recovery-terminal", "label": title})
+            return pane
+
+        codex_live = False
+
+        def launch_codex(session: str, start: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
+                         kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout: int, *,
+                         agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            nonlocal codex_live
+            self.assertEqual((session, start.pane, kind, agent, client), ("agents", pane, "codex", row.name, self.client))
+            self.assertEqual(arguments[arguments.index("resume") + 1], row.current_session)
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertGreater(timeout, 0)
+            self.assertEqual(configured.account.label, target)
+            self.assertEqual(prepared.env["CODEX_HOME"], str(destination))
+            codex_live = True
+            return herdr.AgentLaunched(pane, NO_PROMPT_SUBMISSION)
+
+        def observe_conversation(identity: str, kind: str) -> herdr.StoppedConversation | herdr.LiveConversation:
+            if codex_live and identity == row.current_session and kind == "codex":
+                return herdr.LiveConversation("codex", (456,))
+            if route == "retry after target refusal" and identity == row.current_session and kind == "claude" and not self.kill.called:
+                return herdr.LiveConversation("claude", (123,))
+            return herdr.StoppedConversation()
+
+        def exit_during_stay(result: stop_resume.ClaudeUp, _requester: str, _why: str) -> stop_resume.ResumeFailed:
+            self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
+            self.launched.remove(row.current_session)
+            return stop_resume.ResumeFailed(result.session_id, "the fixture director exited during the stay check")
+
+        def retry_busy_row(*, times_out: bool, arguments: Sequence[str] = ("retry",)) -> int:
+            identity = row.current_session
+            with ExitStack() as holder:
+                _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), row.name, join=False))
+
+                def wait_for_row(deadline: float) -> bool:
+                    if times_out:
+                        self.clock.elapsed = deadline
+                        return False
+                    holder.close()
+                    return True
+
+                with (patch.object(stop_resume, "_await_row_operation", side_effect=wait_for_row) as wait,
+                      patch.object(stop_resume, "_hung_row_holder", return_value=None)):
+                    if route == "retry after Accounts timeout":
+                        batch, = moves.read_move_progress()
+                        with patch.object(accounts, "recorded_move_route", return_value=None):
+                            self.assertIsInstance(stop_resume.start_console_retry(batch.batch_id, str(row.id)),
+                                                  stop_resume.ConsoleRetryStarted)
+                        self.detach.assert_called_once()
+                        command = cast(list[str], self.detach.call_args.args[0])
+                        with patch.dict(os.environ, {"ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value}):
+                            result = stop_resume.main(command)
+                    elif route == "retry from its own session after timeout":
+                        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}):
+                            self.assertEqual(stop_resume.main(["retry"]), 0)
+                        self.detach.assert_called_once()
+                        result = stop_resume.main(cast(list[str], self.detach.call_args.args[0]))
+                    else:
+                        result = stop_resume.main(list(arguments))
+                wait.assert_called_once()
+                return result
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": pane if route == "same pane" else "", "HERDR_SESSION": "agents",
+                                     "CLAUDE_CODE_SESSION_ID": ""}),
+              patch.object(herdr, "read_conversation", side_effect=observe_conversation),
+              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(destination)),
+              patch.object(unit_lookup, "checked_unit", return_value=unit_lookup.ProvedAbsentUnit()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch_codex) as launch,
+              patch.object(self.client, "open_tab", side_effect=open_tab) as open_pane,
+              patch.object(self.client, "prompt") as live_prompt,
+              patch.object(worker, "resume_workers") as workers,
+              patch.object(restart_support, "send_message") as continuation):
+            if route == "retry":
+                self.start.side_effect = herdr_types.HerdrFailure("fixture start failure")
+                self.assertIsInstance(stop_resume.move(row.id, target, why="account move"), stop_resume.ResumePending)
+                self.start.reset_mock(side_effect=True)
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+            elif route == "same pane":
+                from scripts.agents.restart import SAME_PANE_CONTINUATION_REFUSAL
+
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, SAME_PANE_CONTINUATION_REFUSAL))
+                self.start.assert_not_called()
+                self.detach.assert_not_called()
+                self.assertEqual(self.client.prompts, [])
+                self.assertEqual(staff.by_id(row.id), row)
+                return
+            elif route == "new move with retry reason":
+                command = ("batch", "--target", target, "--user-command", "--why", "retry account move", "--", str(row.id))
+                self.assertEqual(retry_busy_row(times_out=True, arguments=command), 1)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+                self.start.assert_not_called()
+                self.kill.assert_not_called()
+                return
+            elif route == "new group move with retry reason":
+                original = moves.LatestMoveRequest("a" * 32, target, source_account=source)
+                moves.write_latest_request(row.current_session, original, name=row.name)
+                command = ("batch", "--target", target, "--user-command", "--why", "retry account move",
+                           "--explicit-group-scope", "--", str(row.id))
+                self.assertEqual(retry_busy_row(times_out=True, arguments=command), 1)
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved, original)
+                self.assertEqual(saved.source_account, source)
+                self.assertIsNone(saved.owner)
+                self.start.assert_not_called()
+                self.kill.assert_not_called()
+                return
+            elif route in ("retry after exit", "retry after timeout"):
+                self.confirm.side_effect = exit_during_stay
+                self.assertIsInstance(stop_resume.move(row.id, target, why="account move"), stop_resume.ResumePending)
+                self.confirm.side_effect = confirmed_fixture_move
+                self.start.reset_mock()
+                self.client.prompts.clear()
+                if route == "retry after timeout":
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    self.start.assert_not_called()
+                    self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+            elif route == "retry after target refusal":
+                def stop_source(_pid: int, _signal: int) -> None:
+                    self.live.return_value = sessions.SessionNotLive()
+                    self.process.return_value = sessions.SessionNotLive()
+
+                self.live.return_value = sessions.LiveSessionProcess(123)
+                self.kill.side_effect = stop_source
+                reason = "the fixture target is unavailable"
+                with patch.object(accounts, "check_move_target", return_value=accounts.MoveRefused(reason)):
+                    self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                                     stop_resume.StopFailed(row.current_session, reason))
+                self.kill.assert_not_called()
+                self.start.assert_not_called()
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved.source_account, "")
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(stop_resume.main(["retry"]), 0, errors.getvalue())
+                self.kill.assert_called_once_with(123, signal.SIGTERM)
+            elif route in refused_prompt_routes:
+                live_prompt.side_effect = [herdr_types.HerdrFailure("fixture prompt refusal"), None]
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, "fixture prompt refusal"))
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
+                with redirect_stdout(io.StringIO()) as pending:
+                    self.assertEqual(stop_resume.main(["result"]), 0)
+                self.assertEqual(pending.getvalue(), f"{row.name}: {target}\n")
+                if route == "retry after Accounts timeout":
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    saved = moves.read_latest_request(row.current_session)
+                    assert isinstance(saved, moves.LatestMoveRequest), saved
+                    self.assertEqual((saved.target, saved.source_account), (target, source))
+                    command = shlex.join(["batch", "--target", target, "--user-command", "--why", "retry account move",
+                                          "--", row.current_session])
+                    self.assertIn(f"Run again: {moves.MOVE_COMMAND} {command}", (self.root / "shutdown/move.log").read_text())
+                    live_prompt.assert_called_once()
+                    self.assertEqual(stop_resume.main(["retry"]), 0)
+                elif route == "retry refused prompt on busy row":
+                    self.assertEqual(retry_busy_row(times_out=False), 0)
+                else:
+                    self.assertEqual(stop_resume.main(["retry"]), 0)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+            elif route in delivered_prompt_routes:
+                self.confirm.side_effect = None
+                self.confirm.return_value = stop_resume.ResumeFailed(row.current_session, "fixture confirmation failure")
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, "fixture confirmation failure"))
+                if backend == "codex":
+                    self.assertEqual(live_prompt.call_count, 1)
+                else:
+                    self.assertEqual(len(self.client.prompts), 1)
+                    live_prompt.assert_not_called()
+                if route == "retry from its own session after timeout":
+                    original = moves.read_latest_request(row.current_session)
+                    assert isinstance(original, moves.LatestMoveRequest), original
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    saved = moves.read_latest_request(row.current_session)
+                    assert isinstance(saved, moves.LatestMoveRequest), saved
+                    self.assertEqual(saved, original)
+                    self.assertEqual((saved.target, saved.source_account, saved.explicit_group_scope),
+                                     (target, source, False))
+                    self.assertIsNone(saved.owner)
+                    live_prompt.assert_not_called()
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+            else:
+                result = stop_resume.move(row.id, target, why="account move")
+                self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, pane, target), repr(result))
+        why = "retry account move" if route.startswith("retry") else "account move"
+        moved = f" You were moved from {source} to {target}." if source != target else ""
+        recipient = ' "codex:$CODEX_THREAD_ID"' if backend == "codex" else ""
+        expected = script_prompt(
+            f"You were stopped and resumed because {why}.{moved} "
+            + "You are paused: review the change. Start no work until the pause ends. "
+            + f"Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py pending{recipient}` "
+            + "to check for pending messages. Messages held for the pause stay held.")
+        if backend == "codex":
+            launch.assert_called_once()
+            if route in refused_prompt_routes or route == "retry delivered prompt":
+                self.assertEqual(live_prompt.call_args_list, [
+                    call(pane, expected.replace("because retry account move.", "because account move.", 1),
+                         target=row.current_session),
+                    call(pane, expected, target=row.current_session)])
+            else:
+                live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
+        else:
+            self.start.assert_called_once()
+            if route in delivered_prompt_routes:
+                self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts],
+                    [(pane, expected.replace("because retry account move.", "because account move.", 1))])
+                live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
+            else:
+                self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts], [(pane, expected)])
+        self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
+        self.assertEqual(staff.by_id(child.id), child)
+        self.assertEqual(hold.path.read_bytes(), held)
+        self.assertEqual(open_pane.call_count, int(route == "transcript"))
+        workers.assert_not_called()
+        continuation.assert_not_called()
 
     def test_a_live_process_completes_its_stay_at_the_clock_deadline(self) -> None:
         shutdown_config = self.root / "configuration" / "shutdown.conf"
@@ -9464,16 +10008,22 @@ finally:
         self.assertIsNone(pending.owner)
 
     def test_a_retry_by_hand_waits_for_a_busy_row(self) -> None:
-        moves.write_latest_request("alpha", moves.LatestMoveRequest("a" * 32, "claude3"), name="alpha")
+        saved = moves.LatestMoveRequest("a" * 32, "claude3")
+        moves.write_latest_request("alpha", saved, name="alpha")
         holder = self.hold_row()
 
         def operation_ends(_seconds: float) -> None:
-            claim = moves.read_latest_request("alpha")
-            assert isinstance(claim, moves.LatestMoveRequest)
-            self.assertIsNotNone(claim.owner)
+            waiting = moves.read_latest_request("alpha")
+            assert isinstance(waiting, moves.LatestMoveRequest)
+            self.assertEqual(waiting, saved)
+            self.assertIsNone(waiting.owner)
+            self.assertIsNotNone(moves.hand_move_ahead("alpha", ""))
             holder.close()
 
         def stopped(row: stop_resume.LockedMoveRow, *_args: object, **_options: object) -> stop_resume.MoveStopTarget:
+            claim = moves.read_latest_request("alpha")
+            assert isinstance(claim, moves.LatestMoveRequest)
+            self.assertIsNotNone(claim.owner)
             return stop_resume.MoveStopTarget(row.member, row.identity, stop_resume.StoppedMoveSource())
 
         with patch.object(time, "sleep", side_effect=operation_ends) as sleep, redirect_stdout(io.StringIO()), \
