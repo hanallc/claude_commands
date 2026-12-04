@@ -2259,9 +2259,24 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
 
-    def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel) -> None:
+    def test_worker_model_reads_equals_flags_when_a_narrow_draft_looks_like_a_footer(self) -> None:
+        self._check_worker_model(
+            screen="› A long draft extends beyond the\n   visible part of the composer.\n  gpt-6.2-astra xhigh",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
+            flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
+            changes=((-1, "gpt-6.2-astra", "xhigh"),))
+
+    def test_worker_model_reads_the_change_after_launch_when_the_footer_is_hidden(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
+            flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
+
+    def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel,
+                            flags: list[str] | None = None, changes: tuple[tuple[int, str, str], ...] = ()) -> None:
         from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import unit_membership
 
@@ -2278,14 +2293,26 @@ class AccountsTests(unittest.TestCase):
         if reported:
             world.locations[pane]["agent_session"] = {"value": row.current_session}
         pid = world.foreground[pane][0]
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        if changes:
+            rollouts = home / "sessions"
+            rollouts.mkdir(exist_ok=True)
+            _ = (rollouts / f"rollout-{row.current_session}.jsonl").write_text("".join(json.dumps({
+                "timestamp": (started + timedelta(seconds=offset)).isoformat(), "type": "event_msg",
+                "payload": {"type": "thread_settings_applied", "thread_id": row.current_session,
+                            "thread_settings": {"model": model, "reasoning_effort": effort}},
+            }) + "\n" for offset, model, effort in changes), encoding="utf-8")
+        if flags is None:
+            flags = ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"']
         launch = herdr.ForegroundLaunch(world.processes[pid], pid, str(self.root), [
-            "codex", "resume", row.current_session, "--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"'])
+            "codex", "resume", row.current_session, *flags])
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
         with (patch.dict(os.environ, {"CODEX_HOME": str(home)}),
               patch.object(worker_panes, "_client", return_value=world),
               patch.object(herdr, "Herdr", return_value=world),
               patch.object(herdr, "native_process", side_effect=world.native_process),
               patch.object(herdr, "_startup_processes", side_effect=world.descendants),
+              patch.object(accounts, "_session_started_at", return_value=started),
               patch.object(world, "run", return_value=screen) as read_screen,
               patch.object(world, "foreground_launch", return_value=launch) as read_launch):
             pane_row = next(item for item in world.panes() if item["pane_id"] == pane)
@@ -2298,6 +2325,15 @@ class AccountsTests(unittest.TestCase):
             read_launch.assert_called_once_with(pane, "codex")
         else:
             read_launch.assert_not_called()
+
+        count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                     getattr(accounts, "_count_role_sessions"))
+        account_row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home))
+        rows, _ = count((account_row,), observed)
+        board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, started), {})
+        model_row, _ = board.rows
+        label = f"{expected.effort} (launch settings)" if expected.launch_only else expected.effort
+        self.assertEqual(model_row["cells"]["effort"][0]["text"], label)
 
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),

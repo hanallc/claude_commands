@@ -1573,10 +1573,22 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
         return _claude_worker_settings(settings, pane_record.ClaudeResumeSettings(
             saved.get("--model", ""), saved.get("--effort", "")))
     recorded = {"--model": "", "--effort": "", "model_reasoning_effort": "", "service_tier": ""}
-    for flag, value in zip(arguments, arguments[1:]):
-        name, _, setting = value.partition("=") if flag == "-c" else (flag, "", value)
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag not in {"--model", "-m", "--effort", "-c", "--config"}:
+            continue
+        if not equals:
+            value = next(remaining, "")
+        if flag in {"-c", "--config"}:
+            name, _, setting = value.partition("=")
+            name = name.strip()
+        else:
+            name, setting = "--model" if flag == "-m" else flag, value
         if name in recorded:
-            recorded[name] = setting.strip('"')
+            recorded[name] = setting.strip().strip('"').strip("'")
     if not recorded["--model"]:
         return settings
     return settings._replace(model=recorded["--model"], effort=recorded["--effort"] or recorded["model_reasoning_effort"],

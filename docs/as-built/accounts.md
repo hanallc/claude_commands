@@ -818,8 +818,10 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-When the footer lacks either value, the reader uses the live worker's launch arguments.
-The reader verifies the conversation before it uses the launch arguments.
+The reader requires a blank row between the Codex composer and footer.
+If a Codex worker has no readable footer, the reader uses the latest model and effort recorded since the process started.
+If launch arguments supply the only model and effort, the table shows the pair with the label `launch settings`.
+The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
 The Accounts page reads at each refresh.

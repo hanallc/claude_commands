@@ -3329,7 +3329,13 @@ class Herdr:
         """Read the footer from the active terminal screen."""
         screen = self.run("pane", "read", pane, "--source", "detection")
         composer = _composer_region(screen, codex=codex)
-        return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
+        if isinstance(composer, NoComposer):
+            return ()
+        footer = tuple(screen.splitlines()[composer.end:])
+        # Codex puts a blank row between its input and footer.
+        if codex and footer and _prompt_screen(footer[0]).strip():
+            return ()
+        return footer
 
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
         """Read the footer from the active terminal screen for the verified conversation."""

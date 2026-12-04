@@ -5548,10 +5548,11 @@ MODEL_ROLES = ("producers", "showrunners", "units", "workers")
 
 @dataclass(frozen=True)
 class ObservedSessionModel:
-    """A full provider model ID and the effort used by a session."""
+    """A full model ID and effort from the live session or its launch."""
 
     model: str
     effort: str
+    launch_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -5580,6 +5581,7 @@ class SessionModelCountDocument(TypedDict):
     effort: str
     count: int
     names: NotRequired[list[str]]
+    launch_only: NotRequired[Literal[True]]
 
 
 @dataclass(frozen=True)
@@ -6557,6 +6559,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
     for model in models:
         name = model_name(model)
         effort = model.effort if isinstance(model, ObservedSessionModel) else "-"
+        launch_only = isinstance(model, ObservedSessionModel) and model.launch_only
         key = f"model.{name}"
         if isinstance(model, ObservedSessionModel) and not conf.host_suffix(key, hosts):
             label = _colored_span(name, key, colors, kind="bold")
@@ -6565,9 +6568,10 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
             label = _span(name, kind="bold")
         rows.append(ModelsBoardRow(cells={
             "model": [label] if name != previous else [],
-            "effort": [_span(effort)],
+            "effort": [_span(f"{effort} (launch settings)" if launch_only else effort)],
             **count_cells(grouped[model]),
-        }, model_name=name, effort=effort, session_names=names_by_column(grouped_names.get(model, {}), set())))
+        }, model_name=name, effort=f"{effort}-launch" if launch_only else effort,
+            session_names=names_by_column(grouped_names.get(model, {}), set())))
         previous = name
     totals = count_cells(total)
     if unknown_roles:
@@ -7873,7 +7877,7 @@ def _full_session_model(model: str) -> bool:
 
 
 class SessionModelReader:
-    """Read a live session's footer or a worker's verified launch settings."""
+    """Read a live footer, a worker's session records, or its launch settings."""
 
     def __init__(self) -> None:
         self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
@@ -7934,16 +7938,51 @@ class SessionModelReader:
             return shown
 
         pane = staff_pane or self._panes.get(identity, "")
-        arguments = self._worker_arguments(identity, kind, pane, pid)
+        arguments, started = self._worker_launch(identity, kind, pane, pid)
+        if kind == "codex" and isinstance(started, datetime):
+            live = self._codex_transcript_model(home, identity, started)
+            if isinstance(live, ObservedSessionModel):
+                return live
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
         settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:
-            return ObservedSessionModel(settings.model, settings.effort)
+            return ObservedSessionModel(settings.model, settings.effort, launch_only=True)
         return SessionModelUnknown()
 
     @staticmethod
-    def _worker_arguments(identity: str, kind: Literal["claude", "codex"], pane: str,
-                          pid: int | None) -> list[str]:
+    def _codex_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
+        """Read the latest model pair recorded since this process started."""
+        from scripts.production import worker_admission
+
+        current: SessionModel = SessionModelUnknown()
+        try:
+            source = worker_admission.codex_transcript_source(identity, home)
+            for row in worker_admission.transcript_records(
+                    source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES):
+                if not isinstance(row, dict):
+                    continue
+                payload = _model_fields(row.get("payload"))
+                if row.get("type") == "turn_context":
+                    model, effort = payload.get("model"), payload.get("effort")
+                elif (row.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied"
+                      and payload.get("thread_id") == identity):
+                    settings = _model_fields(payload.get("thread_settings"))
+                    model, effort = settings.get("model"), settings.get("reasoning_effort")
+                else:
+                    continue
+                timestamp = row.get("timestamp")
+                stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
+                if stamp is not None and stamp >= started:
+                    current = (ObservedSessionModel(model, effort)
+                               if isinstance(model, str) and _full_session_model(model)
+                               and isinstance(effort, str) and effort in MODEL_EFFORTS else SessionModelUnknown())
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            return SessionModelUnknown()
+        return current
+
+    @staticmethod
+    def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
+                       pid: int | None) -> tuple[list[str], datetime | NoRunningSessionStart]:
         from scripts.agents import pane_record
         from scripts.herdr import herdr
 
@@ -7951,7 +7990,7 @@ class SessionModelReader:
             try:
                 launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, kind)
                 if launch.process.current_identity == identity:
-                    return launch.arguments
+                    return launch.arguments, _session_started_at(launch.pid, launch.process.started)
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if pid is not None:
@@ -7960,10 +7999,10 @@ class SessionModelReader:
                 if process.current_identity == identity:
                     arguments = pane_record.process_arguments(pid)
                     if process_start.process_start(pid) == process_start.Started(process.started):
-                        return arguments
+                        return arguments, _session_started_at(pid, process.started)
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                 pass
-        return []
+        return [], NoRunningSessionStart()
 
 
 @dataclass(frozen=True)
@@ -8430,6 +8469,8 @@ def _session_counts_document(counts: dict[tuple[Path, str], dict[str, session_st
             if isinstance(model, ObservedSessionModel):
                 if model not in known:
                     known[model] = SessionModelCountDocument(model=model.model, effort=model.effort, count=0)
+                    if model.launch_only:
+                        known[model]["launch_only"] = True
                 entry = known[model]
                 entry["count"] += 1
                 if name:
@@ -8483,6 +8524,8 @@ def _decode_model_count(value: object, total: int) -> list[SessionModelCountDocu
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
             return []
         entry = SessionModelCountDocument(model=model, effort=effort, count=count)
+        if fields.get("launch_only") is True:
+            entry["launch_only"] = True
         if names := _decode_model_names(fields.get("names"), count):
             entry["names"] = names
         models.append(entry)
