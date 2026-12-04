@@ -576,16 +576,12 @@ class ReviewPageTests(unittest.TestCase):
         fresh = review_page.build_snapshot(self.root)
         self.assertEqual(fresh.records[created.key].type, review_items.ReviewType.RESPONSE)
 
-        source = subprocess.check_output(
-            ['git', 'show', 'eb6e3239d:scripts/review_links/review_page.py'],
-            cwd=Path(__file__).resolve().parents[2], text=True,
-            env=fixture_git_environment(self.fixture.temporary), timeout=TEST_HANG_GUARD_SECS)
+        old_sources = Path(__file__).with_name('fixtures') / 'old_commits' / 'eb6e3239d'
+        source = (old_sources / 'review_page.py.fixture').read_text(encoding='utf-8')
         start = '(reviewPlace => {'
         shared_script = review_page.SCRIPT.split(start, 1)[0]
         old_script = start + source.split("r'''"+start, 1)[1].rsplit("''')", 1)[0]
-        old_table_source = subprocess.check_output(
-            ['git', 'show', 'eb6e3239d:scripts/review_links/record_table.py'],
-            cwd=Path(__file__).resolve().parents[2], text=True)
+        old_table_source = (old_sources / 'record_table.py.fixture').read_text(encoding='utf-8')
         old_table = old_table_source.split("SCRIPT = r'''", 1)[1].split("'''\n", 1)[0]
         # Use the controls and table code that an open tab retains.
         before = re.sub(r'<button [^>]*id="filter-type-response"[^>]*>.*?</button>', '', before, count=1)
