@@ -1751,7 +1751,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
     def test_settings_saves_the_studio_closed_items_switch(self) -> None:
-        switch = rb'name="studio-closed" value="%s" class="mac-switch" role="switch" aria-checked="%s"'
+        switch = (b'<button type="submit" class="setting-switch" role="switch" aria-checked="%s" '
+                  b'aria-label="Show closed items in The Studio" name="studio-closed" value="%s"')
         form = {"Content-Type": "application/x-www-form-urlencoded"}
 
         def post(value: str, token: str) -> tuple[int, object]:
@@ -1761,11 +1762,11 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             # Item 1009: the switch is off until the user turns it on.
-            self.assertIn(switch % (b"on", b"false"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"false", b"on"), self.request(settings_page.PAGE_PATH).body)
             self.assertIn(b'data-show-closed="false"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("on", self.server.new_item_token), (200, {"show_closed": True}))
             self.assertTrue(settings_page.studio_shows_closed(self.root))
-            self.assertIn(switch % (b"off", b"true"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"true", b"off"), self.request(settings_page.PAGE_PATH).body)
             # The saved switch reaches the cached Studio page at once.
             self.assertIn(b'data-show-closed="true"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("maybe", self.server.new_item_token)[0], 400)
@@ -17326,7 +17327,7 @@ addEventListener('DOMContentLoaded', async () => {
                 for _attempt in range(2):
                     status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
-            arguments = ["batch", "--target", "claude2", "--user-command", "--", str(row.id)]
+            arguments = ["batch", "--target", "claude2", "--user-command", "--why", "retry account move", "--", str(row.id)]
             self.assertEqual(detach.call_args_list, [call(arguments, "move", initiator=moves.MoveInitiator.CONSOLE)] * 2)
             up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude2",
                                      start_state=ClaudeStartState.ALREADY_RUNNING)
