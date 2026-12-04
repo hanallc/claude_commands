@@ -21,6 +21,7 @@ import shutil
 import signal
 from random import Random
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -2236,6 +2237,7 @@ class FakeGpuAws:
         self.copy_parts: dict[int, bytes] = {}
         self.copies: list[tuple[str, str, str]] = []
         self.on_copy_start: Callable[[str, str], None] | None = None
+        self.on_missing_head: Callable[[str], None] = lambda _key: None
         self.refuse_copy_create = False
         self.fail_copy_part = 0
         self.stop_after_copy = False
@@ -2431,6 +2433,7 @@ class FakeGpuAws:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (SlowDown) when calling the HeadObject operation: fixture')
             if key not in objects:
+                self.on_missing_head(key)
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (403) when calling the HeadObject operation: Forbidden')
             reply = {'ContentLength': len(objects[key]), 'ETag': hashlib.sha256(objects[key]).hexdigest(),
@@ -4805,7 +4808,7 @@ print('\n200', end='')
                             self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
                             self.assertEqual(trial.read_json(wait_file), {
                                 'action': 'upload', 'region': home.region, 'key': shared.key,
-                                'since': int(self.fake.now),
+                                'since': int(self.fake.now), 'pid': pid, 'start': identity.start,
                             })
                         retry.result(timeout=TEST_HANG_GUARD_SECS)
                     with self.assertRaises(FileNotFoundError):
@@ -4901,6 +4904,34 @@ print('\n200', end='')
                     download = next(line for line in user_data.splitlines() if line.startswith(f'download {artifact} '))
                     url = next(word for word in shlex.split(download) if word.startswith('https://'))
                     self.assertEqual(urlsplit(url).path, '/' + key)
+
+        with self.subTest(case='another worker publishes all shared inputs before the payload deadline'):
+            claim = self.prepare_assigned_trial()
+            cargo_key = cargo_keys['different crate']
+            shared = {key: self.fake.objects.pop(key) for key in (closure_key, source_key, cargo_key)}
+            for key in shared:
+                _ = self.fake.expirations.pop(key, None)
+            stop_at = int(self.fake.now) + 600
+            online: dict[str, object] = {'trial': claim, 'bucket': 'fixture-bucket', 'bucket_region': self.fake.region,
+                'region': self.fake.region, 'types': [size], 'lifetime_minutes': 90, 'stop_at': stop_at}
+
+            def publish_shared_inputs(key: str) -> None:
+                if key == cargo_key:
+                    for input_key, contents in shared.items():
+                        with self.book.gpu_input_uploads(self.fake.region, input_key, trial='another-worker',
+                                                         action='upload', clock=self.fake.clock):
+                            self.fake.objects[input_key] = contents
+                    # Leave 35 seconds for API calls and four seconds for the uploads.
+                    self.fake.now = stop_at - 39
+
+            self.fake.on_missing_head = publish_shared_inputs
+            self.fake.put_seconds = 2
+            put_start = len(self.fake.put_keys)
+            self.worker.artifacts(self.folder, online)
+            self.assertEqual(self.fake.clock(), stop_at - 35)
+            prefix = trial.GPU_TRIAL_REQUEST_PREFIX + claim + '/'
+            self.assertEqual(self.fake.put_keys[put_start:], [prefix + 'payload.tar', prefix + 'manifest.json'])
+            self.assertIs(trial.read_json(self.folder / 'online.json')['uploaded'], True)
 
     def test_saved_legacy_upload_keeps_its_trial_payload_link(self) -> None:
         prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
@@ -6176,7 +6207,15 @@ sys.exit(status)
         hashes['closure.json'] = trial.digest(self.folder / 'closure.json')
         self.assertEqual(hashes['closure.export'], checksum)
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
-        self.execute()
+        wait_file = self.folder / 'input-wait.json'
+        for phase in ('start', 'retry'):
+            with self.subTest(phase=phase):
+                trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
+                    'key': trial.gpu_shared_input_key('closure.export', checksum), 'since': int(self.fake.now),
+                    'pid': os.getpid(), 'start': 'earlier process'})
+                self.execute()
+                with self.assertRaises(FileNotFoundError):
+                    _ = trial.read_json(wait_file)
         self.assertEqual(trial.read_json(self.folder / 'online-result.json')['status'], 'complete')
         for name in trial.RUN_INPUT_NAMES:
             self.assertFalse((self.folder / name).exists())
@@ -6236,9 +6275,41 @@ sys.exit(status)
         arguments = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
         inputs = [self.folder / name for name in trial.RUN_INPUT_NAMES if name != 'payload.tar']
         payload = self.folder / 'payload.tar'
+        wait_file = self.folder / 'input-wait.json'
+        source_key = trial.gpu_shared_input_key('source.tar', trial.digest(self.folder / 'source.tar'))
+        wait_on_input = """
+import sys
+from pathlib import Path
+from scripts.aws_target.ledger import CostLedger
+state, folder, region, key, now = sys.argv[1:]
+with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).name, action='upload',
+                                               clock=lambda: float(now), wait_file=Path(folder) / 'input-wait.json'):
+    raise RuntimeError('The fixture lock was released')
+"""
+        with (self.subTest(case='SIGTERM during an input lock wait'),
+              self.book.gpu_input_uploads(self.fake.region, source_key, trial='holder',
+                                          action='upload', clock=self.fake.clock),
+              subprocess.Popen([sys.executable, '-c', wait_on_input, str(self.state), str(self.folder),
+                                self.fake.region, source_key, str(self.fake.now)], stderr=subprocess.PIPE) as waiter):
+            try:
+                assert waiter.stderr is not None
+                self.assertTrue(select.select([waiter.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
+                identity = process_start.process_start(waiter.pid)
+                assert isinstance(identity, process_start.Started), identity
+                self.assertEqual(trial.read_json(wait_file), {'action': 'upload', 'region': self.fake.region,
+                    'key': source_key, 'since': int(self.fake.now), 'pid': waiter.pid, 'start': identity.start})
+                waiter.terminate()
+                _, diagnostics = waiter.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(waiter.returncode, -signal.SIGTERM, diagnostics)
+                self.assertEqual(trial.read_json(wait_file)['pid'], waiter.pid)
+            finally:
+                if waiter.returncode is None:
+                    waiter.kill()
         with (mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
               mock.patch.object(trial.GpuTrialWorker, 'cleanup', side_effect=[False, True, True]) as cleanup):
             self.assertEqual(trial.online_main(arguments), 1)
+            with self.assertRaises(FileNotFoundError):
+                _ = trial.read_json(wait_file)
             self.assertTrue(all(path.exists() for path in inputs))
             self.assertFalse((self.folder / 'inputs-removed.json').exists())
             self.assertFalse(trial.cleanup_receipt(self.folder).exists())
@@ -6520,6 +6591,8 @@ sys.exit(status)
         moved = self.folder / 'moved-payload'
 
         def replace_payload(path: Path) -> None:
+            if path.name != payload.name:
+                return
             self.assertEqual(path, payload)
             _ = path.rename(moved)
             _ = path.write_bytes(b'fixture replacement file')

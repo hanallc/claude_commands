@@ -135,6 +135,7 @@ STORE_PATH_PATTERN = r'/nix/store/([0-9abcdfghijklmnpqrsvwxyz]{32})-[A-Za-z0-9+.
 GPU_TRIAL_ARTIFACT_PREFIX = 'artifacts/gpu-size-trial/'
 GPU_TRIAL_REQUEST_PREFIX = 'requests/gpu-size-trial/'
 GPU_TRIAL_REQUEST_INPUTS = ('payload.tar', 'manifest.json')
+GPU_INPUT_WAIT_NAME = 'input-wait.json'
 GPU_CLOSURE_COPY_PART_BYTES = 1024**3
 GPU_SHARED_INPUTS = {'closure.export': ('closure', '.export'),
                      'source.tar': ('source', '.tar'),
@@ -2885,6 +2886,11 @@ class PreparedRegionalClosure:
     parts: Sequence[ClosureCopyPart]
 
 
+@dataclass(frozen=True)
+class NoRegionalClosureCopy:
+    pass
+
+
 def closure_copy_parts(entry: SharedGpuInput, size: int) -> list[ClosureCopyPart]:
     whole = hashlib.sha256()
     parts: list[ClosureCopyPart] = []
@@ -3708,16 +3714,14 @@ class GpuTrialWorker:
         return min(lifetime_s, math.floor(remaining / max(1, transfers_left)))
 
     def upload_trial_inputs(self, online: dict[str, object], uploads: Sequence[tuple[str, Path]],
-                            lifetime_s: int, *, before_upload: Callable[[], None], s3_checks: int = 0,
-                            transfers_after: int = 0) -> None:
+                            lifetime_s: int, *, before_upload: Callable[[], None], s3_checks: int = 0) -> None:
         if not uploads:
             return
         bucket = gpu_input_bucket(online)
         label = f'GPU request inputs in {bucket.region} for trial {ledger.text(online, "trial")}'
         with self.gates.book.gpu_bucket_writes(label, self.gates.clock):
             for index, (key, path) in enumerate(uploads):
-                timeout = self.trial_upload_timeout(online, lifetime_s, len(uploads) - index + transfers_after,
-                                                    s3_checks=s3_checks)
+                timeout = self.trial_upload_timeout(online, lifetime_s, len(uploads) - index, s3_checks=s3_checks)
                 self.upload_trial_input(bucket, key, path, timeout, lifetime_s, before_upload)
 
     def upload_trial_input(self, bucket: GpuTrialBucket, key: str, path: Path, timeout: int,
@@ -3879,11 +3883,11 @@ class GpuTrialWorker:
     def prepare_shared_transfers(
         self, folder: Path, online: dict[str, object], inputs: Sequence[SharedGpuInput], staging: ExitStack, *,
         last_stop_at: int,
-    ) -> tuple[list[SharedGpuInput], PreparedRegionalClosure | None]:
+    ) -> tuple[list[SharedGpuInput], PreparedRegionalClosure | NoRegionalClosureCopy]:
         bucket = gpu_input_bucket(online)
         origin = gpu_result_bucket(online)
         uploads: list[SharedGpuInput] = []
-        regional_closure: PreparedRegionalClosure | None = None
+        regional_closure: PreparedRegionalClosure | NoRegionalClosureCopy = NoRegionalClosureCopy()
         for entry in inputs:
             copy = entry.name == 'closure.export' and bucket != origin
             evidence = self.input_availability(bucket, entry.key, verify_checksum=copy)
@@ -3912,7 +3916,7 @@ class GpuTrialWorker:
                 continue
             with self.gates.book.gpu_input_uploads(bucket.region, entry.key, trial=owner,
                                                   action='upload', clock=self.gates.clock,
-                                                  wait_file=folder / 'input-wait.json'):
+                                                  wait_file=folder / GPU_INPUT_WAIT_NAME):
                 current = self.input_availability(bucket, entry.key)
                 if isinstance(current, GpuInputAvailable) and current.expires_at > last_stop_at:
                     self.log_reused_input(entry, current)
@@ -3953,7 +3957,7 @@ class GpuTrialWorker:
         for can_seed_home in (True, False):
             with self.gates.book.gpu_input_uploads(bucket.region, entry.key, trial=owner,
                                                   action='copy', clock=self.gates.clock,
-                                                  wait_file=folder / 'input-wait.json'):
+                                                  wait_file=folder / GPU_INPUT_WAIT_NAME):
                 evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
                 if isinstance(evidence, GpuInputAvailable) and self.record_regional_closure(
                         folder, online, bucket, entry, evidence, size, last_stop_at):
@@ -3974,7 +3978,7 @@ class GpuTrialWorker:
             if can_seed_home:
                 with self.gates.book.gpu_input_uploads(origin.region, entry.key, trial=owner,
                                                       action='upload', clock=self.gates.clock,
-                                                      wait_file=folder / 'input-wait.json'):
+                                                      wait_file=folder / GPU_INPUT_WAIT_NAME):
                     if isinstance(self.input_availability(origin, entry.key), GpuInputMissing):
                         if entry.path.stat().st_size != size or digest(entry.path) != entry.checksum:
                             raise ValueError('The prepared GPU closure differs from its saved size or SHA-256')
@@ -4101,7 +4105,7 @@ class GpuTrialWorker:
                                          shared_inputs_valid_through=last_stop_at)
                     uploads, regional_closure = self.prepare_shared_transfers(folder, online, inputs, shared_staging,
                                                                               last_stop_at=last_stop_at)
-                    if regional_closure is not None:
+                    if isinstance(regional_closure, PreparedRegionalClosure):
                         self.transfer_regional_closure(folder, online, regional_closure, last_stop_at=last_stop_at,
                                                        lifetime_s=lifetime_s, daily_limit=daily_limit)
                 hashes.update({'guest.py': guest_hash, 'closure.json': closure_hash})
@@ -4127,15 +4131,9 @@ class GpuTrialWorker:
                 if uploaded:
                     prefix += '/payloads/' + payload_hash
                 keys = {name: prefix + '/' + name for name in GPU_TRIAL_REQUEST_INPUTS}
-                payload_upload = (keys['payload.tar'], payload)
-                final_uploads = [*other_uploads, (keys['manifest.json'], uploaded_manifest)]
-                if uploads:
-                    self.upload_trial_inputs(online, (payload_upload,), lifetime_s, before_upload=before_upload,
-                                             transfers_after=len(uploads) + len(final_uploads))
-                    self.transfer_shared_inputs(folder, online, uploads, last_stop_at=last_stop_at,
-                                                lifetime_s=lifetime_s, transfers_after=len(final_uploads))
-                else:
-                    final_uploads.insert(0, payload_upload)
+                final_uploads = [(keys['payload.tar'], payload), *other_uploads, (keys['manifest.json'], uploaded_manifest)]
+                self.transfer_shared_inputs(folder, online, uploads, last_stop_at=last_stop_at,
+                                            lifetime_s=lifetime_s, transfers_after=len(final_uploads))
                 self.upload_trial_inputs(online, final_uploads, lifetime_s, s3_checks=s3_checks_after_upload,
                                          before_upload=before_upload)
                 saved = {**online, **shared_fields, 'uploaded': True}
@@ -4227,7 +4225,7 @@ class GpuTrialWorker:
         with ExitStack() as staging:
             uploads, regional_closure = self.prepare_shared_transfers(folder, online, inputs, staging,
                                                                       last_stop_at=last_stop_at)
-            if regional_closure is not None:
+            if isinstance(regional_closure, PreparedRegionalClosure):
                 self.transfer_regional_closure(folder, online, regional_closure, last_stop_at=last_stop_at,
                                                lifetime_s=lifetime_s, daily_limit=daily_limit)
             self.transfer_shared_inputs(folder, online, uploads, last_stop_at=last_stop_at, lifetime_s=lifetime_s)
@@ -4675,6 +4673,7 @@ class GpuTrialWorker:
                     self.wait_for_earlier_gpu_trials(trial_id, wait_deadline)
                 _ = controller.enter_context(regional_gpu_controller(lock_directory, trial_id) if regional
                                              else control_lock(lock_directory))
+                (folder / GPU_INPUT_WAIT_NAME).unlink(missing_ok=True)
                 if assigned and not regional:
                     confirm_assigned_gpu_service(folder.name)
                 if regional:
@@ -5310,6 +5309,7 @@ def online_main(arguments: Sequence[str]) -> int:
                 or uses_regional_gpu_claim(folder.name))
             with (regional_gpu_controller(controller, folder.name) if regional else control_lock(controller),
                   held_trial(folder)):
+                (folder / GPU_INPUT_WAIT_NAME).unlink(missing_ok=True)
                 trial_id = cleanup_trial_id(folder)
                 try:
                     confirmed = worker.cleanup(folder)

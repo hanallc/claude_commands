@@ -3035,10 +3035,27 @@ def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
     return 'an unknown holder'
 
 
+@dataclass(frozen=True)
+class NoGpuInputWaitRecord:
+    pass
+
+
+NO_GPU_INPUT_WAIT_RECORD = NoGpuInputWaitRecord()
+
+
+@dataclass(frozen=True)
+class _GpuInputWaitRecord:
+    path: Path
+    action: Literal['copy', 'upload', 'setup']
+    region: str
+    key: str
+
+
 @contextmanager
 def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
                        holder: Callable[[], str], *,
-                       wait_record: tuple[Path, Mapping[str, str]] | None = None) -> Generator[None]:
+                       wait_record: _GpuInputWaitRecord | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD
+                       ) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as lock:
         try:
@@ -3047,34 +3064,39 @@ def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], fl
             started = time.monotonic()
             try:
                 now = clock()
-                if wait_record is not None:
-                    wait_file, fields = wait_record
-                    write_text_atomic(wait_file, json.dumps({**fields, 'since': int(now)}) + '\n')
+                if isinstance(wait_record, _GpuInputWaitRecord):
+                    row = {'action': wait_record.action, 'region': wait_record.region, 'key': wait_record.key,
+                           'since': int(now), **_gpu_process_identity()}
+                    write_text_atomic(wait_record.path, json.dumps(row) + '\n')
                 at = datetime.fromtimestamp(now, UTC)
                 print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}', file=sys.stderr, flush=True)
                 fcntl.flock(lock, mode)
             finally:
-                if wait_record is not None:
-                    wait_record[0].unlink(missing_ok=True)
+                if isinstance(wait_record, _GpuInputWaitRecord):
+                    wait_record.path.unlink(missing_ok=True)
             elapsed = time.monotonic() - started
             at = datetime.fromtimestamp(clock(), UTC)
             print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s', file=sys.stderr, flush=True)
         yield
 
 
+def _gpu_process_identity() -> dict[str, int | str | None]:
+    pid = os.getpid()
+    identity = process_start.process_start(pid)
+    return {'pid': pid, 'start': identity.start if isinstance(identity, process_start.Started) else None}
+
+
 @contextmanager
 def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial: str,
                        action: Literal['copy', 'upload', 'setup'], region: str, key: str, *,
-                       wait_file: Path | None = None) -> Generator[None]:
+                       wait_file: Path | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD) -> Generator[None]:
     record = path.with_suffix('.holder')
-    wait_record = None if wait_file is None else (wait_file, {'action': action, 'region': region, 'key': key})
+    wait_record = _GpuInputWaitRecord(wait_file, action, region, key) if isinstance(wait_file, Path) else wait_file
     with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key),
                             wait_record=wait_record):
         try:
-            pid = os.getpid()
-            identity = process_start.process_start(pid)
             row = {'trial': trial, 'action': action, 'region': region, 'key': key, 'since': int(clock()),
-                   'pid': pid, 'start': identity.start if isinstance(identity, process_start.Started) else None}
+                   **_gpu_process_identity()}
             write_text_atomic(record, json.dumps(row) + '\n')
             yield
         finally:
@@ -3415,7 +3437,8 @@ class CostLedger:
 
     @contextmanager
     def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
-                          clock: Callable[[], float], wait_file: Path | None = None) -> Generator[None]:
+                          clock: Callable[[], float],
+                          wait_file: Path | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD) -> Generator[None]:
         """Hold one input lock before the account lock."""
         path = self._gpu_input_lock_path(region, key)
         label = f'GPU input {key} in {region}'

@@ -2455,7 +2455,8 @@ The worker keeps the record for manual removal with the trial folder.
 The worker logs the time, round number, offers tried, and outcome to stderr.
 The worker checks the regional bucket before it takes the bucket setup lock.
 Before the first upload, the worker validates each shared input that needs transfer.
-The deadline counts the transfers for inputs that need upload.
+The worker completes the shared transfers before it calculates the timeout for the payload upload.
+That timeout counts only the remaining request uploads.
 For an input that needs transfer, the worker takes one lock for its region and S3 key.
 It checks S3 again after it also takes the shared controller lock.
 A wait for the shared controller lock reports `an older worker` as the holder.
@@ -2469,9 +2470,12 @@ The worker removes its holder record before it releases the lock.
 A crash can leave the record. A waiter names the holder only if the PID and start identity match a live process.
 The next lock holder replaces a stale record.
 The worker writes `input-wait.json` in the trial folder when an input lock blocks.
-The fields are `action` (`copy` or `upload`), `region`, `key`, and `since` in epoch seconds.
+The fields are `action` (`copy` or `upload`), `region`, `key`, `since` in epoch seconds, `pid`, and `start`.
+The `start` field has the process start identity or null if the worker cannot read it.
+Readers can ignore records whose PID and start identity do not match a live process.
 The worker removes the file when it acquires the lock or when an error or interrupt ends the wait.
-A forced process exit can leave the file.
+The stop cleanup removes the file under the controller lock.
+The worker removes any remaining file under the controller lock when it starts or retries the trial.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.
