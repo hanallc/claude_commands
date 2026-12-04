@@ -1855,6 +1855,16 @@ def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True)
     return tuple(live)
 
 
+def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
+    """Read GPU claims without creating or changing provider state."""
+    try:
+        _ = paths.directory.stat()
+    except FileNotFoundError:
+        return ()
+    with claim_state.shared_lock(paths.lock):
+        return live_gpu_claims(paths, remove_ended=False)
+
+
 def uses_regional_gpu_claim(trial: str) -> bool:
     return any(held.record['claim_id'] == trial and 'gpu_region' in held.record
                for held in claim_state.read_claims(gpu_claim_paths()))
@@ -1950,8 +1960,7 @@ def settled_gpu_attempt_never_booked(trial: str) -> bool:
     """Check the provider records after the queue confirms the exact attempt closed."""
     paths = gpu_claim_paths()
     directory = target_config.ssh_target_state_directory('aws')
-    with paths.lock.open('rb') as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    with claim_state.shared_lock(paths.lock):
         # The worker must mark the claim under this lock before it can book a box.
         if any(held.record['claim_id'] == trial for held in claim_state.read_claims(paths)):
             return False

@@ -118,7 +118,8 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertIn(step.folder, {checkout.folder for checkout in limits_view.active_checkouts(base)})
 
     def test_aws_gpu_tests_show_their_configured_lane_limit(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):
             root = Path(directory)
             _ = write_config_fixture(root / "cloud_gate.conf")
             for value, limit, policy in (
@@ -130,8 +131,7 @@ class BuildLimitsTests(unittest.TestCase):
                     _ = write_config_fixture(root / "build_targets.conf",
                         "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n" +
                         f"lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests={value}\n")
-                    with mock.patch.object(claim_state, "read_claims", return_value=()):
-                        routes = limits_view.aws_routes()
+                    routes = limits_view.aws_routes()
                     saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
                         target_config.ClosedLane(),
                         routes, {}, limits_view.Origins())
@@ -142,12 +142,16 @@ class BuildLimitsTests(unittest.TestCase):
                     self.assertEqual(gpu.policy, policy)
 
     def test_aws_gpu_lane_counts_only_gpu_test_claims(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):
             root = Path(directory)
             _ = write_config_fixture(root / "cloud_gate.conf")
             _ = write_config_fixture(root / "build_targets.conf",
                 "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
                 + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=4\n")
+            paths = claim_state.state_paths("hana-gpu")
+            paths.directory.mkdir()
+            paths.lock.touch()
             claims: list[claim_state.HeldClaim] = []
             for index, job in enumerate(("Hana GPU clippy", "Hana GPU standard Spot test", "Hana GPU test",
                                          "Hana GPU final")):
@@ -168,12 +172,16 @@ class BuildLimitsTests(unittest.TestCase):
                     self.assertEqual(shown.aws.state, limits_view.PAGE_WORDS["in_use"])
 
     def test_aws_gpu_lane_counts_claims_that_still_need_a_slot(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):
             root = Path(directory)
             _ = write_config_fixture(root / "cloud_gate.conf")
             _ = write_config_fixture(root / "build_targets.conf",
                 "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
                 + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=4\n")
+            paths = claim_state.state_paths("hana-gpu")
+            paths.directory.mkdir()
+            paths.lock.touch()
             owners: dict[int, process_start.ProcessStart] = {
                 1: process_start.Started("start"), 2: process_start.Gone(), 3: process_start.Gone(),
                 4: process_start.Gone(), 5: process_start.Unreadable("fixture read failed"),
@@ -194,7 +202,6 @@ class BuildLimitsTests(unittest.TestCase):
                                     side_effect=[True, False, True, False]) as cleanup):
                 routes = limits_view.aws_routes()
                 self.assertTrue(all(claim.path.exists() for claim in claims))
-                paths = claim_state.StatePaths(root, "hana-gpu", platform="linux")
                 with claim_state.locked(paths.lock):
                     kept = gpu_size_trial.live_gpu_claims(paths)
             self.assertEqual(cleanup.call_args_list,
@@ -203,6 +210,23 @@ class BuildLimitsTests(unittest.TestCase):
             assert isinstance(routes, limits_view.AwsRoutes)
             assert isinstance(routes.gpu, limits_view.HanaGpuCapacity)
             self.assertEqual(routes.gpu.claims, limits_view.HanaGpuClaims(len(kept), len(kept)))
+
+    def test_aws_gpu_lane_counts_zero_without_creating_provider_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory}):
+                _ = write_config_fixture(root / "cloud_gate.conf")
+                _ = write_config_fixture(root / "build_targets.conf",
+                    "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
+                    + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=4\n")
+                paths = claim_state.state_paths("hana-gpu")
+                self.assertFalse(paths.directory.exists())
+                routes = limits_view.aws_routes()
+                self.assertFalse(paths.directory.exists())
+
+            assert isinstance(routes, limits_view.AwsRoutes)
+            assert isinstance(routes.gpu, limits_view.HanaGpuCapacity)
+            self.assertEqual(routes.gpu.claims, limits_view.HanaGpuClaims(0, 0))
 
     def test_aws_gpu_lane_reads_cleanup_under_the_claim_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -223,7 +247,8 @@ class BuildLimitsTests(unittest.TestCase):
                         gpu_size_trial.write_json(paths.run, record)
                         during_update = limits_view.aws_routes()
                         gpu_size_trial.write_json(paths.run, dict(record, cleanup_pending=True))
-                    after_update = limits_view.aws_routes()
+                    with claim_state.shared_lock(paths.lock):
+                        after_update = limits_view.aws_routes()
                     with claim_state.locked(paths.lock):
                         kept, = gpu_size_trial.live_gpu_claims(paths)
 
@@ -263,7 +288,8 @@ class BuildLimitsTests(unittest.TestCase):
                     self.assertEqual((metric.limit, metric.qualifier), (count, qualifier))
 
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):
             root = Path(directory)
             _ = write_config_fixture(root / "cloud_gate.conf")
             for enabled, total in (("off", 7), ("on", 0)):
@@ -272,8 +298,7 @@ class BuildLimitsTests(unittest.TestCase):
                         "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.claude-aws=off\n"
                         + f"enabled.hana-gpu={enabled}\nlanes.hana-gpu.hana={total}\n"
                         + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.claude-aws.claude_commands=8\n")
-                    with mock.patch.object(claim_state, "read_claims", return_value=()):
-                        routes = limits_view.aws_routes()
+                    routes = limits_view.aws_routes()
                     saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
                         limits_view.read_cloud_slots(), routes, {}, limits_view.Origins())
                     reading = replace(cloud_reading(head_reading()), cloud_slots=8)

@@ -867,6 +867,14 @@ def locked(path: Path, *, wait: bool = True,
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def shared_lock(path: Path) -> Generator[None, None, None]:
+    """Read an existing lock without waiting or creating state."""
+    with path.open("rb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+
+
 def read_json_object(path: Path) -> dict[str, object] | None:
     values = _read_json_object(path)
     if isinstance(values, StateFileReadFailed):

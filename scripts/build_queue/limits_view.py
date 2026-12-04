@@ -560,8 +560,7 @@ def aws_routes() -> AwsRoutes | ReadingState:
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    with claim_state.locked(paths.lock, wait=False):
-                        claims = gpu_size_trial.live_gpu_claims(paths, remove_ended=False)
+                    claims = gpu_size_trial.read_live_gpu_claims(paths)
                 except (OSError, claim_state.StateReadError):
                     occupancy = ReadingState.UNAVAILABLE
                 else:
