@@ -1633,15 +1633,16 @@ raise SystemExit(99)
     owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
     # A module can run gate code, so it gets none of the caller's gate targets or placement.
     inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
+    roots = private_roots(root)
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,
             "STAFF_FILE": str(root / "staff.json"),
-            build_folders.GATE_MODULE_TEMP_DIR: str(root),
+            build_folders.GATE_MODULE_TEMP_DIR: roots[build_folders.TEST_RUN_FOLDER_ENV],
             "HERDR_PANE_RECORD_DIR": str(root / "herdr-panes"),
             "BUILDLOG_DIR": str(buildlog),
-            **private_roots(root),
+            **roots,
             "TEST_TIMES_OUT": str(root / "test-times.json"),
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(root / "live-memory-reads.jsonl"),
             "PATH": str(tools) + os.pathsep + environment.get("PATH", os.defpath)}

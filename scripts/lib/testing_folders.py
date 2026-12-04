@@ -50,7 +50,7 @@ def private_roots(folder: Path) -> dict[str, str]:
     """
     return {
         "TMPDIR": str(folder),
-        RUN_FOLDER_ENV: str(folder),
+        RUN_FOLDER_ENV: str(folder.resolve()),
         build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
         SESSION_ROOT_ENV: str(folder / "session"),
         STATE_ROOT_ENV: str(folder / "showrunner-state"),
@@ -73,7 +73,7 @@ def test_run_folder(
 def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     """Set the private roots and restore the caller's environment at exit."""
     old_tempdir = tempfile.tempdir
-    request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
+    request = build_folders.TestRunFolder(parent=build_folders.ExplicitBuildParent(parent))
     with ExitStack() as marker, build_folders.temporary_build_folder(request) as path:
         # Keep the mark until the folder's removal scan finishes.
         marker.enter_context(build_folders.mark_test_run_folder(path))

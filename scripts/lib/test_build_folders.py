@@ -22,7 +22,7 @@ import time
 import unittest
 from typing import Never, cast, final, override
 from unittest import mock
-from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
 
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
@@ -3409,6 +3409,10 @@ path = Path(target)
 if action == "use":
     with folders.build_folder_use(path):
         pass
+elif action == "read after release":
+    sys.stdin.read()
+    with folders.build_folder_use(path):
+        print((path / "proof").read_text())
 else:
     request = folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(path))
     with folders.temporary_build_folder(request, keep_on_exit=lambda: True) as work:
@@ -3419,6 +3423,19 @@ else:
     folders.sweep_temporary_build_folders(path, wait=False)
     print(", ".join(entry.name for entry in path.iterdir()))
 """
+        environment = {**os.environ, folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}
+        for name in (folders.TEST_RUN_FOLDER_ENV, folders.GATE_MODULE_FOLDER_ENV, folders.GATE_MODULE_TEMP_DIR):
+            _ = environment.pop(name, None)
+
+        def run(action: str, path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-S", "-c", probe, action, str(path)],
+                                  env=env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+
+        def refuse(action: str, path: Path, env: dict[str, str]) -> None:
+            result = run(action, path, env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            target = str(path) if action == "use" else str(path / "probe-")
+            self.assertIn(f"LiveBuildRootInTest: {target}", result.stderr)
 
         with (testing_folders.test_run_folder(parent) as peer,
               testing_folders.test_run_folder(parent) as outer):
@@ -3426,25 +3443,27 @@ else:
             inner.mkdir()
             link = outer / "peer-link"
             link.symlink_to(peer, target_is_directory=True)
-            environment = {**os.environ, folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}
-            for name in (folders.TEST_RUN_FOLDER_ENV, folders.GATE_MODULE_FOLDER_ENV, folders.GATE_MODULE_TEMP_DIR):
-                _ = environment.pop(name, None)
             marked = {**environment, folders.TEST_RUN_FOLDER_ENV: str(inner)}
-
-            def run(action: str, path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                return subprocess.run([sys.executable, "-S", "-c", probe, action, str(path)],
-                                      env=env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-
-            def refuse(action: str, path: Path, env: dict[str, str]) -> None:
-                result = run(action, path, env)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                target = str(path) if action == "use" else str(path / "probe-")
-                self.assertIn(f"LiveBuildRootInTest: {target}", result.stderr)
 
             with self.subTest(owner="ancestor", marker="missing"):
                 result = run("allocate", inner, environment)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.splitlines(), ["fixture data", ""])
+
+            generic = folders.UniqueBuildFolder("r", folders.ExplicitBuildParent(shared))
+            with self.subTest(lease="generic r allocation"), folders.temporary_build_folder(generic) as path:
+                refuse("use", path, environment)
+
+            with self.subTest(lease="old lease from the same owner"):
+                outer_record = folders.lease_path(outer)
+                original = outer_record.read_text()
+                old_lease = cast(dict[str, object], json.loads(original))
+                _ = old_lease.pop("released")
+                _ = outer_record.write_text(json.dumps(old_lease))
+                try:
+                    refuse("use", outer, environment)
+                finally:
+                    _ = outer_record.write_text(original)
 
             lease_path = folders.lease_path(peer)
             lease = cast(dict[str, object], json.loads(lease_path.read_text()))
@@ -3464,6 +3483,26 @@ else:
                 refuse("use", peer, marked)
             with self.subTest(owner="none", path="shared parent"):
                 refuse("use", shared, marked)
+
+        with self.subTest(lease="released with a marked child"), ExitStack() as children:
+            with testing_folders.test_run_folder(parent) as retired:
+                _ = (retired / "proof").write_text("fixture data")
+                marker = os.environ[folders.TEST_RUN_FOLDER_ENV]
+                child = children.enter_context(subprocess.Popen(
+                    [sys.executable, "-S", "-c", probe, "read after release", str(retired)],
+                    env={**environment, folders.TEST_RUN_FOLDER_ENV: marker},
+                    pass_fds=(folders.build_folder_lock_fd(retired),),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+
+            with testing_folders.test_run_folder(parent) as later:
+                refuse("use", retired, {**environment, folders.TEST_RUN_FOLDER_ENV: str(later)})
+
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            output, errors = child.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, output + errors)
+            self.assertEqual(output.splitlines(), ["fixture data"])
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            self.assertEqual(list(shared.iterdir()), [])
 
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"

@@ -57,7 +57,6 @@ TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
 # The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
-_TEST_RUN_PREFIX = "r"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -349,6 +348,14 @@ class GateSuiteFolder(UniqueBuildFolder):
     owner: _GateSuiteOwner = field(default_factory=_GateSuiteOwner.current, init=False)
 
 
+@final
+@dataclass(frozen=True)
+class TestRunFolder(UniqueBuildFolder):
+    """Allocate the private folder for a direct test run."""
+
+    prefix: str = field(default="r", init=False)
+
+
 @dataclass(frozen=True)
 class StableOwnerFolder:
     """The request holds the name, parent, and mode for an owner folder."""
@@ -625,14 +632,14 @@ def active_test_run_folder() -> Path | None:
     if _test_run_folder is not None:
         return _test_run_folder
     inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
-    return Path(inherited).resolve() if inherited else None
+    return Path(inherited) if inherited else None
 
 
 def _private_test_folders(root: Path) -> list[Path]:
     """The folders in the root that only this test run uses: its run folder and its gate module folder."""
     run = active_test_run_folder()
     module = os.environ.get(GATE_MODULE_TEMP_DIR)
-    folders = [run, Path(module).resolve() if module else None]
+    folders = [run, Path(module) if module else None]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 
@@ -642,7 +649,7 @@ def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[],
             lease = _read_folder_lease(folder, directory)
             pid = lease.get("pid")
             start = lease.get("process_start")
-            return (lease.get("test_run") is True and lease.get("released") is not True
+            return (lease.get("test_run") is True and lease.get("released") is False
                     and type(pid) is int and isinstance(start, str) and bool(start)
                     and stat.S_ISDIR(os.stat(folder.name, dir_fd=directory, follow_symlinks=False).st_mode)
                     and running_starts().get(pid) == start)
@@ -3023,7 +3030,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
                 yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
 
 
-def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released: bool = False,
+def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, request: _AllocationRequest,
+                 released: bool = False,
                  ready: bool = True, copy_fields: Iterable[tuple[str, object]] = (),
                  registration: FixedCheckoutRegistrationState = _FIXED_CHECKOUT_NOT_REGISTERED) -> None:
     now = datetime.now(timezone.utc).isoformat()
@@ -3033,13 +3041,13 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
     if spec.kind == "fixed-repository":
         record.update(machine=spec.machine, repository=spec.repository)
         _set_fixed_lease_registration(record, registration)
-    # testing_folders._test_run_folder reserves this prefix for direct test runs.
-    if spec.kind == "legacy-unique" and spec.purpose == _TEST_RUN_PREFIX:
+    if isinstance(request, TestRunFolder):
+        record.update(test_run=True, released=False)
         pid = spec.owner_pid or os.getpid()
         started = (process_start.proc_table_start(pid, Path("/proc")) if os.uname().sysname == "Linux"
                    else process_start.process_start(pid))
         if isinstance(started, process_start.Started):
-            record.update(test_run=True, process_start=started.start)
+            record["process_start"] = started.start
     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
         if released:
             record = _read_folder_lease(path, directory)
@@ -3276,7 +3284,7 @@ def _create_build_folder(request: _AllocationRequest,
                                                      str(spec.copy_checkout.source)) from error
                     new_folder = existing is None
                     if spec.kind != "copy":
-                        _write_lease(path, directory, allocation, registration=registration)
+                        _write_lease(path, directory, allocation, request=original, registration=registration)
                     if existing is None:
                         mode = original.mode if isinstance(original, StableOwnerFolder) else 0o777 if stable and spec.kind != "main" else 0o700
                         try:
@@ -3325,7 +3333,7 @@ def _create_build_folder(request: _AllocationRequest,
                     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
                         if not checkout_ready:
                             _copy_creation_fields(path, allocated, spec.copy_checkout.source, copy_fields)
-                        _write_lease(path, directory, allocation, ready=False, copy_fields=copy_fields.items())
+                        _write_lease(path, directory, allocation, request=original, ready=False, copy_fields=copy_fields.items())
                     if (spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout)
                             and (new_folder or not checkout_ready)):
                         _ = subprocess.run(["git", "-C", str(spec.copy_checkout.source), "worktree", "add", "--detach",
@@ -3346,8 +3354,10 @@ def _create_build_folder(request: _AllocationRequest,
                     os.set_inheritable(descriptor, True)
                     _register_build_lock(descriptor, path)
                     if isinstance(request, _TemporaryFolderRequest):
+                        test_run_owner = os.getpid() if isinstance(original, TestRunFolder) else "not-test-run"
                         _ = request.cleanup.callback(_finish_temporary, path, directory, allocated,
                                                      descriptor=descriptor, temporary=not stable,
+                                                     test_run_owner=test_run_owner,
                                                      keep_on_exit=request.keep_on_exit)
                     return path
                 except BaseException:
@@ -4443,7 +4453,7 @@ def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
                 if spec.kind == "copy" and not _copy_is_kept(path, directory):
                     with suppress(FileNotFoundError):
                         os.unlink(copy_keep_file(path).name, dir_fd=directory)
-                _write_lease(path, directory, spec, released=True)
+                _write_lease(path, directory, spec, request=spec, released=True)
         finally:
             _release_build_folder(path)
 
@@ -5040,10 +5050,15 @@ class _ScratchBorrowerCheck(Protocol):
 
 def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
                       descriptor: int, temporary: bool,
+                      test_run_owner: int | Literal["not-test-run"],
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove") -> None:
     if _locks.get(descriptor) != path:
         return
-    _release_build_folder(path, descriptor=descriptor)
+    try:
+        if test_run_owner == os.getpid():
+            _publish_lease(path, directory, {**_read_folder_lease(path, directory), "released": True})
+    finally:
+        _release_build_folder(path, descriptor=descriptor)
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:
