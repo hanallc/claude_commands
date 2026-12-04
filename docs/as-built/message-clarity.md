@@ -63,7 +63,7 @@ Only the owner's `end --finish` removes the shared record. The owner saves the d
 Each session has an item count for the statusline.
 Joined sessions apply the count after `join`, `next`, and `record`.
 
-### Producer and showrunner message batches
+### Producer and director message batches
 
 `send.py` saves normal messages to staff members with the producer role.
 `KEPT` confirms storage.
@@ -73,15 +73,23 @@ The delay starts at the first saved message or nate's last typed input in the pr
 Prompts from peers leave the release time unchanged.
 The same timing applies during an ad hoc review.
 
-A staff member with the showrunner role gets a group only while nate types in its tab.
-A normal message waits when nate's last typed input there is less than `producer_batch_minutes` old.
-Its group goes out `producer_batch_minutes` after that input; a saved message does not move the time.
-With no recent input, a message to a showrunner goes at once.
-An urgent message goes at once with any saved group.
-`review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
-The batch state saves the rule in its `wait` field.
+A showrunner, unit director, or producer can send a message to a director group.
+The sender uses its own staff identity and omits `--from`.
+The recipient is an active Claude showrunner or unit director.
+`send.py` checks the owner of the live socket before it stores each message.
+The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
+The release sends one message with the text, sender, and time of each entry.
+If the formatted group would exceed 32 KiB, `send.py` releases the current group before it stores the next message.
+A message larger than the group limit uses direct delivery.
+Urgent messages and `--once-per-key` use direct delivery.
+The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
+A delivered urgent message replaces a pending message with the same key.
+A recipient without a confirmed Claude socket uses normal delivery.
+The pause notice, stop, and resume paths release a saved director group to its original conversation.
+This release uses normal delivery and its offline queue.
 
-A transient systemd user timer runs `send.py release-producer-batch STAFF_ID` for both roles.
+A transient systemd user timer runs `send.py release-producer-batch`.
+Producer batches use the staff ID and director batches use the conversation ID.
 An early timer schedules the current release time when necessary.
 After a timer start fails, a send or typed input can release a due group.
 The session-start hook also requests release of a due group.
@@ -92,7 +100,7 @@ The delivery includes any saved group.
 A paused producer receives the messages with the pause continuation.
 The pause lock protects the transfer.
 
-A release files the saved messages in `~/.local/state/adhoc_review/.holds/<staff-id>.held.md` with mode `0600`.
+A producer release files the saved messages in `~/.local/state/adhoc_review/.holds/<staff-id>.held.md` with mode `0600`.
 The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
 The urgent text appears in the delivery.

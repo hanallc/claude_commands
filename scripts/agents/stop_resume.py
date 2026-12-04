@@ -1395,9 +1395,12 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
 def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None) -> StopResult:
     """Signal only the process that proves the current conversation."""
+    from scripts.message import review_hold, send
+
     identity = session
     last_signal = ""
     signal_pid = 0
+    delivery_access = ExitStack()
     try:
         settings = conf.read("shutdown")
         stop_grace, kill_grace = stop_grace_seconds(), float(settings.text("kill_grace_seconds"))
@@ -1419,6 +1422,15 @@ def _stop(session: str, kind: str = "", *,
                     or (isinstance(pinned.member.owner, pane_launch.NativeLaunchReference) and row is not None)):
                 return StopFailed(target, "the move owner changed before the stop")
         identity = target
+        director_batch = review_hold.BatchRecipientKey.director(identity)
+        try:
+            _ = delivery_access.enter_context(review_hold.pause_lock(
+                staff.StaffId(director_batch.value), timeout=operation_deadline.remaining()))
+        except TimeoutError as error:
+            return StopFailed(identity, f"director group: {error}")
+        release = send.release_director_batch(identity, force=True)
+        if release.outcome not in ("sent", "queued", "skipped"):
+            return StopFailed(identity, f"director group: {release.detail}")
         kind = kind or _stop_backend(identity)
         observed = herdr.read_conversation(identity, kind, **({"codex": codex} if codex is not None else {}))
         if isinstance(observed, herdr.StoppedConversation):
@@ -1498,6 +1510,8 @@ def _stop(session: str, kind: str = "", *,
         if isinstance(error, TimeoutError) and last_signal:
             reason += f"; pid {signal_pid} received {last_signal} and still runs"
         return StopFailed(identity, reason)
+    finally:
+        delivery_access.close()
 
 
 NO_WORKERS_TO_KEEP_RUNNING: frozenset[StaffId] = frozenset()
@@ -2242,6 +2256,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
 def _resume_once(session: str, *, why: str, to: str | None = None, requester: str = "",
                  names: LaunchNames, keep_workers: bool = False,
                  client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> ResumeResult:
+    from scripts.message import send
+
     began = monotonic()
     identity = session
     original: pane_launch.LaunchPublication | None = None
@@ -2261,6 +2277,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             return ResumeFailed(identity, "Resume the director from another pane to deliver its continuation.")
         if isinstance(tab, herdr.TabSession):
             identity = tab.session_id or identity
+        release = send.release_director_batch(identity, force=True)
+        if release.outcome not in ("sent", "queued", "skipped"):
+            return ResumeFailed(identity, f"director group: {release.detail}")
         original = pane_record.publication_for_session(identity, record=names.tab_record)
         if (isinstance(tab, SessionNotFound) and row is None and original is not None
                 and original.path == pane_record.record_path(client.session)

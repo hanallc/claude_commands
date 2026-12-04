@@ -464,6 +464,22 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(world.stops, [child.current_session])
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
+    def test_pause_reports_a_saved_pause_and_failed_group_notice(self) -> None:
+        owner = fixture_member("showrunner", name="production")
+        director = local_unit("selected", owner.id)
+        failed = {"kind": "rejected", "reason": "director group: fixture transport failure"}
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(stop_resume, "stop_unit_workers", return_value=()),
+              patch.object(restart_support, "send_message", return_value=failed),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 1)
+        paused = staff.by_id(director.id)
+        assert paused is not None
+        self.assertIsInstance(paused.paused, staff.Paused)
+        self.assertEqual(output.getvalue(), "selected: paused\n")
+        self.assertIn("pause notice", errors.getvalue())
+        self.assertIn("fixture transport failure", errors.getvalue())
+
     def test_stopped_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)

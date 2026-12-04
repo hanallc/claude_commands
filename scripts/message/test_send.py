@@ -1615,17 +1615,18 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         resume = self.resume_recipient(row)
         identity = send.Message("once", "", "", "", resume.key, sent_header="")
         pause_lock = review_hold.pause_lock
+        conversation = staff.StaffId(review_hold.BatchRecipientKey.director(row.current_session).value)
 
-        def checked_pause_lock(member: staff.StaffId) -> AbstractContextManager[None]:
-            self.assertEqual(member, row.id)
+        def checked_pause_lock(member: staff.StaffId, **options: float) -> AbstractContextManager[None]:
+            self.assertIn(member, (row.id, conversation))
             with send.delivery_turn(identity, once=True) as can_send:
                 self.assertFalse(can_send)
-            return pause_lock(member)
+            return pause_lock(member, **options)
 
         with mock.patch.object(review_hold, "pause_lock", side_effect=checked_pause_lock) as lock:
             self.assertEqual(send.send(resume).outcome, "sent")
-        # The continuation and the later transfer recovery each take the lock after the delivery lock.
-        self.assertEqual({call.args for call in lock.call_args_list}, {(row.id,)})
+        self.assertEqual(lock.call_args_list[:2], [mock.call(row.id), mock.call(conversation)])
+        self.assertEqual({call.args for call in lock.call_args_list}, {(row.id,), (conversation,)})
 
     def test_sender_checks_the_pause_after_it_resolves_an_active_route(self) -> None:
         self.session("recipient", "Recipient")
@@ -2692,12 +2693,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession(session_id),
         )
 
-    def session(self, session_id: str, name: str, *former: str) -> None:
+    def session(self, session_id: str, name: str, *former: str, listen: bool = False) -> None:
         """Record a live Claude session, or its rename: this test process stands in for it."""
         path = self.root / f"{session_id}.sock"
         if not path.exists():
             held = socket.socket(socket.AF_UNIX)
             held.bind(str(path))
+            if listen:
+                held.listen()
             self.addCleanup(held.close)
         if session_id != "recipient" and name.casefold() == "recipient":
             _ = self.staff_rows.pop("recipient", None)
@@ -2889,38 +2892,262 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
 
-    def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
+    def director_batch(self, *, showrunner: bool = False) -> datetime:
+        self.session("recipient", "Recipient", listen=True)
         at = self.producer_batch()
         row = self.staff_rows["recipient"]
-        self.staff_rows["recipient"] = replace(row, kind="showrunner")
-        key = review_hold.BatchRecipientKey(str(row.id))
-        result = self.send_producer("Report with no input.")
+        self.staff_rows["recipient"] = replace(
+            row, kind="showrunner" if showrunner else "unit",
+            unit_type=staff.NotUnit() if showrunner else staff.UnitDetails("direct"))
+        self.session("fixture", "fixture")
+        _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value="fixture"))
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=1\nsession_batch_minutes=15")
+        return at
+
+    def send_director(self, body: str, *flags: str, recipient: str = "recipient") -> send.Result:
+        return send.send(local_options(["--to", f"session:{recipient}", "--text", body, *flags]))
+
+    def test_director_group_releases_once_with_each_sender_and_time(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        second = at + timedelta(minutes=2)
+        self.session("reviewer", "reviewer")
+        with (mock.patch.object(send, "now", return_value=second),
+              mock.patch.object(staff, "runtime_id", return_value="reviewer")):
+            result = self.send_director("Second report.")
+            self.assertEqual(result.outcome, "kept", result.detail)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=14, seconds=59)):
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+            callback = FakeProducerTimers(self.root).callbacks()[-1]
+            self.assertEqual(send.main(callback.callback), 0)
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        delivered, = self.relayed
+        self.assertIn(send.sent_line(at).replace("\n", "\n   "), delivered.text)
+        self.assertIn("session:fixture", delivered.text)
+        self.assertIn(send.sent_line(second).replace("\n", "\n   "), delivered.text)
+        self.assertIn("session:reviewer", delivered.text)
+        self.assertEqual(delivered.text.count("First report."), 1)
+        self.assertEqual(delivered.text.count("Second report."), 1)
+
+    def test_urgent_and_script_messages_bypass_the_showrunner_group(self) -> None:
+        _ = self.director_batch(showrunner=True)
+        self.assertEqual(self.send_director("Routine report.").outcome, "kept")
+        cases = (
+            ("Explicit alert.", ("--urgent", "--key", "fixture-fault")),
+            ("URGENT: Use the new order.", ()),
+            ("FAULT: The runner failed.", ()),
+            ("OUTAGE: The build host is offline.", ()),
+            ("BLOCKED: The owner must renew access.", ()),
+            ("Worker finished.", ("--from", "worker-turn-end", "--key", "worker-completion:one")),
+            ("Run result.", ("--from", "detached-runs")),
+            ("Announcement.", ("--announcement",)),
+        )
+        for body, flags in cases:
+            with self.subTest(body=body):
+                result = self.send_director(body, *flags)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertEqual(self.relayed[-1].text, body)
+        self.assertEqual(len(self.relayed), len(cases))
+        self.assertTrue(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+
+    def test_codex_director_sends_at_once_without_a_batch(self) -> None:
+        _ = self.director_batch()
+        (self.root / "sessions/recipient.json").unlink()
+        entry = self.daemon_row("recipient", "Recipient")
+        with (mock.patch.object(roster, "roster", return_value=self.recipient_roster([entry], [])),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", "codex:recipient", "--text", "Direct report."]))
         self.assertEqual(result.outcome, "sent", result.detail)
-        review_hold.record_user_prompt(key, at.timestamp())
-        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
-            self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
-            held = key.state_path.read_bytes()
-            announcement = "Announcement while the showrunner types."
-            result = self.send_producer(announcement, "--announcement")
-            self.assertEqual(result.outcome, "sent", result.detail)
-            self.assertEqual([message.text for message in self.relayed[1:]], [announcement])
-            self.assertEqual(key.state_path.read_bytes(), held)
-            _ = self.relayed.pop()
-        self.release_producer_batch(at + timedelta(seconds=60))
-        self.assertEqual(len(self.relayed), 2)
-        self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
-        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
-            result = self.send_producer("Report after the input window.")
+        queue.assert_called_once()
+        self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+
+    def test_send_uses_direct_delivery_when_the_director_socket_closes(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report before the socket closed.").outcome, "kept")
+        (self.root / "recipient.sock").unlink()
+        result = self.send_director("Report after the socket closed.")
         self.assertEqual(result.outcome, "sent", result.detail)
-        self.assertEqual(self.relayed[2].text, "Report after the input window.")
-        review_hold.record_user_prompt(key, at.timestamp() + 120)
-        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=130)):
-            self.assertEqual(self.send_producer("Report kept before the urgent one.").outcome, "kept")
-            result = self.send_producer("Urgent report.", "--urgent")
+        self.assertTrue(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+        self.assertEqual([message.text for message in self.relayed], ["Report after the socket closed."])
+
+    def test_director_timer_failure_delivers_without_counting_the_repeat_twice(self) -> None:
+        _ = self.director_batch()
+        (self.root / "refuse-producer-timer").touch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        body = "Deliver without a timer."
+        with mock.patch.object(review_hold, "keep_producer_message", wraps=review_hold.keep_producer_message) as keep:
+            for _attempt in range(2):
+                result = self.send_director(body)
+                self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(keep.call_count, 2)
+        self.assertEqual([message.text for message in self.relayed], [body, body])
+        self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+
+    def test_urgent_director_send_removes_a_pending_key_after_delivery(self) -> None:
+        _ = self.director_batch()
+        for index, (body, flags) in enumerate((
+                ("Urgent replacement.", ("--urgent",)),
+                ("URGENT: Replacement.", ()),
+                ("FAULT: Replacement.", ()),
+                ("OUTAGE: Replacement.", ()),
+                ("BLOCKED: Replacement.", ()),
+        )):
+            with self.subTest(body=body):
+                key = ("--key", f"director-replacement-{index}")
+                self.assertEqual(self.send_director(f"Replace report {index}.", *key).outcome, "kept")
+                result = self.send_director(body, *key, *flags)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertEqual(self.relayed[-1].text, body)
+                self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertEqual(len(self.relayed), 5)
+
+    def test_failed_urgent_director_send_preserves_the_pending_key(self) -> None:
+        _ = self.director_batch()
+        key = ("--key", "director-replacement")
+        self.assertEqual(self.send_director("Keep this report.", *key).outcome, "kept")
+        accepted = self.outcome
+        self.outcome = send.Result("failed", "fixture refusal")
+        self.assertEqual(self.send_director("Replacement.", *key, "--urgent").outcome, "failed")
+        self.outcome = accepted
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertIn("Keep this report.", self.relayed[-1].text)
+
+    def test_delivered_urgent_director_send_replaces_a_key_after_a_group_failure(self) -> None:
+        _ = self.director_batch()
+        key = ("--key", "director-replacement")
+        self.assertEqual(self.send_director("Replace this report.", *key).outcome, "kept")
+        self.assertEqual(self.send_director("Keep this report.").outcome, "kept")
+        accepted = self.outcome
+        self.outcome = send.Result("failed", "fixture refusal")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+        self.outcome = accepted
+        self.assertEqual(self.send_director("URGENT: Replacement.", *key).outcome, "sent")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertIn("Keep this report.", self.relayed[-1].text)
+        self.assertNotIn("Replace this report.", self.relayed[-1].text)
+
+    def test_once_per_key_uses_one_delivery_across_directors(self) -> None:
+        _ = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        flags = ("--key", "director-once", "--once-per-key")
+        first = self.send_director("Report to the first director.", *flags)
+        second = self.send_director("Report to the second director.", *flags, recipient="other")
+        self.assertEqual((first.outcome, second.outcome), ("sent", "skipped"))
+        self.assertEqual([message.text for message in self.relayed], ["Report to the first director."])
+        for identity in ("recipient", "other"):
+            self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director(identity)))
+
+    def test_sender_must_be_a_staff_member_and_send_as_itself(self) -> None:
+        _ = self.director_batch()
+        row = self.staff_rows["fixture"]
+        for kind in ("unit", "showrunner", "producer"):
+            with self.subTest(kind=kind):
+                self.staff_rows["fixture"] = replace(row, kind=kind,
+                    unit_type=staff.UnitDetails("direct") if kind == "unit" else staff.NotUnit())
+                self.assertEqual(self.send_director(f"Report from {kind}.").outcome, "kept")
+        self.assertEqual(self.send_director("Named sender.", "--from", "fixture").outcome, "sent")
+        del self.staff_rows["fixture"]
+        self.assertEqual(self.send_director("Sender outside staff.").outcome, "sent")
+        self.assertEqual([message.text for message in self.relayed], ["Named sender.", "Sender outside staff."])
+
+    def test_director_flush_retries_a_failed_reservation_before_newer_messages(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        self.outcome = send.Result("failed", "fixture transport refusal")
+        first = send.release_director_batch("recipient", force=True)
+        self.assertEqual(first.outcome, "failed", first.detail)
+        failed, = self.relayed
+        self.assertIsNotNone(failed.key)
+        self.assertEqual(self.send_director("Second report.").outcome, "kept")
+        self.relayed.clear()
+        self.outcome = send.Result("sent", "fixture delivered")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        original, next_group = self.relayed
+        self.assertEqual((original.key, original.text), (failed.key, failed.text))
+        self.assertNotEqual(next_group.key, original.key)
+        self.assertIn("Second report.", next_group.text)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+
+    def test_director_group_keeps_an_uncertain_reservation(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report with an unknown result.", "--key", "uncertain").outcome, "kept")
+        self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
+        result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result.outcome, "failed", result.detail)
+        key = review_hold.BatchRecipientKey.director("recipient")
+        reservation = review_hold.reserved_batch(key)
+        self.assertIsInstance(reservation, review_hold.ReservedMessageBatch)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "pending")
+        self.assertEqual(review_hold.reserved_batch(key), reservation)
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_offline_director_group_queues_one_copy_for_its_original_conversation(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report for the original conversation.").outcome, "kept")
+        (self.root / "sessions/recipient.json").unlink()
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId("replacement"))
+        queued = send.release_director_batch("recipient", force=True)
+        self.assertEqual(queued.outcome, "queued", queued.detail)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        entry, = send.read_queue(send.queue_path("session-recipient"))
+        self.assertEqual(entry["to"], "session:recipient")
+        self.assertIn("Report for the original conversation.", entry["text"])
+        self.assertEqual(self.relayed, [])
+
+    def test_pause_notice_stops_after_a_failed_director_group_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report before the pause.").outcome, "kept")
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, paused=staff.Paused(at.isoformat(), "operator", "maintenance"))
+        self.outcome = send.Result("failed", "fixture group refusal")
+        result = send.send(local_options(["--to", "session:recipient", "--from", "shutdown",
+                                         "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
+        self.assertEqual(result.outcome, "failed", result.detail)
+        self.assertIn("fixture group refusal", result.detail)
+        attempted, = self.relayed
+        self.assertIn("Report before the pause.", attempted.text)
+        self.assertTrue(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
+
+    def test_pause_notice_delivers_the_director_group_before_the_pause_prompt(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report before the pause.").outcome, "kept")
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, paused=staff.Paused(at.isoformat(), "operator", "maintenance"))
+        result = send.send(local_options(["--to", "session:recipient", "--from", "shutdown",
+                                         "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
         self.assertEqual(result.outcome, "sent", result.detail)
-        urgent = self.batch_text(self.relayed[3])
-        self.assertIn("Urgent report.", urgent)
-        self.assertIn("Report kept before the urgent one.", urgent)
+        group, notice = self.relayed
+        self.assertIn("Report before the pause.", group.text)
+        self.assertEqual(notice.text, review_hold.PAUSE_NOTICE)
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(json.loads(key.state_path.read_text())["paused"], [])
+
+    def test_director_group_release_uses_the_original_conversation_after_retirement(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report before retirement.").outcome, "kept")
+        del self.staff_rows["recipient"]
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        delivered, = self.relayed
+        self.assertIn("Report before retirement.", delivered.text)
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+
+    def test_director_group_releases_before_overflow_and_sends_a_large_message_directly(self) -> None:
+        at = self.director_batch()
+        first, second, large = "a" * 20_000, "b" * 20_000, "c" * 33_000
+        self.assertEqual(self.send_director(first).outcome, "kept")
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=1)):
+            self.assertEqual(self.send_director(second).outcome, "kept")
+            delivered, = self.relayed
+            self.assertIn(first, delivered.text)
+            self.assertEqual(self.send_director(large).outcome, "sent")
+        self.assertEqual(self.relayed[1].text, large)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertIn(second, self.relayed[2].text)
+        self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
 
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
@@ -3552,6 +3779,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         self.session("recipient", "Recipient")
+        self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], kind="session", unit_type=staff.NotUnit())
         row = sessions.addressed("session:recipient", sessions.live_sessions())
         assert row is not None
         with (mock.patch.object(send, "relay", REAL_RELAY),
@@ -4907,6 +5135,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         stopped = fault.startswith("exit-")
         delayed_receipt = fault == "exit-before-batch-receipt"
         batch_fault = delayed_receipt or fault in ("exit-before-batch-write", "exit-after-batch-acceptance")
+        if not batch_fault:
+            self.staff_rows[recipient] = replace(self.staff_rows[recipient], kind="session", unit_type=staff.NotUnit())
         options = local_options(["--to", address, "--key", fault, "--timeout", "3",
                                  "--from", "fixture", "--summary", "Notice", "--text", f"Notice for {fault}"]
                                 + (["--review-delivery"] if review_rejection else [])

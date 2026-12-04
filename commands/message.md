@@ -21,8 +21,14 @@ description: Read agent message rules and delivery.
   The delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
   The delay starts at the first kept message or nate's last typed input in the producer's tab, whichever is later.
   A peer prompt leaves the release time unchanged.
-- A showrunner gets a group only while nate types in its tab: a normal message waits until `producer_batch_minutes` after his last input there.
-  With no recent input, the showrunner gets the message at once.
+- A showrunner, unit director, or producer can send a message to a director group.
+  The sender uses its own staff identity and omits `--from`.
+  The recipient is a live Claude showrunner or unit director with a confirmed socket.
+  The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
+  The group arrives in one message with each sender and sent time.
+  Urgent messages, explicit socket addresses, and `--once-per-key` use direct delivery.
+  The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
+  If the next message would exceed the group limit, the current group sends first.
 - Use `send.py --urgent` or start the text with `URGENT:` when nate must act before a merge, data loss, or stall.
   An active producer receives the urgent text and the kept group in one delivery.
   A paused producer receives messages with the pause continuation.
