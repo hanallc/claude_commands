@@ -6362,17 +6362,28 @@ const refresh = createPageRefresh(tick);
             _ = fixture.run_pass()
             fixture.clock.advance(1)
             step = placement_request(fixture)
-            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            busy = placement.TemporaryExclusion("busy")
+            _ = publish_candidate(fixture, step, busy)
             request = replace(step,
                 identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)),
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
-            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            reason = reply.wait.reason
-            self.assertEqual(reason.cause if isinstance(reason, admission_records.HeadAdmissionStatus) else reason,
-                             admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host))
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
+            assert isinstance(reply.wait, wire.PlacementResourceWait)
+            events: list[str] = []
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput(on_event=events.append, local_reason="").resource_wait(reply.wait)
+            self.assertEqual(events, ['resource {"resource":"mac","reason":"busy","holder":{"kind":"none"}}'])
+            self.assertEqual(output.getvalue().splitlines(), ["waiting for mac: busy"])
+            self.assertIn(placement.CandidateEligibility(step.constraints.candidates[0].destination, busy),
+                          reply.eligibility)
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
+            waiting, = view.reading.view.waiting
+            assert isinstance(waiting.reason, admission_records.HeadAdmissionStatus), waiting.reason
+            limit = admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host)
+            self.assertEqual(waiting.reason.cause, limit)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
             snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
             with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
@@ -6384,6 +6395,7 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
+            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(limit)} · mac: busy")
 
     def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
@@ -6413,8 +6425,13 @@ const refresh = createPageRefresh(tick);
         page = self.mac_wait_during_local_pressure_page()
         expected = "natedev: memory pressure · mac: busy"
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        row, = cast(list[dict[str, object]], payload["waiters"])
+        order_note = "Newest eligible copy starts first"
+        row["order_note"] = order_note
         tips, table = self.render_assignment_table(payload)
         self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
+        self.assertEqual(table.count(expected), 1)
+        self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
         self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
 
     def verify_call_page(self) -> memory_feed.MemoryPage:
@@ -6832,6 +6849,41 @@ const refresh = createPageRefresh(tick);
         last_pid = last.run.pid if isinstance(last.run, LiveBuildRun) else last.pid
         self.assertEqual([row.get("first_in_line", False) for row in page["waiters"]],
                          [row["pid"] == last_pid for row in page["waiters"]])
+
+    def test_gpu_floor_wait_stays_visible_without_a_place_or_a_head(self) -> None:
+        gib = admission_records.GIB
+        inputs = replace(reservation_reading().explanation.decided_from,
+                         host=admission_records.HostMemory(2 * gib, 60 * gib))
+        floor: admission_records.Waiter = {"pid": 200, "start_time": "200", "need": 9 * gib, "since": 100,
+            "step": "build", "folder": "/fixture/hana", "gpu_claim": "hana-gpu"}
+        ordinary: admission_records.Waiter = {"pid": 201, "start_time": "201", "need": 9 * gib, "since": 101,
+            "step": "nextest", "folder": "/fixture/demo", "unit": "compiler"}
+        follower: admission_records.Waiter = {**ordinary, "pid": 202, "start_time": "202", "since": 102}
+        policy = replace(admission_policy_fixture(), safety_bytes=3 * gib)
+        for rows in ([floor], [floor, ordinary, follower]):
+            ordered = [(self.root / str(row["pid"]), row) for row in rows]
+            reading = gate.queue_read_from(replace(inputs, ordered=ordered), policy)
+            publish_fixture_view(self.root / "buildlog" / "admission", reading, ADMISSION_NOW)
+            page = memory_feed.reading()
+            waiters = page["waiters"]
+            with self.subTest(rows=len(rows), check="place"):
+                self.assertEqual([row.get("place") for row in waiters], list(range(len(rows))))
+            with self.subTest(rows=len(rows), check="head"):
+                self.assertEqual([row["pid"] for row in waiters if row.get("first_in_line")],
+                                 [ordinary["pid"]] if len(rows) > 1 else [])
+                self.assertNotIn("head_room", waiters[0])
+            with self.subTest(rows=len(rows), check="reason"):
+                self.assertEqual(waiters[0]["reason"], "memory safety floor (3.0 GiB)")
+                local_waits = [wait for wait in waiters[0]["machine_waits"] if wait["machine"] == "natedev"]
+                self.assertEqual(codec.snapshot_value(local_waits),
+                                 [{"machine": "natedev", "place": {"kind": "OutsideMemoryLine"},
+                                   "reason": "memory safety floor (3.0 GiB)"}])
+                if len(rows) > 1:
+                    self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory"),
+                                  waiters[1]["machine_waits"])
+                    self.assertEqual(waiters[2]["reason"], "behind compiler: nextest, which waits for free memory")
+                    self.assertEqual([row["pid"] for row in waiters if row.get("show_reason")],
+                                     [ordinary["pid"], follower["pid"]])
 
     def test_fits_follows_the_walk_room_check(self) -> None:
         # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.

@@ -42,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders, waiting_rows
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
@@ -57,7 +58,9 @@ from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
 )
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import (
+    FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
+)
 from scripts.production.test_gate_default_placement import placed
 from scripts.test_times.gate_record import GateTimeLimit
 
@@ -360,6 +363,59 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
+
+    def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            for index, outer in enumerate(({}, {testing_folders.RUN_FOLDER_ENV: str(parent / "outer")})):
+                with self.subTest(outer=outer):
+                    module = parent / f"module-{index}"
+                    module.mkdir()
+                    environment = gate.test_module_environment(
+                        module, {"XDG_STATE_HOME": str(parent / "caller-state"), **outer})
+                    # The runner consumes the module lease before loading tests.
+                    del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                    self.assertEqual(environment[build_folders.GATE_MODULE_TEMP_DIR], str(module))
+                    self.assertEqual(environment.get(testing_folders.RUN_FOLDER_ENV), str(module))
+                    self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
+
+            with self.subTest(module="replaced with a link"):
+                live = parent / "live"
+                module = live / "module"
+                peer = live / "peer"
+                module.mkdir(parents=True)
+                peer.mkdir()
+                alias = parent / "alias"
+                alias.symlink_to(live, target_is_directory=True)
+                configuration = parent / "config"
+                write_private_build_roots(configuration / "build_folders.conf", parent / "fixture-build", host_name())
+                with mock.patch.dict(os.environ, {build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+                    environment = gate.test_module_environment(alias / module.name,
+                                                               {**os.environ, "CONF_DIR": str(configuration)})
+                del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                markers = (build_folders.GATE_MODULE_TEMP_DIR, testing_folders.RUN_FOLDER_ENV)
+                probe = """from pathlib import Path
+import sys
+from scripts.lib import build_folders
+with build_folders.build_folder_use(Path(sys.argv[1])):
+    print("module access")
+"""
+                command = [sys.executable, "-S", "-c", probe, str(alias / module.name)]
+                for marker in markers:
+                    self.assertEqual(environment[marker], str(module))
+                result = subprocess.run(command, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "module access\n")
+                _ = module.rename(live / "former")
+                module.symlink_to(peer, target_is_directory=True)
+                for marker in markers:
+                    with self.subTest(marker=marker):
+                        child = {name: value for name, value in environment.items() if name not in markers or name == marker}
+                        refused = subprocess.run(command, env=child, capture_output=True, text=True,
+                                                 timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                        self.assertIn("LiveBuildRootInTest", refused.stderr)
 
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1519,7 +1575,7 @@ gate.run_gate_suites = fail_suites
         existing.mkdir(parents=True)
         for inherited in (temporary / "missing-module", existing, self.root):
             with (self.subTest(inherited=inherited),
-                  mock.patch.dict(self.environment, {gate.GATE_MODULE_TEMP_DIR: str(inherited)}),
+                  mock.patch.dict(self.environment, {build_folders.GATE_MODULE_TEMP_DIR: str(inherited)}),
                   mock.patch.object(gate, "gate_temporary", wraps=gate.gate_temporary) as allocate):
                 self.clear_gate_events()
                 result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
@@ -1540,6 +1596,7 @@ gate.run_gate_suites = fail_suites
         inherited_run.mkdir(parents=True)
         deep_tmpdir = gate_root / "gate-invocation-abcdefghijklmnopqrstuvwxyz"
         deep_tmpdir.mkdir()
+        caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
             for inherited in (gate_root, inherited_run, deep_tmpdir):
                 with self.subTest(mode=flag, inherited=inherited):
@@ -1547,10 +1604,12 @@ gate.run_gate_suites = fail_suites
                     job_folders: list[Path] = []
 
                     def prepare_module(root: Path, environment: dict[str, str]) -> dict[str, str]:
+                        self.assertEqual(environment["XDG_STATE_HOME"], caller_state)
                         job_folders.append(root)
                         return prepare(root, environment)
 
-                    environment = {"TMPDIR": str(inherited), "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+                    environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
+                                   "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
                           mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
@@ -1913,6 +1972,130 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(code, 0, output.getvalue())
         self.assertIn("style sync: invalid production", output.getvalue())
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "integration"))
+
+
+@final
+class NightlyCheckoutTests(MergeGateFixture):
+    def test_nightly_runs_the_fetched_copy_or_reports_a_start_failure(self) -> None:
+        module = self.checkout / "scripts/production/nightly_fixture.py"
+        self.write(module, 'RESULT = "result from the fetched commit"\n')
+        script = self.checkout / "scripts/production/gate.py"
+        fetched = dedent("""\
+            import os
+            from scripts.production.nightly_fixture import RESULT
+
+            with os.fdopen(int(os.environ["CLAUDE_NIGHTLY_START_FD"]), "wb", buffering=0) as confirm:
+                confirm.write(b"1")
+            print(RESULT)
+            raise SystemExit(7)
+            """)
+        old_parser = dedent("""\
+            import argparse
+
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--nightly", action="store_true")
+            for name in ("repo", "merge-branch", "unit-branch", "checkpoint", "previous-checkpoint",
+                         "unit", "phase", "body", "main-repo", "ssh", "production"):
+                parser.add_argument(f"--{name}")
+            parser.parse_args()
+            """)
+        shim = self.checkout / "scripts/lib/py"
+        normal_shim = shim.read_text()
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.copies import copies
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_source_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    Path({str(module)!r}).write_text('RESULT = "result from the promoted source"\\n')
+                    yield clone
+
+            copies.standing = change_source_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        cases = (
+            ("started", 7, "result from the fetched commit"),
+            ("permission", 1, "Permission denied"),
+            ("shim", 127, "status 127 before it confirmed startup"),
+            ("parser", 2, "status 2 before it confirmed startup"),
+        )
+        for stage, status, detail in cases:
+            with self.subTest(stage=stage):
+                self.write(script, old_parser if stage == "parser" else fetched)
+                self.write(shim, "#!/bin/sh\nexit 127\n" if stage == "shim" else normal_shim)
+                shim.chmod(0o644 if stage == "permission" else 0o755)
+                _ = self.commit(self.checkout, "Set up the nightly child")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(detail, output)
+                if stage == "started":
+                    self.assertNotIn("result from the promoted source", output)
+                    self.assertNotIn("Nightly notice:", output)
+                    self.assertNotIn("Fixture build folder sweep", output)
+                else:
+                    self.assertEqual(output.count("Nightly notice:"), 1, output)
+                    self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+                if stage == "parser":
+                    self.assertIn("unrecognized arguments: --nightly-copy-commit", output)
+
+    def test_nightly_child_refuses_a_different_head(self) -> None:
+        write_nightly_child_program(self.checkout, dedent("""\
+            from scripts.production import nightly_run
+
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            nightly_run.tell_not_run = lambda *args: print("Fixture child notice")
+            raise SystemExit(gate.main())
+            """))
+        base = self.commit(self.checkout, "Add the nightly child fixture")
+        self.write(self.checkout / "subject.txt", "fetched\n")
+        checkpoint = self.commit(self.checkout, "Set the nightly checkpoint")
+        _ = self.git(self.checkout, "push", "origin", "integration")
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.production import nightly_run, showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = gate.copies.standing
+            tell = nightly_run.tell_not_run
+
+            def observe_notice(branch, production, reason):
+                print("Fixture notice reason:", reason)
+                tell(branch, production, reason)
+
+            @contextmanager
+            def change_head_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    gate.checked_git(clone, "reset", "--hard", {base!r})
+                    yield clone
+
+            gate.copies.standing = change_head_after_copy
+            nightly_run.tell_not_run = observe_notice
+            gate._sweep_nightly_build_folders = lambda: print("Fixture build folder sweep")
+            """)
+        result = self.run_gate("--nightly", "--checkout", str(self.unit), own_process=True, preamble=preamble)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Nightly checkout HEAD is {base}, expected {checkpoint}", output)
+        self.assertEqual(output.count("Nightly notice:"), 1, output)
+        self.assertIn("status 1 before it confirmed startup", output)
+        self.assertNotIn("Fixture child notice", output)
+        self.assertEqual(output.count("Fixture build folder sweep"), 1, output)
+        self.assertEqual(self.module_events(), [])
 
 
 @final
