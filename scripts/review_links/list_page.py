@@ -8285,7 +8285,7 @@ function bindFeedbackForm(form,view=tableView){
     clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
-    if(stale){
+    if(stale && !(questionRead && result.detail_closed)){
      if(reopened && !removeConfirmedClosed) return;
      hold.restore();
      view.preserveRecordRowTop(()=>{
@@ -8301,8 +8301,8 @@ function bindFeedbackForm(form,view=tableView){
      view.preserveRecordRowTop(()=>{
       if((scheduleWrite || schedule?.scope || result.detail_closed) && result.detail_html && result.detail_revision)
        presentListDetail(item,result,view);
-      nextForm=applySavedState(result,{keepDetailFocus:changesParking,hasDetail:true});
-      closeSavedCard();
+      nextForm=applySavedState(result,{keepDetailFocus:changesParking,hasDetail:true,metadataOnly:stale});
+      if(!stale) closeSavedCard();
       view.applyAction();
       if(result.detail_unavailable)
        view.showActionResult(item,submission,'Item '+item.dataset.number,

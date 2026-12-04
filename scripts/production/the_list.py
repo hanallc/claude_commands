@@ -4328,7 +4328,9 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
             moment = now()
             changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
             moved = _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, moment)
-            return _clear_unread(moved) if not unread_answer_ids(moved) else moved
+            if unread_answer_ids(moved):
+                return moved
+            return _record_cleared_question_updates(item, _clear_unread(moved), moment)
         if answer is list_exchange.QuestionWithoutAnswer.CLOSED:
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now())
     if closed_question_left_working(changed):
@@ -5308,6 +5310,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = replace(changed, log=(*changed.log, *entries),
                               unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
                               else changed.unread_since)
+            changed = _record_cleared_question_updates(item, changed, moment)
             _validate(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
@@ -7945,6 +7948,11 @@ def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) ->
             yield log[index]
 
 
+def _ends_kept_question_updates(event: LogContent) -> bool:
+    return (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
+            or isinstance(event, FieldChange) and event.action == "Closed")
+
+
 def question_read_kept_updates(item: ListItem) -> bool:
     """Check if a Question read kept an ask or park unread."""
     if item.question_kind is NoQuestionItem.ORDINARY or not isinstance(item.unread_since, datetime):
@@ -7953,10 +7961,18 @@ def question_read_kept_updates(item: ListItem) -> bool:
         event = change.what
         if isinstance(event, MarkedReadKeepingUpdates):
             return True
-        if (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
-                or isinstance(event, FieldChange) and event.action == "Closed"):
+        if _ends_kept_question_updates(event):
             break
     return False
+
+
+def _record_cleared_question_updates(before: ListItem, after: ListItem, moment: datetime) -> ListItem:
+    """Record when an edit reads the updates that Mark read kept unread."""
+    if (after.unread_since is NoTimestamp.UNSET and question_read_kept_updates(before)
+            and after.unread_at is NoTimestamp.UNSET
+            and not any(_ends_kept_question_updates(change.what) for change in after.log[len(before.log):])):
+        return replace(after, log=(*after.log, ItemChange(moment, MarkedRead(), PAGE_SOURCE)))
+    return after
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:

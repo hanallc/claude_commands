@@ -4009,29 +4009,47 @@ window.fetch=()=>new Promise(resolve=>{
  check(words.value==='' && posts===2,'A confirmed save clears the submitted words.');
 """)
 
-        with self.subTest(change="Go ask after the read form opens"):
-            news = console.NewsRequest(self.root / "reviews")
-            previous = list_page.waiting_updates(news)
-            item = self.answered_list_question()
-            with (patch.object(settings_page, "studio_shows_closed", return_value=True),
-                  self.studio_review_server() as origin):
-                self.open_studio_review_fixture(origin, "#show=answered")
-                self.studio_review_check(f"await openRow(row({item.number}));")
-                _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
-                                     what="Run the gate.", why="The layout fits.", config=False,
-                                     requester=MORTY.id, source=MORTY.name)
-                self.studio_review_check(r"""
+        for dismiss in (False, True):
+            with self.subTest(change="Go ask after the read form opens", dismiss=dismiss):
+                news = console.NewsRequest(self.root / "reviews")
+                previous = list_page.waiting_updates(news)
+                exchange = replace(answered, source_key=f"submission/question/read-close-{dismiss}")
+                with the_list.lock_exchange_source(exchange.source_key) as source:
+                    destination = the_list.file_exchanges(source, (exchange,), exchange.question,
+                        linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+                item = the_list.load(destination.keeper, f"L{destination.number}")
+                with (patch.object(settings_page, "studio_shows_closed", return_value=True),
+                      self.studio_review_server() as origin):
+                    self.open_studio_review_fixture(origin, "#show=answered")
+                    self.studio_review_check(f"await openRow(row({item.number}));")
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
+                                         what="Run the gate.", why="The layout fits.", config=False,
+                                         requester=MORTY.id, source=MORTY.name)
+                    self.studio_review_check(r"""
  const item=()=>row(ITEM_NUMBER);
  const detail=()=>recordDetails(item());
  const fetchPage=window.fetch.bind(window);
- let releaseRefresh;
- const refreshHeld=new Promise(held=>{
-  window.fetch=(url,options)=>url===location.pathname && options?.method!=='POST'
-   ? new Promise(resolve=>{releaseRefresh=()=>resolve(fetchPage(url,options));held();})
-   : fetchPage(url,options);
- });
+ let releaseRead,releaseRefresh,holdRead,holdRefresh;
+ const readHeld=new Promise(held=>{holdRead=held;});
+ const refreshHeld=new Promise(held=>{holdRefresh=held;});
+ document.querySelector('[data-list]').dataset.undoEnabled='false';
+ window.fetch=(url,options)=>{
+  if(url!==location.pathname) return fetchPage(url,options);
+  if(options?.method!=='POST')
+   return new Promise(resolve=>{releaseRefresh=()=>resolve(fetchPage(url,options));holdRefresh();});
+  const read=fetchPage(url,options);
+  return DISMISS ? read.then(response=>new Promise(resolve=>{
+   releaseRead=()=>resolve(response);holdRead();
+  })) : read;
+ };
  try{
   detail().querySelector('[value="read"]').click();
+  if(DISMISS){
+   await readHeld;
+   item().querySelector('.list-toggle').click();
+   check(!recordIsOpen(item()),'The user dismisses the card before the save response.');
+   releaseRead();
+  }
   await until(()=>item()?.dataset.state==='Closed');
   await refreshHeld;
   check(item().hidden && item().dataset.unread==='false','The read Question leaves Answered.');
@@ -4045,12 +4063,12 @@ window.fetch=()=>new Promise(resolve=>{
   window.fetch=fetchPage;
   releaseRefresh?.();
  }
-""".replace("ITEM_NUMBER", str(item.number)))
-            saved = the_list.load(MORTY.id, item.id)
-            self.assertIs(saved.state, the_list.ItemState.CLOSED)
-            self.assertIs(saved.unread_at, the_list.NoTimestamp.UNSET)
-            self.assertFalse(any(isinstance(change.what, the_list.MarkedReadKeepingUpdates) for change in saved.log))
-            self.assertEqual(list_page.waiting_updates(news), previous)
+""".replace("ITEM_NUMBER", str(item.number)).replace("DISMISS", json.dumps(dismiss)))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                self.assertIs(saved.unread_at, the_list.NoTimestamp.UNSET)
+                self.assertFalse(any(isinstance(change.what, the_list.MarkedReadKeepingUpdates) for change in saved.log))
+                self.assertEqual(list_page.waiting_updates(news), previous)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_need_you_total_counts_the_question_chips(self) -> None:
@@ -4243,6 +4261,22 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertIs(read.state, the_list.ItemState.WORKING)
                 self.assertIs(read.parked_until, the_list.ParkUntilDelivered.DELIVERED)
                 self.assertEqual(list_page.waiting_updates(news), {f"{row.keeper}/{identity}/{NOW.isoformat()}"})
+
+        with self.subTest(change="park after Go clears the retained ask"):
+            _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            shown = self.rendered_list_read(the_list.load(row.keeper, identity), status)
+            ask = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.GO, target=OWNER.id,
+                                   what="Run the gate.", why="The layout fits.", config=False,
+                                   requester=row.keeper, source=MORTY.name)
+            _ = list_page.submit(status.root, urlencode(shown), status)
+            read = the_list.load(row.keeper, identity)
+            self.assertIs(read.state, the_list.ItemState.WORKING)
+            self.assertTrue(the_list.question_read_kept_updates(read))
+            granted = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate")
+            self.assertIs(granted.item.unread_at, the_list.NoTimestamp.UNSET)
+            parked = the_list.park(row.keeper, identity, the_list.ParkUntilDelivered.DELIVERED, source=MORTY.name)
+            self.assertFalse(the_list.question_read_kept_updates(parked))
+            self.assertFalse(list_page.waiting_updates(news))
 
         _ = path.write_text(working)
 
