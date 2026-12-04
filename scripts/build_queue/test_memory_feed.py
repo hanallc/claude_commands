@@ -1497,13 +1497,13 @@ process.stdout.write($("leftover-rows").innerHTML);
         empty, = [row for row in empty_targets["waiters"] if row["pid"] == 8100]
         self.assertTrue(original.get("key"))
         self.assertEqual(original.get("key"), empty.get("key"))
-        cases = (
+        unsupported = "the target does not support this repository"
+        cases: tuple[tuple[memory_feed.MemoryPage, list[tuple[str, int, str]], str], ...] = (
             (before, [("natedev", 2, "memory"), ("mac", 4, "the target is busy"), ("mac-linux", 1, "—"),
                       ("aws", 1, "AWS slot")], "aws: cloud slots full"),
             (after, [("natedev", 1, "its turn"), ("mac", 3, "the target is busy"), ("aws", 1, "AWS slot")],
-             "mac-linux: the target does not support this repository · aws: cloud slots full"),
-            (empty_targets, [], "natedev: the target does not support this repository · "
-             "mac-linux: the target does not support this repository · aws: the target does not support this repository"),
+             f"mac-linux: {unsupported} · aws: cloud slots full"),
+            (empty_targets, [], f"natedev: {unsupported} · mac-linux: {unsupported} · aws: {unsupported}"),
         )
         for page, expected, because in cases:
             main = next(row for row in page["waiters"] if row["pid"] == 8100)
@@ -5742,8 +5742,13 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
                              {"runs_on": "Mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
-    def macroute_page(self, *, local_reason: str = "", mac_state: Literal["claim", "hold", "outage"] = "claim",
-                      claim_matches: bool = True) -> memory_feed.MemoryPage:
+    def macroute_page(self, *, local_reason: str = "",
+                      mac_state: Literal["claim", "hold", "outage", "free", "staging hold", "two holds",
+                                         "staging only", "staging second"] = "claim",
+                      claim_matches: bool = True, mac_only: bool = False, placement_reason: str = "",
+                      folders: tuple[Path, ...] = (), hold_owner: bool = False, recorded_scope: bool = False,
+                      scope_lookups: list[str] | None = None, pinned_target: str = "",
+                      linux_only_package: str = "") -> memory_feed.MemoryPage:
         """Build three rows from their recorded placement routes."""
         from scripts.build_targets import targets
         from scripts.build_targets.target_config import SshTarget
@@ -5751,34 +5756,78 @@ const refresh = createPageRefresh(tick);
 
         reading = queued_reading(captured_reading(host=admission_records.HostMemory(
             0, 60 * admission_records.GIB)), ("build", "mend", "direct"))
-        routes = (target_config.ANY_ELIGIBLE_TARGET, target_config.WRITES_TREE,
-                  target_config.LocalRequired(local_reason) if local_reason else admission_records.DIRECT_CARGO)
-        rows = tuple(replace(row, pid=8100 + index, step=step, route=route,
-                             reason=admission_records.NeedsMemory(need=row.need, free=0))
-                     for index, (row, step, route) in enumerate(zip(
-                         reading.view.waiting[:3], ("build", "mend", "build"), routes, strict=True)))
-        reading = replace(reading, view=replace(reading.view, waiting=rows))
         # The Mac fit note reads the claim folder, so the running job has its claim there too.
         record: claim_state.ProcessBoundClaim = {
             "claim_id": "fixture", "episode": "fixture", "attempt": "fixture", "submitting_session": "", "pid": 4242,
             "proc_start": "1", "what": "nextest hana_catalyst", "worktree": "/fixture/hana_catalyst",
             "since": datetime.now(UTC).isoformat()}
         claim = claim_state.HeldClaim(RepositoryScope("hana_catalyst"), self.root / "claim.json", record)
+        step_scope = claim.scope if claim_matches else RepositoryScope("another-repository")
+
+        def lookup_scope(_paths: claim_state.StatePaths, folder: str) -> claim_state.ClaimScope:
+            if scope_lookups is not None:
+                scope_lookups.append(folder)
+            return step_scope
+
+        first_route: target_config.StepRoute = target_config.MAC_ONLY if mac_only else target_config.ANY_ELIGIBLE_TARGET
+        if pinned_target:
+            first_route = target_config.PinnedTarget(pinned_target)
+        routes = (first_route, target_config.WRITES_TREE,
+                  target_config.LocalRequired(local_reason) if local_reason else admission_records.DIRECT_CARGO)
+        rows = tuple(replace(row, pid=8100 + index, step=step, route=route,
+                             reason=admission_records.NeedsMemory(need=row.need, free=0))
+                     for index, (row, step, route) in enumerate(zip(
+                         reading.view.waiting[:3], ("build", "mend", "build"), routes, strict=True)))
+        if folders:
+            rows = tuple(replace(rows[0], pid=8100 + index, folder=str(folder), since=rows[0].since - index)
+                         for index, folder in enumerate(folders))
+        if hold_owner:
+            holder_session = "staging-hold" if pinned_target == "mac-staging" else "fixture-hold"
+            rows = (replace(rows[0], session_id=holder_session), *rows[1:])
+        if linux_only_package:
+            rows = (replace(rows[0], package=linux_only_package), *rows[1:])
+        if placement_reason or recorded_scope:
+            eligibility_state = (placement.TemporaryExclusion(placement_reason) if placement_reason
+                                 else placement.AllowedHost())
+            destination = placement.PlacementDestination("mac", "mac", "mac", step_scope)
+            candidate = placement.CandidateEligibility(destination, eligibility_state)
+            eligible = ("mac",) if mac_only else ("natedev", "mac")
+            placed = rows if recorded_scope else rows[:1]
+            rows = tuple(replace(row, placement_candidates=(candidate,), placement_targets=eligible)
+                         for row in placed) + rows[len(placed):]
+        reading = replace(reading, view=replace(reading.view, waiting=rows))
+        hold = targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),
+                            targets.UntilReleased(), targets.HolderSession("fixture-hold"))
         states = {
             "claim": targets.Running((targets.running_job(claim),)),
-            "hold": targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),
-                                 targets.UntilReleased(), targets.HolderSession("fixture-hold")),
+            "hold": hold,
             "outage": targets.Unreachable("fixture outage"),
+            "free": targets.Free(),
+            "staging hold": targets.Free(),
+            "two holds": hold,
+            "staging only": targets.Free(),
+            "staging second": hold,
         }
         snapshots = (targets.TargetSnapshot(SshTarget("mac", "macos", self.root / "mac.conf"),
-                     (states[mac_state],), (claim,), eligibility.NO_BACKOFF),)
+                     (states[mac_state],), (claim,) if mac_state == "claim" else (), eligibility.NO_BACKOFF),)
+        if mac_state in ("staging hold", "two holds", "staging only", "staging second"):
+            staging_hold = replace(hold, holder="staging owner", holder_session=targets.HolderSession("staging-hold"))
+            staging = targets.TargetSnapshot(SshTarget("mac-staging", "macos", self.root / "mac-staging.conf"),
+                                             (staging_hold,), (), eligibility.NO_BACKOFF)
+            if mac_state == "staging only":
+                snapshots = (staging,)
+            elif mac_state == "staging second":
+                snapshots = (*snapshots, staging)
+            else:
+                snapshots = (staging, *snapshots)
+        policy = (target_config.ExcludedTarget(snapshots[0].target, "linux_only") if linux_only_package
+                  else eligibility.KnownRepository("handler", "/r"))
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
               mock.patch.object(mac_test, "run_is_live", return_value=True),
               mock.patch.object(mac_test, "state_paths", return_value=claim_state.StatePaths(self.root, "mac")),
-              mock.patch.object(mac_test, "target_claim_scope", return_value=claim.scope if claim_matches
-                                else RepositoryScope("another-repository")),
+              mock.patch.object(mac_test, "target_claim_scope", side_effect=lookup_scope),
               mock.patch.object(target_availability, "read_snapshots", return_value=snapshots),
-              mock.patch.object(build_targets, "step_policy", return_value=eligibility.KnownRepository("handler", "/r"))):
+              mock.patch.object(build_targets, "step_policy", return_value=policy)):
             return memory_feed.reading()
 
     def test_direct_request_reason_reaches_the_waiter_page(self) -> None:
@@ -6056,20 +6105,101 @@ const refresh = createPageRefresh(tick);
 
 
     def test_queued_tooltips_use_the_verify_route_or_the_direct_command_reason(self) -> None:
-        cases: tuple[tuple[Literal["claim", "hold", "outage"], bool, str, str], ...] = (
-            ("claim", True, "busy with nextest hana_catalyst", "busy with nextest hana_catalyst"),
-            ("claim", False, "busy with nextest hana_catalyst", "—"),
-            ("hold", False, "blocked by fixture owner until released", "blocked by fixture owner until released"),
-            ("outage", False, "unreachable, fixture outage", "unreachable, fixture outage"),
+        hold = "build hold by fixture owner until released — fixture hold"
+        disk = "the target needs more disk space"
+        cases: tuple[tuple[Literal["claim", "hold", "outage", "free", "staging hold", "two holds"],
+                           bool, bool, str, str, str, bool], ...] = (
+            ("claim", True, False, "", "Mac: busy with nextest hana_catalyst", "busy with nextest hana_catalyst", False),
+            ("claim", False, False, "", "Mac: busy with nextest hana_catalyst", "—", False),
+            ("hold", False, False, "", "Mac: blocked by fixture owner until released", hold, False),
+            ("hold", False, True, "", "", hold, False),
+            ("hold", False, False, "blocked", "", hold, False),
+            ("staging hold", False, False, "blocked", "", "blocked", False),
+            ("two holds", False, False, "blocked", "", hold, False),
+            ("hold", False, False, "disk", "", disk, False),
+            ("hold", False, False, "disk", "", disk, True),
+            ("hold", False, True, "", "", "memory", True),
+            ("free", False, False, "blocked", "", "blocked", False),
+            ("outage", False, False, "blocked", "", "blocked", False),
+            ("outage", False, False, "", "Mac: unreachable, fixture outage", "unreachable, fixture outage", False),
         )
-        for mac_state, claim_matches, mac_note, mac_reason in cases:
-            with self.subTest(mac_state=mac_state, claim_matches=claim_matches):
-                rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches)["waiters"]
-                self.assertEqual([row.get("mac_text") for row in rows], [f"Mac: {mac_note}", "", ""])
-                self.assertEqual([row.get("runs_on") for row in rows], ["natedev or Mac", "natedev only", "natedev only"])
-                self.assertEqual(rows[0]["machine_waits"], [
-                    memory_feed.MachineWait(machine="natedev", place=1, reason="memory"),
+        for mac_state, claim_matches, mac_only, placement_reason, mac_note, mac_reason, hold_owner in cases:
+            with self.subTest(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
+                              placement_reason=placement_reason, hold_owner=hold_owner):
+                rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
+                                          placement_reason=placement_reason, hold_owner=hold_owner)["waiters"]
+                self.assertEqual([row.get("mac_text") for row in rows], [mac_note, "", ""])
+                route = "Mac only" if mac_only else "natedev or mac" if placement_reason else "natedev or Mac"
+                self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev only", "natedev only"])
+                waits = [] if mac_only else [memory_feed.MachineWait(machine="natedev", place=1, reason="memory")]
+                self.assertEqual(rows[0]["machine_waits"], [*waits,
                     memory_feed.MachineWait(machine="mac", place=1, reason=mac_reason)])
+
+        staging_hold = "build hold by staging owner until released — fixture hold"
+        pinned_cases: tuple[tuple[Literal["hold", "two holds", "staging only", "staging second"],
+                                  bool, str, str, str], ...] = (
+            ("two holds", False, "mac-staging", "", staging_hold),
+            ("staging only", False, "mac-staging", "", staging_hold),
+            ("staging second", False, "mac-staging", "", staging_hold),
+            ("staging second", True, "mac-staging", "", "memory"),
+            ("hold", True, "", "fixture", "memory"),
+        )
+        for mac_state, hold_owner, pinned_target, linux_only_package, reason in pinned_cases:
+            with self.subTest(mac_state=mac_state, pinned_target=pinned_target, hold_owner=hold_owner,
+                              linux_only_package=linux_only_package):
+                row, *_ = self.macroute_page(mac_state=mac_state, pinned_target=pinned_target, hold_owner=hold_owner,
+                                            linux_only_package=linux_only_package)["waiters"]
+                target = pinned_target or "natedev"
+                self.assertEqual(row.get("targets"), [target])
+                self.assertEqual(row["machine_waits"], [memory_feed.MachineWait(machine=target, place=1,
+                    reason=reason)])
+                self.assertEqual(row.get("because"), "" if hold_owner else staging_hold)
+                if hold_owner:
+                    if linux_only_package:
+                        self.assertEqual(row.get("mac_text"), "Mac: no, fixture is Linux only")
+                    else:
+                        self.assertEqual(row.get("mac_text"), "")
+                    self.assertNotIn("mac_state", row)
+                    self.assertNotIn("because_parts", row)
+
+    def test_queued_tooltips_reuse_mac_repository_scopes_across_readings(self) -> None:
+        folders = tuple(self.root / name for name in ("first", "second", "third", "new"))
+        for folder in folders:
+            (folder / ".git").mkdir(parents=True)
+            _ = (folder / ".git/config").write_text("[core]\n")
+        changed = folders[0] / ".git/config"
+        for label, active, edit_config in (
+            ("first read", folders[:3], False),
+            ("same folders", folders[:3], False),
+            ("new folder", folders[1:], False),
+            ("new config", folders[:3], True),
+        ):
+            with (self.subTest(label=label),
+                  mock.patch.object(target_availability, "working_claims", wraps=target_availability.working_claims) as live):
+                if edit_config:
+                    _ = changed.write_text("[remote \"origin\"]\nurl = /other\n")
+                lookups: list[str] = []
+                rows = self.macroute_page(folders=active, recorded_scope=True, scope_lookups=lookups)["waiters"]
+                self.assertEqual([row["machine_waits"][-1]["reason"] for row in rows],
+                                 ["busy with nextest hana_catalyst"] * 3)
+                self.assertEqual(lookups, [])
+                self.assertEqual(live.call_count, len(active))
+        updated = self.macroute_page(folders=folders[:1], recorded_scope=True, claim_matches=False)["waiters"]
+        self.assertEqual(updated[0]["machine_waits"][-1]["reason"], "—")
+
+    def test_legacy_mac_waits_read_the_current_scope_on_each_feed_read(self) -> None:
+        folder = self.root / "legacy"
+        for matches, expected in ((True, "busy with nextest hana_catalyst"), (False, "—")):
+            with self.subTest(matches=matches):
+                lookups: list[str] = []
+                row, = self.macroute_page(folders=(folder,), claim_matches=matches, scope_lookups=lookups)["waiters"]
+                self.assertEqual(row["machine_waits"][-1]["reason"], expected)
+                self.assertEqual(lookups, [str(folder)])
+        mac = snapshot(MAC, targets.Free())
+        routes = target_availability.MacRoutes((mac,), {}, UTC)
+        with mock.patch.object(target_availability, "working_claims", return_value=()) as live:
+            self.assertEqual(memory_feed.mac_wait_reason(routes, str(folder), ()), "")
+            live.assert_called_once_with(mac)
 
     def test_head_room_rows_are_inside_the_queue_cap_and_add_up(self) -> None:
         gib = admission_records.GIB
@@ -8895,6 +9025,8 @@ def write_browser_fixture(folder: Path) -> None:
         pages["aws_slot_wait"] = json.loads(memory_feed.page_json(
             fixture.aws_slot_wait_page(reserve_first=True, include_placement=True)))
         pages["macroute_held"] = json.loads(memory_feed.page_json(fixture.macroute_page(mac_state="hold")))
+        pages["macroute_hold_fallback"] = json.loads(memory_feed.page_json(fixture.macroute_page(
+            mac_state="free", placement_reason="blocked by fixture owner until released")))
         pages["macroute_other_repository"] = json.loads(memory_feed.page_json(fixture.macroute_page(claim_matches=False)))
         pages["macroute"] = json.loads(memory_feed.page_json(fixture.macroute_page()))
         pages["macroute_reason"] = json.loads(memory_feed.page_json(fixture.macroute_page(

@@ -1085,10 +1085,10 @@ def step_runs_on(route: target_config.StepRoute, routes: target_availability.Mac
     """The targets that can take a natedev queue step: a route that limits the step first, else the Mac routes."""
     if isinstance(route, target_config.LocalRequired):
         return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
-    if mac_only_route(route, routes):
-        return RunsOn((MAC_TARGET,))
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
+    if isinstance(route, target_config.MacOnly):
+        return RunsOn((MAC_TARGET,))
     return local_runs_on(routes.route_fit(route, step, folder, package))
 
 
@@ -1107,16 +1107,21 @@ def unit_name(unit: str) -> str:
 
 
 def target_notes(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
-                 package: str | admission_records.PackageNotRecorded) -> TargetNotes:
+                 package: str | admission_records.PackageNotRecorded, *,
+                 candidates: Sequence[placement.CandidateEligibility] = (), waiting_session: str = "") -> TargetNotes:
     """State the route reason once and name any Mac hold."""
     runs_on = step_runs_on(route, routes, step, folder, package)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
+    owns_hold = mac_hold_owned_by(routes, waiting_session)
     notes: TargetNotes = {"runs_on": runs_on.text(), "targets": list(runs_on.targets),
-                          "because": route_reason(runs_on.reason),
-                          "mac_text": "" if route_excludes_mac else
-                          target_availability.mac_reason(routes.route_fit(route, step, folder, package))}
-    if mac_only_route(route, routes) and (holds := routes.holds(folder)):
+                          "because": route_reason(runs_on.reason), "mac_text": ""}
+    if not route_excludes_mac:
+        fit = routes.route_fit(route, step, folder, package)
+        # For a held Mac, an allowed route gets its note from the hold.
+        if not (owns_hold and isinstance(fit, target_availability.Allowed)):
+            notes["mac_text"] = target_availability.mac_reason(fit)
+    if not owns_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
         notes["because"] = route_reason(holds)
         notes["mac_state"] = holds
         notes["mac_text"] = ""
@@ -1235,7 +1240,9 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
                       routes: target_availability.MacRoutes) -> TargetNotes:
-    return gate_placement_notes(step) or target_notes(step.route, routes, step.step, step.folder, step.package)
+    waiting_session = step.session_id if isinstance(step, admission_records.WaitingStep) else ""
+    return gate_placement_notes(step) or target_notes(step.route, routes, step.step, step.folder, step.package,
+                                                     candidates=step.placement_candidates, waiting_session=waiting_session)
 
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
@@ -2504,18 +2511,36 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             assert_never(reason)
 
 
-def mac_wait_reason(routes: target_availability.MacRoutes, folder: str) -> str:
-    """Name the hold or outage that affects this folder."""
+def mac_hold_owned_by(routes: target_availability.MacRoutes, session_id: str) -> bool:
+    """Check whether the session owns the hold on this Mac target."""
     mac = routes.mac
-    if isinstance(mac, targets.TargetSnapshot) and isinstance(mac.states[0], targets.Held):
-        fit = routes.state_fit(mac)
-        if isinstance(fit, target_availability.Allowed):
-            return fit.note
+    return (bool(session_id) and isinstance(mac, targets.TargetSnapshot)
+            and isinstance(state := mac.states[0], targets.Held)
+            and state.holder_session == targets.HolderSession(session_id))
+
+
+def mac_wait_reason(routes: target_availability.MacRoutes, folder: str,
+                    candidates: Sequence[placement.CandidateEligibility], *, session_id: str = "") -> str:
+    """Name the current Mac wait and use the repository scope from placement."""
+    if mac_hold_owned_by(routes, session_id):
+        return ""
+    mac = routes.mac
+    if isinstance(mac, targets.TargetSnapshot):
+        state = mac.states[0]
+        if isinstance(state, (targets.Free, targets.Running)):
+            for candidate in candidates:
+                destination = candidate.destination
+                if (destination.target == mac.target.name and destination.provider == "mac"
+                        and not isinstance(candidate.eligibility, placement.FixedExclusion)):
+                    jobs = "; ".join(claim.record["what"] for claim in target_availability.working_claims(mac)
+                                     if target_availability.same_repository(claim.scope, destination.scope))
+                    return "busy with " + jobs if jobs else ""
     return routes.holds(folder)
 
 
 def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNotes,
-                         routes: target_availability.MacRoutes) -> dict[str, str]:
+                         mac_routes_by_target: Mapping[str, target_availability.MacRoutes],
+                         note_routes: target_availability.MacRoutes) -> dict[str, str]:
     """Use the reason for each target in the waiting step's route."""
     admission_reason = ("" if isinstance(waiter.reason, admission_records.MachineChoiceWait)
                         else wait_why(waiter.reason))
@@ -2530,8 +2555,13 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
             recorded = next((state.reason for state in candidates
                              if not isinstance(state, placement.AllowedHost) and state.reason), "")
             reason = ("AWS slot" if recorded == "cloud slots full" else placement_reason_text(recorded)) or reason
-        if not reason and machine == MAC_TARGET:
-            reason = route_reason(notes.get("mac_state") or mac_wait_reason(routes, waiter.folder))
+        mac_routes = mac_routes_by_target.get(machine)
+        if mac_routes is not None:
+            mac_held = mac_routes.blocked()
+            if not reason or (mac_held and reason == "blocked"):
+                note = notes.get("mac_state", "") if mac_routes is note_routes and not mac_held else ""
+                reason = route_reason(note or mac_wait_reason(
+                    mac_routes, waiter.folder, waiter.placement_candidates, session_id=waiter.session_id)) or reason
         if not reason and not candidates and len(names) == 1 and not waiter.placement_targets:
             reason = admission_reason
         result[machine] = reason or "—"
@@ -4430,6 +4460,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     zone = user_zone()
     bump_progress = move_progress(admission)
     routes = target_availability.MacRoutes(snapshots, labels, zone)
+    if isinstance(snapshots, target_availability.SnapshotsUnreadable):
+        mac_routes_by_target = {MAC_TARGET: routes}
+    else:
+        mac_routes_by_target = {snapshot.target.name: routes if routes.is_mac(snapshot.target.name)
+                                else target_availability.MacRoutes((snapshot,), labels, zone)
+                                for snapshot in snapshots if snapshot.target.platform == "macos"}
     ci_readings = gate.ci_readings(entry.step.measured for entry in explanation.running)
     ci_units = ci_runner_units(ci_readings)
     ci_runners = frozenset(ci_runner_name(unit) for unit in ci_units)
@@ -4916,9 +4952,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 reason = f"behind {codec.select_queue_name(cause.head_name)}"
         else:
             reason = reason_phrase(waiter.reason, waiting)
+        route = waiter.route
+        note_routes = mac_routes_by_target.get(route.target, routes) if isinstance(route, target_config.PinnedTarget) else routes
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
-            "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
-        wait_reasons[place] = machine_wait_reasons(waiter, notes, routes)
+            "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, note_routes))
+        wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),

@@ -3022,7 +3022,16 @@ The feed counts placement waits in admission order for each target.
 The AWS slot queue uses its published order and its own count.
 An AWS launch with a reserved slot shows a dash for its place. It uses no place in the slot queue.
 The feed uses the admission reason for natedev and the placement reason for remote targets when available.
-The Mac line uses the hold for the step's repository when placement gives no reason.
+A specific placement reason, such as a disk wait, takes priority.
+The Mac line names an applicable build hold when placement reports `blocked` or gives no reason.
+The feed matches the hold to the target in the Machine tooltip.
+A pinned step uses its named target when placement has no target list.
+The hold text names the holder, the end time, and any recorded reason.
+A build hold permits work from the session that owns the hold.
+The hold owner's row and Machine tooltips show the step's wait.
+Without a placement reason, the Mac line can name an active claim for the step's repository.
+The feed uses the repository scope that placement records for the Mac.
+For older rows without a recorded scope, the feed reads the current Git configuration once per folder in each reading.
 A hold or outage for the whole Mac applies to all repositories.
 The Machine tooltip shows a dash if the queue has no reason for a target.
 A target outside the step's route has no line in the Machine tooltip.
