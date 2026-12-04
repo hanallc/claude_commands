@@ -7570,12 +7570,10 @@ print('200', end='')
             self.assertEqual(row.wait, wire.CloudSlotWait(1, reading.cloud_slots, ReservedCloudSlot()))
 
     def test_cloud_reservation_keeps_the_planned_callers_run(self) -> None:
-        pid = os.getppid()
-        started = admission_records.process_start_time(pid)
-        assert started is not None
-        run = wire.RunIdentity(pid, started)
+        with self.admission.loop_turn():
+            run = self.admission.run_owner()
         plan = admission_records.StepPlan(2, 3)
-        with (mock.patch.dict(os.environ, {'BUILDLOG_RUN': f'{pid}:{started}', 'BUILDLOG_STEP_PLAN': '2/3'}),
+        with (mock.patch.dict(os.environ, {'BUILDLOG_RUN': f'{run.pid}:{run.start_time}', 'BUILDLOG_STEP_PLAN': '2/3'}),
               cloud_gate.cloud_reservation(self.repo, self.root / 'planned.sidecar', gate.SuiteMode.GATE)):
             record, = self.admission.caller_reservations().values()
             self.assertEqual((record.run, record.plan), (run, plan))

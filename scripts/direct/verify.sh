@@ -1202,6 +1202,7 @@ finish_verify_verb_list() {
         rm -f -- "$VERIFY_PLAN_PROGRESS"
     fi
     finish_verify_run "$status"
+    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     finish_verify_script_pin
     exit "$status"
 }
@@ -1242,20 +1243,17 @@ run_verify_verbs() {
         offset=$((offset + length))
     done
     offset=0
-    # Close the startup helper before the children open their own helpers.
-    exec 70>&- 71<&-
-    unset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
     VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
     plan_total=$plan_remaining
+    # Keep the parent helper for plan cleanup. Each child opens its own helper.
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         plan_remaining=$((plan_remaining - counts[index]))
         env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
             VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
             bash "$VERIFY_START_DIR/verify.sh" \
-            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 &
+            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 70>&- 71<&- &
         status=0
         wait "$!" || status=$?
         VERIFY_VERB_PREVIOUS_JOB=$!
@@ -1315,7 +1313,9 @@ verify_helper() {
         *) set -- --normal "$@" ;;
     esac
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
-        if [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
+        # Plan cleanup has no wait output. The helper can capture its diagnostics.
+        if [[ "${3:-}" != end-step-plan ]] &&
+                [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
             export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
         fi
         # Read caller values before local variables can replace them.
@@ -5763,8 +5763,9 @@ run_lint_judgment() {
             fi
             lint_copy_begin
             clippy_tree_before="$(lint_fix_tree_key)"
+            local saved_followup=${VERIFY_PLAN_FOLLOWUP:-0} VERIFY_PLAN_FOLLOWUP=1
             for ((clippy_fix_pass=1; HOLD_LINT == 0 && clippy_fix_pass<=clippy_fix_limit; clippy_fix_pass++)); do
-                VERIFY_PLAN_FOLLOWUP=1 lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
+                lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
                 lint_rewrite fmt_cargo "${FMT_SCOPE[@]}"
                 clippy_tree_after="$(lint_fix_tree_key)"
                 if [[ -n "$clippy_tree_before" && "$clippy_tree_before" == "$clippy_tree_after" ]]; then
@@ -5776,6 +5777,7 @@ run_lint_judgment() {
                 fi
                 clippy_tree_before="$clippy_tree_after"
             done
+            VERIFY_PLAN_FOLLOWUP=$saved_followup
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0

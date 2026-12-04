@@ -5847,6 +5847,7 @@ class AdmissionServer:
         if ((started or not isinstance(ending, LocalGrantReturned))
                 and (record.step != "doc" or isinstance(record.plan, records.StepPlan))
                 and isinstance(record.place, wire.LocalPlace) and isinstance(record.run, wire.RunIdentity)
+                and not (isinstance(ending, TokenWaiting) and isinstance(record.plan, records.StepPlan))
                 and not record.plan_ended and self._run_alive(record.run)):
             if isinstance(record.slot_staff, records.NoEndedStepStaff):
                 row["slot_staff"] = step_staff(record.queue_waiter, self.host)
