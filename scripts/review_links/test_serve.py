@@ -7909,11 +7909,15 @@ addEventListener('DOMContentLoaded', async () => {
         headers = {"Accept": "*/*"}
         place = serve.LEGACY_DELIVERED_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            with patch.object(record_store, "state_root", return_value=self.root / "missing-list"):
+                missing = self.request(place, headers=headers)
             _ = path.write_text("Unreadable List record", encoding="utf-8")
             deferred = self.request(place, headers=headers)
             _ = path.write_text(saved, encoding="utf-8")
             refresh = self.request(place, headers=headers)
             navigation = self.request(place, headers={**headers, "Sec-Fetch-Mode": "navigate"})
+        self.assertEqual(missing.status, 503)
+        self.assertNotIn(b"data-script-version", missing.body)
         self.assertEqual(deferred.status, 503)
         self.assertNotIn(b"data-script-version", deferred.body)
         self.assertEqual(refresh.status, 200)
@@ -7966,7 +7970,8 @@ addEventListener('DOMContentLoaded', async () => {
  check(card.contentDocument.listItemHasWork(),'The item frame did not hold the draft.');
  old.history.replaceState(null,'','/console/delivered.html');
  const response=await old.fetch(old.location.pathname,{cache:'no-store'});
- const update=new old.DOMParser().parseFromString(await response.text(),'text/html');
+ const markup=await response.text();
+ const update=new old.DOMParser().parseFromString(markup,'text/html');
  const form=update.querySelector('[data-delivered]');
  check(response.ok && form,'The old tab did not receive a refresh marker.');
  const shown=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
@@ -7975,6 +7980,12 @@ addEventListener('DOMContentLoaded', async () => {
  check(result.busy==='','The refresh did not wait for the item draft.');
  check(old.location.pathname==='/console/delivered.html','The old tab reloaded while a draft was open.');
  check(words.value==='An unsaved draft.','The draft changed during the refresh.');
+ const documentFrame=document.createElement('iframe');
+ documentFrame.srcdoc=markup;
+ document.body.append(documentFrame);
+ await until(()=>documentFrame.contentWindow.location.pathname==='/console/studio.html' &&
+  delivered(documentFrame.contentDocument),'The refresh response did not open Studio as a document.');
+ documentFrame.remove();
  words.value='';
  words.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
  old.reloadWhenHoldEnds();
@@ -18812,6 +18823,26 @@ class SnapshotSweepTests(unittest.TestCase):
         with started_review_server(("127.0.0.1", 0), self.root):
             self.assertFalse(version.exists())
             self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
+
+    def test_server_start_removes_version_files_when_console_seen_is_invalid(self) -> None:
+        version = self.root / ".review-link-version.json"
+        lock = version.with_suffix(".json.lock")
+        seen = change_page.console_folder(self.root) / console.SEEN_NAME
+        depth = 10_000
+        nested = "[" * depth + "]" * depth
+        for label, saved in (("malformed", "{"), ("nested", nested)):
+            with self.subTest(seen=label):
+                _ = version.write_text("{}", encoding="utf-8")
+                lock.touch()
+                _ = seen.write_text(saved, encoding="utf-8")
+                with (redirect_stderr(StringIO()) as errors,
+                      started_review_server(("127.0.0.1", 0), self.root)):
+                    self.assertFalse(version.exists())
+                    self.assertFalse(lock.exists())
+                    self.assertEqual(seen.read_text(encoding="utf-8"), saved)
+                cleanup_errors = [line for line in errors.getvalue().splitlines()
+                                  if line.startswith("review-links Delivered cleanup:")]
+                self.assertEqual(len(cleanup_errors), 1)
 
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:
         now = 1_800_000_000.0

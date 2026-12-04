@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 import html
 import importlib
@@ -241,16 +242,19 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
 def remove_delivered_state(root: Path) -> None:
     """Remove the saved state of the retired Delivered page."""
     folder = root / change_page.CONSOLE_FOLDER
-    if (folder / SEEN_NAME).exists():
+    with ExitStack() as version_cleanup:
+        _ = version_cleanup.callback((root / ".review-link-version.json.lock").unlink, missing_ok=True)
+        _ = version_cleanup.callback((root / ".review-link-version.json").unlink, missing_ok=True)
+        if not (folder / SEEN_NAME).exists():
+            return
         with file_lock.exclusive(folder / SEEN_LOCK, wait=False) as result:
             if result is file_lock.LockResult.BUSY:
+                _ = version_cleanup.pop_all()
                 print("review-links Delivered cleanup: the console seen lock is busy", file=sys.stderr)
                 return
             seen = _read_seen(folder)
             if seen.pop("delivered", None) is not None:
                 _write_seen(folder, seen)
-    (root / ".review-link-version.json").unlink(missing_ok=True)
-    (root / ".review-link-version.json.lock").unlink(missing_ok=True)
 
 
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,

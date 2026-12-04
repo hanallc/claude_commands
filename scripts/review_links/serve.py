@@ -1800,7 +1800,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     and self.headers.get("Sec-Fetch-Mode") != "navigate"):
                 try:
                     with server.list_store_access(), server.staff_read_scope():
-                        rows = the_list.scan_list_records()
+                        rows = the_list.scan_list_records(require_root=True)
                 except (OSError, ValueError, RecursionError) as error:
                     print(f"review-links Delivered refresh: {error}", file=sys.stderr)
                     self.send_error(503)
@@ -1808,8 +1808,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 # The old script checks these keys for drafts before it reloads.
                 keys = "".join(f'<span data-delivered-key="{html.escape(f"{row.keeper}/{row.item.id}")}"></span>'
                                for row in rows)
-                self.html_response(200, (f'<div data-delivered>{keys}</div>'
-                                         '<meta data-page-status data-script-version="studio-delivered">').encode())
+                self.html_response(200, ('<!doctype html><title>Studio</title>'
+                                         f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
+                                         '<meta data-page-status data-script-version="studio-delivered">'
+                                         f'<div data-delivered>{keys}</div>').encode())
                 return None
             place = STUDIO_DELIVERED_PLACE
             if delivered_item:
@@ -5246,8 +5248,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIVE:
             try:
                 console.remove_delivered_state(self.root)
-            except (OSError, ValueError) as error:
-                print(f"review-links Delivered cleanup: {error}", file=sys.stderr)
+            except Exception as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"review-links Delivered cleanup: {detail}", file=sys.stderr)
             try:
                 tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
