@@ -463,7 +463,10 @@ class ActionTests(unittest.TestCase):
                     }, failure="missing" if unavailable else "none")
                     return response(argv, timeout=timeout, env=env)
 
-                with self.subTest(unavailable=unavailable), redirect_stderr(io.StringIO()) as errors:
+                verdict_store = root / "notify" / ("unavailable" if unavailable else "available")
+                with (self.subTest(unavailable=unavailable),
+                      patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(verdict_store)}),
+                      redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(self.cli_add("staff-a", command="go", runner=runner, tab="fusion"), (2, ""))
                     self.assertEqual(reviewed, [APPROVES, AFTER_GO, IF_NOTHING])
                     if unavailable:
