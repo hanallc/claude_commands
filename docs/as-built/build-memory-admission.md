@@ -726,7 +726,8 @@ The feed also marks repositories with eligible scaler candidates, scaler assignm
 Each shared cell shows its repository's run marks.
 A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
-The AWS Hana GPU tests cell shows the total GPU route limit and its run marks.
+The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
+The feed counts runs on `hana-gpu` in the AWS GPU tests cell only.
 AWS also applies `hana_gpu_runs_per_region` to each region.
 The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.

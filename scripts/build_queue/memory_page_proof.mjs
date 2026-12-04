@@ -1593,9 +1593,9 @@ try {
             const unavailable = ${JSON.stringify(readings.lane_limits_mac_unavailable.build_limits)};
             renderBuildLimits(unavailable);
             const unknown = values(macNateroids)[0];
-            const gpuActive = structuredClone(limits);
-            gpuActive.aws_hana_gpu.used = 2;
+            const gpuActive = ${JSON.stringify(readings.lane_limits_gpu_active.build_limits)};
             renderBuildLimits(gpuActive);
+            const activeGpuValues = values(gpuAws);
             const activeGpuMarks = marks(gpuAws);
             const activeCpuMarks = marks(hanaAws);
             renderBuildLimits(limits);
@@ -1613,7 +1613,7 @@ try {
               claudeMarks:marks(claudeAws), claudeTip:tip(claudeAws), shared:cell(claudeAws).textContent,
               cargoMarks:marks(cargoAws), cargoShared:cell(cargoAws).textContent, cargoTip:tip(cargoAws),
               hanaAws:values(hanaAws), gpuAws:values(gpuAws), hanaMarks:marks(hanaAws), gpuMarks:marks(gpuAws),
-              hanaTip:tip(hanaAws), gpuAwsTip:tip(gpuAws), activeGpuMarks, activeCpuMarks,
+              hanaTip:tip(hanaAws), gpuAwsTip:tip(gpuAws), activeGpuValues, activeGpuMarks, activeCpuMarks,
               gpuShared:[gpu, cell(gpuAws)].map(cell => cell.querySelector('.build-limit-note').textContent),
               hanaWait:hana.querySelector('[data-wait-count]')?.dataset.waitCount,
               gpuWait:gpu.querySelector('[data-wait-count]')?.dataset.waitCount, gpuTip:tip(gpu.dataset.tip),
@@ -1638,7 +1638,8 @@ try {
           assert.deepEqual(fixtureCard.gpuMarks, []);
           assert.deepEqual(fixtureCard.gpuShared, ['Shared','Shared']);
           assert.deepEqual(fixtureCard.activeCpuMarks, ['1 running']);
-          assert.deepEqual(fixtureCard.activeGpuMarks, ['2 running']);
+          assert.deepEqual(fixtureCard.activeGpuValues, ['4']);
+          assert.deepEqual(fixtureCard.activeGpuMarks, ['1 running']);
           assert.match(fixtureCard.hanaTip, /CPU limit/);
           assert.match(fixtureCard.gpuAwsTip, /GPU runs<\/dt><dd>0<\/dd>/);
           assert.equal(fixtureCard.hanaWait, '2');

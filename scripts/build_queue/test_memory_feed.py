@@ -6527,7 +6527,8 @@ const refresh = createPageRefresh(tick);
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
-    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False) -> memory_feed.MemoryPage:
+    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False,
+                         aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
         settings = conf.path("build_admission")
         original = settings.read_text()
@@ -6556,10 +6557,21 @@ const refresh = createPageRefresh(tick);
                 identity=replace(template.identity, folder=f"/fixture/{name}", session_id=f"cloud-{index}"))
                 for index, name in enumerate(("claude_commands", "cargo-liner")))
             reading = replace(cloud, cloud=cloud_runs, cloud_slots=8, cloud_slots_used=4)
+            if aws_gpu_running:
+                step = admission_records.RunningStep("hana-gpu-session", "Hana GPU tests", "nextest", "/fixture/hana",
+                    0, admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+                    pid=admission_records.PidNotRecorded(), started_at=inputs.now - 60,
+                    assignment_host="hana-gpu", assignment_target="hana-gpu")
+                run = admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
+                    0, 0, 0, owner="hana-gpu-run")
+                reading = replace(reading, view=replace(reading.view, running=(step,)),
+                    explanation=replace(reading.explanation, running=(run,)))
             background = limits_view.Background(frozenset(origins.values()),
                 limits_view.Metric("money", 2.0, 50.0, "USD"),
-                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),), aws_targets=frozenset({"hana-gpu"}),
-                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}))
+                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),),
+                aws_targets=frozenset({"hana-gpu"}),
+                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}),
+                hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4), int(aws_gpu_running)))
             mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
             mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
                                          claims_readable=True)
@@ -6592,6 +6604,13 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
         self.assertEqual([row.name for row in limits.repositories],
                          ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
+
+    def test_aws_gpu_run_does_not_change_the_cpu_lane(self) -> None:
+        limits = self.lane_limits_page(aws_gpu_running=True).get("build_limits")
+        assert limits is not None and limits.aws_hana_gpu is not None
+        cpu = next(row.aws for row in limits.repositories if row.name == "hana")
+        self.assertEqual(limits.aws_hana_gpu.used, 1)
+        self.assertEqual((cpu.used, cpu.limit), (1, 1))
 
     def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
         path = conf.path(limits_view.ADMISSION_SETTINGS)
@@ -8991,6 +9010,8 @@ def write_browser_fixture(folder: Path) -> None:
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
+            fixture.lane_limits_page(gpu_slots=0, aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))

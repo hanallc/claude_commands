@@ -261,7 +261,7 @@ class BuildLimits:
     mac_linux: MachineLimits | None = None
     lane_settings: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
     lane_read_at: float = 0.0
-    aws_hana_gpu: Metric | None = None
+    aws_hana_gpu: Cell | None = None
     shared_aws_gate_repositories: frozenset[str] = field(default_factory=frozenset[str])
 
 
@@ -433,7 +433,12 @@ class HanaCapacity:
     repository: str
     limit: int | None
     used: int | ReadingState
-    gpu: bool = False
+
+
+@dataclass(frozen=True)
+class HanaGpuCapacity:
+    limit: target_config.LaneLimit
+    claims: int | ReadingState
 
 
 @dataclass(frozen=True)
@@ -445,6 +450,7 @@ class Background:
     aws_targets: frozenset[str] = field(default_factory=frozenset[str])
     origins: Origins = field(default_factory=Origins)
     guest_lanes: int | ReadingState = ReadingState.OMITTED
+    hana_gpu: HanaGpuCapacity | ReadingState = ReadingState.OMITTED
 
 
 def hana_use(target: str, transport: HanaControlTransport, repository_key: str) -> int | ReadingState:
@@ -489,7 +495,7 @@ class HanaRoute:
 class AwsRoutes:
     hana: tuple[HanaRoute, ...] | Literal[ReadingState.UNAVAILABLE] = ()
     targets: frozenset[str] = field(default_factory=frozenset[str])
-    gpu: HanaCapacity | None = None
+    gpu: HanaGpuCapacity | ReadingState = ReadingState.OMITTED
 
 
 def aws_routes() -> AwsRoutes | ReadingState:
@@ -510,7 +516,7 @@ def aws_routes() -> AwsRoutes | ReadingState:
                 route_read_failed = True
     hana: list[HanaRoute] = []
     aws: set[str] = set()
-    gpu: HanaCapacity | None = None
+    gpu: HanaGpuCapacity | ReadingState = ReadingState.OMITTED
     for target in configured.values():
         if not isinstance(target, target_config.SshTarget) or target.platform != "linux":
             continue
@@ -526,13 +532,16 @@ def aws_routes() -> AwsRoutes | ReadingState:
                 else:
                     hana.append(HanaRoute(target.name, transport, workload.text("repository_identity"), 0))
             if isinstance(transport, HanaGpuNextestTransport):
-                limit = target_config.lane_count(target_config.enabled_lane_limit(settings, target.name, "hana"))
+                total = target_config.enabled_lane_limit(settings, target.name, "hana")
+                limit = (total if isinstance(total, target_config.ClosedLane) else
+                         target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    used = len(claim_state.read_claims(paths))
+                    claims = len(claim_state.read_claims(paths))
                 except (OSError, claim_state.StateReadError):
-                    used = ReadingState.UNAVAILABLE
-                gpu = HanaCapacity(conf.read(transport.settings).text("hana_gpu_repository"), limit, used, gpu=True)
+                    gpu = HanaGpuCapacity(limit, ReadingState.UNAVAILABLE)
+                else:
+                    gpu = HanaGpuCapacity(limit, claims)
         except (OSError, ValueError, KeyError):
             route_read_failed = True
     return AwsRoutes(ReadingState.UNAVAILABLE if route_read_failed else tuple(hana), frozenset(aws), gpu)
@@ -591,12 +600,10 @@ def background(history: frozenset[str] | ReadingState, money: Metric | ReadingSt
             tuple(HanaCapacity(route.repository_key, route.limit,
                                occupancy if isinstance(occupancy, ReadingState)
                                else occupancy.get(route, ReadingState.OMITTED)) for route in hana_routes))
-    if isinstance(hana, tuple) and aws.gpu is not None:
-        hana = (*hana, aws.gpu)
     spend_metric = Metric("money", None, None, "USD", unreadable=money is ReadingState.UNAVAILABLE)
     return Background(history, spend_metric if isinstance(money, ReadingState) else money,
                       cloud_slots, hana, aws.targets,
-                      Origins() if isinstance(origins, ReadingState) else origins, guest_lanes)
+                      Origins() if isinstance(origins, ReadingState) else origins, guest_lanes, hana_gpu=aws.gpu)
 
 
 def background_once(now: float, reading: records.QueueRead) -> Background:
@@ -1074,10 +1081,15 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         _ = row(name)
     if HANA_GPU_TESTS in settings.get("natedev", {}):
         _ = row("hana")
-    aws_hana_gpu = Metric("gpu", 0, 0) if isinstance(saved.hana, tuple) else None
-    if hana_gpu_runs or "hana-gpu" in saved.aws_targets:
+    aws_hana_gpu = Cell(limit=0, used=0, policy=CellPolicy.CONFIGURED) if isinstance(saved.hana, tuple) else None
+    if isinstance(saved.hana_gpu, HanaGpuCapacity):
         _ = row("hana")
-        aws_hana_gpu = Metric("gpu", hana_gpu_runs, gpu.slots)
+        limit = target_config.lane_count(saved.hana_gpu.limit)
+        aws_hana_gpu = Cell(limit=limit, used=hana_gpu_runs,
+                            policy=CellPolicy.NO_LIMIT if limit is None else CellPolicy.CONFIGURED)
+    elif hana_gpu_runs or "hana-gpu" in saved.aws_targets:
+        _ = row("hana")
+        aws_hana_gpu = Cell(used=hana_gpu_runs)
 
     for key in local_limits:
         origin = recorded_origin(key)
@@ -1247,25 +1259,19 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
 
     hana = () if isinstance(saved.hana, ReadingState) else tuple(dict.fromkeys(saved.hana))
     # Hana control aliases share one lifecycle controller.
-    control = tuple(capacity for capacity in hana if not capacity.gpu)
-    aws_by_repo: dict[str, list[HanaCapacity]] = {}
     hana_cpu_rows = {name for capacity in hana if (name := short_name(recorded_origin(capacity.repository)))}
     shared_gate_rows.difference_update(hana_cpu_rows)
     for capacity in hana:
         if name := short_name(recorded_origin(capacity.repository)):
-            if len(control) > 1 and not capacity.gpu:
-                row(name).aws.policy = CellPolicy.UNRESOLVED
-            else:
-                aws_by_repo.setdefault(name, []).append(capacity)
-    for name, capacities in aws_by_repo.items():
-        cell = row(name).aws
-        finite = [capacity.limit for capacity in capacities if capacity.limit is not None]
-        cell.limit = sum(finite) if len(finite) == len(capacities) else None
-        cell.policy = CellPolicy.CONFIGURED if cell.limit is not None else CellPolicy.NO_LIMIT
-        used = [capacity.used for capacity in capacities if isinstance(capacity.used, int)]
-        cell.used = sum(used) if len(used) == len(capacities) else None
-        if any(capacity.used is ReadingState.UNAVAILABLE for capacity in capacities):
-            cell.note = PAGE_WORDS["not_available"]
+            cell = row(name).aws
+            if len(hana) != 1:
+                cell.policy = CellPolicy.UNRESOLVED
+                continue
+            cell.limit = capacity.limit
+            cell.policy = CellPolicy.CONFIGURED if cell.limit is not None else CellPolicy.NO_LIMIT
+            cell.used = capacity.used if isinstance(capacity.used, int) else None
+            if capacity.used is ReadingState.UNAVAILABLE:
+                cell.note = PAGE_WORDS["not_available"]
 
     shared: list[Metric] = []
     for repository_key, limit in local_limits.items():
@@ -1316,7 +1322,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         for cell in (item.natedev, item.mac, item.aws):
             if cell.policy is CellPolicy.NO_LIMIT:
                 cell.runs.extend(cell.other)
-                if cell is not item.aws or name not in aws_by_repo:
+                if cell is not item.aws or name not in hana_cpu_rows:
                     cell.used = cell.other_used
                 elif cell.used is not None:
                     cell.used += cell.other_used
@@ -1341,8 +1347,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 item.aws.show_marks = item.aws.limit is None
 
     if aws_hana_gpu_waits:
-        aws_hana_gpu = (replace(aws_hana_gpu, waits=aws_hana_gpu_waits) if aws_hana_gpu is not None
-                        else Metric("gpu", None, None, waits=aws_hana_gpu_waits))
+        if aws_hana_gpu is None:
+            aws_hana_gpu = Cell()
+        aws_hana_gpu.waits = aws_hana_gpu_waits
     mac_heading = place_mac_counts(mac, rows, names) if mac is not None else MacHeading()
     room = explanation.room
     memory_used = room.cap_use / records.GIB if isinstance(room, records.MemoryRoom) else None
@@ -1355,7 +1362,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         limits.append(Metric("disk", disk.free_gib, disk.floor_gib, "GiB", "minimum", disk_waits))
     elif disk_waits:
         limits.append(Metric("disk", None, None, waits=disk_waits))
-    aws_active = cloud_used or hana_gpu_runs or any(isinstance(capacity.used, int) and capacity.used for capacity in hana)
+    gpu_claims = saved.hana_gpu.claims if isinstance(saved.hana_gpu, HanaGpuCapacity) else ReadingState.OMITTED
+    aws_active = (cloud_used or hana_gpu_runs or (isinstance(gpu_claims, int) and gpu_claims)
+                  or any(isinstance(capacity.used, int) and capacity.used for capacity in hana))
     aws_state = (PAGE_WORDS["in_use"] if aws_active else
                  PAGE_WORDS["not_available"] if saved.hana is ReadingState.UNAVAILABLE else "")
     cloud = Metric("cloud", cloud_used if not isinstance(cloud_slots, ReadingState) else None,

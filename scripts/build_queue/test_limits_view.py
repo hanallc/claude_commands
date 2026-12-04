@@ -114,6 +114,29 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(shown.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
         self.assertIn(step.folder, {checkout.folder for checkout in limits_view.active_checkouts(base)})
 
+    def test_aws_gpu_tests_show_their_configured_lane_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            root = Path(directory)
+            _ = write_config_fixture(root / "cloud_gate.conf")
+            for value, limit, policy in (
+                ("4", 4, limits_view.CellPolicy.CONFIGURED),
+                ("0", 0, limits_view.CellPolicy.CONFIGURED),
+                ("unlimited", None, limits_view.CellPolicy.NO_LIMIT),
+            ):
+                with self.subTest(value=value):
+                    _ = write_config_fixture(root / "build_targets.conf",
+                        "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n" +
+                        f"lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests={value}\n")
+                    with mock.patch.object(claim_state, "read_claims", return_value=()):
+                        routes = limits_view.aws_routes()
+                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None), 0,
+                        routes, {}, limits_view.Origins())
+                    shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
+                    gpu = shown.aws_hana_gpu
+                    assert gpu is not None
+                    self.assertEqual(gpu.limit, limit)
+                    self.assertEqual(gpu.policy, policy)
+
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         _ = write_config_fixture(fixture.root / "build_targets.conf",
             f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\nlanes.exempt_unit=natemerge\n")
