@@ -1778,6 +1778,12 @@ def blocking_waiter_text(place: str, label: str, need_gib: float) -> str:
     return " · ".join(part for part in (place, label) if part)
 
 
+def memory_safety_floor_text(reserve: int) -> str:
+    from scripts.build_queue.admission_records import GIB
+
+    return f"memory safety floor ({reserve / GIB:.1f} GiB)"
+
+
 @dataclass(frozen=True)
 class UnseenWaitHolder:
     pass
@@ -2004,7 +2010,7 @@ class WaitOutput:
             reasons = wait_reasons(snapshot)
         floor = ""
         if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
-            floor = f"memory safety floor ({cause.reserve / records.GIB:.1f} GiB)"
+            floor = memory_safety_floor_text(cause.reserve)
             reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:

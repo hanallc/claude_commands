@@ -3871,6 +3871,21 @@ renderWalk = reading => { painted = reading; };
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
 
+    def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
+        reason = "memory safety floor (3.0 GiB)"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": reason, "reason": reason},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "first_in_line": True}]}
+        html, hover = cast(list[str], self.page_expression(
+            "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('wait:fixture-wait-0', data)])", data, walk=True))
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        for index, place in enumerate(("—", "1")):
+            self.assertEqual(page.findtext(f".//tr[@data-tip='wait:fixture-wait-{index}']/td[@class='place']"), place)
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='wait-note']"), reason)
+        tooltip = ElementTree.fromstring(hover)
+        self.assertNotIn("Place in line", [label.text for label in tooltip.findall("dt")])
+        self.assertIn(reason, [value.text for value in tooltip.findall("dd")])
+
     def test_a_mac_only_wait_hover_names_what_holds_the_mac_below_can_run_on(self) -> None:
         reason = "held by research for Mac CI restore"
         for because in ("Mac is held", reason, ""):

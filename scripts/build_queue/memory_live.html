@@ -4304,8 +4304,8 @@ function renderWalk(d) {
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
-    if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
-    const place = w.kind === "cloud" ? "cloud" : String(localPosition);
+    if (w.kind !== "cloud" && w.place !== 0) localPosition = w.place ?? localPosition + 1;
+    const place = w.kind === "cloud" ? "cloud" : w.place === 0 ? "—" : String(localPosition);
     const tip = `wait:${w.key}`;
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4313,7 +4313,7 @@ function renderWalk(d) {
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
-    const reason = w.order_note
+    const reason = w.place === 0 ? w.reason : w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
@@ -4381,7 +4381,7 @@ function queueWithOrder(reading, line) {
     waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
 }
 
-// Cloud waits have no numbered place.
+// Cloud waits and floor waits have no numbered place.
 function queueRows(waiters, held) {
   const rows = [];
   let next = 0, position = 1;
@@ -4391,7 +4391,7 @@ function queueRows(waiters, held) {
       rows.push(held[next++]);
     }
     rows.push(row);
-    if (row.kind !== "cloud") position = (row.place ?? position) + 1;
+    if (row.kind !== "cloud" && row.place !== 0) position = (row.place ?? position) + 1;
   }
   return [...rows, ...held.slice(next)];
 }

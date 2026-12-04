@@ -1656,7 +1656,7 @@ class WaitRow(RowQueueNotes, NamedQueueRow):
 
 
 class MemoryWaitRow(WaitRow):
-    """A step that holds a place in the memory queue."""
+    """A step waits for local admission. Place zero means it waits outside the line."""
 
     place: int
     order_since: float
@@ -4780,14 +4780,17 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         checks[explanation.head.waiter.pid] = explanation.head.room
         order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
+    floor_waits = gate.gpu_floor_waits(parsed)
+    numbered_waiters = tuple(step for step in waiting if (step.pid, step.since) not in floor_waits)
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    positions = {waiter.pid: place for place, waiter in enumerate(numbered_waiters, 1)}
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
+        floor_wait = (waiter.pid, waiter.since) in floor_waits
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
         ci_label = recorded_ci_label(waiter, ci_runners)
@@ -4796,36 +4799,39 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
         target_text = " or ".join(targets)
-        if isinstance(cause, admission_records.HomeHeld):
-            reason = reason_phrase(waiter.reason, waiting)
+        if floor_wait and isinstance(cause, admission_records.NeedsMemory):
+            reason = admission_client.memory_safety_floor_text(cause.reserve)
+        elif isinstance(cause, admission_records.HomeHeld):
+            reason = reason_phrase(waiter.reason, numbered_waiters)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
             order = order_holds.get(waiter.pid)
             blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
+                       else admission_records.behind_place(cause, numbered_waiters))
             if blocker:
-                ahead = waiting[blocker - 1]
+                ahead = numbered_waiters[blocker - 1]
                 name = blocking_step_name(ahead, labels=labels, fallback_name=cause.head_name)
                 reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB)
             else:
                 reason = f"behind {codec.select_queue_name(cause.head_name)}"
         else:
-            reason = reason_phrase(waiter.reason, waiting)
+            reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
         shown_waiter = replace(waiter, step=job_step(job, waiter.step), unit=identity.unit)
         named = local_step_name(shown_waiter, owner, names, labels, ci_label, job)
         member = None
-        if place <= len(parsed.ordered):
+        if not floor_wait and place <= len(parsed.ordered):
             _, ordered_waiter = parsed.ordered[place - 1]
             if (ordered_waiter["pid"], ordered_waiter["since"]) == (waiter.pid, waiter.since):
                 row_id = ordered_waiter.get("move_id", "")
                 member = move_members.get(row_id)
         if member is not None:
             matched_move_ids.add(member.row_id)
-        waiting_position += 1
-        while waiting_position in kept_positions:
+        if not floor_wait:
             waiting_position += 1
+            while waiting_position in kept_positions:
+                waiting_position += 1
         if isinstance(named, NoNamedStep):
             continue
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
@@ -4837,12 +4843,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
                         # The walk's own room check decides "fits", so the page agrees with admission (List 1027).
-                        "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
+                        "fits": not floor_wait and not targets and not isinstance(cause, admission_records.HomeHeld)
                                 and (check.passes if check is not None else need <= captured.signed_room),
-                        "place": waiting_position,
+                        "place": 0 if floor_wait else waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
+                        "why": reason if floor_wait else
+                                "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
                         **local_call_notes(waiter),
                         **notes,
@@ -5010,17 +5017,19 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         unmatched_priority_lines = [head_facts.priority_entry_text(entry) for entry in unmatched_priority_entries]
         unmatched_priority_text = head_facts.priority_text(
             admission_records.QueuePriority(tuple(unmatched_priority_entries)))
-    if waiting_rows:
-        head_pid = waiting_rows[0]["pid"]
-        if isinstance(explanation.head, admission_records.HeadExplanation):
-            head = explanation.head.waiter
-            head_pid = head.run.pid if isinstance(head.run, LiveBuildRun) else head.pid
-        for waiting_row in waiting_rows:
-            if waiting_row["pid"] == head_pid:
-                waiting_row["first_in_line"] = True
-                if isinstance(explanation.head, admission_records.HeadExplanation) and explanation.head.decision.state == "hold":
-                    waiting_row["head_room"] = head_room(explanation.head.room, explanation.room, ram)
-                break
+    head = explanation.head
+    for waiting_row in waiting_rows:
+        if not waiting_row.get("place"):
+            continue
+        if isinstance(head, admission_records.HeadExplanation):
+            step = head.waiter
+            head_pid = step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid
+            if (waiting_row["pid"], waiting_row["since"]) != (head_pid, step.since):
+                continue
+            if head.decision.state == "hold":
+                waiting_row["head_room"] = head_room(head.room, explanation.room, ram)
+        waiting_row["first_in_line"] = True
+        break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
     for running_row in work_rows:
