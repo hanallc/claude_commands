@@ -1711,7 +1711,7 @@ def _command_copy(
     release_source: Callable[[Path], None] | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
-    from scripts.build_queue import first_step
+    from scripts.build_queue import admission_client, admission_records, first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     job = command_job(command)
@@ -1736,6 +1736,11 @@ def _command_copy(
                     merge = NO_MERGE
                 admission = first_step.admitted_run(command, source, targets=gate_targets,
                                                     place_unnamed_gate=place_unnamed_gate, replaces=replaces)
+                if not isinstance(verify_command(command), VerifyCommand):
+                    plan = admission_client.caller_step_plan()
+                    if isinstance(plan, admission_records.NoStepPlan):
+                        plan = admission_records.StepPlan(1, 1)
+                    _ = scope.enter_context(admission_client.declared_step(plan))
                 admitted = scope.enter_context(admission)
                 tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label, command=command))
                 admitted.handoff(tree)
@@ -3745,7 +3750,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
     source = Path(args.repo or "").resolve()
-    from scripts.build_queue import first_step
+    from scripts.build_queue import admission_client, admission_records, first_step
     from scripts.build_targets.gate_targets import uses_parent_reservation
 
     if command_program(command) not in GATE_SCRIPTS:
@@ -3763,7 +3768,8 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     if not targets.names and uses_parent_reservation(tuple(command)):
         result = run()
     else:
-        with first_step.admitted_run(command, source, targets=targets) as admitted:
+        with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
+              first_step.admitted_run(command, source, targets=targets) as admitted):
             admitted.handoff(source)
             result = run()
             admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)

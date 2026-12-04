@@ -47,6 +47,7 @@ from scripts.lib import conf
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, LiveBuildRun, NoLiveBuildRun
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service, queue_view, queue_evidence
+from scripts.build_queue import admission_records as records
 from scripts.build_queue import queue_place as shell_place
 from scripts.build_targets.target_config import MAC_ONLY, PinnedTarget
 from scripts.build_queue.admission_test_support import queue_decision, AdmissionFixture, InjectedCrash, only_admitted, caller_admission
@@ -5454,7 +5455,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         admission = caller_admission(self, self.root, self.environment)
-        grants: list[tuple[str, wire.RunIdentity | wire.NoRun]] = []
+        grants: list[tuple[str, wire.RunIdentity | wire.NoRun, records.StepPlan | records.NoStepPlan]] = []
         observed_grants: set[str] = set()
 
         def capture(reply: wire.Reply) -> wire.Reply:
@@ -5463,7 +5464,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                 record, = (record for record in admission.server.reservations.values()
                     if record.reservation_id == grant.reservation)
                 observed_grants.add(grant.reservation)
-                grants.append((record.step, record.run))
+                grants.append((record.step, record.run, record.plan))
             return reply
 
         admission.server.reply_filter = capture
@@ -5480,8 +5481,9 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                     output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, 0, output + errors)
                 self.assertEqual([grant[0] for grant in grants], [step])
-                for name, run in grants:
+                for name, run, plan in grants:
                     self.assertIsInstance(run, wire.RunIdentity, name)
+                    self.assertEqual(plan, records.StepPlan(1, 1), name)
                 self.assertEqual(admission.caller_reservations(), {})
 
 

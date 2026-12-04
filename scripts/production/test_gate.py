@@ -650,6 +650,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                         self.assertEqual(checkout, source)
                         self.assertEqual(targets.names, ("mac-linux",))
                         self.assertTrue(place_unnamed_gate)
+                        self.assertEqual(admission_client.caller_step_plan(), admission_records.StepPlan(1, 1))
                         record_gate_event(source, "admit")
                         try:
                             yield admitted

@@ -438,6 +438,22 @@ class FoundRun:
     run: LiveBuildRun | NoLiveBuildRun
 
 
+@dataclass(frozen=True)
+class NoStepPlan:
+    """The caller sent no step plan."""
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """The current step and the number of steps in the run."""
+    number: int
+    count: int
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.number <= self.count:
+            raise ValueError("the step number must be within the plan")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -467,6 +483,8 @@ class Reservation(TypedDict):
     build_run: NotRequired[LiveBuildRun | NoLiveBuildRun]
     run_origin: NotRequired[CallerRun | FoundRun]
     slot_staff: NotRequired[StaffId | NoEndedStepStaff]
+    step_plan: NotRequired[StepPlan]
+    step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
 
 
@@ -966,17 +984,81 @@ class HoldPredatesStepFacts(_FieldlessTag):
     """The saved hold records its memory but has no facts about the ended step."""
 
 
+class HoldQueuePlaceNotRecorded(_FieldlessTag):
+    """The saved hold has no queue place."""
+
+
+HOLD_QUEUE_PLACE_NOT_RECORDED = HoldQueuePlaceNotRecorded()
+
+
 @dataclass(frozen=True)
+class HoldQueuePlace:
+    """The queue place of the step that left the hold."""
+
+    unit: str
+    order_since: float
+    since: float
+    pid: int
+
+
+@dataclass(frozen=True)
+class TimedHold:
+    """The idle hold expires at the deadline."""
+
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PlannedHold:
+    """The hold follows the plan and starts when the step ends."""
+
+    ended_at: float
+    plan: StepPlan
+
+
+@dataclass(frozen=True, init=False)
 class BetweenStepsSlot:
-    """The run retains memory between steps until the slot expires."""
+    """The run retains memory while it waits for its next step."""
+
     run: LiveBuildRun
     reservation: str
     bytes: int
-    expires_at: float
+    lifetime: TimedHold | PlannedHold
     identity: EndedStepFacts | HoldPredatesStepFacts
-    # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
-    # A retry after a memory stop needs at least this much (List 888).
+    # The peak is zero when no sample exists.
+    # A retry after a memory stop needs at least the sampled peak (List 888).
     ended_peak: int = field(default=0, kw_only=True)
+    queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = field(default=HOLD_QUEUE_PLACE_NOT_RECORDED, kw_only=True)
+    first_step_handoff: bool = field(default=False, kw_only=True)
+
+    def __init__(self, run: LiveBuildRun, reservation: str, bytes: int, lifetime: TimedHold | PlannedHold | float,
+                 identity: EndedStepFacts | HoldPredatesStepFacts, *, ended_peak: int = 0,
+                 queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = HOLD_QUEUE_PLACE_NOT_RECORDED,
+                 first_step_handoff: bool = False) -> None:
+        # Older Python callers pass the timed deadline directly.
+        object.__setattr__(self, "run", run)
+        object.__setattr__(self, "reservation", reservation)
+        object.__setattr__(self, "bytes", bytes)
+        if not isinstance(lifetime, (TimedHold, PlannedHold)):
+            lifetime = TimedHold(lifetime)
+        object.__setattr__(self, "lifetime", lifetime)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "ended_peak", ended_peak)
+        object.__setattr__(self, "queue_place", queue_place)
+        object.__setattr__(self, "first_step_handoff", first_step_handoff)
+
+    @property
+    def expires_at(self) -> float:
+        """Return the deadline for older Python callers of a timed hold."""
+        if isinstance(self.lifetime, TimedHold):
+            return self.lifetime.expires_at
+        raise AttributeError("a planned hold has no deadline")
+
+    @property
+    def order_time(self) -> float:
+        """Keep the existing order of timed and planned holds."""
+        lifetime = self.lifetime
+        return lifetime.ended_at if isinstance(lifetime, PlannedHold) else lifetime.expires_at
 
 
 @dataclass(frozen=True)
@@ -1345,6 +1427,40 @@ class QueueMoveUnavailable(_FieldlessTag):
     """The service did not publish an order that supports moves."""
 
 
+class NoAwsGateRefusal(_FieldlessTag):
+    """The local step has no AWS switch or slot refusal to report."""
+
+
+class AwsGateOff(_FieldlessTag):
+    """A switch excludes the AWS gate from the run."""
+
+
+@dataclass(frozen=True)
+class AwsGateLimitReached:
+    """The AWS gate cannot start because its places are in use."""
+
+    used: int
+    limit: int
+
+
+AwsGateRefusal = NoAwsGateRefusal | AwsGateOff | AwsGateLimitReached
+
+AWS_LABEL = "AWS"
+OFF_LABEL = "off"
+CLOUD_GATE_REPOSITORY = "claude_commands"
+USAGE_COUNT_FORMAT = "{used} of {limit}"
+
+
+def aws_gate_state_text(state: AwsGateRefusal) -> str:
+    """Use the Build limits labels for the AWS gate state."""
+    if isinstance(state, AwsGateOff):
+        return f"{AWS_LABEL}: {OFF_LABEL}"
+    if isinstance(state, AwsGateLimitReached):
+        count = USAGE_COUNT_FORMAT.format(used=state.used, limit=state.limit)
+        return f"{AWS_LABEL} {CLOUD_GATE_REPOSITORY}: {count}"
+    return ""
+
+
 @dataclass(frozen=True)
 class WaitingStep:
     """The waiting step holds its caller, memory need, wait reason, and run identity."""
@@ -1372,6 +1488,7 @@ class WaitingStep:
     # "failed" or "waiting": the run took the place of an older run of its unit (rules 13 and 20).
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -1517,6 +1634,8 @@ class RunningStep:
     execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionNotStarted()
     assignment_host: str = ""
     assignment_target: str = field(default="", kw_only=True)
+    # Older snapshots have no episode and attempt key.
+    assignment_key: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
@@ -1715,6 +1834,14 @@ class QueueExplanation:
 
 
 @dataclass(frozen=True)
+class PlannedHoldOrder:
+    """Give waiter and successor positions before the local pass filters the queue."""
+
+    waiter_positions: dict[str, int] = field(default_factory=dict[str, int])
+    successor_positions: dict[str, int] = field(default_factory=dict[str, int])
+
+
+@dataclass(frozen=True)
 class QueueInputs:
     """Keep queue evidence separate from the admission policy."""
     ordered: Sequence[tuple[Path, Waiter]]
@@ -1729,6 +1856,7 @@ class QueueInputs:
     waiter_orders: dict[str, PriorityUnit | NormalOrder] = field(default_factory=dict, kw_only=True)
     order_captured: bool = field(default=False, kw_only=True)
     slots: tuple[RunSlot, ...] = field(default=(), kw_only=True)
+    planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
@@ -2644,6 +2772,7 @@ class AdmissionWaitSnapshot:
     head_reason: WaitReason = ReadyForAdmission()
     holder: WaitHolder = field(default_factory=NoHolder)
     blocker_phrase: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:

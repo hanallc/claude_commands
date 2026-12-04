@@ -1,4 +1,5 @@
 """Select the default build targets for an unassigned gate."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,11 +36,13 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
             and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation))
 
 
-def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
+def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget, *,
+                          read_settings: Callable[[Path], conf.ConfigRead] | None = None) -> str:
     """Read the reason when a scaler switch is off."""
     if not registry.value(f"enabled.{target.name}", conf.on_off, default=True, recover_invalid=False):
         return "off"
-    if not conf.read(target.settings).value("enabled", conf.on_off, default=False, recover_invalid=False):
+    settings = (read_settings if read_settings is not None else conf.read)(target.settings)
+    if not settings.value("enabled", conf.on_off, default=False, recover_invalid=False):
         return placement.CLOUD_GATE_OFF_REASON
     return ""
 

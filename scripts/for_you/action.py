@@ -38,6 +38,10 @@ class ActionStoreError(ValueError):
     """An action cannot be read or changed safely."""
 
 
+class ActionNotFound(ActionStoreError):
+    """The action file does not exist."""
+
+
 class ActionClearCheck(Enum):
     UNCHANGED_SINCE_CREATION = "unchanged since creation"
     CURRENT_ACTION = "current action"
@@ -265,7 +269,7 @@ class ActionStore:
         try:
             record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise ActionStoreError(f"Unknown action: {canonical}") from None
+            raise ActionNotFound(f"Unknown action: {canonical}") from None
         except (OSError, ValueError, TypeError, RecursionError) as error:
             raise ActionStoreError(f"{identity}.json: {error}") from error
         if record.key != canonical:

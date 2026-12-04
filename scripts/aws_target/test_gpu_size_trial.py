@@ -2226,6 +2226,7 @@ class FakeGpuAws:
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
         self.allow_regional_buckets = False
+        self.concurrent_bucket_create = False
         self.bucket_policy_errors: set[str] = set()
         self.regional_buckets: dict[str, str] = {}
         self.regional_objects: dict[str, dict[str, bytes]] = {}
@@ -2363,7 +2364,7 @@ class FakeGpuAws:
         elif service == 'sts' and operation == 'get-caller-identity':
             reply = {'Account': '123456789012'}
         elif operation == 'head-bucket':
-            if bucket not in self.regional_buckets:
+            if bucket not in self.regional_buckets or self.concurrent_bucket_create:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (404) when calling the HeadBucket operation: Not Found')
             reply = {'BucketRegion': self.regional_buckets[bucket]}
@@ -2371,6 +2372,10 @@ class FakeGpuAws:
             if not self.allow_regional_buckets:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the CreateBucket operation: fixture')
+            if self.concurrent_bucket_create and bucket in self.regional_buckets:
+                self.concurrent_bucket_create = False
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: fixture')
             configuration = ledger.mapping(cast(object, json.loads(arguments[arguments.index('--create-bucket-configuration') + 1])))
             self.regional_buckets[bucket] = str(configuration.get('LocationConstraint', 'us-east-1'))
             self.regional_objects[bucket] = {}
@@ -2968,7 +2973,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         minutes = 7.5
         archive_key = ''
         attempt = ''
-        reclaimed = False
+        case = ''
         before_upload: list[ledger.GateReservation] = []
         archive_writes: list[str] = []
         upload = self.root / 'multipart-guest'
@@ -3022,10 +3027,19 @@ print('\n200', end='')
             self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
                 attempt, size, minutes, 'The archive upload did not finish')
 
+        def refuse_plan(path: Path) -> None:
+            if path.name == 'upload.json' and 'parts' in trial.read_json(path):
+                raise AwsUnavailable('The fixture refuses the archive plan')
+
         def guest_reads_plan(key: str) -> None:
             if key != archive_key + '.upload.json':
                 return
             plan = trial.mapping(cast(object, json.loads(self.fake.objects[key])))
+            if case == 'plan upload refused':
+                self.assertEqual(plan, {'error': 'Prepare the archive multipart upload: AwsUnavailable'})
+                self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = self.fake.archive_result(
+                    attempt, size, minutes, ledger.text(plan, 'error'))
+                return
             parts = trial.string_list(plan['parts'])
             first = urlsplit(parts[0])
             self.assertEqual(first.netloc, f"{self.deployment['bucket']}.s3.{self.fake.region}.amazonaws.com")
@@ -3033,7 +3047,7 @@ print('\n200', end='')
             self.assertEqual(parse_qs(first.query)['uploadId'], ['fixture+/='])
             self.assertEqual([parse_qs(urlsplit(url).query)['partNumber'] for url in parts],
                              [[str(number)] for number in range(1, 39)])
-            if reclaimed:
+            if case == 'Spot reclaimed':
                 instance = f'i-fixture-{len(self.fake.launches)}'
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
@@ -3062,10 +3076,14 @@ print('\n200', end='')
 
         self.fake.on_launch = launched
         self.fake.on_put = guest_reads_plan
-        for reclaimed, expected_status, upload_error in (
-            (False, 0, ''), (True, 1, 'Spot reclaimed: Fixture reclaimed the box'),
+        for case, expected_status, upload_error in (
+            ('uploaded', 0, ''),
+            ('Spot reclaimed', 1, 'Spot reclaimed: Fixture reclaimed the box'),
+            ('plan upload refused', 1, 'Prepare the archive multipart upload: AwsUnavailable'),
         ):
-            with self.subTest(reclaimed=reclaimed):
+            with self.subTest(case=case):
+                self.fake.on_put_path = refuse_plan if case == 'plan upload refused' else None
+                event_start = len(self.fake.events)
                 code, output, errors = self.archive_cli(cpu)
                 self.assertEqual(code, expected_status, errors)
                 line, = output.splitlines()
@@ -3075,12 +3093,14 @@ print('\n200', end='')
                     (5.000000001, minutes, archive_key, self.fake.region))
                 self.assertEqual(result['archive_upload_error'], upload_error)
                 self.assertEqual(self.fake.events.count('create-multipart-upload:' + archive_key), 1)
+                self.assertEqual(self.fake.events[event_start:].count('abort-multipart-upload'),
+                                 int(case == 'plan upload refused'))
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertFalse(ledger.gate_is_open(booking))
-                if reclaimed:
+                if case == 'Spot reclaimed':
                     self.assertEqual(self.fake.events.count('get-object:archive-build.json'), 1)
                     self.assertEqual(booking.allowance_usd, before_upload[-1].allowance_usd)
-                else:
+                elif case == 'uploaded':
                     # The verified 5 GB object costs less than the 100 GiB reserve.
                     self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.080374'), places=5)
                     # The fixture costs USD .080163697525 before the archive writes.
@@ -4745,10 +4765,12 @@ print('\n200', end='')
                                              ('long name', long_region, False, False),
                                              ('first regional run', remote, True, True),
                                              ('next regional run', remote, True, False),
+                                             ('concurrent create', remote, True, False),
                                              ('copy budget refusal', remote, True, False),
                                              ('EC2 refusal after copy', remote, True, True)):
             with self.subTest(case=case):
                 self.fake.allow_regional_buckets = grant
+                self.fake.concurrent_bucket_create = case == 'concurrent create'
                 started = len(self.fake.events)
                 puts = len(self.fake.put_locations)
                 launches = len(self.fake.launches)
@@ -4799,7 +4821,11 @@ print('\n200', end='')
                     events = self.fake.events[started:]
                     self.assertEqual(self.fake.regional_buckets, {name: remote})
                     self.assertIn('head-bucket', events)
-                    self.assertEqual('create-bucket' in events, copied)
+                    self.assertEqual('create-bucket' in events, copied or case == 'concurrent create')
+                    if case == 'concurrent create':
+                        bucket_operations = {'head-bucket', 'create-bucket', 'get-bucket-tagging'}
+                        self.assertEqual([event for event in events if event in bucket_operations],
+                                         ['head-bucket', 'create-bucket', 'head-bucket', 'get-bucket-tagging'])
                     objects = self.fake.regional_objects[name]
                     prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
                     manifest = ledger.mapping(cast(object, json.loads(objects[prefix + 'manifest.json'])))

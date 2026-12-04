@@ -762,8 +762,9 @@ def cloud_reservation(repo: Path, sidecar: Path, work: gate.SuiteMode | StepJob,
         admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), 0.0))
     def refresh() -> wire.AdmitRequest:
         request = admission_client.step_request([step], str(repo), owner, since, str(sidecar), episode,
-            profile, run=wire.RunIdentity(pid, start))
-        return replace(request, place=wire.CloudPlace('aws', group), identity=replace(request.identity, job=job))
+            profile)
+        run = request.run if isinstance(request.plan, admission_records.StepPlan) else wire.RunIdentity(pid, start)
+        return replace(request, place=wire.CloudPlace('aws', group), identity=replace(request.identity, job=job), run=run)
     with ExitStack() as held_slot:
         try:
             held = held_slot.enter_context(queue_place.held_reservation(queue_place.RefreshedRequest(refresh)))
