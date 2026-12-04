@@ -2103,11 +2103,14 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         timeout = min(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS, deadline - time.monotonic())
         if timeout <= 0:
             return
-        _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
-                           check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
+        upload = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout),
+                                 '--output', os.devnull, '--write-out', '%{http_code}', '-T', str(path), url],
+                                check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=timeout if deadline < math.inf else None)
     except (OSError, ValueError, subprocess.SubprocessError):
         return
-    _record_gpu_progress_sent(root)
+    if re.fullmatch(rb'2[0-9]{2}', upload.stdout):
+        _record_gpu_progress_sent(root)
 
 
 def gpu_test_counts(frame: bytes) -> GpuTestCounts:
@@ -2712,9 +2715,9 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + _verified_guest_definitions() + GUEST)
 
 
-def _check_guest_program(guest: str | bytes) -> CodeType:
+def _check_guest_program(guest: str) -> None:
     try:
-        return compile(guest, 'guest.py', 'exec')
+        _ = compile(guest, 'guest.py', 'exec')
     except SyntaxError as error:
         location = f'Line {error.lineno}: {error.msg}'
         raise ValueError(f'GpuGuestCompileError: The GPU guest program does not compile. {location}') from error
@@ -4146,8 +4149,9 @@ class GpuTrialWorker:
         comparison = isinstance(mode, GpuSizeComparison)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         guest = guest_program(require_hardware_vulkan=not standard_spot)
-        _ = _check_guest_program(guest)
-        guest_hash = hashlib.sha256(guest.encode()).hexdigest()
+        _check_guest_program(guest)
+        guest_bytes = guest.encode('utf-8')
+        guest_hash = hashlib.sha256(guest_bytes).hexdigest()
         with (open_regular_input(folder / 'closure.json') as descriptor,
               os.fdopen(descriptor, 'rb', closefd=False) as record):
             closure_bytes = record.read()
@@ -4164,7 +4168,7 @@ class GpuTrialWorker:
         missing_region = 'bucket_region' not in online
         _ = online.setdefault('bucket_region', self.gates.api.region)
         if uploaded and (comparison or online.get('guest_sha256') == guest_hash):
-            self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes)
+            self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes, current_guest=guest_bytes)
             if missing_region:
                 save_online_trial(online_path, online)
             return
@@ -4274,7 +4278,7 @@ class GpuTrialWorker:
                 online.update(saved)
 
     def repack_uploaded_payload(self, folder: Path, online: dict[str, object],
-                                closure_bytes: bytes, public_bytes: bytes) -> None:
+                                closure_bytes: bytes, public_bytes: bytes, *, current_guest: bytes) -> None:
         bucket = gpu_input_bucket(online)
         lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
         closure_hash = hashlib.sha256(closure_bytes).hexdigest()
@@ -4298,12 +4302,9 @@ class GpuTrialWorker:
                 guest_file = saved.extractfile(guests[0])
                 assert guest_file is not None
                 with guest_file:
-                    guest = guest_file.read()
-                compiled = _check_guest_program(guest)
-                if not any(isinstance(code, CodeType) and code.co_name == _record_gpu_progress_sent.__name__
-                           for code in cast(tuple[object, ...], compiled.co_consts)):
-                    reason = 'The saved GPU guest lacks the progress marker after upload.'
-                    raise ValueError(f'GpuGuestCompileError: {reason} Prepare a new GPU trial.')
+                    if guest_file.read(len(current_guest) + 1) != current_guest:
+                        reason = 'The saved GPU guest differs from the current guest.'
+                        raise ValueError(f'GpuGuestCompileError: {reason} Prepare a new GPU trial.')
                 if not repack:
                     return
                 updated = writes.enter_context(tarfile.open(payload, mode='w'))

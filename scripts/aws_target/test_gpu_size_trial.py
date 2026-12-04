@@ -201,6 +201,8 @@ if name == 'vulkaninfo':
 elif name == 'curl':
     if '-T' in args:
         shutil.copyfile(args[args.index('-T') + 1], args[-1])
+        if '--write-out' in args:
+            print(args[args.index('--write-out') + 1].replace('%{http_code}', '200'), end='')
     else:
         index = args.index('-o')
         shutil.copyfile(args[index - 1], args[index + 1])
@@ -390,7 +392,8 @@ elif name == 'curl':
                         assert time.monotonic() < deadline, 'The child closed stderr before the result'
                         time.sleep(.01)
     if '--write-out' in args:
-        print('\n' + str(status), end='')
+        template = args[args.index('--write-out') + 1]
+        print(template.replace('%{response_code}', str(status)).replace('%{http_code}', str(status)), end='')
 elif name == 'cargo':
     if args == ['nextest', '--version']:
         print(os.environ['FIXTURE_NEXTEST_VERSION'])
@@ -5718,6 +5721,9 @@ if name == 'curl':
             assert not path.with_name('progress-sent').is_file()
             if failure == 'runner-progress':
                 status = 22
+            if '--write-out' in args:
+                code = {'runner-progress': '500', 'runner-redirect': '307'}.get(failure, '200')
+                print(args[args.index('--write-out') + 1].replace('%{http_code}', code), end='')
         else:
             status = 7
     else:
@@ -5874,12 +5880,15 @@ sys.exit(status)
         guest = trial.guest_program().replace('/var/lib/gpu-size-trial', str(root))
         (root / 'manifest.json').unlink()
         runtime = root / 'runtime.env'
-        for case, setup, events, error in (
-                ('missing runtime', None, ['progress start failed'], './runtime.env: No such file or directory'),
-                ('marker write fails', 'ln -s missing/marker progress-sent\n',
+        for case, setup, upload_failure, events, error in (
+                ('missing runtime', None, '', ['progress start failed'], './runtime.env: No such file or directory'),
+                ('marker write fails', 'ln -s missing/marker progress-sent\n', '',
                  ['progress runner start', 'progress start failed'], 'progress-sent'),
-                ('first PUT fails', '', ['progress runner start', 'progress start failed'], 'manifest.json'),
-                ('exit after progress', '', ['progress runner start'], 'manifest.json')):
+                ('first PUT fails', '', 'runner-progress',
+                 ['progress runner start', 'progress start failed'], 'manifest.json'),
+                ('first PUT redirects', '', 'runner-redirect',
+                 ['progress runner start', 'progress start failed'], 'manifest.json'),
+                ('exit after progress', '', '', ['progress runner start'], 'manifest.json')):
             with self.subTest(case=case):
                 if setup is None:
                     runtime.unlink()
@@ -5887,7 +5896,7 @@ sys.exit(status)
                     _ = runtime.write_text(setup)
                 _ = (root / 'guest.py').write_text(guest)
                 start = len(commands.read_text().splitlines())
-                fixture = {**environment, 'FIXTURE_BOOT_FAILURE': 'runner-progress'} if case == 'first PUT fails' else environment
+                fixture = {**environment, 'FIXTURE_BOOT_FAILURE': upload_failure}
                 result = subprocess.run(['bash'], input=run, capture_output=True, text=True, timeout=5, env=fixture)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(commands.read_text().splitlines()[start:], events, result.stderr)
@@ -5896,6 +5905,7 @@ sys.exit(status)
                 if events[-1] == 'progress start failed':
                     self.assertEqual(progress['step'], 'start failed')
                     self.assertIn(error, str(progress['line']))
+                    self.assertFalse((root / 'progress-sent').is_file())
                 else:
                     self.assertEqual(progress['step'], 'runner start')
                     self.assertTrue((root / 'progress-sent').is_file())
@@ -6767,10 +6777,13 @@ sys.exit(status)
         online_path = self.folder / 'online.json'
         original_online = trial.read_json(online_path)
         early_marker_guest = b"from pathlib import Path\nroot = Path('.')\n(root / 'progress-sent').touch()\n"
-        for guest, error in ((b'  pass\n', 'program does not compile'),
-                             (b'# Older GPU guest\n', 'lacks the progress marker'),
-                             (early_marker_guest, 'lacks the progress marker after upload')):
-            with self.subTest(saved_guest=error), BytesIO() as stream:
+        unused_helper = b'\ndef _record_gpu_progress_sent(root):\n    pass\n'
+        for case, guest in (('invalid Python', b'  pass\n'),
+                            ('older valid guest', b'# Older GPU guest\n'),
+                            ('early marker', early_marker_guest),
+                            ('early marker with unused helper', early_marker_guest + unused_helper),
+                            ('current guest with an extra newline', trial.guest_program().encode('utf-8') + b'\n')):
+            with self.subTest(saved_guest=case), BytesIO() as stream:
                 with (tarfile.open(fileobj=BytesIO(original_payload)) as saved,
                       tarfile.open(fileobj=stream, mode='w') as replacement):
                     for member in saved:
@@ -6782,7 +6795,8 @@ sys.exit(status)
                 self.fake.objects[payload_key] = payload
                 trial.write_json(online_path, {**original_online, 'payload_sha256': hashlib.sha256(payload).hexdigest()})
                 uploads = list(self.fake.put_keys)
-                with self.assertRaisesRegex(ValueError, 'GpuGuestCompileError: .*' + error):
+                reason = 'GpuGuestCompileError: The saved GPU guest differs from the current guest. Prepare a new GPU trial.'
+                with self.assertRaisesRegex(ValueError, re.escape(reason)):
                     self.worker.run_trial(self.folder, self.deployment, manifest)
                 self.assertEqual(self.fake.put_keys, uploads)
                 self.assertEqual(self.fake.launch_requests, [])
