@@ -17900,6 +17900,23 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(finished.sessions, ((row.id, accounts_page.ModelChangeSession(
             row.name, set_model.SessionResult(set_model.SessionState.FAILED, "The pane has a draft."))),))
 
+    def test_accounts_post_refuses_a_blank_alias_effort_and_an_invalid_direct_effort(self) -> None:
+        registry, settings = self.role_model_registry_fixture()
+        _ = registry.write_text(settings + "[claude.families]\nsonnet=fable\nfable=fable\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(set_model, "run") as run):
+            for model, effort in (("sonnet", ""), ("fable", "ultra")):
+                with self.subTest(model=model, effort=effort):
+                    form = urlencode({"role": "units", "model": model, "effort": effort})
+                    status, body = self.post(accounts_page.PAGE_PATH, form, origin=origin)
+                    self.assertEqual((status, json.loads(body)),
+                                     (400, {"reason": "Choose a model and effort for this role."}))
+            run.assert_not_called()
+        self.assertIs(self.server.role_model_changes.snapshot(), accounts_page.NoRoleModelChange.YET)
+
     def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")
         state_path = self.root / "login_sittings.json"

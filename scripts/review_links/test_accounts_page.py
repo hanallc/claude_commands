@@ -802,8 +802,11 @@ class AccountsPageTests(unittest.TestCase):
     def test_role_model_edit_starts_inline_progress_and_show_opens_the_card(self) -> None:
         registry, settings, base = self.role_model_fixture()
         settings = settings.replace("production=claude\n", "production=claude\nproduction.showrunner=codex\n")
+        settings = settings.replace("fable=medium,high,max\n", "fable=medium,high,max\nsonnet=medium,ultra\n")
+        settings = settings.replace("sol=medium,high\n", "")
         settings += ("gpt-6.2-sol=high\ngpt-6.1-sol=high,ultra\n"
-                     + "[codex.families]\nsol=gpt-6.2-sol\n[production.codex]\nshowrunner=sol:ultra\n")
+                     + "[codex.families]\nsol=gpt-6.2-sol\n[production.codex]\nshowrunner=sol:ultra\n"
+                     + "[claude.families]\nfable=opus\n")
         _ = registry.write_text(settings)
         previous = accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",), "fable": ("medium", "high", "max")})
         success = set_model.SessionResult(set_model.SessionState.CONFIRMED)
@@ -874,6 +877,8 @@ window.fetch=(path,options)=>{
    if(column==='effort') pencil.click();
   }
   model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));
+  check([...effort.options].some(option=>option.value==='ultra' && option.disabled),
+   'Disable efforts outside the direct model catalog.');
   effort.value='max';effort.dispatchEvent(new Event('change',{bubbles:true}));
   const started=refresh();save.click();await started;
   check(saves.length===1 && saves[0].role==='units' && saves[0].model==='fable' && saves[0].effort==='max',
