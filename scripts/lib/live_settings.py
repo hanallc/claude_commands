@@ -118,7 +118,7 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
         if host := model_color_host(key):
             raise conf.Unusable(f"{stem}: {key}: .{host} is a host override, not a model color")
         settings = conf.settings(conf.path(stem).read_text(encoding="utf-8"))
-        if (key not in settings and conf.host_override(stem, settings, key) is None
+        if (key not in settings and conf.host_override(settings, key) is None
                 and conf.full_model_color_key(stem, key) and (accepted or model_color_key(stem, key))):
             if not model_color_value(value):
                 raise conf.Unusable(f"{stem}: {key}: use a color in #rrggbb format")
@@ -175,7 +175,7 @@ def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor |
     model_key = key.removesuffix(".service_tier") + ".model"
     if model_key not in settings:
         raise conf.Unusable(f"{stem}.{key}: {model_key} is missing")
-    if override := conf.host_override(source, settings, key):
+    if override := conf.host_override(settings, key):
         raise conf.Unusable(f"{stem}.{key}: {override} is a host override")
     setting = settings.get(key)
     if change.action == SaveAction.SET:

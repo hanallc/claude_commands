@@ -494,8 +494,14 @@ def new_run_settings() -> GuestSettings | GuestNotStarted | str:
     """The guest settings for a new run. A guest that is off gives the reason, and a guest in retry backoff
     gives GuestNotStarted."""
     registry = conf.read('build_targets')
-    if not eligibility.mac_linux_enabled(registry):
-        return f'{TARGET} is off (build_targets.conf enabled.{TARGET}=off)'
+    try:
+        # Gate start requires the live switch, as gate discovery does.
+        if not target_config.target_enabled(registry, TARGET, missing=conf.UseConfiguredValue.CURRENT):
+            return f'{TARGET} is off (build_targets.conf enabled.{TARGET}=off)'
+        if isinstance(target_config.lane_limit(registry, TARGET, 'claude_commands'), target_config.ClosedLane):
+            return f'{TARGET} has no open lane (build_targets.conf lanes.{TARGET}.claude_commands)'
+    except conf.Unusable as error:
+        return str(error)
     settings = read_settings(registry)
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         return GuestNotStarted('guest unreachable during retry backoff')
@@ -4147,21 +4153,24 @@ def run_guest(request_path: Path) -> int:
 def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, environment: dict[str, str],
                        *, gate_parent: Path) -> int:
     """Forward the gate's reply pipe to SSH. Send the gate's standard output to standard error."""
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
-        command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
-        with subprocess.Popen(session_command(tmp, command, gate_parent=gate_parent), cwd=copy, env=environment,
-                              stdin=subprocess.DEVNULL,
-                              stdout=sys.stderr.fileno(),
-                              pass_fds=(*build_folders.held_build_folder_descriptors(), write_fd)) as child:
-            outgoing.close()
-            try:
-                while chunk := incoming.read1():
-                    _ = sys.stdout.buffer.write(chunk)
-                    _ = sys.stdout.buffer.flush()
-            finally:
-                incoming.close()
-            return child.wait()
+    with build_folders.authorized_removal_parent(gate_parent / ".gate-root", root=gate_parent) as parent:
+        identity = os.fstat(parent.directory)
+        guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}"}
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
+            command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
+            with subprocess.Popen(session_command(tmp, command, gate_parent=gate_parent), cwd=copy, env=guest_environment,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=sys.stderr.fileno(),
+                                  pass_fds=(*build_folders.held_build_folder_descriptors(), write_fd)) as child:
+                outgoing.close()
+                try:
+                    while chunk := incoming.read1():
+                        _ = sys.stdout.buffer.write(chunk)
+                        _ = sys.stdout.buffer.flush()
+                finally:
+                    incoming.close()
+                return child.wait()
 
 
 def session_command(tmp: Path, command: Sequence[str], *, gate_parent: Path) -> list[str]:
@@ -4345,11 +4354,13 @@ def run_copy(request_path: Path, reply: int) -> None:
     token = copies.COMMAND_LOCKS.set(descriptors)
     home = Path(os.environ.pop('MAC_LINUX_GUEST_HOME'))
     gate_parent = Path(os.environ.pop('MAC_LINUX_GUEST_GATE_PARENT'))
+    device, inode = os.environ.pop('MAC_LINUX_GUEST_GATE_IDENTITY').split(':')
     print(guest_start_line(request['attempt'], repo, home), file=sys.stderr, flush=True)
     try:
         with (build_folders.use_build_root(Path(os.environ.pop('MAC_LINUX_GUEST_BUILD_ROOT'))),
               build_folders.inherit_build_lock(RUN_LOCK_FD),
               build_folders.inherit_build_lock(folder_descriptor),
+              build_folders.verified_guest_removal_root(gate_parent, (int(device), int(inode))),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
             with GuestSuiteReportStream(output) as report, redirect_stdout(report):
                 def send_use() -> None:

@@ -23,12 +23,13 @@ import unittest
 from typing import Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
+from contextvars import ContextVar
 
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
-                         process_group, scratch, testing_folders, unit_runs)
+                         process_group, removal_guard, scratch, testing_folders, unit_runs)
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -982,11 +983,8 @@ class FolderFormTests(unittest.TestCase):
         live = self.root / "disk"
         target = self.root / "checkout/target"
         (target.parent / ".git").mkdir(parents=True)
-        settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
-        gate_root = settings.value("roots." + "gate", Path, host_override=conf.HostOverride.IGNORED)
-        if not gate_root.is_dir():
-            gate_root = self.root / "gate"
-            gate_root.mkdir()
+        gate_root = self.root / "gate"
+        gate_root.mkdir()
         gate_run = Path(self.enterContext(tempfile.TemporaryDirectory(dir=gate_root))).resolve()
 
         for run in (target / "test-runs" / "r1", gate_run):
@@ -1072,6 +1070,9 @@ class FolderFormTests(unittest.TestCase):
                         _ = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
 
     def test_rows_198_199_temporary_sweep_keeps_former_fixed_folders(self) -> None:
+        with self.config.open("a", encoding="utf-8") as output:
+            for name in ("gate", "system", "scratch", "copies"):
+                _ = output.write(f"roots.{name}={self.root / name}\n")
         for staged in (False, True):
             with self.subTest(staged=staged):
                 former = self.root / f"former-{staged}"
@@ -1300,6 +1301,118 @@ class BuildFolderTests(unittest.TestCase):
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
+
+    def test_refuses_a_directory_that_contains_the_configured_build_root(self) -> None:
+        ancestor = self.root / "ancestor"
+        build = ancestor / "build"
+        build.mkdir(parents=True)
+        canary = build / "canary"
+        _ = canary.write_text("keep")
+        with folders.use_build_root(build):
+            self.assertFalse(folders.remove_build_folder(ancestor))
+        self.assertEqual(canary.read_text(), "keep")
+
+    def test_keeps_a_build_root_moved_under_the_candidate_after_open(self) -> None:
+        build = self.root / "build"
+        build.mkdir()
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        _ = (build / "canary").write_text("keep")
+        with folders.use_build_root(build), folders.authorized_removal_parent(candidate) as parent:
+            moved = build.rename(candidate / "build")
+            self.assertFalse(folders.remove_build_folder(candidate, parent=parent))
+        self.assertEqual((moved / "canary").read_text(), "keep")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies same-device mounts by mount ID.")
+    def test_nested_removal_authority_preserves_the_outer_mount_checks(self) -> None:
+        candidate = self.root / "candidate"
+        other = self.root / "other"
+        candidate.mkdir()
+        other.mkdir()
+        canary = candidate / "canary"
+        mount = candidate / "mounted"
+        _ = canary.write_text("keep")
+        mount.touch()
+        identity = mount.stat()
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mount}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=mounted),
+              folders.authorized_removal_parent(candidate) as outer,
+              folders.authorized_removal_parent(other)):
+            self.assertFalse(folders.remove_build_folder(candidate, parent=outer))
+        self.assertEqual(canary.read_text(), "keep")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux can skip mount probes for regular entries.")
+    def test_a_sibling_mount_does_not_add_probes_inside_the_target(self) -> None:
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        leaf = candidate / "leaf"
+        leaf.touch()
+        sibling = self.root / "sibling"
+        sibling.touch()
+        identity = leaf.stat()
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            self.assertFalse(os.path.samestat(identity, os.fstat(descriptor)))
+            return mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), sibling}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=mounted)):
+            self.assertTrue(folders.remove_build_folder(candidate))
+        self.assertTrue(sibling.is_file())
+
+    def test_numbered_keep_uses_the_checked_layout_after_a_parent_link_swap(self) -> None:
+        build = self.root / "build"
+        copy = build / "repo/unit/1"
+        copy.mkdir(parents=True)
+        marker = folders.copy_keep_file(copy)
+        _ = marker.write_text("keep")
+        moved = copy.parent.with_name("moved")
+        outside = self.root / "outside"
+        outside.mkdir()
+        with folders.use_build_root(build), folders.authorized_removal_parent(copy) as parent:
+            _ = copy.parent.rename(moved)
+            copy.parent.symlink_to(outside, target_is_directory=True)
+            self.assertFalse(folders.remove_build_folder(copy, parent=parent))
+        self.assertEqual((moved / marker.name).read_text(), "keep")
+        self.assertTrue((moved / copy.name).is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies the mount through the descriptor.")
+    def test_owner_evidence_refuses_a_mount_on_the_open_lease_record(self) -> None:
+        folder = self.root / "leased"
+        folder.mkdir()
+        sidecar = folders.lease_path(folder)
+        _ = sidecar.write_text('{"pid": 1, "released": true}')
+        identity = sidecar.stat()
+        observed: list[int] = []
+        mount_id = removal_guard.mount_id
+
+        def mounted(descriptor: int) -> str:
+            if os.path.samestat(identity, os.fstat(descriptor)):
+                observed.append(descriptor)
+                return "different mount"
+            return mount_id(descriptor)
+
+        with folders.folder_removal_lease(folder, create=True, authorize_removal=True) as lease:
+            assert isinstance(lease, folders.AuthorizedFolderRemovalLease)
+            reservation = lease.reservation
+            assert isinstance(reservation, folders.HeldFolderRemovalLease)
+            with mock.patch.object(removal_guard, "mount_id", side_effect=mounted):
+                self.assertIs(reservation.owner_state(allow_released=True), folders.LeaseOwnerState.UNKNOWN)
+        self.assertEqual(len(observed), 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux reads the mount ID from fdinfo.")
+    def test_missing_mount_reader_refuses_removal(self) -> None:
+        folder = self.root / "kept"
+        folder.mkdir()
+        with mock.patch.object(removal_guard, "mount_id", side_effect=FileNotFoundError("fdinfo")):
+            self.assertFalse(folders.remove_build_folder(folder))
+        self.assertTrue(folder.is_dir())
 
     def editable_source(self) -> tuple[Path, str, Path]:
         source = self.root / "source"
@@ -1920,7 +2033,7 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
         def stop_close(descriptor: int) -> None:
             directory = stat.S_ISDIR(os.fstat(descriptor).st_mode)
             close(descriptor)
-            if directory:
+            if directory and descriptors:
                 raise KeyboardInterrupt()
 
         request = folders.StableOwnerFolder("parent-close", folders.ExplicitBuildParent(self.root))
@@ -2310,8 +2423,8 @@ print('signals')
                 descriptors.append(directory)
             return open_lock(path, directory, create=create)
 
-        with (mock.patch.object(build_folder_lock, "open_folder_parent",
-                                wraps=build_folder_lock.open_folder_parent) as opens,
+        with (mock.patch.object(folders, "authorized_removal_parent",
+                                wraps=folders.authorized_removal_parent) as opens,
               mock.patch.object(build_folder_lock, "open_lock", side_effect=remember_parent)):
             with folders.temporary_build_folder(folders.UniqueBuildFolder("proof-", folders.ExplicitBuildParent(parent))) as path:
                 _ = parent.rename(moved)
@@ -2319,10 +2432,10 @@ print('signals')
                 _ = (parent / "keep").write_text("replacement")
                 self.assertTrue((moved / path.name).is_dir())
                 self.assertFalse(path.exists())
-        opened = [call for call in opens.call_args_list if call.args[1] == parent]
+        opened = [call for call in opens.call_args_list if call.kwargs.get("root") == parent]
         self.assertEqual(len(opened), 1)
-        self.assertEqual(opened[0].args, (path, parent))
-        self.assertEqual(opened[0].kwargs, {"create": False})
+        self.assertEqual(opened[0].args, (path,))
+        self.assertFalse(opened[0].kwargs["create"])
         allocated, removed, stage = descriptors
         self.assertEqual({removed, stage}, {allocated})
         self.assertEqual(list(moved.iterdir()), [])
@@ -2425,6 +2538,90 @@ locks.probe_retry_seconds=0.005
         cleanup.assert_called_once_with()
         self.assertFalse(path.parent.exists())
 
+    def test_removal_keeps_the_replacement_after_a_parent_link_swap(self) -> None:
+        real = self.root / "volume"
+        parent = real / "parent"
+        folder = parent / real.name
+        folder.mkdir(parents=True)
+        replacement = real
+        canary = replacement / "canary"
+        _ = canary.write_text("keep")
+        moved = parent.with_name("moved")
+
+        def replace_parent() -> bool:
+            _ = parent.rename(moved)
+            parent.symlink_to(self.root, target_is_directory=True)
+            return True
+
+        with folders.use_build_root(real):
+            self.assertTrue(folders.remove_build_folder(folder, prepare=replace_parent))
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertFalse((moved / folder.name).exists())
+        self.assertFalse((moved / (folder.name + ".lock")).exists())
+
+    def test_removal_accepts_a_configured_root_alias(self) -> None:
+        real = self.root / "volume"
+        real.mkdir()
+        alias = self.root / "build"
+        alias.symlink_to(real, target_is_directory=True)
+        entry = alias / "repo" / "unit" / "copy"
+        entry.mkdir(parents=True)
+        lock, lease = entry.with_suffix(".lock"), folders.lease_path(entry)
+        lock.touch()
+        _ = lease.write_text("{}")
+        checked = real / entry.relative_to(alias)
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+
+        resolve = Path.resolve
+        resolved_after_lease: list[Path] = []
+        alias_moved = False
+
+        def track_resolve(path: Path, strict: bool = False) -> Path:
+            if alias_moved and path.is_relative_to(alias):
+                resolved_after_lease.append(path)
+            return resolve(path, strict=strict)
+
+        def move_alias() -> bool:
+            nonlocal alias_moved
+            alias.unlink()
+            alias.symlink_to(replacement, target_is_directory=True)
+            alias_moved = True
+            return True
+
+        with folders.use_build_root(alias), mock.patch.object(Path, "resolve", track_resolve):
+            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        self.assertEqual(resolved_after_lease, [])
+        self.assertFalse(checked.exists())
+        self.assertFalse(checked.with_name(lock.name).exists())
+        self.assertFalse(checked.with_name(lease.name).exists())
+
+    def test_allocation_removes_from_a_renamed_parent(self) -> None:
+        parent = self.root / "parent"
+        parent.mkdir()
+        moved = parent.with_name("moved")
+        request = folders.UniqueBuildFolder("moved-", folders.ExplicitBuildParent(parent))
+        resolve = Path.resolve
+        reopened: list[Path] = []
+        moved_parent = False
+
+        def track_resolve(path: Path, strict: bool = False) -> Path:
+            if moved_parent and path.is_relative_to(parent):
+                reopened.append(path)
+            return resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", track_resolve), folders.temporary_build_folder(request) as allocated:
+            _ = parent.rename(moved)
+            moved_parent = True
+            allocated.mkdir(parents=True)
+            canary = allocated / "canary"
+            _ = canary.write_text("keep")
+
+        self.assertEqual(reopened, [])
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertFalse((moved / allocated.name).exists())
+        self.assertFalse((moved / (allocated.name + ".lock")).exists())
+
     def test_retry_after_removal_does_not_leave_a_lock(self) -> None:
         path = self.root / "tree"
         path.mkdir()
@@ -2459,7 +2656,8 @@ locks.probe_retry_seconds=0.005
                     if name == "held":
                         fcntl.flock(descriptor, fcntl.LOCK_EX)
                     with mock.patch("time.sleep", side_effect=AssertionError("waited on a held lock")):
-                        self.assertIs(folders.release_removed_folder(path), expected)
+                        with folders.authorized_removal_parent(path) as parent:
+                            self.assertIs(folders.release_removed_folder(path, parent=parent), expected)
 
                 if name == "released":
                     self.assertFalse(lease.exists())
@@ -2475,11 +2673,13 @@ locks.probe_retry_seconds=0.005
                     self.assertEqual(target.read_text(), "target\n")
 
         path = self.root / "missing" / "tree"
-        self.assertIs(folders.release_removed_folder(path), outcome.PARENT_ABSENT)
+        with self.assertRaises(FileNotFoundError), folders.authorized_removal_parent(path):
+            self.fail("opened an absent parent")
         self.assertFalse(path.parent.exists())
         path = self.root / "no-pair"
         before = set(self.root.iterdir())
-        self.assertIs(folders.release_removed_folder(path), outcome.PAIR_ABSENT)
+        with folders.authorized_removal_parent(path) as parent:
+            self.assertIs(folders.release_removed_folder(path, parent=parent), outcome.PAIR_ABSENT)
         self.assertEqual(set(self.root.iterdir()), before)
 
     def test_release_removed_folder_keeps_pairs_under_a_linked_parent(self) -> None:
@@ -2496,7 +2696,8 @@ locks.probe_retry_seconds=0.005
         _ = lock.write_text("lock\n")
         for path in (linked / "tree", inside_link / ".." / "tree"):
             with self.subTest(path=path):
-                self.assertIs(folders.release_removed_folder(path), folders.FolderPairRelease.PARENT_LINK)
+                with self.assertRaises((OSError, ValueError)), folders.authorized_removal_parent(path):
+                    self.fail("opened a symbolic link")
                 self.assertEqual(lease.read_text(), "lease\n")
                 self.assertEqual(lock.read_text(), "lock\n")
 
@@ -2519,12 +2720,39 @@ locks.probe_retry_seconds=0.005
                     if name == lease.name and action == "replace-lock":
                         os.replace(replacement, lock)
 
-                with mock.patch.object(os, "unlink", side_effect=unlink):
-                    self.assertIs(folders.release_removed_folder(path), folders.FolderPairRelease.PARTIAL)
+                with (mock.patch.object(os, "unlink", side_effect=unlink),
+                      folders.authorized_removal_parent(path) as parent):
+                    self.assertIs(folders.release_removed_folder(path, parent=parent), folders.FolderPairRelease.PARTIAL)
 
                 self.assertFalse(lease.exists())
                 contents = "replacement\n" if action == "replace-lock" else "original\n"
                 self.assertEqual(lock.read_text(), contents)
+
+    def test_release_removed_folder_rechecks_the_parent_before_each_unlink(self) -> None:
+        current = self.root / "parent"
+        moved = self.root / "moved"
+        current.mkdir()
+        path = current / "tree"
+        lease = path.with_suffix(".lease.json")
+        lock = path.with_suffix(".lock")
+        _ = lease.write_text("lease\n")
+        _ = lock.write_text("original\n")
+        real_unlink = os.unlink
+
+        def unlink(name: str, *, dir_fd: int | None = None) -> None:
+            real_unlink(name, dir_fd=dir_fd)
+            if name == lease.name:
+                _ = current.rename(moved)
+                current.mkdir()
+                _ = lease.write_text("replacement lease\n")
+                _ = lock.write_text("replacement lock\n")
+
+        with (mock.patch.object(os, "unlink", side_effect=unlink),
+              folders.authorized_removal_parent(path) as parent):
+            self.assertIs(folders.release_removed_folder(path, parent=parent), folders.FolderPairRelease.PARTIAL)
+        self.assertEqual((moved / lock.name).read_text(), "original\n")
+        self.assertEqual(lease.read_text(), "replacement lease\n")
+        self.assertEqual(lock.read_text(), "replacement lock\n")
 
     def test_move_name_cleanup_keeps_a_replacement_lease(self) -> None:
         old = self.root / "old"
@@ -3210,12 +3438,12 @@ assert not loaded, loaded
             (checkout / ".git").mkdir(parents=True)
             target = checkout / "target"
             direct_run = target / folders.TEST_RUNS_NAME / "r1"
-            gate_root = settings.value("roots." + "gate", Path, host_override=conf.HostOverride.IGNORED)
-            gate_run = gate_root.resolve() / self.root.parent.name
+            gate_root = self.root / "gate"
+            gate_run = gate_root / "run"
             fixed = folders.FixedRepositoryBuildFolders("mac")
             for marked_run in (direct_run, gate_run):
                 with (self.subTest(run=marked_run),
-                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}),
+                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
                       folders.mark_test_run_folder(marked_run)):
                     self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
 
@@ -3689,6 +3917,7 @@ os._exit(0)
                 _release_folder(child)
 
     def test_staging_prevents_allocation_from_a_relative_temporary_parent(self) -> None:
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.scratch={self.root}\n")
         target = folders.create_build_folder(folders.UniqueBuildFolder("outer-"))
         _release_folder(target)
         scan = cast(Callable[..., object], folders.hold_child_leases_at)
@@ -3835,6 +4064,67 @@ os._exit(0)
             build_folder_lock.mark_lock(lock.fileno())
         return path
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies file mounts by mount ID.")
+    def test_a_sweep_keeps_all_files_in_the_staged_sibling_with_a_file_mount(self) -> None:
+        hidden = self.staged_tree()
+        ordinary = self.root / ".removing-124-0123456789abcdef"
+        ordinary.mkdir()
+        with ordinary.with_suffix(".lock").open("wb") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        canary, mounted = hidden / "canary", hidden / "mounted"
+        _ = canary.write_text("keep")
+        mounted.touch()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def file_mount(descriptor: int) -> str:
+            return "mounted file" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mounted}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=file_mount)):
+            folders.sweep_temporary_build_folders(self.root, wait=False)
+        self.assertFalse(ordinary.exists())
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertTrue(os.path.samestat(mounted.stat(), identity))
+        self.assertTrue(hidden.with_suffix(".lock").is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies file mounts by mount ID.")
+    def test_saved_intent_keeps_every_file_beside_a_staged_file_mount(self) -> None:
+        hidden = self.staged_tree()
+        source = self.root / "candidate"
+        info = hidden.stat()
+        _ = folders.lease_path(hidden).write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        canary, mounted = hidden / "canary", hidden / "mounted"
+        _ = canary.write_text("keep")
+        mounted.touch()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def file_mount(descriptor: int) -> str:
+            return "mounted file" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (mock.patch.object(folders, "_linux_mount_points", return_value={Path("/"), mounted}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=file_mount),
+              folders.authorized_removal_parent(source) as parent):
+            self.assertFalse(folders.recover_staged_folder(source, hidden.name, info.st_dev, info.st_ino, parent=parent))
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertTrue(os.path.samestat(identity, mounted.stat()))
+        with folders.authorized_removal_parent(source) as parent:
+            self.assertTrue(folders.recover_staged_folder(source, hidden.name, info.st_dev, info.st_ino, parent=parent))
+        self.assertFalse(hidden.exists())
+
+    def test_a_folder_probe_has_no_removal_operation(self) -> None:
+        folder = self.root / "candidate"
+        folder.mkdir()
+        expected = folder.stat()
+        with folders.folder_removal_lease(folder, wait=False) as probe:
+            self.assertIsInstance(probe, folders.UnreservedRemovalFolder)
+            self.assertFalse(hasattr(probe, "remove_tree"))
+        with folders.folder_removal_lease(folder, wait=False, authorize_removal=True) as lease:
+            assert isinstance(lease, folders.AuthorizedFolderRemovalLease)
+            self.assertTrue(lease.remove_tree(folder, expected))
+        self.assertFalse(folder.exists())
+
     def test_a_sweep_keeps_a_replacement_after_the_staging_lock_is_removed(self) -> None:
         hidden = self.staged_tree()
         lock = hidden.with_suffix(".lock")
@@ -3908,6 +4198,40 @@ os._exit(0)
         self.assertTrue(child.is_dir())
         self.assertEqual(folders.build_folder_state(child), "held")
 
+    def test_generic_removal_cannot_use_the_direct_test_sweep_grant(self) -> None:
+        home = self.root.parent / "home"
+        home.mkdir()
+        _ = write_config_fixture(conf.path("build_folders"), "".join(
+            f"roots.{key}={home / key}\n"
+            for key in ("system", "scratch", "copies", "workspace", "session", "session.natedev")
+        ))
+        guest_root = ContextVar("guest_removal_root", default=folders.NoGuestRemovalRoot.UNSET)
+        gate_run = self.root / folders.GATE_TEST_RUNS_NAME / "run"
+        gate_run.mkdir(parents=True)
+        direct_parent = self.root / folders.TEST_RUNS_NAME
+        direct_parent.mkdir()
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        request = folders.UniqueBuildFolder("r", folders.ExplicitBuildParent(direct_parent))
+
+        with (folders.use_build_root(self.root.parent / "build"),
+              mock.patch.object(folders, "_guest_removal_root", guest_root),
+              mock.patch.dict(os.environ, {"HOME": str(home)})):
+            _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
+            _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
+            with folders.temporary_build_folder(request, keep_on_exit=lambda: True) as stale:
+                pass
+            with mock.patch.dict(os.environ, {"TMPDIR": str(gate_run), folders.TEST_RUN_FOLDER_ENV: str(gate_run)}):
+                for path in (direct_parent, stale, sibling):
+                    with self.subTest(path=path):
+                        self.assertFalse(folders.remove_build_folder(path, wait=False))
+                        self.assertTrue(path.is_dir())
+                folders.sweep_temporary_build_folders(direct_parent, wait=False)
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(direct_parent.is_dir())
+        self.assertTrue(sibling.is_dir())
+
     def test_output_reservation_retries_after_a_parent_rename(self) -> None:
         parent = self.root / "unit"
         parent.mkdir()
@@ -3949,12 +4273,12 @@ os._exit(0)
     def test_scratch_can_lock_the_record_during_removal(self) -> None:
         path = self.root / "scratch" / "scratch-source"
         path.mkdir(parents=True)
-        write_record = scratch.atomic_record
+        write_record = folders.write_checked_removal_text
         request = folders.StableOwnerFolder("late", folders.ExplicitBuildParent(path))
 
-        def allocate_before_removal(mark: Path, fields: object) -> None:
-            write_record(mark, fields)
-            if mark == scratch.removal_mark(path):
+        def allocate_before_removal(parent: folders.AuthorizedRemovalParent, name: str, text: str) -> None:
+            write_record(parent, name, text)
+            if parent.path == path.parent and name == scratch.removal_mark(path).name:
                 child = folders.create_build_folder(request)
                 self.addCleanup(_release_folder, child)
 
@@ -3962,7 +4286,7 @@ os._exit(0)
             self.assertTrue(idle)
             with scratch.directory_record_lock(path, wait=False) as record:
                 self.assertTrue(record)
-                with (mock.patch.object(scratch, "atomic_record", side_effect=allocate_before_removal),
+                with (mock.patch.object(folders, "write_checked_removal_text", side_effect=allocate_before_removal),
                       self.assertRaisesRegex(scratch.ScratchError, "busy: a lease")):
                     scratch.remove_with_cargo_output(path)
         self.assertTrue((path / "late").is_dir())

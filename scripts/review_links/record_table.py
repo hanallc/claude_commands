@@ -422,6 +422,11 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 
 DETAIL_SCRIPT = r'''
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function actionNoticeStatus(item,questionKey){
+ const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+ return recordDetails(item)?.querySelector(selector);
+}
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
 function recordFromDetail(element){
  return element?.closest('[data-list-item]');
@@ -1276,27 +1281,28 @@ function animateRow(table,item,showRow,previousItem=item){
  rowMotion.set(item,{spacer,clip,copy,animation,finished,leaving:!showRow,sortValues:showRow ? sortValues(item.dataset) :
   previous?.sortValues ?? sortValues(item.dataset)});
 }
+const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
 function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=key=>{
+ const hidden=(key,questionKey)=>{
   const item=items ? items.find(item=>item.dataset.key===key) :
    content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-  return !item || item.hidden || openItem!==item ||
-   !recordDetails(item)?.querySelector('[data-send-status]');
+  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
  const messages=[];
- for(const [key,{hiddenMessage}] of actionNotices)
-  if(hiddenMessage && hidden(key)) messages.push(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key)) messages.push(latestActionFailure.message);
+ for(const {key,questionKey,hiddenMessage} of actionNotices.values())
+  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+ if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
+  messages.push(latestActionFailure.message);
  showActionFailure(status,messages.join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
- const status=recordDetails(item)?.querySelector('[data-send-status]');
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
  const restored=mounted.get(key);
@@ -1731,18 +1737,18 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item,{redraw=true}={}){
+ startAction(item,{redraw=true,questionKey}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
-  actionNotices.delete(item.dataset.key);
-  const status=recordDetails(item)?.querySelector('[data-send-status]');
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
   if(redraw) apply(false,{animate:true});
   else showHiddenActionResults();
   return submission;
  },
  showActionResult,
- actionNotice(item){return actionNotices.get(item.dataset.key)?.message ?? '';},
+ actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},

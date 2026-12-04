@@ -778,7 +778,9 @@ class TuneTests(PublicationTestCase):
 
     def test_base_key_refuses_another_hosts_override_before_forwarding_can_select_a_local_host(self) -> None:
         repo = self.repository
+        _ = repo.config.with_name("machines.conf").write_text("aliases=other-host\n", encoding="utf-8")
         _ = repo.config.write_text(repo.config.read_text() + "# whole: 1..10\namount.other-host=5\n")
+        _ = repo.git(repo.checkout, "add", "config/machines.conf")
         _ = repo.git(repo.checkout, "commit", "-qam", "other host configuration")
         _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
         before = self.snapshot()

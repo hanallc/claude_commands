@@ -289,10 +289,12 @@ class ListReply(NamedTuple):
 def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
                open_question: bool, open_ask: bool, agent_question: bool) -> ListReply:
     """Find the Show chip and the State pill for the row."""
-    question = is_question(item)
+    question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
+    if not parked and the_list.answered_question_to_nate(item):
+        question_state = the_list.NoQuestionItem.ORDINARY
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
         open_question=open_question, parked=parked, open_ask=open_ask, question_to_nate=agent_question,
-        question_state=item.state if question else the_list.NoQuestionItem.ORDINARY,
+        question_state=question_state,
     )
     return ListReply(ListChip.ANSWERED if unread_reply else state_reply, reply_pill(item, state_reply))
 
@@ -3462,7 +3464,6 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
 def _mark_seen_update_read(keeper: staff.StaffId, item: the_list.ListItem,
                            update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> None:
     if (item.question_kind is the_list.NoQuestionItem.ORDINARY
-            and not the_list.unread_answer_ids(item)
             and isinstance(update, the_list.UnreadUpdate) and update == the_list.unread_update(item)):
         try:
             _ = the_list.mark_read(keeper, item.id, source=the_list.PAGE_SOURCE, update=update)
@@ -6974,16 +6975,17 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  }
 }
 
-async function refreshRefusedListOverlay(item,view,{changeKey,reason,focus}={}){
+async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason,focus}={}){
  try{await refreshListOverlay(item,view,{focusButton:focus,changeKey,reason});}
  catch(_){
   if(view.openItem!==item) return;
-  const message=(reason ?? view.actionNotice(item))+' The item could not refresh.';
+  const resultView=questionKey===undefined ? view : tableView;
+  const message=(reason ?? resultView.actionNotice(item,questionKey))+' The item could not refresh.';
   if(changeKey){
    const card=recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
    const notice=card?.querySelector('[data-change-notice]');
    if(notice) showActionFailure(notice,message);
-  }else view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
+  }else resultView.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
  }
 }
 
@@ -7146,16 +7148,17 @@ async function loadStudioQuestion(item,card,view){
   card.dataset.loaded='ready';
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
-  showActionFailure(card.querySelector('[data-send-status]'),view.actionNotice(item));
  }catch(error){
-  if(current()) showActionFailure(notice,view.actionNotice(item) || error.message);
+  if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
  }finally{
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
 const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
+ const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
+ showNotice(tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
@@ -7180,20 +7183,21 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const closes=action==='answer' || action==='later';
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
-  const resultItem=view===tableView ? item : rowIn(content,key);
-  if(resultItem) tableView.startAction(resultItem);
-  if(view!==tableView) view.startAction(item);
+  const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
+  tableView.startAction(resultItem,{questionKey});
   let saved=false;
   startListSave();
   showNotice('');
   const refuse=async reason=>{
    const message='Not saved: '+reason;
-   if(view===tableView){showNotice(message);return;}
-   view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
-   await refreshRefusedListOverlay(item,view);
+   tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
+   if(view!==tableView){
+    showNotice(message);
+    await refreshRefusedListOverlay(item,view,{questionKey});
+   }
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:true,
+   url:reviewPagePath,form,hold,button,saveOnly:true,undoText:'Saving.',
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
@@ -9523,7 +9527,7 @@ function listOverlayView(item,source){
  const notice=message=>{
   actionMessage=message;
   const detail=recordDetails(item);
-  const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? detail.querySelector('[data-send-status]');
+  const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? actionNoticeStatus(item);
   if(status) showActionFailure(status,message);
  };
  const update=change=>{

@@ -63,7 +63,8 @@ class LifecycleSettings:
 def read_settings(configuration: conf.ConfigRead) -> LifecycleSettings:
     settings = LifecycleSettings(*(configuration.whole(key) for key in
         ('idle_stop_seconds', 'start_timeout_seconds', 'tick_interval_s', 'controller_tick_timeout_s')))
-    safety = hana_guest.read_settings(configuration)
+    # The lifecycle checks the safety windows for active work even when placement is off.
+    safety = hana_guest.read_settings(configuration, enabled=False)
     if (min(settings.idle_stop_seconds, settings.start_timeout_seconds, settings.tick_interval_s,
             settings.controller_tick_timeout_s) <= 0
             or settings.tick_interval_s + settings.controller_tick_timeout_s >= safety.guard_grace_seconds

@@ -432,8 +432,8 @@ class MacMirrorIdentity:
     fence_directory: str
     fence_generation: str = field(default="", kw_only=True)
 
-    def for_new_claim(self) -> Self:
-        fence = mac_claim_stem(self.key)
+    def for_new_claim(self, *, prefix: str = "") -> Self:
+        fence = mac_claim_stem(prefix + self.key)
         return replace(self, claim_file=f"{fence}.json", fence_directory=fence, fence_generation="")
 
     def for_remote_claim(self) -> Self:
@@ -865,6 +865,14 @@ def locked(path: Path, *, wait: bool = True,
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def shared_lock(path: Path) -> Generator[None, None, None]:
+    """Read an existing lock without waiting or creating state."""
+    with path.open("rb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
 
 
 def read_json_object(path: Path) -> dict[str, object] | None:

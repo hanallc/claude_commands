@@ -19,6 +19,7 @@ from unittest import mock
 from scripts.aws_target import admin_secrets, aws_target, config as aws_config, deploy, hana_box, hana_placement, hana_placement_adapter, hana_provider, hana_render, hana_replacement_record, hana_spend, ledger
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.ledger_test_support import CostFixture, HANA_GUEST_RUNTIME_SETTINGS, git_only, text_setting
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf, process_start
 
 
@@ -28,7 +29,6 @@ IDENTITY = hana_box.DeploymentIdentity('fixture-deployment', 'fixture-instance',
 def write_lifecycle_configuration(path: Path) -> None:
     """Give lifecycle tests fixed limits in their private configuration."""
     _ = path.write_text("""\
-enabled=on
 host=fixture-hana
 region=us-east-2
 instance_type=m7a.2xlarge
@@ -67,6 +67,7 @@ result_transfer_timeout_s=83
 # whole: 1..
 control_url_seconds=3600
 """ + HANA_GUEST_RUNTIME_SETTINGS)
+    _ = write_config_fixture(path.with_name('build_targets.conf'), 'enabled.hana-aws=on\n')
 
 
 def record_lifecycle_image(directory: Path, workload: Path, *, identity: hana_box.DeploymentIdentity = IDENTITY) -> Path:
@@ -987,7 +988,7 @@ class HanaBoxTests(CostFixture):
         self.assertIsInstance(self.controller.request('execution-two'), hana_box.ClaimRefused)
 
     def test_box_that_may_run_is_observed_and_stopped_while_disabled(self) -> None:
-        text_setting(self.workload_path, 'enabled', 'off')
+        text_setting(self.workload_path.with_name('build_targets.conf'), 'enabled.hana-aws', 'off')
         self.provider.state = 'running'
         self.assertEqual(self.tick(), hana_box.Lifecycle.IDLE_STOPPED)
         self.assertEqual(self.provider.calls, [])
@@ -1010,7 +1011,7 @@ class HanaBoxTests(CostFixture):
         row = self.record()
         row['claims'] = []
         _ = self.controller.path.write_text(json.dumps(row))
-        text_setting(self.workload_path, 'enabled', 'off')
+        text_setting(self.workload_path.with_name('build_targets.conf'), 'enabled.hana-aws', 'off')
         self.assertEqual(self.tick(), hana_box.Lifecycle.IDLE_STOPPED)
         self.assertEqual(self.provider.calls, [])
         at_rest, book = self.controller.path.read_bytes(), self.book.path.read_bytes()
@@ -1040,14 +1041,14 @@ class HanaBoxTests(CostFixture):
 
     def test_invalid_live_switch_gives_no_claim_and_no_start_over_a_committed_on(self) -> None:
         for arguments in (('init', '-q'), ('config', 'user.name', 'Fixture'), ('config', 'user.email', 'fixture@example.invalid'),
-                          ('add', self.workload_path.name), ('commit', '-qm', 'Record Hana on')):
+                          ('add', 'build_targets.conf'), ('commit', '-qm', 'Record Hana on')):
             _ = subprocess.run(['git', '-C', str(self.root), *arguments], check=True)
-        text_setting(self.workload_path, 'enabled', 'of')
+        text_setting(self.workload_path.with_name('build_targets.conf'), 'enabled.hana-aws', 'of')
         workload = conf.read(self.workload_path)
         # A reader that recovers the committed value would see on.
         with redirect_stderr(StringIO()):
-            self.assertTrue(workload.value('enabled', conf.on_off))
-        self.assertIsInstance(aws_config.aws_switch(workload), aws_config.AwsSwitchUnusable)
+            self.assertTrue(conf.read('build_targets').value('enabled.hana-aws', conf.on_off))
+        self.assertIsInstance(aws_config.aws_switch('hana-aws'), aws_config.AwsSwitchUnusable)
         self.assertEqual(hana_placement_adapter.read_settings(workload), hana_placement.DisabledHanaRoute())
         self.assertEqual(self.controller.request('execution-one'), hana_box.ClaimRefused('Hana is disabled'))
         self.assertEqual(self.tick(), hana_box.Lifecycle.IDLE_STOPPED)

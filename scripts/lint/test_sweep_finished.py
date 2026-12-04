@@ -692,7 +692,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
         with mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup:
             status, printed = self.run_sweep("remove")
-        cleanup.assert_called_once_with(record, frozenset())
+        cleanup.assert_called_once_with(record, mock.ANY, mock.ANY, frozenset())
         self.assertEqual(status, 1, printed)
         self.assertFalse(path.exists())
         self.assertTrue(record.git_directory.is_dir())

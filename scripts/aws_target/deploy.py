@@ -36,11 +36,11 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, allowed_gate_types,
+from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, gate_spot_policy, trial_spot_policy,
     aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
@@ -579,8 +579,8 @@ def _hana_setup_ownership(saved: dict[str, object]) -> HanaBoxOwnership:
     return HanaBoxOwnership.DIRECT
 
 
-def _print_hana_placement(workload: conf.ConfigRead) -> None:
-    state = 'enabled' if isinstance(aws_switch(workload), AwsOn) else 'disabled'
+def _print_hana_placement() -> None:
+    state = 'enabled' if isinstance(aws_switch("hana-aws"), AwsOn) else 'disabled'
     print(f'Hana placement is {state}. This command does not change it.')
 
 
@@ -814,18 +814,18 @@ class Deployment:
             return prepared
 
     @staticmethod
-    def _print_hana_setup(workload: conf.ConfigRead, limits: hana_spend.PermitSettings) -> None:
+    def _print_hana_setup(limits: hana_spend.PermitSettings) -> None:
         print(f'Hana plan: separate stack; {limits.instance_type}; persistent Spot; interruption stop')
         print(f'Hana plan: root {limits.root_gib} GiB; data {limits.data_gib} GiB; compute ceiling ${limits.spot_max_usd_per_hour}/hour')
         print('Hana resources: instance, retained data disk, launch template, security group, private control bucket, scaler policy')
-        _print_hana_placement(workload)
+        _print_hana_placement()
 
     def hana_setup(self, *, approve_resources: bool = False) -> bool:
         """Deploy one retained Spot box and confirm its stopped state before registration."""
         workload = conf.read_or_repository('hana_aws')
         limits = hana_spend.read_settings(workload)
         if not approve_resources and isinstance(self.mode, plan_run.ApprovedSetup):
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             return False
         if isinstance(self.mode, plan_run.PlanRun):
             return self._plan_hana_replacement(workload, limits)
@@ -836,7 +836,7 @@ class Deployment:
             if self._hana_root_replacement(workload, limits):
                 return True
             self._refuse_hana_replacement()
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             child = self._hana_output()
             path = self.directory / 'hana' / 'setup.json'
             saved = remote.read_record(path) if path.exists() else {}
@@ -1033,7 +1033,7 @@ class Deployment:
             hana_box.HanaController(self.directory, self.settings_path, conf.path('hana_aws'), provider,
                 clock=self.clock).register(identity)
             print('Hana setup complete. The box is stopped.')
-            _print_hana_placement(workload)
+            _print_hana_placement()
             return self._probe_hana_scaler(provider, identity)
 
     @contextmanager
@@ -1598,7 +1598,7 @@ class Deployment:
         workload = conf.read_or_repository('hana_aws')
         print(f'Hana image plan: {built.name}; {built.logical_bytes / 2**30:.1f} GiB; boot {built.boot_mode}')
         print('Hana image resources: one EBS snapshot and one registered image; no instance')
-        _print_hana_placement(workload)
+        _print_hana_placement()
         if not approve_resources:
             return False
         self._authorize(True)
@@ -2755,10 +2755,10 @@ class Deployment:
         api = self._api(settings)
         from scripts.aws_target import cloud_gate
         values = cloud_gate.settings()
-        configured_types = allowed_gate_types(values)
+        configured_types = machines.listed('cpu', values)
         largest = largest_gate_vcpus(configured_types)
-        sizes = tuple(dict.fromkeys([*configured_types,
-                                    'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge', *values.words('gpu_instance_types')]))
+        sizes = tuple(dict.fromkeys((*configured_types, 'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge',
+                                      *machines.listed('gpu', values))))
         regions = tuple(dict.fromkeys([*gate_regions(settings.region), *values.words('spot_candidate_regions')]))
         _ = self.admin.get()
         print('region type zone price')
@@ -2951,8 +2951,7 @@ class Deployment:
             template = ledger.mapping(cast(object, json.loads(source)))
             definitions = ledger.mapping(template['Parameters'])
             spending = read_settings(self.settings_path)
-            gpu_types = sorted(gpu_size_trial.settings().spot_max_usd_per_hour.keys()
-                               | set(values.words('hana_gpu_instance_types')))
+            gpu_types = list(machines.listed('gpu', values, list_name='test_machines'))
             wait_s = conf.read(self.settings_path).whole('stack_wait_timeout_s')
             print('plan guard: home gate stack and scaler credentials passed', flush=True)
             images = ledger.rows(api.call('describe-images', '--image-ids', settings.ami_id), 'Images')
@@ -3075,7 +3074,7 @@ class Deployment:
 
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate, gpu_size_trial
+        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
             gate_probe.invalidate_record(self.directory)
@@ -3100,9 +3099,11 @@ class Deployment:
             for position, region in enumerate(additional, 1):
                 with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
                     networks.append(self.regional_network(api, settings, region))
-            comparison_caps = gpu_size_trial.settings().spot_max_usd_per_hour
-            gpu_types = sorted(comparison_caps.keys() | set(values.words('hana_gpu_instance_types')))
-            gpu_caps = comparison_caps | gpu_size_trial.price_caps(values.text('hana_gpu_spot_max_usd_per_hour'))
+            trial_policy = trial_spot_policy(values)
+            gpu_types = list(trial_policy.types)
+            hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
+                                     default={}, recover_invalid=False)
+            gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
             deployment_id = ledger.text(saved, 'deployment_id')
             parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
             book = ledger.CostLedger(self.directory)
@@ -3125,7 +3126,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision,
-                'instance_types': allowed_gate_types(values),
+                'instance_types': machines.listed('cpu', values),
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3447,13 +3448,13 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateInstanceTypes': ','.join(allowed_gate_types(values)),
+        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),
         'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),
         'GateGpuCreationArn': arn_prefix + '${aws:RequestedRegion}',
         'GateRootGiB': str(values.whole('root_gib')),
-        'GateSpotMaxPrice': str(values.number('spot_max_usd_per_hour')),
+        'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
         'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),

@@ -299,6 +299,7 @@ class BuildBudgetTests(unittest.TestCase):
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
+        _ = write_config_fixture(self.config.with_name("build_targets.conf"))
         commit_config_fixture(self.config)
 
 
@@ -6229,9 +6230,14 @@ class StrictTargetLineTests(unittest.TestCase):
         self.assertEqual(row.reason, admission_records.BehindHead(f"row {pid}", NOW_EPOCH - 100 + pid, f"session-{pid}"))
 
     def test_younger_fit_waits_behind_the_second_row(self) -> None:
+        policy = admission_policy_fixture()
+        limits = policy.repository_runs
+        policy = replace(policy, repository_runs=replace(limits,
+            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": None}))
         for head_uses_gpu in (False, True):
-            with self.subTest(head_uses_gpu=head_uses_gpu), patch.object(
-                    gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True):
+            with (self.subTest(head_uses_gpu=head_uses_gpu),
+                  patch.object(gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True),
+                  patch(f"{__name__}.admission_policy_fixture", return_value=policy)):
                 head = self.waiter(1, 1, repository_name="gpu-project" if head_uses_gpu else "other")
                 rows = self.plan(head, self.waiter(2, 13.9), self.waiter(3, 7.6))
                 self.assert_behind(rows[2], 2)
@@ -7039,20 +7045,18 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         write_memory_config(self.config, **changes)
 
     def test_repository_run_limits_follow_live_configuration(self) -> None:
-        original = self.config.read_text()
+        registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
-            _ = self.config.write_text(original + f"\n# whole: 1..\nmax_runs.natedev.claude_commands={limit}\n"
-                                       + "# whole: 1..\nmax_runs.mac.other.repo=4\nmax_runs.exempt_unit=natemerge\n")
+            _ = write_config_fixture(registry,
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=unlimited\nlanes.exempt_unit=natemerge\n")
             runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_step("mac", "other.repo", "test-affected"),
-                             admission_records.RepositoryRunLimit(4))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
-                             admission_records.NoRepositoryRunLimit())
+                             admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.exempt_unit, "natemerge")
 
     def test_missing_or_invalid_test_margin_uses_the_fallback_and_valid_margin_freezes(self) -> None:
@@ -7075,6 +7079,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
     def test_unavailable_key_refuses_without_recovery_and_accepts_the_repaired_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "build_admission.conf"
+            _ = write_config_fixture(config.with_name("build_targets.conf"))
             for key in ("estimate_refresh_seconds", "slot_gap_seconds", "program_first_peak_gib.cargo",
                         "peak_history_share_percent", "progress_profile_sweep_seconds"):
                 invalid_values = (None, "invalid", "70") if key == "peak_history_share_percent" else (None, "invalid")
@@ -7133,14 +7138,24 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
     def test_one_config_read_supplies_slot_timing_pressure_and_service_intervals(self) -> None:
         self.write_config(estimate_refresh_seconds="321", slot_gap_seconds="12",
                           recovery_start_seconds="7", full_pressure_limit="9", running_pass_seconds="3")
+        registry = conf.read("build_targets")
         with patch.object(conf, "read", wraps=conf.read) as reader:
-            config = admission_records.read_memory_config()
+            config = admission_records.read_memory_config(registry=registry)
         reader.assert_called_once_with("build_admission")
         self.assertEqual(config.policy.timing.estimate_refresh_seconds, 321)
         self.assertEqual(config.policy.timing.slot_gap_seconds, 12)
         self.assertEqual(config.policy.timing.recovery_start_seconds, 7)
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
+            default_config = admission_records.read_memory_config()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        self.assertEqual(default_config, config)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
+            result = gate.read_admission_configuration()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        assert isinstance(result, gate.UsableAdmissionConfiguration), result
+        self.assertEqual(result.config, config)
 
     def test_program_first_peaks_are_private_bytes_and_reload_at_use(self) -> None:
         self.write_config(**{"program_first_peak_gib.rust-analyzer": "18",
