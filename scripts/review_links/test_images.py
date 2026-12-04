@@ -1107,15 +1107,16 @@ class ImagesTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), record["id"])
         return urlencode({"image": record["id"], "token": token, "feedback": feedback, "action": action})
 
-    def test_only_feedback_requests_a_new_picture(self) -> None:
-        for action, first, feedback, lines in (
-                ("approved", "your image is approved.", "", ()),
-                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",)),
+    def test_feedback_requests_a_new_picture_and_approved_words_bring_the_change_line(self) -> None:
+        for action, first, feedback, lines, request in (
+                ("approved", "your image is approved.", "", (), ()),
+                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",),
+                 (change_page.PICTURE_CHANGE_LINE,)),
                 ("feedback", "your image is not approved. The feedback follows.", "  The counts are wrong. ",
-                 ("Feedback: The counts are wrong.",))):
+                 ("Feedback: The counts are wrong.",),
+                 ("Show the user a new picture unless the feedback asks you to skip it.",))):
             with self.subTest(action=action, feedback=feedback):
                 self.sent.clear()
-                request = ("Show the user a new picture unless the feedback asks you to skip it.",) if action == "feedback" else ()
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
@@ -1803,8 +1804,13 @@ class ImageQuestionTests(ImagesFixture):
         assert self.owner is not None
         self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
-        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n", self.sent[0][2])
+        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n"
+                      + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
         self.assertIn(f"--id {record['id']} --question Q1 --text", self.sent[0][2])
+        saved = change_page.image_question_target(folder / image_store.RECORD, stored).saved(questions[0])
+        self.assertTrue(saved.matches_message(self.sent[0][2]))
+        # A question saved before the change line still matches its delivery.
+        self.assertTrue(saved.matches_message(self.sent[0][2].replace(f"\n{change_page.PICTURE_CHANGE_LINE}", "")))
         # An unrelated feedback mark must not prevent the answer from returning.
         stored['feedback_at'] = datetime.now(UTC).isoformat()
         image_store.write_record(folder, stored)
