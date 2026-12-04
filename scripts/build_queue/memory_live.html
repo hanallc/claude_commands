@@ -810,6 +810,12 @@ small .aws-point { cursor: help; }
   <div class="paused-badge" id="paused" role="status" hidden><span class="pb"></span>Paused · press space to resume</div>
   <div class="pressure"><button type="button" class="pill" id="pill" data-tip="pill" aria-haspopup="dialog" aria-controls="builds-swap-dialog" data-page-action="builds-pressure" data-window-place="builds-swap-dialog"><span class="pd"></span><span id="pill-t">pressure –</span></button></div>
 
+  <details class="card legend-box" id="build-limits" hidden>
+    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
+    <div id="build-limits-content"></div>
+    <output id="build-limit-status" class="build-limit-note" role="status"></output>
+  </details>
+
   <section class="card targets" id="targets" aria-label="Target availability" hidden></section>
 
   <section class="card">
@@ -905,11 +911,6 @@ small .aws-point { cursor: help; }
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
-  <details class="card legend-box" id="build-limits" hidden>
-    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
-    <div id="build-limits-content"></div>
-    <output id="build-limit-status" class="build-limit-note" role="status"></output>
-  </details>
 
   <section class="card" id="outside-queue" hidden aria-labelledby="outside-queue-heading">
     <div class="section-head" id="outside-queue-heading">Tests outside the queue</div>

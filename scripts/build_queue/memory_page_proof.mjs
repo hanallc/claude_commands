@@ -1532,7 +1532,7 @@ try {
           window.proofData = structuredClone(latest);
           if (${freezeRender}) window.render = () => {};
           await document.fonts.ready;
-          const legend = document.querySelector('.legend-box');
+          const legend = document.querySelector('.legend-box:not(#build-limits)');
           if (${JSON.stringify(path)} === 'memory_live.html' && legend.open) throw new Error('The legend starts open.');
           // The proof measures the legend, so it opens it as a click does.
           if (legend) legend.open = true;
@@ -1886,7 +1886,7 @@ try {
           const reading = {...remote, waiters:[], held_places:[]};
           servedReading = {...reading, walk:[scaler, gpu, {...guest, started_at:remote.read_at - 30}, local]};
           await navigate('memory_live.html');
-          await evaluate(`document.querySelector('.legend-box').open = false; document.fonts.ready.then(() => fitLabels())`);
+          await evaluate(`document.querySelector('.legend-box:not(#build-limits)').open = false; document.fonts.ready.then(() => fitLabels())`);
           const testing = await evaluate(`['.wrow .amounts', '.walk-table .place'].map(selector =>
             [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
           assert.deepEqual(testing, [true, true]);
@@ -1936,7 +1936,7 @@ try {
             ram:{...reading.ram,
             room_bytes:57 * gib, build_covered_bytes:0, queued_builds_bytes:gib}, cap:58};
           await navigate('memory_live.html');
-          await evaluate(`document.querySelector('.legend-box').open = false; document.fonts.ready.then(() => fitLabels())`);
+          await evaluate(`document.querySelector('.legend-box:not(#build-limits)').open = false; document.fonts.ready.then(() => fitLabels())`);
           const labels = await evaluate(`(() => {
             const row = document.querySelector('.walk-table tr[data-tip^="row:"]');
             return [row.querySelector('.step').textContent, row.querySelector('td.machine > span:last-child').textContent];
@@ -2432,7 +2432,7 @@ try {
           if (killBothShot) {
             const width = 1600;
             const height = await evaluate(`(async () => {
-              document.querySelector('.legend-box').open = false;
+              document.querySelector('.legend-box:not(#build-limits)').open = false;
               await refreshKill();
               document.querySelector('[data-kill-ref="${outsideRef}"] .kill-run').click();
               return Math.max(1400, document.documentElement.scrollHeight);
@@ -2464,7 +2464,7 @@ try {
             break browserProof;
           }
           const confirmation = await evaluate(`(async () => {
-            document.querySelector('.legend-box').open = false;
+            document.querySelector('.legend-box:not(#build-limits)').open = false;
             for (const section of document.querySelectorAll('#leftovers, #swap, #report-charts')) section.hidden = true;
             document.body.style.paddingBottom = '520px';
             await refreshKill();
@@ -2704,9 +2704,15 @@ try {
         if (outsideQueueProof || !focusedProof) {
           const inspectOutside = () => evaluate(`(() => {
             const section = document.querySelector('#outside-queue');
+            const limits = document.querySelector('#build-limits');
+            const targets = document.querySelector('#targets');
+            const memory = document.querySelector('#barwrap').closest('.card');
             section.scrollIntoView({block:'center'});
             return {heading:section.querySelector('.section-head').textContent,
-              previousCard:section.previousElementSibling?.id, nextCard:section.nextElementSibling?.id,
+              limitsAtTop:limits.previousElementSibling?.matches('.pressure')
+                && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
+              followsRunning:section.previousElementSibling?.matches('.running-card'),
+              nextCard:section.nextElementSibling?.id,
               headers:Array.from(section.querySelectorAll('thead th'), cell => cell.textContent),
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
                 cells:Array.from(row.children, cell => cell.textContent),
@@ -2716,7 +2722,7 @@ try {
               visible:!section.hidden};
           })()`);
           const saveOutside = async name => {
-            await evaluate("scrollTo(0, 0); document.querySelector('.legend-box').open = false;");
+            await evaluate("scrollTo(0, 0); document.querySelector('.legend-box:not(#build-limits)').open = false;");
             const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:false});
             await writeFile(join(folder, name), Buffer.from(shot.data, 'base64'));
           };
@@ -2728,7 +2734,9 @@ try {
           const result = await inspectOutside();
           assert.equal(result.visible, true);
           assert.equal(result.heading, 'Tests outside the queue');
-          assert.equal(result.previousCard, 'build-limits', 'Tests outside the queue must follow Build limits.');
+          assert.equal(result.limitsAtTop, true,
+            'Build limits must follow the pressure pill and precede Target availability and memory.');
+          assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
           assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
           assert.deepEqual(result.rows, [
@@ -3905,7 +3913,7 @@ try {
               const bounds = element => element.getBoundingClientRect();
               const row = document.querySelector('tr[data-tip="${key}"]');
               const chartRow = document.querySelector('.wrow[data-tip="${key}"]');
-              document.querySelector('.legend-box').open = false;
+              document.querySelector('.legend-box:not(#build-limits)').open = false;
               fitLabels();
               // Room below the page lets the row scroll to 120 px, so the tooltip opens below it.
               document.body.style.paddingBottom = '100vh';
@@ -4616,7 +4624,7 @@ try {
                 return {left:r.left, right:r.right, top:r.top, bottom:r.bottom, width:r.width, height:r.height};
               };
               const text = selector => document.querySelector(selector).textContent;
-              const legend = document.querySelector('.legend-box');
+              const legend = document.querySelector('.legend-box:not(#build-limits)');
               legend.open = true;
               fitLabels();
               const row = document.querySelector('.wrow[data-run]');
@@ -5501,13 +5509,13 @@ try {
               await saveScreenshot('legend-totals-dark-desktop',{captureBeyondViewport:true,clip:legendClip});
               // The user, 11-16: the legend starts collapsed under the memory bar.
               const closedClip=await evaluate(`(()=>{
-                const legend=document.querySelector('.legend-box');
+                const legend=document.querySelector('.legend-box:not(#build-limits)');
                 legend.open=false;
                 const card=legend.closest('.card').getBoundingClientRect();
                 return {x:card.left,y:card.top+scrollY,width:card.width,height:card.height,scale:1};
               })()`);
               await saveScreenshot('legend-closed-dark-desktop',{captureBeyondViewport:true,clip:closedClip});
-              await evaluate(`document.querySelector('.legend-box').open=true`);
+              await evaluate(`document.querySelector('.legend-box:not(#build-limits)').open=true`);
             }
             proof.capLine=capLine;
             // Bars that add to more than the cap stop at the cap line; a cut bar ends in the cap color.
@@ -5985,7 +5993,7 @@ try {
               if(name==='head_memory'&&theme==='dark'&&width===1400) {
                 const clip=await evaluate(`(() => {
                   const card=document.querySelector('#barwrap').closest('.card').getBoundingClientRect();
-                  const legend=document.querySelector('.legend-box').getBoundingClientRect();
+                  const legend=document.querySelector('.legend-box:not(#build-limits)').getBoundingClientRect();
                   const row=document.querySelector('.walk-table tr[data-tip="' + proofTip('wait', 0) + '"]').getBoundingClientRect();
                   const groups=[...document.querySelectorAll('.legend-group')].map(group=>group.getBoundingClientRect());
                   showTip(proofTip('wait', 0),card.right-140,row.top);

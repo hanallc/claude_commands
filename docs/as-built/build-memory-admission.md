@@ -703,6 +703,8 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
+The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
+The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
@@ -740,6 +742,7 @@ It refreshes the Mac claim counts on each Mac facts refresh.
 
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
 `limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
+Each machine heading shows these facts in `.build-limit-facts` below its state.
 The heading shows the battery icon with its percentage.
 The heading dims the battery icon and percentage when the machine uses mains power.
 The battery tooltip shows the charge and whether the machine uses the battery.
@@ -3130,6 +3133,7 @@ Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
 The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
+The Build limits card scrolls out of view before the Running header holds below the Builds title.
 The Running card clips the opaque band to its edges during cap changes.
 The band is one header row high. The header and band leave the view at the end of the Running rows.
 The scroll handler uses cached bounds. It adjusts the header offset during release.
