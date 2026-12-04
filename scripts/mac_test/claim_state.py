@@ -312,12 +312,44 @@ def _reservation_fingerprint(claim_id: str, episode: str, attempt: str, pid: int
 class MacWatchOrigin(TypedDict):
     mirror_root: str
     machine_id: str
+    boot_session_uuid: NotRequired[str]
+    restart_boot_session_uuid: NotRequired[str]
 
 
-def mac_machine_id(value: object) -> str | None:
+def _mac_uuid(value: object) -> str | None:
     if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", value):
         return value.lower()
     return None
+
+
+def mac_machine_id(value: object) -> str | None:
+    return _mac_uuid(value)
+
+
+@dataclass(frozen=True)
+class MacAttemptBoot:
+    """Identify the Mac boot observed for an exact attempt."""
+
+    machine_id: str
+    session_uuid: str
+
+
+class MacAttemptBootUnavailable:
+    """The Mac did not supply both UUIDs for the attempt."""
+
+
+class MacRestartNotConfirmed:
+    """The attempt has no proof of a restart."""
+
+
+MAC_RESTART_NOT_CONFIRMED = MacRestartNotConfirmed()
+
+
+def mac_attempt_boot(machine: object, boot: object) -> MacAttemptBoot | MacAttemptBootUnavailable:
+    machine_uuid, session_uuid = _mac_uuid(machine), _mac_uuid(boot)
+    if machine_uuid is None or session_uuid is None:
+        return MacAttemptBootUnavailable()
+    return MacAttemptBoot(machine_uuid, session_uuid)
 
 
 def read_mac_watch_origin(value: object) -> MacWatchOrigin | None:
@@ -329,9 +361,16 @@ def read_mac_watch_origin(value: object) -> MacWatchOrigin | None:
     if machine_id is None or not isinstance(root, str):
         return None
     try:
-        return {"mirror_root": MacMirrorRoot(root).relative, "machine_id": machine_id}
+        origin: MacWatchOrigin = {"mirror_root": MacMirrorRoot(root).relative, "machine_id": machine_id}
     except conf.Unusable:
         return None
+    boot = _mac_uuid(fields.get("boot_session_uuid"))
+    if boot is not None:
+        origin["boot_session_uuid"] = boot
+        restart = _mac_uuid(fields.get("restart_boot_session_uuid"))
+        if restart is not None and restart != boot:
+            origin["restart_boot_session_uuid"] = restart
+    return origin
 
 
 class RemoteJobClaim(ClaimOwnerRecord):
