@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import cast
@@ -13,7 +14,9 @@ from scripts.aws_target.gate_pin import UNPINNED, Pinned
 from scripts.build_queue import execution_identity
 from scripts.direct.verify_dev_features_test_support import add_dev_features
 from scripts.direct import verify_ssh_targets_test_support as support
+from scripts.direct.verify_mac_offload_test_support import CargoMetadata
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue.admission_records import GIB, HeadAdmissionStatus
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.mac_test import claim_state, mac_test
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -449,34 +452,25 @@ raise SystemExit(75)
             "cargo", "nextest", "run", "--no-fail-fast", "--workspace", "--test", "shader_variants",
             "-E", "package(sample)")
         workspace_check = ("cargo", "check", "--workspace", "--all-targets", "--features", "hana/dynamic_linking")
-        clippy = ("cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
-        expected = [
-            ("hana-gpu", nextest),
-            ("hana-gpu", workspace_check),
-            ("natedev", mend),
-            ("natedev", mend),
-            ("natedev", mend),
-            ("hana-gpu", clippy),
-        ]
-        self.assertEqual([(request.constraints.selection, request.constraints.command) for request in requests],
-                         [(placement.PinnedHost(target), command) for target, command in expected],
-                         lint.stdout + lint.stderr)
+        commands = list(dict.fromkeys((request.constraints.selection, request.constraints.command)
+                                      for request in requests))
+        self.assertEqual(commands, [(placement.PinnedHost("hana-gpu"), command)
+                                   for command in (nextest, workspace_check, mend)], lint.stdout + lint.stderr)
         request, check_request = requests[:2]
         self.assertEqual(request.constraints.hana_gpu_region, Pinned("us-east-1"))
         self.assertEqual(check_request.constraints.hana_gpu_region, UNPINNED)
         candidate, = request.constraints.candidates
         self.assertEqual(candidate.destination.target, "hana-gpu")
         self.assertIsInstance(candidate.eligibility, placement.AllowedHost)
-        self.assertEqual([event["args"] for event in self.cargo_events()
-                          if event["args"][:2] == ["mend", "--all-targets"]],
-                         [["mend", "--all-targets", "--workspace", "--fail-on-warn"]])
-        self.assertIn(["+nightly", "fmt", "--all", "--check"], [event["args"] for event in self.cargo_events()])
-        self.assertIn("+ taplo fmt --check -- Cargo.toml", lint.stdout + lint.stderr)
+        self.assertEqual(lint.returncode, 2, lint.stdout + lint.stderr)
+        self.assertFalse(any(event["args"][:2] == ["mend", "--all-targets"] for event in self.cargo_events()))
         self.assertEqual(output.count(f"verify.sh: target hana-gpu refused: {reason}\n"), 1, output)
         self.assertEqual(self.local_runs(), [])
 
     def test_pinned_gpu_prints_the_cost_from_its_ledger(self) -> None:
         self.configure_hana_gpu()
+        self.add_hana_binary()
+        _ = self.hold_memory()
         _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
         self.write_executable(self.bin_directory / "aws", "raise AssertionError('The fixture must not call AWS')\n")
         self.write_executable(self.bin_directory / "vulkaninfo", "print('deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU')\n")
@@ -597,6 +591,7 @@ raise SystemExit(build_targets_status())
             ("final", ("final",), 0, Decimal("0.35"), 15,
              ("cargo check --workspace", "cargo nextest run")),
             ("test environment", ("test",), 0, Decimal("0.35"), 15, ("cargo nextest run",)),
+            ("build", ("build", "sample"), 0, Decimal("0.35"), 15, ("cargo build --workspace",)),
             ("estimate", test, 100, Decimal("0.67"), 30, ("cargo nextest run",)),
             ("no box", test, 2, Decimal(0), 0, ("cargo nextest run",)),
             ("reserved only", test, 2, Decimal(0), 0, ("cargo nextest run",)),
@@ -623,6 +618,9 @@ raise SystemExit(build_targets_status())
                     repairs = [event["args"] for event in self.cargo_events() if "--fix" in event["args"]]
                     self.assertEqual(repairs, [], output)
                 self.assertEqual(result.returncode, status, output)
+                self.assertNotIn("waiting for memory", output)
+                self.assertFalse(any(event["args"][:1] in (["check"], ["build"]) for event in self.cargo_events()))
+                self.assertEqual(self.local_runs(), [])
                 if case in ("final", "test environment"):
                     env_prefix = "fixture guest environment: "
                     guest_environment = [cast(object, json.loads(line.removeprefix(env_prefix)))
@@ -644,6 +642,185 @@ raise SystemExit(build_targets_status())
                         self.assertEqual(Decimal(amount), usd)
                         basis = "estimate" if case == "estimate" else "final"
                         self.assertRegex(detail, rf"^g6\.2xlarge in eu-west-3, {minutes}(?:\.0+)? min box time \({basis}\)$")
+
+    def add_hana_binary(self) -> None:
+        metadata = cast(CargoMetadata, json.loads(self.environment["TEST_METADATA"]))
+        metadata["packages"][0]["targets"].append(
+            {"name": "sample", "kind": ["bin"], "test": True, "src_path": str(self.root / "src/main.rs")})
+        self.environment["TEST_METADATA"] = json.dumps({**metadata, "target_directory": str(self.root / "target")})
+
+    def gpu_lint_fixture(self) -> tuple[Path, Path]:
+        self.configure_hana_gpu()
+        self.add_hana_binary()
+        # The fixture service and Verify use different home directories.
+        state = str(self.target_state("hana-gpu").parent)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": state})))
+        self.environment["BUILD_TARGETS_STATE_DIR"] = state
+        self.admission.configure(**{"waiting_pass_seconds": 1, "running_pass_seconds": 0.25,
+                                    "program_first_peak_gib.test-affected": 4})
+        _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
+        git_stub = self.bin_directory / "git"
+        self.write_executable(git_stub, git_stub.read_text().replace("    wanted='HEAD^{tree}'",
+            """    if [[ "$*" == 'rev-parse HEAD' ]]; then printf '%s\\n' "$TEST_ROOT_COMMIT"; exit 0; fi
+    wanted=--show-toplevel
+    if has "$@"; then
+        wanted='HEAD^{tree}'
+        if has "$@"; then printf '%s\\nfixed-tree\\n' "$PACKAGE_ROOT"; exit 0; fi
+    fi
+    wanted='HEAD^{tree}'"""))
+        _ = Path(self.environment["LINT_CONFIG_READER"]).write_text(
+            "lint_config_enabled() { return 0; }\n_lint_config_raw() { echo 1; }\n")
+        proof = self.runner_state / "gpu-lint"
+        cargo = self.bin_directory / "cargo"
+        self.write_executable(cargo, cargo.with_name("cargo-python").read_text().replace("arguments = sys.argv[1:]", r'''
+arguments = sys.argv[1:]
+if arguments[:1] in (["mend"], ["clippy"]) and "--version" not in arguments:
+    assert os.environ.get("BUILDLOG_RESERVED_STEP"), "Cargo needs a reservation"
+    state = Path(os.environ["TEST_RUNNER_STATE"])
+    with (state / "gpu-lint").open("a") as proof:
+        print("local", arguments[0], "--fix" in arguments, file=proof)
+    if "--fix" in arguments:
+        (Path(os.environ["PACKAGE_ROOT"]) / (arguments[0] + "-repair")).touch()
+'''))
+        helper = self.root / "gpu-lint-targets.py"
+        self.write_executable(helper, r'''
+import os
+from pathlib import Path
+import sys
+from unittest import mock
+
+source = Path(os.environ["TEST_SOURCE_REPO"])
+with open(source / "scripts/lib/package_root.py") as package_root:
+    exec(package_root.read(), {"__file__": package_root.name})
+from scripts.aws_target import gpu_size_trial
+from scripts.copies import copies
+from scripts.production.gate import BuildHoldWait
+''' + support.BUILD_TARGETS_STATUS + r'''
+state = Path(os.environ["TEST_RUNNER_STATE"])
+
+def capture(repo):
+    return ",".join(tool for tool in ("mend", "clippy") if (repo / (tool + "-repair")).exists())
+
+def judge(repo, commit, request, *, launch):
+    with gpu_size_trial.preparation_place(repo, repo, BuildHoldWait()):
+        pass
+    launch.before_service()
+    with (state / "gpu-lint").open("a") as proof:
+        verb = request.step.verb if isinstance(request.step, gpu_size_trial.CargoStep) else "nextest"
+        print("box", verb, commit, file=proof)
+    code = 101 if verb == "clippy" and commit == "mend" else 0
+    return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree", code, "", "")
+
+with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object(gpu_size_trial, "run_nextest", new=judge):
+    raise SystemExit(build_targets_status())
+''')
+        from scripts.aws_target.hana_placement_adapter import gpu_command_generation
+        from scripts.build_queue.admission_test_support import caller_provider_controls, private_provider_evidence
+
+        providers = caller_provider_controls(self, self.admission)
+        provider = self.admission.server.host_probe
+
+        def read_host(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target != "hana-gpu":
+                return provider(key)
+            evidence = private_provider_evidence(self.admission, key, providers.claim_paths("hana-gpu"))
+            return replace(evidence, generation=gpu_command_generation(key.command), eligibility=placement.AllowedHost())
+
+        _ = self.enterContext(mock.patch.object(self.admission.server, "host_probe", side_effect=read_host))
+        return helper, proof
+
+    def test_hana_gpu_lint_repair_and_judgment_skip_the_memory_line(self) -> None:
+        helper, proof = self.gpu_lint_fixture()
+        _ = self.admission.occupy_host()
+        self.admission.free(32 * GIB)
+        self.admission.hold_starts()
+        previous = self.admission.server.handle_request
+        local_admissions: list[tuple[wire.AdmitRequest, bool, list[wire.Reply]]] = []
+
+        def observe(request: wire.Request,
+                    connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest) and request.constraints.selection != placement.PinnedHost("hana-gpu"):
+                return [wire.Refused("A Hana GPU run entered the natedev line")]
+            replies = previous(request, connection)
+            if isinstance(request, wire.AdmitRequest):
+                holds_claim = any(isinstance(saved.holder, placement.ClaimHolderIdentity)
+                                  and (saved.holder.pid, saved.holder.start_time) == (request.owner.pid, request.owner.start_time)
+                                  and isinstance(saved.permission, placement.PermissionConsumed)
+                                  for saved in self.admission.server.assignments.values())
+                local_admissions.append((request, holds_claim, replies))
+            return replies
+
+        for args, expected in (
+            (("lint", "--check"), ["local mend False", "box clippy "]),
+            (("lint",), ["local mend True", "box clippy mend", "local clippy True", "box clippy mend,clippy"]),
+            (("test", "sample"), ["box nextest "]),
+            (("build", "sample"), ["box build "]),
+            (("final",), ["box check ", "box nextest "]),
+        ):
+            with self.subTest(args=args), mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
+                proof.unlink(missing_ok=True)
+                for tool in ("mend", "clippy"):
+                    (self.root / (tool + "-repair")).unlink(missing_ok=True)
+                local_admissions.clear()
+                result = self.verify(*args, "--target", "hana-gpu", "--no-cache",
+                                     extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertEqual(proof.read_text().splitlines(), expected)
+                self.assertEqual(len({request.owner for request, _, _ in local_admissions}), len(expected))
+                self.assertTrue(all(holds_claim for _, holds_claim, _ in local_admissions))
+                self.assertFalse(any(isinstance(reply, wire.Wait) for _, _, replies in local_admissions for reply in replies))
+                self.assertNotIn("waiting for memory", output)
+
+        settings = self.root / "cloud_gate.conf"
+        _ = write_config_fixture(settings, "enabled=off\n")
+        proof.unlink(missing_ok=True)
+        local_admissions.clear()
+        with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
+            result = self.verify("lint", "--target", "hana-gpu", "--no-cache",
+                                 extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("cloud gates are off", output)
+        self.assertFalse(proof.exists())
+        self.assertEqual(local_admissions, [])
+
+    def test_hana_gpu_local_lint_waits_for_its_cargo_folder(self) -> None:
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        helper, proof = self.gpu_lint_fixture()
+        directory = self.root / "shared-target"
+        folder = placement.CargoFolder(directory)
+        initial = placement_request(self.admission)
+        local = replace(initial, constraints=replace(initial.constraints,
+            candidates=(local_candidate(self.admission),), cargo_folder=folder),
+            prerequisite=placement.TokenNotRequired())
+        with self.admission.loop_turn():
+            holder, = self.admission.connect(local).replies()
+        assert isinstance(holder, wire.LocalPlacementGranted), holder
+        process = self.start_verify("lint", "--check", "--target", "hana-gpu", "--no-cache",
+            extra={"BUILD_TARGETS_SCRIPT": str(helper), "CARGO_TARGET_DIR": str(directory)})
+
+        def waits_for_folder() -> bool:
+            with self.admission.loop_turn():
+                for waiting in self.admission.server.waiters.values():
+                    reply = waiting.last_reply
+                    if isinstance(reply, wire.Wait):
+                        cause = reply.reason.cause if isinstance(reply.reason, HeadAdmissionStatus) else reply.reason
+                        if isinstance(cause, placement.CargoFolderWait):
+                            return True
+                return False
+
+        try:
+            self.wait_until(lambda: waits_for_folder() or proof.exists() or process.poll() is not None,
+                            "local lint admission", directory=self.admission.state_dir)
+            self.assertTrue(waits_for_folder(), "Local lint did not wait for its occupied Cargo folder")
+            self.assertFalse(proof.exists())
+        finally:
+            self.admission.release(holder.grant)
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(proof.read_text().splitlines(), ["local mend False", "box clippy "])
 
     def test_pinned_gpu_sends_the_joined_filter_to_the_box(self) -> None:
         self.configure_hana_gpu()

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -22,7 +22,7 @@ import shlex
 import subprocess
 import sys
 from types import TracebackType
-from typing import TYPE_CHECKING, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Callable, IO, Protocol, TextIO, cast
 import uuid
 
 
@@ -1771,6 +1771,12 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     return (records.reason_phrase(cause, ()),)
 
 
+def memory_safety_floor_text(reserve: int) -> str:
+    from scripts.build_queue.admission_records import GIB
+
+    return f"memory safety floor ({reserve / GIB:.1f} GiB)"
+
+
 @dataclass(frozen=True)
 class UnseenWaitHolder:
     pass
@@ -1850,11 +1856,49 @@ class TeamRunsHint:
     run: wire.RunIdentity
 
     def __call__(self) -> list[str]:
+        from scripts.lint.memory_admit import gpu_floor_waits
+
         try:
-            waiting = view().view.waiting
+            reading = view()
         except (wire.AdmissionUnavailable, OSError, ValueError):
             return []
+        outside_line = gpu_floor_waits(reading)
+        waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
         return team_runs_lines(waiting, self.run)
+
+
+@dataclass(frozen=True)
+class TerminalOutput[Data: (str, bytes)]:
+    """Close the status line before a write to the terminal."""
+
+    stream: IO[Data]
+    end_status: Callable[[], None]
+
+    def write(self, data: Data) -> int:
+        if data:
+            self.end_status()
+        return self.stream.write(data)
+
+    def writelines(self, lines: Iterable[Data]) -> None:
+        for line in lines:
+            _ = self.write(line)
+
+    def fileno(self) -> int:
+        self.end_status()
+        return self.stream.fileno()
+
+    @property
+    def buffer(self) -> TerminalOutput[bytes]:
+        return TerminalOutput(cast(IO[bytes], getattr(self.stream, "buffer")), self.end_status)
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.stream, name))
+
+
+def _status_stderr() -> IO[str]:
+    """Give status updates access to stderr through the status line owner."""
+    stream = cast("TextIO | TerminalOutput[str]", sys.stderr)
+    return stream.stream if isinstance(stream, TerminalOutput) else stream
 
 
 @dataclass
@@ -1877,6 +1921,24 @@ class WaitOutput:
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
 
+    def terminal_stream(self, stream: TextIO) -> TextIO:
+        """Keep the stream interface and close the status line before writes."""
+        return cast(TextIO, cast(object, TerminalOutput(stream, self.end_status)))
+
+    @contextmanager
+    def placement_wait(self) -> Generator[None]:
+        """Keep the status line open only until output or the end of the placement wait."""
+        if not sys.stderr.isatty():
+            yield
+            return
+        stderr = self.terminal_stream(sys.stderr)
+        stdout = self.terminal_stream(sys.stdout) if sys.stdout.isatty() else sys.stdout
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            try:
+                yield
+            finally:
+                self.end_status()
+
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
             if retry.target not in self.announced_retries:
@@ -1886,7 +1948,6 @@ class WaitOutput:
                 if placement_events:
                     self.on_event("retry " + text)
                 else:
-                    self.end_status()
                     print(text, file=sys.stderr, flush=True)
                 self.announced_retries.add(retry.target)
 
@@ -1896,7 +1957,6 @@ class WaitOutput:
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
-                self.end_status()
                 print(f"busy: {diagnostic.what} since {since}", file=sys.stderr)
                 self.on_event("provider " + json.dumps({"target": diagnostic.target, "what": diagnostic.what}, separators=(",", ":")))
         self.last_provider_diagnostics = diagnostics
@@ -1917,7 +1977,6 @@ class WaitOutput:
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
             if first_hana_image_notice():
-                self.end_status()
                 print(placement.HANA_IMAGE_STALE, file=sys.stderr, flush=True)
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
@@ -1940,24 +1999,26 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             if self.local_reason:
                 self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT:
+            elif (reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+                  or (reply.resource, reply.reason) == ("mac", "busy")):
                 self.status(f"waiting for {reply.resource}: {reply.reason}")
         self.held = True
         self.last_resource = reply
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
-        if sys.stderr.isatty():
-            print("\r\x1b[K" + text, end="", file=sys.stderr, flush=True)
+        stream = _status_stderr()
+        if stream.isatty():
+            print("\r\x1b[K" + text, end="", file=stream, flush=True)
             self.status_open = True
         else:
-            print(text, file=sys.stderr, flush=True)
+            print(text, file=stream, flush=True)
 
     def end_status(self) -> None:
         """End a status line that a terminal holds open, before other output."""
         if self.status_open:
-            print(file=sys.stderr, flush=True)
             self.status_open = False
+            print(file=_status_stderr(), flush=True)
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
@@ -1993,6 +2054,10 @@ class WaitOutput:
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
+        floor = ""
+        if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
+            floor = memory_safety_floor_text(cause.reserve)
+            reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True
@@ -2020,6 +2085,8 @@ class WaitOutput:
             if isinstance(snapshot.head_reason, records.HeadAdmissionStatus) else
             records.pressure_text(snapshot.decision.pressure)
             if isinstance(snapshot.decision.pressure, records.MemoryPressure) else "reason: " + "; ".join(reasons))
+        if floor and isinstance(snapshot.head_reason, records.HeadAdmissionStatus):
+            reason += " · " + floor
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
@@ -2041,6 +2108,7 @@ class WaitOutput:
         return int(self.elapsed_memory_seconds + (CLOCK.monotonic() if at is None else at) - self.started)
 
     def finished(self, *, left: bool = False, placement_events: bool = False) -> None:
+        self.end_status()
         if not self.held:
             return
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -2051,7 +2119,6 @@ class WaitOutput:
             seconds = self.elapsed_seconds()
             text = (f"another machine is free after {seconds // 60} min {seconds % 60} s: leaving the memory wait" if left else
                     f"memory free after {seconds // 60} min {seconds % 60} s: starting")
-        self.end_status()
         if left and placement_events:
             self.on_event("left " + text)
         else:
@@ -2444,60 +2511,64 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
         report_refusal = not args.pinned_refusals
-        if already_queued:
-            _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                    unit=identity.unit, report_refusal=report_refusal)
-        while True:
-            answer = request_placement(request, report_refusal=report_refusal)
-            output.placement_notices(answer, placement_events=args.wait_events)
-            if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+        with output.placement_wait():
+            if already_queued:
                 _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
                                         unit=identity.unit, report_refusal=report_refusal)
+            while True:
                 answer = request_placement(request, report_refusal=report_refusal)
+                if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+                    output.placement_notices(answer, placement_events=args.wait_events)
+                    _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
+                                            unit=identity.unit, report_refusal=report_refusal)
+                    answer = request_placement(request, report_refusal=report_refusal)
+                if not isinstance(answer, wire.PlacementWait):
+                    break
                 output.placement_notices(answer, placement_events=args.wait_events)
-            if not isinstance(answer, wire.PlacementWait):
-                break
-            if _leave_queue():
-                _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
-                    "the caller left before placement"), unit=identity.unit)
-                finished_elapsed = output.elapsed_seconds()
-                raise _QueueLeft()
-            # The first pass only lets a free remote target take the step; it is no memory wait.
-            token_check = (isinstance(prerequisite, placement.TokenRequired)
-                           and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
-            if isinstance(answer.wait, wire.Wait) and not token_check:
-                output(answer.wait, since=answer.since)
-                last_wait = answer.wait
-            elif isinstance(answer.wait, wire.PlacementResourceWait):
-                output.resource_wait(answer.wait)
-                last_wait = answer.wait
-            sampled_at = CLOCK.monotonic()
-            if last_wait is not None:
-                notice = PlacementWaitNotice(output.started, output.last_reasons,
-                    output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                    sampled_at=sampled_at, episode=episode)
-                write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
-            if isinstance(answer.wait, wire.Wait):
-                cause = answer.wait.reason
-                if isinstance(cause, records.HeadAdmissionStatus):
-                    cause = cause.cause
-                if isinstance(cause, records.EstimateExpired):
-                    local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
-                    request = replace(request, profile=local.profile,
-                        local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at,
-                            memory_kill_retry=args.memory_kill_retry))
-                    continue
-            if args.once:
-                if answer.eligibility:
-                    write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
-                                      new_file_mode=0o600)
-                keep_wait = True
-                if not args.wait_events:
-                    print(wire.encode_reply(answer), end="")
-                finished_elapsed = output.elapsed_seconds(at=sampled_at)
-                return 78
-            CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+                if _leave_queue():
+                    _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
+                        "the caller left before placement"), unit=identity.unit)
+                    finished_elapsed = output.elapsed_seconds()
+                    raise _QueueLeft()
+                # The first pass only lets a free remote target take the step; it is no memory wait.
+                token_check = (isinstance(prerequisite, placement.TokenRequired)
+                               and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
+                if isinstance(answer.wait, wire.Wait) and not token_check:
+                    output(answer.wait, since=answer.since)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                    last_wait = answer.wait
+                sampled_at = CLOCK.monotonic()
+                if last_wait is not None:
+                    notice = PlacementWaitNotice(output.started, output.last_reasons,
+                        output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
+                        sampled_at=sampled_at, episode=episode)
+                    write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
+                if isinstance(answer.wait, wire.Wait):
+                    cause = answer.wait.reason
+                    if isinstance(cause, records.HeadAdmissionStatus):
+                        cause = cause.cause
+                    if isinstance(cause, records.EstimateExpired):
+                        local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
+                        request = replace(request, profile=local.profile,
+                            local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
+                                local.test_width, local.fresh_test, local.token_back_at,
+                                memory_kill_retry=args.memory_kill_retry))
+                        continue
+                if args.once:
+                    if answer.eligibility:
+                        write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
+                                          new_file_mode=0o600)
+                    keep_wait = True
+                    finished_elapsed = output.elapsed_seconds(at=sampled_at)
+                    break
+                CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, wire.PlacementWait):
+            if not args.wait_events:
+                print(wire.encode_reply(answer), end="")
+            return 78
+        output.placement_notices(answer, placement_events=args.wait_events)
         finished_elapsed = output.elapsed_seconds()
         if isinstance(answer, wire.DispatchStatus):
             reason = answer.state.reason if isinstance(answer.state, placement.ClosedAssignment) else answer.reason

@@ -616,6 +616,15 @@ class StatusTests(IsolatedBuildTargetTest):
                 self.assertEqual(self.capture_status(), (0, f"mac: free · {KEPT_HANA}\nnatedev: free\n", ""))
             self.assertEqual(path.read_bytes(), before)
 
+    def test_status_names_the_mirror_busy_backoff_and_end_time(self) -> None:
+        config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            path = eligibility.mirror_busy_path("fixture/hana")
+            _ = path.write_text(str((NOW + timedelta(minutes=10)).timestamp()))
+            _ = eligibility.mirror_busy_path("expired").write_text(str(NOW.timestamp()))
+            self.assertEqual(self.capture_status(),
+                             (0, "mac: busy for fixture/hana until 14:10\n", ""))
+
     def test_free_status_lists_each_kept_claim_without_changing_them(self) -> None:
         config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
         before: dict[Path, bytes] = {}
