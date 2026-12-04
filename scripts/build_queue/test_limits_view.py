@@ -420,7 +420,7 @@ class BuildLimitsTests(unittest.TestCase):
         # A kept claim in a repository row still fills its place in the limit.
         cell, rendered, tooltip = hana_row(1, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept, cell.runs), (1, 1, 1, []))
-        self.assertIn('class="build-limit-value" aria-label="Mac 1">1</span>', rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 1">1</span>', rendered)
         self.assertNotIn("lucide-loader-circle", rendered)
         self.assertEqual(rendered.count(kept_mark), 1)
         self.assertIn("<dt>Places</dt>", tooltip)
@@ -436,7 +436,7 @@ class BuildLimitsTests(unittest.TestCase):
 
         cell, rendered, tooltip = hana_row(2, limits_view.MacClaimUse.WORKING, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept), (2, 2, 1))
-        self.assertIn('class="build-limit-value" aria-label="Mac 2">2</span>', rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 2">2</span>', rendered)
         self.assertEqual((rendered.count("lucide-loader-circle"), rendered.count(kept_mark)), (1, 1))
         self.assertIn("1 in use · 1 kept (leftover of a stopped run)", tooltip)
 
