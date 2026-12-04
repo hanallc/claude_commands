@@ -32,7 +32,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, Thread, local
+from threading import Barrier, Event, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -3225,7 +3225,8 @@ class StopResumeTests(unittest.TestCase):
                                  "agent_session": {"kind": "id", "value": "sid-beta"}})
         pane_record.write("agents", second)
 
-    def alive_until_kill(self, _pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+    def alive_until_kill(self, _pid: int, _generation: str, **_limits: float
+                        ) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
 
@@ -4332,7 +4333,9 @@ class StopResumeTests(unittest.TestCase):
                 self.live.return_value = sessions.SessionNotLive()
                 self.process.return_value = sessions.SessionNotLive()
         self.kill.side_effect = signal_delivered
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        group = review_hold.BatchRecipientKey.director(self.entry["session_id"])
+        with review_hold.pause_lock(staff.StaffId(group.value)):
+            before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         with patch.object(limit_stops, "record") as stop:
             self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
         stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
@@ -4566,6 +4569,212 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
         self.assertGreater(self.process.call_count, 4)
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+
+    def test_account_move_releases_the_director_group_after_the_process_exits(self) -> None:
+        identity = self.entry["session_id"]
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+
+        def release(session: str, *, force: bool = False, stopped: bool = False) -> send.Result:
+            self.assertEqual(session, identity)
+            self.assertTrue(force)
+            self.assertTrue(stopped)
+            self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+            self.start.assert_not_called()
+            return send.Result("queued", "fixture offline queue")
+
+        with patch.object(send, "release_director_batch", side_effect=release) as flush:
+            result = stop_resume.move("alpha", "claude4", why="limit")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        flush.assert_called_once_with(identity, force=True, stopped=True)
+
+    def test_stop_queues_the_director_group_after_exit(self) -> None:
+        identity = self.entry["session_id"]
+        director = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        relay_state = self.root / "message-state"
+        with (patch.object(review_hold, "_run_timer", return_value=True),
+              patch.object(send, "STATE", relay_state),
+              patch.object(send, "relay") as relay, redirect_stderr(io.StringIO()) as errors):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                                                  director_owner=director.id)
+            address = send.staff_queue_key(director.id)
+            queue = send.queue_path(address)
+
+            def signal_process(_pid: int, _number: int) -> None:
+                self.assertFalse(queue.exists())
+
+            self.kill.side_effect = signal_process
+            self.assertEqual(stop_resume.stop(identity), stop_resume.Stopped(identity, 123))
+            self.assertTrue(queue.exists(), errors.getvalue())
+            entry, = send.read_queue(queue)
+        relay.assert_not_called()
+        self.assertEqual(entry["to"], address)
+        self.assertIn("Saved report.", entry["text"])
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+        with self.subTest(timer_holds_group=True):
+            self.kill.reset_mock()
+            self.clock.elapsed = 0
+            _ = write_config_fixture(self.root / "configuration/send.conf")
+            timer_has_lock, stop_finished = Event(), Event()
+            results: list[send.Result] = []
+            mailbox = send.ConversationRecipient(send.machine(), identity)
+            replacement = send.ClaudeDeliveryAttempt(mailbox, 124, "generation-2", str(self.root / "replacement.sock"))
+            plan = send.RelayAttempt(send.Message(f"uds:{replacement.socket}", "", "", "", None,
+                                                  claude_attempt=replacement))
+            replacement_record: sessions.SessionRecord = {
+                "sessionId": identity, "pid": replacement.pid, "procStart": replacement.started,
+                "name": "selected", "messagingSocketPath": replacement.socket, "updatedAt": 1,
+                "tmux": "", "formerNames": [],
+            }
+
+            def process_started(pid: int) -> str:
+                return replacement.started if pid == replacement.pid else "generation-1"
+
+            with (patch.object(send, "STATE", relay_state), patch.object(send, "relay") as relay,
+                  patch.object(send, "relay_plan", return_value=plan) as selected_plan,
+                  patch.object(send, "resolve_recipient", return_value=send.ClaudeRecipient(mailbox.address)),
+                  patch.object(sessions, "live_sessions", return_value=[replacement_record]),
+                  patch.object(sessions, "process_start", side_effect=process_started),
+                  patch.object(unit_lookup, "current_claude_record", return_value=replacement_record),
+                  patch.object(review_hold, "_run_timer", return_value=True),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(send.pending(mailbox.address).count("Saved report."), 1)
+                _ = review_hold.keep_producer_message(
+                    key, review_hold.ReviewMessage("fixture", 1, "Report for the original process."),
+                    urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                    generation=review_hold.DirectorBatchGeneration(123, "generation-1"), director_owner=director.id)
+
+                def timer() -> None:
+                    with review_hold.pause_lock(staff.StaffId(key.value)):
+                        timer_has_lock.set()
+                        if stop_finished.wait(5):
+                            results.append(send.release_director_batch(identity, force=True))
+
+                thread = Thread(target=timer)
+                thread.start()
+                try:
+                    self.assertTrue(timer_has_lock.wait(2))
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 0.5)
+                    self.assertEqual(errors.getvalue().count(f"director group for {identity}:"), 1)
+                    self.assertFalse(queue.exists())
+                finally:
+                    stop_finished.set()
+                    thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual([result.outcome for result in results], ["queued"], results)
+                selected_plan.assert_called_once()
+                relay.assert_not_called()
+                self.assertEqual(send.pending(mailbox.address).count("Report for the original process."), 1)
+                self.assertEqual(send.pending(mailbox.address), "")
+
+    def test_failed_director_release_does_not_block_stop_resume_or_account_move(self) -> None:
+        identity = self.entry["session_id"]
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        failure = send.Result("failed", "fixture director release failed")
+        with (patch.object(send, "release_director_batch", return_value=failure) as release,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped(identity, 123))
+            self.assertIsInstance(stop_resume.resume("alpha"), stop_resume.ClaudeUp)
+            self.kill.reset_mock()
+            self.launched.clear()
+            self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ClaudeUp)
+        self.assertEqual(release.call_args_list, [
+            call(identity, force=True, stopped=True), call(identity, force=True), call(identity, force=True, stopped=True),
+        ])
+        self.assertEqual(errors.getvalue().count(f"director group for {identity}: {failure.detail}"), 3)
+        self.kill.assert_any_call(123, signal.SIGTERM)
+
+    def test_stop_continues_when_a_sender_holds_the_director_lock(self) -> None:
+        identity = self.entry["session_id"]
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        locked, release = Event(), Event()
+
+        def sender() -> None:
+            with review_hold.pause_lock(staff.StaffId(key.value)):
+                locked.set()
+                _ = release.wait(5)
+
+        thread = Thread(target=sender)
+        thread.start()
+        try:
+            self.assertTrue(locked.wait(2))
+            began = time.monotonic()
+            with patch.object(send, "release_director_batch") as flush:
+                result = stop_resume.stop("alpha", deadline=began + 0.5)
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertEqual(result, stop_resume.Stopped(identity, 123))
+            self.kill.assert_any_call(123, signal.SIGTERM)
+            flush.assert_not_called()
+        finally:
+            release.set()
+            thread.join(timeout=2)
+
+    def test_stop_keeps_the_group_when_the_batch_state_or_key_state_lock_is_busy(self) -> None:
+        identity = self.entry["session_id"]
+        _ = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        state = self.root / "message-state"
+        state.mkdir()
+        _ = write_config_fixture(self.root / "configuration/send.conf")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        with patch.object(review_hold, "_run_timer", return_value=True):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            for lock_path in (key.state_path.with_suffix(".lock"), state / ".lock"):
+                with (self.subTest(lock=lock_path.name), lock_path.open("a") as lock,
+                      patch.object(send, "STATE", state), redirect_stderr(io.StringIO()) as errors):
+                    self.kill.reset_mock()
+                    self.clock.elapsed = 0
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 1)
+                    self.assertIn(lock_path.name, errors.getvalue())
+                    self.kill.assert_any_call(123, signal.SIGTERM)
+                self.assertTrue(review_hold.has_producer_batch(key))
+                self.assertIn("Saved report.", key.state_path.read_text())
+        self.assertFalse((state / "queue").exists())
+
+    def test_stop_locks_out_the_first_director_group_until_after_the_signal(self) -> None:
+        identity = self.entry["session_id"]
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.assertFalse(key.state_path.exists())
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        admitted: list[bool] = []
+
+        def send_report() -> None:
+            with review_hold.try_pause_lock(staff.StaffId(key.value)) as acquired:
+                admitted.append(acquired)
+                if acquired:
+                    _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "New report."),
+                                                          urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+
+        def signal_process(_pid: int, number: int) -> None:
+            if number == signal.SIGTERM:
+                sender = Thread(target=send_report)
+                sender.start()
+                sender.join(timeout=5)
+                self.assertFalse(sender.is_alive())
+
+        with patch.object(review_hold, "_run_timer", return_value=True):
+            self.kill.side_effect = signal_process
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped(identity, 123))
+        self.assertEqual(admitted, [False])
+        self.assertFalse(key.state_path.exists())
 
     def test_move_waits_for_exit_when_term_removes_the_registry_before_cleanup_finishes(self) -> None:
         identity = self.entry["session_id"]
