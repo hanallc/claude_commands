@@ -10,7 +10,7 @@ import base64
 from importlib import import_module
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as local_time, timedelta
@@ -3910,7 +3910,7 @@ class GpuTrialWorker:
     def copy_regional_closure(self, origin: GpuTrialBucket, destination: GpuTrialBucket,
                               entry: SharedGpuInput, source: GpuInputAvailable, request: ledger.GpuClosureCopy,
                               parts: Sequence[ClosureCopyPart], timeout_s: int, *,
-                              before_upload: Callable[[], None]) -> ledger.GpuBundleTransfer:
+                              before_upload: Callable[[], None], stop_event: Event) -> ledger.GpuBundleTransfer:
         size = request.transfer.size_bytes
         if source.metadata.get('ContentLength') != size:
             raise ValueError('The home GPU closure has a missing or incorrect size')
@@ -3928,6 +3928,8 @@ class GpuTrialWorker:
             copy_from = ('--copy-source', quote(origin.name + '/' + entry.key),
                          '--copy-source-if-match', ledger.text(source.metadata, 'ETag'))
             arguments = (*location, '--checksum-algorithm', 'SHA256', '--metadata', json.dumps(metadata))
+            if stop_event.is_set():
+                raise CancelledError()
             before_upload()
             created = api.call('create-multipart-upload', *arguments, service='s3api')
             upload = ('--upload-id', ledger.text(created, 'UploadId'))
@@ -3937,6 +3939,8 @@ class GpuTrialWorker:
         completed: list[dict[str, object]] = []
         try:
             for number, part in enumerate(parts, 1):
+                if stop_event.is_set():
+                    raise CancelledError()
                 # S3 requires a source larger than 5 MB when the request specifies a range.
                 byte_range = ('--copy-source-range', f'bytes={part.first}-{part.last}') if len(parts) > 1 else ()
                 requested_at = int(self.gates.clock())
@@ -3951,6 +3955,8 @@ class GpuTrialWorker:
                 if result.get('ChecksumSHA256') != expected:
                     raise ValueError('The copied GPU closure part differs from the prepared closure')
                 completed.append({'PartNumber': number, 'ETag': ledger.text(result, 'ETag'), 'ChecksumSHA256': expected})
+            if stop_event.is_set():
+                raise CancelledError()
             _ = api.call('complete-multipart-upload', *location, *upload, '--multipart-upload', json.dumps({'Parts': completed}),
                          service='s3api', timeout_s=timeout_s)
         except Exception:
@@ -3995,31 +4001,75 @@ class GpuTrialWorker:
                               last_stop_at: int, lifetime_s: int, daily_limit: DailyLimitScope,
                               transfers_after: int = 0) -> None:
         wait_lock = Lock()
-        upload = partial(self.transfer_shared_inputs, folder, online, uploads, wait_lock=wait_lock,
+        stop_event = Event()
+        upload = partial(self.transfer_shared_inputs, folder, online, uploads, wait_lock=wait_lock, stop_event=stop_event,
                          last_stop_at=last_stop_at, lifetime_s=lifetime_s, transfers_after=transfers_after)
         if isinstance(closure, NoRegionalClosureCopy):
             upload()
             return
-        copy = partial(self.transfer_regional_closure, folder, online, closure, wait_lock=wait_lock,
+        copy = partial(self.transfer_regional_closure, folder, online, closure, wait_lock=wait_lock, stop_event=stop_event,
                        last_stop_at=last_stop_at, lifetime_s=lifetime_s, daily_limit=daily_limit)
         if not uploads:
             copy()
             return
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            copying = workers.submit(copy)
-            uploading = workers.submit(upload)
-            copying.result()
-            uploading.result()
+        failures: list[tuple[str, BaseException]] = []
+        failure_lock = Lock()
+
+        def failed(path: str, error: BaseException) -> None:
+            with failure_lock:
+                failures.append((path, error))
+
+        def transfer(path: str, operation: Callable[[], None]) -> None:
+            # Start only after the executor registers both transfers.
+            with failure_lock:
+                if stop_event.is_set():
+                    return
+            try:
+                operation()
+            except BaseException as error:
+                failed(path, error)
+                raise
+
+        workers = ThreadPoolExecutor(max_workers=2)
+        futures: tuple[Future[None], ...] = ()
+        try:
+            with failure_lock:
+                try:
+                    copying = workers.submit(transfer, 'copy', copy)
+                    uploading = workers.submit(transfer, 'upload', upload)
+                    futures = (copying, uploading)
+                except BaseException:
+                    stop_event.set()
+                    raise
+            _ = wait(futures, return_when=FIRST_EXCEPTION)
+        except BaseException as error:
+            failed('batch', error)
+        if failures:
+            stop_event.set()
+        while True:
+            try:
+                # Wait for the transfer work to end even if an interrupt breaks the thread join.
+                _ = wait(futures)
+                workers.shutdown()
+                break
+            except BaseException as error:
+                stop_event.set()
+                failed('batch', error)
+        if failures:
+            for path, error in failures[1:]:
+                if path != 'batch' and not isinstance(error, CancelledError):
+                    detail = ' '.join(str(error).splitlines()) or type(error).__name__
+                    _ = sys.stderr.write(f'GPU input {path} also failed: {detail}\n')
+            _ = sys.stderr.flush()
+            raise failures[0][1]
 
     @contextmanager
     def _lock_input_transfer(self, folder: Path, bucket: GpuTrialBucket, key: str, *, owner: str,
-                             action: Literal['copy', 'upload'], wait_lock: Lock) -> Generator[None]:
-        with ExitStack() as held:
-            # One transfer at a time can publish the trial's wait record.
-            with wait_lock:
-                _ = held.enter_context(self.gates.book.gpu_input_uploads(
-                    bucket.region, key, trial=owner, action=action, clock=self.gates.clock,
-                    wait_file=folder / GPU_INPUT_WAIT_NAME))
+                             action: Literal['copy', 'upload'], wait_lock: Lock,
+                             stop_event: Event) -> Generator[None]:
+        with self.gates.book.gpu_input_uploads(bucket.region, key, trial=owner, action=action, clock=self.gates.clock,
+                                              wait_file=folder / GPU_INPUT_WAIT_NAME, wait_lock=wait_lock,
+                                              stop_event=stop_event):
             yield
 
     def _record_input_upload(self, path: Path, online: dict[str, object]) -> None:
@@ -4027,21 +4077,27 @@ class GpuTrialWorker:
             record_upload_attempt(path, online)
 
     def transfer_shared_inputs(self, folder: Path, online: dict[str, object], uploads: Sequence[SharedGpuInput], *,
-                               wait_lock: Lock, last_stop_at: int, lifetime_s: int, transfers_after: int = 0) -> None:
+                               wait_lock: Lock, last_stop_at: int, lifetime_s: int, transfers_after: int = 0,
+                               stop_event: Event) -> None:
         bucket = gpu_input_bucket(online)
         owner = ledger.text(online, 'trial')
         before_upload = partial(self._record_input_upload, folder / 'online.json', online)
         for entry in uploads:
+            if stop_event.is_set():
+                raise CancelledError()
             evidence = self.input_availability(bucket, entry.key)
             if isinstance(evidence, GpuInputAvailable) and evidence.expires_at > last_stop_at:
                 self.log_reused_input(entry, evidence)
                 continue
-            with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='upload', wait_lock=wait_lock):
+            with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='upload',
+                                           wait_lock=wait_lock, stop_event=stop_event):
                 current = self.input_availability(bucket, entry.key)
                 if isinstance(current, GpuInputAvailable) and current.expires_at > last_stop_at:
                     self.log_reused_input(entry, current)
                     continue
                 timeout = self.trial_upload_timeout(online, lifetime_s, 1 + transfers_after)
+                if stop_event.is_set():
+                    raise CancelledError()
                 with self._log_input_transfer(entry, bucket, 'upload', entry.path.stat().st_size):
                     self.upload_trial_input(bucket, entry.key, entry.path, timeout, lifetime_s, before_upload)
 
@@ -4062,8 +4118,8 @@ class GpuTrialWorker:
                  f'until {datetime.fromtimestamp(evidence.expires_at, UTC):%Y-%m-%d %H:%M UTC}')
         at = datetime.fromtimestamp(self.gates.clock(), UTC)
         name = f'{Path(entry.name).stem} {entry.checksum[:12]}'
-        print(f'{at:%Y-%m-%d %H:%M:%S UTC} GPU trial {name} is in S3 {until} (upload skipped)',
-              file=sys.stderr, flush=True)
+        _ = sys.stderr.write(f'{at:%Y-%m-%d %H:%M:%S UTC} GPU trial {name} is in S3 {until} (upload skipped)\n')
+        _ = sys.stderr.flush()
 
     @contextmanager
     def _log_input_transfer(self, entry: SharedGpuInput, bucket: GpuTrialBucket, action: Literal['copy', 'upload'],
@@ -4073,7 +4129,8 @@ class GpuTrialWorker:
 
         def log(message: str) -> None:
             at = datetime.fromtimestamp(self.gates.clock(), UTC)
-            print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} {message}\n', end='', file=sys.stderr, flush=True)
+            _ = sys.stderr.write(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} {message}\n')
+            _ = sys.stderr.flush()
 
         started = time.monotonic()
         log(f'started, {size / 10**9:.2f} GB')
@@ -4087,17 +4144,20 @@ class GpuTrialWorker:
 
     def transfer_regional_closure(self, folder: Path, online: dict[str, object], closure: PreparedRegionalClosure, *,
                                   wait_lock: Lock, last_stop_at: int, lifetime_s: int,
-                                  daily_limit: DailyLimitScope) -> None:
+                                  daily_limit: DailyLimitScope, stop_event: Event) -> None:
         bucket, origin = gpu_input_bucket(online), gpu_result_bucket(online)
         owner = ledger.text(online, 'trial')
         entry, size = closure.entry, closure.size
         before_upload = partial(self._record_input_upload, folder / 'online.json', online)
+        if stop_event.is_set():
+            raise CancelledError()
         evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
         if isinstance(evidence, GpuInputAvailable) and self.record_regional_closure(
                 folder, online, bucket, entry, evidence, size, last_stop_at):
             return
         for can_seed_home in (True, False):
-            with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='copy', wait_lock=wait_lock):
+            with self._lock_input_transfer(folder, bucket, entry.key, owner=owner, action='copy',
+                                           wait_lock=wait_lock, stop_event=stop_event):
                 evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
                 if isinstance(evidence, GpuInputAvailable) and self.record_regional_closure(
                         folder, online, bucket, entry, evidence, size, last_stop_at):
@@ -4113,15 +4173,18 @@ class GpuTrialWorker:
                         int(self.gates.clock()), daily_limit, route=ledger.GpuClosureCopyRoute(origin.region, bucket.region))
                     with self._log_input_transfer(entry, bucket, 'copy', size):
                         transfer = self.copy_regional_closure(origin, bucket, entry, source, request, closure.parts,
-                                                              timeout, before_upload=before_upload)
+                                                              timeout, before_upload=before_upload, stop_event=stop_event)
                     self.save_regional_closure(folder, online, bucket, {'size_bytes': size, 'usd': str(transfer.usd)})
                     return
             if can_seed_home:
-                with self._lock_input_transfer(folder, origin, entry.key, owner=owner, action='upload', wait_lock=wait_lock):
+                with self._lock_input_transfer(folder, origin, entry.key, owner=owner, action='upload',
+                                               wait_lock=wait_lock, stop_event=stop_event):
                     if isinstance(self.input_availability(origin, entry.key), GpuInputMissing):
                         if entry.path.stat().st_size != size or digest(entry.path) != entry.checksum:
                             raise ValueError('The prepared GPU closure differs from its saved size or SHA-256')
                         timeout = self.trial_upload_timeout(online, lifetime_s, 1)
+                        if stop_event.is_set():
+                            raise CancelledError()
                         with self._log_input_transfer(entry, origin, 'upload', size):
                             self.upload(origin, entry.key, entry.path, timeout, before_upload=before_upload)
         raise ValueError('The home GPU closure has a missing or incorrect size')

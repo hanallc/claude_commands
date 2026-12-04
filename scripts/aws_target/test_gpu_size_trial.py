@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import chdir, contextmanager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
@@ -4798,7 +4798,7 @@ print('\n200', end='')
             with ExitStack() as staging:
                 uploads, _ = self.worker.prepare_shared_transfers(folder, online, entries, staging, last_stop_at=stop_at)
                 self.worker.transfer_shared_inputs(folder, online, uploads, wait_lock=Lock(),
-                                                   last_stop_at=stop_at, lifetime_s=5)
+                                                   last_stop_at=stop_at, lifetime_s=5, stop_event=Event())
 
         stop_at = int(self.fake.now) + 3600
         since = datetime.fromtimestamp(self.fake.now, UTC)
@@ -4920,6 +4920,152 @@ print('\n200', end='')
                         _ = trial.read_json(wait_file)
                     self.assertIn(f'{label} waits for {holder_name}', stale_log.getvalue())
                     self.assertEqual(self.fake.put_locations.count(region_source), expected_puts)
+
+    def test_hana_parallel_transfers_wait_for_their_own_inputs(self) -> None:
+        region, bucket = 'eu-central-1', 'fixture-regional-bucket'
+        closure = self.folder / 'closure.export'
+        closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+        source = self.folder / 'source.tar'
+        source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+        self.fake.objects[closure_key] = closure.read_bytes()
+        wait_file = self.folder / 'input-wait.json'
+
+        for hold_source in (False, True):
+            with self.subTest(hold_source=hold_source):
+                self.fake.regional_objects[bucket] = {}
+                online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
+                    'region': region, 'result_bucket': 'fixture-bucket', 'result_bucket_region': self.fake.region,
+                    'types': ['g6.2xlarge'], 'lifetime_minutes': 90, 'limit_usd': '6'}
+                closure_wait, source_wait, copy_started, upload_started = Event(), Event(), Event(), Event()
+                log = TransferWaitLog({' waits for trial closure-holder ': closure_wait,
+                                       ' waits for trial source-holder ': source_wait})
+                source_heads = 0
+
+                def check_source(key: str) -> None:
+                    nonlocal source_heads
+                    if key == source_key:
+                        source_heads += 1
+                        if source_heads == 2:
+                            self.assertTrue(closure_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+
+                def copy_closure(destination: str, key: str) -> None:
+                    self.assertEqual((destination, key), (bucket, closure_key))
+                    copy_started.set()
+
+                def upload_source(path: Path) -> None:
+                    if path == source:
+                        upload_started.set()
+
+                with (ThreadPoolExecutor(max_workers=1) as worker, redirect_stderr(log),
+                      mock.patch.object(self.fake, 'on_missing_head', new=check_source),
+                      mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
+                      mock.patch.object(self.fake, 'on_put_path', new=upload_source),
+                      ExitStack() as source_lock):
+                    if hold_source:
+                        _ = source_lock.enter_context(self.book.gpu_input_uploads(
+                            region, source_key, trial='source-holder', action='upload', clock=self.fake.clock))
+                    with self.book.gpu_input_uploads(region, closure_key, trial='closure-holder', action='copy',
+                                                     clock=self.fake.clock):
+                        batch = worker.submit(self.worker.artifacts, self.folder, online)
+                        if hold_source:
+                            self.assertTrue(source_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file)['key'], source_key)
+                        else:
+                            self.assertTrue(upload_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file)['key'], closure_key)
+                    if hold_source:
+                        self.assertTrue(copy_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        self.assertEqual(trial.read_json(wait_file)['key'], source_key)
+                    source_lock.close()
+                    batch.result(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(self.fake.regional_objects[bucket][source_key], source.read_bytes())
+                self.assertEqual(self.fake.regional_objects[bucket][closure_key], closure.read_bytes())
+                with self.assertRaises(FileNotFoundError):
+                    _ = trial.read_json(wait_file)
+
+    def test_hana_parallel_transfers_join_before_staging_cleanup(self) -> None:
+        region, bucket = 'eu-central-1', 'fixture-regional-bucket'
+        closure = self.folder / 'closure.export'
+        closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+        source = self.folder / 'source.tar'
+        source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+        self.fake.objects[closure_key] = closure.read_bytes()
+
+        for case in ('both fail', 'interrupt during copy', 'interrupt during input wait'):
+            with self.subTest(case=case), ExitStack() as held:
+                self.fake.regional_objects[bucket] = {source_key: source.read_bytes()}
+                online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
+                    'region': region, 'result_bucket': 'fixture-bucket', 'result_bucket_region': self.fake.region,
+                    'types': ['g6.2xlarge'], 'lifetime_minutes': 90, 'limit_usd': '6'}
+                copy_ready, upload_ready, release, upload_ended = Event(), Event(), Event(), Event()
+                diagnostics = TransferWaitLog({' waits for trial closure-holder ': copy_ready})
+                if case == 'interrupt during input wait':
+                    _ = held.enter_context(self.book.gpu_input_uploads(
+                        region, closure_key, trial='closure-holder', action='copy', clock=self.fake.clock))
+
+                def copy_closure(destination: str, key: str) -> None:
+                    self.assertEqual((destination, key), (bucket, closure_key))
+                    copy_ready.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    if case == 'both fail':
+                        raise AwsUnavailable('fixture copy failed')
+
+                def upload_cargo(path: Path) -> None:
+                    self.assertEqual(path.name, 'cargo-home.tar')
+                    upload_ready.set()
+                    self.assertTrue(copy_ready.wait(TEST_HANG_GUARD_SECS), diagnostics.getvalue())
+                    if case == 'both fail':
+                        raise AwsUnavailable('fixture upload failed')
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    with tarfile.open(path) as archive:
+                        self.assertIn('cargo-home', archive.getnames())
+                    upload_ended.set()
+
+                interrupted_join = False
+
+                def wait_for_workers(futures: tuple[Future[None], ...], *, return_when: str = ALL_COMPLETED) -> None:
+                    nonlocal interrupted_join
+                    if return_when == ALL_COMPLETED:
+                        if case != 'both fail' and not interrupted_join:
+                            interrupted_join = True
+                            self.assertFalse(upload_ended.is_set())
+                            raise KeyboardInterrupt('second interrupt')
+                        release.set()
+                        _, pending = wait(futures, timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(pending)
+                        return
+                    self.assertTrue(copy_ready.wait(TEST_HANG_GUARD_SECS), diagnostics.getvalue())
+                    self.assertTrue(upload_ready.wait(TEST_HANG_GUARD_SECS))
+                    if case == 'both fail':
+                        done, _ = wait(futures, timeout=TEST_HANG_GUARD_SECS, return_when=return_when)
+                        release.set()
+                        self.assertTrue(done)
+                        return
+                    raise KeyboardInterrupt('first interrupt')
+
+                expected = (self.assertRaisesRegex(AwsUnavailable, '^fixture upload failed$') if case == 'both fail'
+                            else self.assertRaisesRegex(KeyboardInterrupt, '^first interrupt$'))
+                started = len(self.fake.events)
+                charges = len(self.book.read_snapshot().gpu_closure_copies)
+                with (mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
+                      mock.patch.object(self.fake, 'on_put_path', new=upload_cargo),
+                      mock.patch.object(trial, 'wait', new=wait_for_workers),
+                      redirect_stderr(diagnostics), expected):
+                    self.worker.artifacts(self.folder, online)
+                operations = self.fake.events[started:]
+                if case == 'both fail':
+                    self.assertIn('GPU input copy also failed: fixture copy failed\n', diagnostics.getvalue())
+                else:
+                    self.assertTrue(interrupted_join)
+                    self.assertTrue(upload_ended.is_set())
+                    self.assertNotIn('also failed', diagnostics.getvalue())
+                if case == 'interrupt during copy':
+                    self.assertIn('abort-multipart-upload', operations)
+                self.assertNotIn('upload-part-copy', operations)
+                self.assertNotIn('complete-multipart-upload', operations)
+                self.assertEqual(self.book.read_snapshot().gpu_closure_copies[charges:], [])
+                with self.assertRaises(FileNotFoundError):
+                    _ = trial.read_json(self.folder / 'input-wait.json')
 
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
