@@ -59,6 +59,7 @@ from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
 from scripts.accounts import refusals  # noqa: E402
+from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
 from scripts.accounts.refusals import (  # noqa: E402
     KnownReset as KnownReset, NoResetKnown as NoResetKnown,
@@ -1330,7 +1331,7 @@ def _inspect_account_directory(
         if wrong_login:
             problems.append(
                 f"accounts: ~/.claude{_label_number(label)} holds a different login from {label}; "
-                + f"run {_claude_login_command(destination)}, then /login as {label}"
+                + claude_login_cli.step(label)
             )
     if links:
         return AccountDirectoryBrokenLinks(tuple(problems), state_source)
@@ -1555,7 +1556,9 @@ def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now
         raise AccountsError(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
 
 
-def _prepared_account(label: str, now: datetime, *, resume: bool, repair: bool) -> PreparedAccount | AccountRefused:
+def _prepared_account(
+    label: str, now: datetime, *, resume: bool, repair: bool, starts_session: bool = True,
+) -> PreparedAccount | AccountRefused:
     del resume
     label = note_file.canonical_label(label)
     try:
@@ -1565,7 +1568,8 @@ def _prepared_account(label: str, now: datetime, *, resume: bool, repair: bool) 
         else:
             parsed = numbered_account_label(label, "claude")
             selected = NamedAccount(parsed.label, account_dir(parsed.label))
-        check_claude_launch_credit(selected.dir, now)
+        if starts_session:
+            check_claude_launch_credit(selected.dir, now)
     except AccountsError as error:
         return AccountRefused(str(error))
     if repair:
@@ -1788,6 +1792,12 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     return LoginRenewed()
 
 
+_CLAUDE_LOGIN_TOKEN_VARIABLES = (
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+)
+
+
 def exec_account(label: str, arguments: list[str], *, probe: bool = False, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> int:
     """Replace this process with the selected Claude or Codex account."""
     account_config = read_account_settings(account_config)
@@ -1796,14 +1806,16 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         if probe:
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
+    starts_session = session_folder.claude_starts_session(arguments)
     if probe or isinstance(_launch_member("claude", arguments, os.environ), member_launch.LaunchWithoutStaff):
         if label == "claude":
-            check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
+            if starts_session:
+                check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
             prepared = PreparedAccount({}, frozenset({
                 "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
             }))
         else:
-            prepared = prepare_claude_launch(label, resume="--resume" in arguments)
+            prepared = prepare_claude_launch(label, resume="--resume" in arguments, starts_session=starts_session)
     else:
         prepared = PreparedAccount({LAUNCH_ACCOUNT_REQUEST: label}, frozenset())
     environment = launch_shell_environment(Path.cwd())
@@ -1820,6 +1832,11 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         for name in NATIVE_ID_MARKS:
             _ = environment.pop(name, None)
     program = _launch_program("claude", environment)
+    if arguments == [claude_login_cli.COMMAND]:
+        for name in _CLAUDE_LOGIN_TOKEN_VARIABLES:
+            _ = environment.pop(name, None)
+        return _exec_program("claude", program, ["auth", claude_login_cli.COMMAND],
+                             models_registry.agent_environment(environment))
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
         environment["RELAUNCH_AGENT_TOOL"] = "claude"
@@ -1839,7 +1856,8 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
-    if (tool == "claude" and isinstance(_launch_member(tool, arguments, environment), member_launch.LaunchWithoutStaff)
+    if (tool == "claude" and session_folder.claude_starts_session(arguments)
+            and isinstance(_launch_member(tool, arguments, environment), member_launch.LaunchWithoutStaff)
             and not any(name in environment for name in agent_accounts.CLAUDE_ACCOUNT_OVERRIDE_NAMES)):
         configured = environment.get("CLAUDE_CONFIG_DIR")
         home = (agent_accounts.ClaudeConfigHome(Path(configured).absolute(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
@@ -2467,9 +2485,13 @@ def _claude_role_selection(group: ClaudeGroup, label: str) -> NamedAccount:
     return NamedAccount(label, claude_account_dir(label))
 
 
-def prepare_claude_launch(label: str, *, resume: bool) -> PreparedAccount:
+def prepare_claude_launch(label: str, *, resume: bool, starts_session: bool = True) -> PreparedAccount:
     """Prepare the account or report its refusal."""
-    prepared = prepared_account(label, resume=resume)
+    if starts_session:
+        prepared = prepared_account(label, resume=resume)
+    else:
+        prepared = _prepared_account(label, datetime.now(timezone.utc), resume=resume, repair=True,
+                                     starts_session=False)
     if isinstance(prepared, AccountRefused):
         raise AccountsError(prepared.reason)
     return prepared
@@ -6783,7 +6805,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             if attempt is not None and isinstance(attempt.result, LoginRenewalFailed):
                 cause += f"; a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 # Only nate can repair an ended login: a hand step with its command, not a fault.
-                kind, step = "signed out", f"run {row.label} in a terminal, then /login as {row.label}"
+                kind, step = "signed out", claude_login_cli.step(row.label)
             elif renewal_waits_for_reset(row.label, row.read_outcome):
                 # The login did not end and nate has nothing to do: the first probe after the weekly reset renews it.
                 waits_for_reset, step = True, ""

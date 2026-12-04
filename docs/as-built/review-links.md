@@ -2249,10 +2249,20 @@ The `--review-key` option selects only an exact key.
 The commands resolve shown IDs through `review_items.read` before changing the record.
 An ambiguous shown ID refuses the command and lists the matching keys and their types.
 The link command refuses unknown IDs and keys.
-Closed items refuse both commands.
-Repeated links and absent links cause no write or log entry.
+The unlink command refuses unknown shown IDs and shown IDs that the item does not hold.
+Use `--review-key` to remove a saved key when Review cannot resolve its shown ID.
+Closed items refuse `link`.
+On a Closed item, `unlink --review-key` removes the review link and keeps the item Closed.
+On a Closed item, `unlink --review` refuses the request and names `--review-key`.
+Repeated links and unlink requests for absent exact keys cause no write or log entry.
 Each changed record gets one log entry with the resolved keys.
 Old records without the reviews field load with no links.
+
+Use `change_review.py clear-item --list PATH --row C3 --item L42` to clear a wrong Item cell.
+The command clears the cell only when it contains the given List number.
+An empty cell causes no write.
+The command refuses tables with more than one `Item` column.
+The command changes only the Review table.
 
 Each List record stores a `producer`: the fixed staff ID of a staff row with the producer role.
 `the_list.py add` and `update` take `--producer <name or staff id>`.
@@ -3812,10 +3822,31 @@ An unregistered unit writes an empty cell and one named note.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
-Publication uses a direct `ListItem.reviews` key when it identifies one item.
+Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
+Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
+If neither field names an item, publication uses a recorded phase ID such as `l123` or `l123b`.
+For a manual row, pass `change_review.py add --item L123`.
+With `--merged`, `add` uses the matching change row's item before the commit default.
+Fast-track writes `Change-Review-Item: L123` when its reason starts with `List 123:` or `List item 123:`.
+Publication also reads these prefixes in older fast-track commits.
+Publication attaches each review key to the named work item and saves that number in the row.
+The work item can contain many review keys and can be Closed.
+The link preserves the unread state of a Closed item.
+If the named item is unavailable or another item already holds the key, publication leaves the cell empty and reports the reason.
+When work has no named item, publication uses a direct `ListItem.reviews` key that identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
-If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+This also applies when the named item already holds the old key.
+If an existing link is ambiguous, publication leaves the Item cell empty and reports the conflict.
+Publication creates a separate item when the work has no named item and no item holds its key.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
+The command moves the link to the work item and updates the Review Item cell.
+The command preserves the work item's state and unread flag.
+The command removes the separate item only if it still matches its original publication and no other record refers to it.
+The command checks the configured Review folder and the Review files named by registered productions.
+The command refuses the move if it cannot read or validate a discovered Review file.
+A failed write restores the original files.
+A repeat of the same command keeps a completed move.
 A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
