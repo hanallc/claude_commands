@@ -647,6 +647,155 @@ def fence_holders(path, timeout=None):
 '''
 
 
+STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '\n' + process_group.process_group_signal_source() + '''
+import ctypes, errno, pathlib, signal, sys, time
+
+path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
+PROC_PGRP_ONLY = 2
+PROC_PIDTBSDINFO = 3
+SZOMB = 5
+
+class ProcessInfo(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint32), ("status", ctypes.c_uint32),
+                ("exit_status", ctypes.c_uint32), ("pid", ctypes.c_uint32),
+                ("parent_pid", ctypes.c_uint32), ("uid", ctypes.c_uint32),
+                ("gid", ctypes.c_uint32), ("real_uid", ctypes.c_uint32),
+                ("real_gid", ctypes.c_uint32), ("saved_uid", ctypes.c_uint32),
+                ("saved_gid", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
+                ("file_count", ctypes.c_uint32), ("group_id", ctypes.c_uint32),
+                ("job_count", ctypes.c_uint32), ("terminal", ctypes.c_uint32),
+                ("terminal_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
+                ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64)]
+
+def process_member(library, pid):
+    info = ProcessInfo()
+    size = ctypes.sizeof(info)
+    ctypes.set_errno(0)
+    if library.proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, ctypes.byref(info), size) != size:
+        error = ctypes.get_errno()
+        if error in (errno.ESRCH, errno.ENOENT):
+            return None
+        raise OSError(error, "cannot read the start fence process identity")
+    if info.status == SZOMB:
+        return None
+    return info.group_id, info.start_seconds, info.start_microseconds
+
+def group_members(library, group, holders):
+    ctypes.set_errno(0)
+    size = library.proc_listpids(PROC_PGRP_ONLY, group, None, 0)
+    if size <= 0:
+        raise OSError(ctypes.get_errno(), "cannot list the start fence process group")
+    pid_size = ctypes.sizeof(ctypes.c_int)
+    pids = (ctypes.c_int * (size // pid_size + 32))()
+    capacity = ctypes.sizeof(pids)
+    ctypes.set_errno(0)
+    used = library.proc_listpids(PROC_PGRP_ONLY, group, pids, capacity)
+    error = ctypes.get_errno()
+    if error or not 0 <= used < capacity:
+        raise OSError(error, "cannot list the complete start fence process group")
+    members = {}
+    unreadable = []
+    for pid in pids[:used // pid_size]:
+        if pid <= 0:
+            continue
+        try:
+            member = process_member(library, pid)
+        except OSError as error:
+            member = holders.get(pid)
+            if member is None:
+                unreadable.append(f"start fence process group {group}, PID {pid}: {error}")
+        if member is not None and member[0] == group:
+            members[pid] = member
+    return members, unreadable
+
+def signal_if_member(library, group, members, number, errors, *, unreadable=()):
+    unresolved = []
+    for pid, member in members.items():
+        try:
+            current = process_member(library, pid)
+        except OSError as error:
+            unresolved.append(f"start fence process group {group}, PID {pid}, {number.name}: {error}")
+            continue
+        if current != member:
+            continue
+        try:
+            # Before TERM or KILL, a checked member can exit or leave after the identity check.
+            # The signal can then reach only new children or a group that reused the ID.
+            # Signals to single PIDs also risk PID reuse and miss later children.
+            send_process_group(group, number)
+        except ProcessLookupError:
+            return False
+        except (OSError, ValueError) as error:
+            errors.append(f"start fence process group {group}, {number.name}: {error}")
+            break
+        return True
+    errors.extend(unreadable)
+    errors.extend(unresolved)
+    return False
+
+def stop_fence_groups():
+    holders = fence_holders(path)
+    if not holders:
+        return []
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    candidates = {}
+    unknown_groups = {}
+    for pid in holders:
+        try:
+            candidates[pid] = process_member(library, int(pid))
+        except OSError as error:
+            unknown_groups[pid] = error
+    current_holders = fence_holders(path)
+    errors = []
+    for pid, error in unknown_groups.items():
+        try:
+            if process_member(library, int(pid)) is None:
+                continue
+        except OSError:
+            pass
+        errors.append(f"start fence holder PID {int(pid)}: {error}")
+    groups = {}
+    for pid in current_holders:
+        if (member := candidates.get(pid)) is not None:
+            groups.setdefault(member[0], {})[int(pid)] = member
+
+    signalled = {}
+    for group, holders in groups.items():
+        if group <= 1 or group == os.getpgrp():
+            errors.append(f"start fence process group {group}: the holder has no separate process group")
+            continue
+        try:
+            members, unreadable = group_members(library, group, holders)
+        except OSError as error:
+            errors.append(f"start fence process group {group}: {error}")
+            members, unreadable = holders, []
+        # The original holder confirms the group after the member scan.
+        original_holders = {}
+        for pid, member in holders.items():
+            if members.get(pid) == member:
+                original_holders[pid] = member
+        if signal_if_member(library, group, original_holders, signal.SIGTERM, errors, unreadable=unreadable):
+            signalled[group] = members, unreadable
+    if signalled:
+        time.sleep(1)
+        killed = False
+        for group, (members, unreadable) in signalled.items():
+            if signal_if_member(library, group, members, signal.SIGKILL, errors, unreadable=unreadable):
+                killed = True
+        if killed:
+            time.sleep(1)
+    return errors
+
+try:
+    errors = stop_fence_groups()
+except OSError as error:
+    sys.exit(str(error))
+if errors:
+    sys.exit("\\n".join(errors))
+'''
+
+
 def start_fence_reason(identity: claim_state.ClaimIdentity, output: str) -> str | None:
     key = pending_start_key(identity)
     lines = output.splitlines()
@@ -2497,7 +2646,8 @@ def give_back_claim(controller: ProcessController, target: str = "") -> None:
     The claim then shows an ended owner, so the watcher rechecks the Mac each pass.
     """
     identity = controller.claim_identity
-    if not isinstance(controller.pending, SettledDispatchOperations) or isinstance(identity, claim_state.NoClaimIdentity):
+    if (not isinstance(controller.pending, (SettledDispatchOperations, PendingStartOperation))
+            or isinstance(identity, claim_state.NoClaimIdentity)):
         return
     result = controller.capture([
         str(Path(__file__).resolve().parents[1] / "lib/py"),
@@ -2511,6 +2661,8 @@ def give_back_claim(controller: ProcessController, target: str = "") -> None:
     ])
     if isinstance(result, CommandOutput) and result.status == 0:
         controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
+        # The watcher now owns cleanup of the saved start fence.
+        controller.pending = SettledDispatchOperations()
     elif isinstance(result, CommandOutput):
         print(result.stderr.strip() or f"give-back exited {result.status}", file=sys.stderr)
 
@@ -3906,13 +4058,19 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
                                         recovery=ReclaimIdleFixedFolder(checkout)) == 0
 
 
+class LeftoverCheckMode(Enum):
+    OBSERVE = "observe"
+    SIGNAL_MIRROR_PROCESSES = "signal-mirror-processes"
+    STOP_FENCE_GROUPS = "stop-fence-groups"
+
+
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           fence: Path | None = None, observe: bool = False,
+                          mode: LeftoverCheckMode, fence: Path | None = None,
                           mirror_root: MacMirrorRoot | None = None, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
-    may_signal = not observe
+    may_signal = mode is LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
     if may_signal and isinstance(saved_folder, SavedOffloadFolder):
         pending = claim_state.state_paths(target).directory / "pending-starts" / saved_folder.path.stem
         may_signal = not mirror_observation_required(pending)
@@ -3956,11 +4114,14 @@ except (OSError, ValueError) as error:
 sys.exit(status)
 """
         path = remote_home_path(str(saved_folder.path))
-        recovery = SavedFolderRecovery.OBSERVE if observe else SavedFolderRecovery.CLEAR
+        recovery = SavedFolderRecovery.OBSERVE if mode is LeftoverCheckMode.OBSERVE else SavedFolderRecovery.CLEAR
         arguments = shlex.join([checks, recovery.value])
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
+    if mode is LeftoverCheckMode.STOP_FENCE_GROUPS and fence is not None:
+        stop = shlex.join(["python3", "-c", STOP_FENCE_GROUPS_PROGRAM, str(fence).encode().hex()])
+        script = stop + " || exit 1\n" + script
     return script
 
 
@@ -4047,8 +4208,8 @@ def check_leftovers(config: SshConnectionSettings, host: str, repository: Mirror
                    saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
                    fence_setup: str = "", observe: bool = False) -> LeftoverCheckResult:
     """End and count one mirror's work on its recorded host."""
-    script = (leftover_check_script(repository, target, slot, saved_folder=saved_folder, observe=True) if observe
-              else leftover_check_script(repository, target, slot, saved_folder=saved_folder))
+    mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+    script = leftover_check_script(repository, target, slot, mode=mode, saved_folder=saved_folder)
     return read_leftovers(config, host, fence_setup + script, target).result
 
 
@@ -4072,7 +4233,8 @@ def settle_pending_start(controller: ProcessController, config: OffloadConfig, h
             return StartSettled(checked)
         return StartUnsettled("the original remote start has not settled", checked)
     record = fixed_folder_record(identity, target, controller.claim_scope_key)
-    checks = leftover_check_script(repository, target, slot, saved_folder=record, observe=observe)
+    mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+    checks = leftover_check_script(repository, target, slot, mode=mode, saved_folder=record)
     command = start_fence_command(identity, target, settle=True, scope_key=controller.claim_scope_key) + " || exit 1\n" + checks
     observed = read_leftovers(connection, host, command, target)
     if (isinstance(observed.result, LeftoversEnded)
@@ -4215,7 +4377,7 @@ def check_finished_fixed_offload(controller: ProcessController, config: OffloadC
         return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
     setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key,
                                  fence_wait=CommandTimeLimit(connection.leftover_timeout_s))
-    checks = leftover_check_script(repository, request.target, request.slot, observe=True)
+    checks = leftover_check_script(repository, request.target, request.slot, mode=LeftoverCheckMode.OBSERVE)
     return read_leftovers(connection, config.host, setup + checks, request.target).result
 
 
@@ -5246,9 +5408,14 @@ def adopt_wait_for_cleanup(controller: ProcessController, config: OffloadConfig,
             if isinstance(claim, MacClaimNotConfirmed):
                 return claim_refusal(controller, request, claim, started, claim_from_wait=True)
             if isinstance(claim, (TakenOverMacClaim, TakeoverHostUnreadable)):
-                if isinstance(claim, TakenOverMacClaim) and (claim.host != host or controller.mac_repository != saved):
-                    return declined("state", started)
-                return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+                try:
+                    if isinstance(claim, TakenOverMacClaim) and (claim.host != host or controller.mac_repository != saved):
+                        give_back_claim(controller, request.target)
+                        return declined("state", started)
+                    return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+                except BaseException:
+                    give_back_claim(controller, request.target)
+                    raise
             return declined("state", started)
     except copies.BusyRemoteMirror:
         return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
@@ -5298,11 +5465,15 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if not cleanup_takeover:
             give_back_claim(controller, request.target)
             return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
-        lease.close()
-        if isinstance(claim, TakenOverMacClaim):
-            with mac_cleanup_lease(controller.mac_repository, claim.host, request.target):
-                return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
-        return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+        try:
+            lease.close()
+            if isinstance(claim, TakenOverMacClaim):
+                with mac_cleanup_lease(controller.mac_repository, claim.host, request.target):
+                    return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+            return cleanup_taken_over_claim(controller, config, request, claim, repository, started)
+        except BaseException:
+            give_back_claim(controller, request.target)
+            raise
     if isinstance(claim, MacClaimNotConfirmed):
         return claim_refusal(controller, request, claim, started, claim_from_wait=claim_from_wait)
     if isinstance(claim, LegacyWaitClaimReleased):
