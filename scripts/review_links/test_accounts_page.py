@@ -41,6 +41,7 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -873,7 +874,7 @@ window.fetch=(path,options)=>path===location.pathname
   await refresh(1);
   check(current() && !earlier(),'remove Earlier moves when its records are gone');
   await refresh(0);
-  check(!card() && document.querySelector('.accounts-table .credit-switch'),'remove the empty card');
+  check(!card() && document.querySelector('.accounts-table [data-credit-account]'),'remove the empty card');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -2342,7 +2343,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 row = re.search(rf'<tr[^>]*data-account-row="{label}">(.+?)</tr>', markup, re.S)
                 assert row is not None
                 self.assertTrue(row[1].endswith(
-                    f'<td class="left"><button type="button" class="credit-switch" role="switch" aria-checked="{state}" '
+                    f'<td class="left"><button type="button" class="setting-switch" role="switch" aria-checked="{state}" '
                     + f'aria-label="Credit use for {label}" data-credit-account="{label}"></button></td>'))
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
@@ -2377,7 +2378,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const table=document.querySelector('.accounts-table'),scroll=table.parentElement;
- const switches=[...table.querySelectorAll('.credit-switch')];
+ const switches=[...table.querySelectorAll('[data-credit-account]')];
  const enabled=table.querySelector('[data-account-sort=enabled]');
  const resize=async width=>{
   frameElement.style.width=width+'px';
@@ -2444,7 +2445,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         reading = sort_reading()
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")})):
-            source = accounts_page.page().decode()
+            page = accounts_page.page()
+        assert_shared_switches(self, page)
+        source = page.decode()
         setup = r"""<script>
 const realFetch=window.fetch.bind(window), requests=[];
 window.fetch=(url,options)=>{
