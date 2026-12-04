@@ -1042,25 +1042,34 @@ class HanaGpuPlacementTests(CostFixture):
         from scripts.aws_target import gpu_size_trial
         from scripts.direct.runner_result import UsableRunnerResult, read_result
 
-        _ = write_config_fixture(self.root / 'build_targets.conf', 'lanes.hana-gpu.hana=1\n')
         owner = self.assignment.owner
         scope = self.assignment.destination.scope
         held = claim_state.HeldClaim(scope, self.root / 'other.json', {
             'claim_id': 'other', 'episode': 'other', 'attempt': 'other', 'submitting_session': 'other',
-            'pid': owner.pid, 'proc_start': owner.start_time, 'what': 'other',
+            'pid': owner.pid, 'proc_start': owner.start_time, 'what': 'Hana GPU test',
             'worktree': str(self.root), 'since': '2026-01-01T00:00:00Z',
         })
-        with mock.patch.object(gpu_size_trial, 'live_gpu_claims', return_value=(held,)):
-            status, _, stderr, report = self.run_fake_gpu(0)
-        reason = placement.HANA_GPU_RUN_LIMIT_WAIT
-        self.assertIn(reason, stderr)
-        self.assertEqual(report.outcome, placement.PrelaunchRefused(reason))
-        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
-        self.assertEqual(report.path, placement.DispatchPathSettled())
-        self.assertEqual(placement.retry_decision(self.assignment.destination, reason, 0, 2), placement.RetryAt(0))
-        result = read_result(self.root / 'gpu-result', status, False)
-        assert isinstance(result, UsableRunnerResult)
-        self.assertEqual((result.word, result.reason), ('declined', 'busy'))
+        cases = (
+            (1, 1, placement.HANA_GPU_RUN_LIMIT_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT),
+            (2, 1, 'All Hana GPU test claims are in use', 'busy'),
+        )
+        for total_limit, test_limit, detail, reason in cases:
+            with self.subTest(total_limit=total_limit, test_limit=test_limit):
+                _ = write_config_fixture(self.root / 'build_targets.conf',
+                    f'lanes.hana-gpu.hana={total_limit}\nlanes.hana-gpu.hana.gpu_tests={test_limit}\n')
+                requests: list[object] = []
+                with mock.patch.object(gpu_size_trial, 'live_gpu_claims', return_value=(held,)):
+                    status, _, stderr, report = self.run_fake_gpu(0, requests=requests)
+                self.assertEqual(requests, [])
+                self.assertIn(detail, stderr)
+                self.assertEqual(status, 75)
+                self.assertEqual(report.outcome, placement.PrelaunchRefused(reason))
+                self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+                self.assertEqual(report.path, placement.DispatchPathSettled())
+                self.assertEqual(placement.retry_decision(self.assignment.destination, reason, 0, 2), placement.RetryAt(0))
+                result = read_result(self.root / 'gpu-result', status, False)
+                assert isinstance(result, UsableRunnerResult)
+                self.assertEqual((result.word, result.reason), ('declined', 'busy'))
 
     def test_retains_capacity_when_cleanup_has_no_confirmation(self) -> None:
         status, stdout, _, report = self.run_fake_gpu('The GPU service ended', confirm_cleanup=False)

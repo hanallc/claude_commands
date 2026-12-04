@@ -64,7 +64,6 @@ SCENARIOS = {
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_only_the_deployments_lazy_gpu_buckets',
         'test_down_removes_resources_and_preserves_spend_and_other_profiles',
-        'test_down_removes_only_the_deployments_lazy_gpu_buckets',
         'test_retire_gate_regions_deletes_verified_stacks_and_reports_storage',
         'test_create_saved_image_tags_the_image_and_snapshot',
         'test_a_limit_change_during_the_foundation_deploy_refuses_the_next_change',

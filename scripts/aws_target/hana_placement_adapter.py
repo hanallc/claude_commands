@@ -855,6 +855,9 @@ def count_hana_gpu_test_claims(jobs: Iterable[str]) -> int:
     return sum(job in ('Hana GPU test', 'Hana GPU final') for job in jobs)
 
 
+HANA_GPU_TEST_LIMIT_WAIT = 'All Hana GPU test claims are in use'
+
+
 def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
     """Count every claim in the Hana lane and GPU tests in its test lane."""
     from scripts.build_targets import target_config
@@ -869,7 +872,7 @@ def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
         test_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True))
         test_claims = count_hana_gpu_test_claims(claim_jobs)
         if test_limit is not None and test_claims >= test_limit:
-            return 'All Hana GPU test claims are in use'
+            return HANA_GPU_TEST_LIMIT_WAIT
     return ''
 
 
@@ -1223,8 +1226,10 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             if source_changed:
                 outcome = placement.PrelaunchRefused(result.reason)
                 reason = 'source_changed'
-            elif detail == placement.HANA_GPU_RUN_LIMIT_WAIT:
-                outcome = placement.PrelaunchRefused(detail)
+            elif detail in (placement.HANA_GPU_RUN_LIMIT_WAIT, HANA_GPU_TEST_LIMIT_WAIT):
+                # The queue uses busy to retry when the test lane is full.
+                refusal = 'busy' if detail == HANA_GPU_TEST_LIMIT_WAIT else detail
+                outcome = placement.PrelaunchRefused(refusal)
                 reason = 'busy'
                 status = 75
             else:

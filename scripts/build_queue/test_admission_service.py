@@ -8398,6 +8398,42 @@ class AwsGateReportingTests(unittest.TestCase):
             self.assertEqual([row.aws_gate_refusal for row in view.reading.view.waiting],
                              [records.AwsGateLimitReached(1, 1)] * 3)
 
+    def test_an_enabled_scaler_with_a_zero_lane_reports_aws_off(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets import target_config
+        from scripts.build_targets.gate_targets import scaler_candidate
+
+        with PlacementFixture() as fixture:
+            scaler = register_scaler(fixture)
+            fixture.configure_cloud_lanes(0)
+            registry = conf.read(fixture.root / "build_targets.conf")
+            target = target_config.ScalerTarget(scaler.destination.target, fixture.root / "cloud_gate.conf")
+            route = scaler_candidate(registry, target)
+            excluded = placement.FixedExclusion(placement.CLOUD_GATE_OFF_REASON)
+            self.assertEqual(route.eligibility, excluded)
+            fixture.hold_starts()
+            request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", excluded.reason),))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
+            output = io.StringIO()
+            with redirect_stderr(output):
+                client.WaitOutput()(reply.wait, since=reply.since)
+            self.assertIn("AWS: off", output.getvalue())
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            waiting, = view.reading.view.waiting
+            self.assertEqual(waiting.aws_gate_refusal, records.AwsGateOff())
+
+            write_pressure_reading(fixture.root / "pressure")
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            grant, = fixture.connect(request).replies()
+            assert isinstance(grant, wire.LocalPlacementGranted), grant
+            with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
+                event, = (row for row in gate.queue_times_backward(stream)
+                          if row.get("kind") == "admitted" and row.get("reservation_id") == grant.grant.reservation)
+            self.assertEqual(event["aws_gate_state"], "AWS: off")
+
     def test_a_disabled_full_scaler_cannot_supply_an_enabled_scalers_refusal(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, publish_candidate, register_scaler,

@@ -147,23 +147,23 @@ class ProviderConfiguration:
         return self.snapshot(path).data
 
     @cached_property
-    def scaler_switches(self) -> dict[str, bool]:
-        """Read each configured scaler switch once for the current pass."""
-        switches: dict[str, bool] = {}
+    def scaler_lanes_open(self) -> dict[str, bool]:
+        """Read each scaler's effective lane state once per pass."""
+        lanes: dict[str, bool] = {}
         registry = self.read("build_targets")
         try:
             targets = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                             configuration=registry)
         except conf.Unusable:
-            return switches
+            return lanes
         for target in targets:
             if isinstance(target, target_config.ScalerTarget):
                 try:
-                    switches[target.name] = target_config.target_enabled(
-                        registry, target.name, missing=conf.UseConfiguredValue.CURRENT)
+                    limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
+                    lanes[target.name] = not isinstance(limit, target_config.ClosedLane)
                 except conf.Unusable:
                     continue
-        return switches
+        return lanes
 
     def generation(self, name: str, settings: placement.ProviderSettings) -> str:
         key = name, settings
@@ -5504,14 +5504,14 @@ class AdmissionServer:
         off = ("off", placement.CLOUD_GATE_OFF_REASON)
         eligible = {item.destination.target for item in candidates
                     if not isinstance(item.eligibility, placement.FixedExclusion) or item.eligibility.reason in off}
-        # A saved switch refusal explains the original route. Read the current switch for reporting.
+        # A saved refusal explains the original route. Report the current lane state.
         omitted = not candidates and targets is not None and dict(targets.exclusions).get("aws") in off
         if not eligible and not omitted:
             return records.NoAwsGateRefusal()
-        switches = {name: enabled for name, enabled in providers.scaler_switches.items() if omitted or name in eligible}
-        if switches and not any(switches.values()):
+        lanes = {name: open_lane for name, open_lane in providers.scaler_lanes_open.items() if omitted or name in eligible}
+        if lanes and not any(lanes.values()):
             return records.AwsGateOff()
-        if any(switches.get(item.destination.target, False) and item.eligibility == CLOUD_SLOTS_FULL
+        if any(lanes.get(item.destination.target, False) and item.eligibility == CLOUD_SLOTS_FULL
                for item in candidates):
             return self._cloud_gate_limit_refusal(slots_used)
         return records.NoAwsGateRefusal()
