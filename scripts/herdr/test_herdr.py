@@ -4489,6 +4489,32 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_codex_footer_discards_a_model_line_after_a_blank_row_in_a_draft(self) -> None:
+        client = self.herdr
+        screen = "› A draft with a blank row\n\n  gpt-6.2-astra xhigh"
+        with patch.object(client, "run", return_value=screen):
+            self.assertEqual(client.footer("w1:p1", codex=True), ())
+
+    def test_reverse_transcript_read_starts_at_the_last_complete_record(self) -> None:
+        class MeasuredTranscript(io.BytesIO):
+            bytes_read: int = 0
+
+            @override
+            def read(self, size: int | None = -1) -> bytes:
+                block = super().read(size)
+                self.bytes_read += len(block)
+                return block
+
+        prefix = b"older\n" * 65536
+        long_record = b"x" * 150000
+        stream = MeasuredTranscript(prefix + long_record + b"\nlatest\nunfinished")
+        records = herdr.complete_transcript_lines_from_end(stream)
+        self.assertEqual(next(records), b"latest")
+        self.assertLess(stream.bytes_read, len(prefix))
+        self.assertEqual(next(records), long_record)
+        self.assertEqual(next(records), b"older")
+        records.close()
+
     def test_answer_question_checks_the_target_with_the_expected_composer_before_each_key(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."

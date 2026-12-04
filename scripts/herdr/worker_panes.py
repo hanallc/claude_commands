@@ -1577,11 +1577,9 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
     for argument in remaining:
         if argument == "--":
             break
-        flag, equals, value = argument.partition("=")
+        flag, value = herdr.codex_option(argument, remaining, extra_value_options=("--effort",))
         if flag not in {"--model", "-m", "--effort", "-c", "--config"}:
             continue
-        if not equals:
-            value = next(remaining, "")
         if flag in {"-c", "--config"}:
             name, _, setting = value.partition("=")
             name = name.strip()

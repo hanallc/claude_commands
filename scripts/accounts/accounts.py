@@ -7939,8 +7939,9 @@ class SessionModelReader:
 
         pane = staff_pane or self._panes.get(identity, "")
         arguments, started = self._worker_launch(identity, kind, pane, pid)
-        if kind == "codex" and isinstance(started, datetime):
-            live = self._codex_transcript_model(home, identity, started)
+        if isinstance(started, datetime):
+            live = (self._codex_transcript_model(home, identity, started) if kind == "codex"
+                    else self._claude_transcript_model(home, identity, started))
             if isinstance(live, ObservedSessionModel):
                 return live
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
@@ -7950,35 +7951,71 @@ class SessionModelReader:
         return SessionModelUnknown()
 
     @staticmethod
+    def _claude_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
+        """Read the latest real assistant turn after launch."""
+        from scripts.herdr import herdr
+
+        cursor = herdr.TranscriptCursor(herdr.SessionTranscript(home, identity), started)
+        latest = started
+        current: SessionModel = SessionModelUnknown()
+        for at, row in cursor.read_turns():
+            if row.get("type") != "assistant" or row.get("sessionId", identity) != identity or at < latest:
+                continue
+            model = _model_fields(row.get("message")).get("model")
+            if not isinstance(model, str) or not _full_session_model(model):
+                continue
+            latest = at
+            effort = row.get("effort")
+            current = (ObservedSessionModel(model, effort)
+                       if isinstance(effort, str) and effort in MODEL_EFFORTS else SessionModelUnknown())
+        return current
+
+    @staticmethod
     def _codex_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
-        """Read the latest model pair recorded since this process started."""
+        """Find a model pair that agrees with later records from this launch."""
+        from scripts.herdr import herdr
+        from scripts.lib.transcripts import open_transcript
         from scripts.production import worker_admission
 
-        current: SessionModel = SessionModelUnknown()
+        later_model, later_effort = "", ""
         try:
             source = worker_admission.codex_transcript_source(identity, home)
-            for row in worker_admission.transcript_records(
-                    source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES):
-                if not isinstance(row, dict):
-                    continue
-                payload = _model_fields(row.get("payload"))
-                if row.get("type") == "turn_context":
-                    model, effort = payload.get("model"), payload.get("effort")
-                elif (row.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied"
-                      and payload.get("thread_id") == identity):
-                    settings = _model_fields(payload.get("thread_settings"))
-                    model, effort = settings.get("model"), settings.get("reasoning_effort")
-                else:
-                    continue
-                timestamp = row.get("timestamp")
-                stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
-                if stamp is not None and stamp >= started:
-                    current = (ObservedSessionModel(model, effort)
-                               if isinstance(model, str) and _full_session_model(model)
-                               and isinstance(effort, str) and effort in MODEL_EFFORTS else SessionModelUnknown())
-        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-            return SessionModelUnknown()
-        return current
+            with open_transcript(source) as stream:
+                for line in herdr.complete_transcript_lines_from_end(stream):
+                    try:
+                        row = _model_fields(cast(object, json.loads(line)))
+                    except (ValueError, RecursionError):
+                        continue
+                    timestamp = row.get("timestamp")
+                    stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
+                    if stamp is None:
+                        continue
+                    if stamp < started:
+                        break
+                    payload = _model_fields(row.get("payload"))
+                    if row.get("type") == "turn_context":
+                        model, effort = payload.get("model"), payload.get("effort")
+                    elif (row.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied"
+                          and payload.get("thread_id") == identity):
+                        settings = _model_fields(payload.get("thread_settings"))
+                        model, effort = settings.get("model"), settings.get("reasoning_effort")
+                    else:
+                        continue
+                    if model is None:
+                        model = ""
+                    if effort is None:
+                        effort = ""
+                    if (not isinstance(model, str) or not isinstance(effort, str)
+                            or model and later_model and model != later_model
+                            or effort and later_effort and effort != later_effort):
+                        break
+                    if _full_session_model(model) and effort in MODEL_EFFORTS:
+                        return ObservedSessionModel(model, effort)
+                    later_model = later_model or model
+                    later_effort = later_effort or effort
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return SessionModelUnknown()
 
     @staticmethod
     def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,

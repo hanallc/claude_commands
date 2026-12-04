@@ -2275,8 +2275,47 @@ class AccountsTests(unittest.TestCase):
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
+    def test_worker_model_keeps_a_confirmed_codex_pair_after_a_turn_without_effort(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"),
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-sol", None)))
+
+    def test_worker_model_rejects_an_older_pair_after_a_conflicting_turn(self) -> None:
+        self._check_worker_model(
+            screen="› A draft covers the footer",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True),
+            changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
+
+    def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
+        home = self.home / ".claude1"
+        project = home / "projects" / "fixture"
+        project.mkdir(parents=True, exist_ok=True)
+        identity = "models-worker"
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        path = project / f"{identity}.jsonl"
+
+        def turn(offset: int, effort: str, *, session: str = identity) -> str:
+            return json.dumps({
+                "timestamp": (started + timedelta(seconds=offset)).isoformat(),
+                "type": "assistant", "sessionId": session, "effort": effort,
+                "message": {"model": "claude-opus-5-5"},
+            }) + "\n"
+
+        _ = path.write_text(turn(-1, "xhigh") + turn(2, "ultra", session="other-worker"), encoding="utf-8")
+        arguments = ["claude", "--model", "claude-opus-5-5", "--effort", "medium"]
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=()),
+              patch.object(reader, "_worker_launch", return_value=(arguments, started))):
+            self.assertEqual(reader.worker(home, identity, "claude"),
+                             accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+            with path.open("a", encoding="utf-8") as stream:
+                _ = stream.write(turn(1, "high"))
+            self.assertEqual(reader.worker(home, identity, "claude"),
+                             accounts.ObservedSessionModel("claude-opus-5-5", "high"))
+
     def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel,
-                            flags: list[str] | None = None, changes: tuple[tuple[int, str, str], ...] = ()) -> None:
+                            flags: list[str] | None = None, changes: tuple[tuple[int, str, str | None], ...] = ()) -> None:
         from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import unit_membership
 
@@ -2298,9 +2337,11 @@ class AccountsTests(unittest.TestCase):
             rollouts = home / "sessions"
             rollouts.mkdir(exist_ok=True)
             _ = (rollouts / f"rollout-{row.current_session}.jsonl").write_text("".join(json.dumps({
-                "timestamp": (started + timedelta(seconds=offset)).isoformat(), "type": "event_msg",
-                "payload": {"type": "thread_settings_applied", "thread_id": row.current_session,
-                            "thread_settings": {"model": model, "reasoning_effort": effort}},
+                "timestamp": (started + timedelta(seconds=offset)).isoformat(),
+                "type": "event_msg" if effort is not None else "turn_context",
+                "payload": ({"type": "thread_settings_applied", "thread_id": row.current_session,
+                             "thread_settings": {"model": model, "reasoning_effort": effort}}
+                            if effort is not None else {"model": model}),
             }) + "\n" for offset, model, effort in changes), encoding="utf-8")
         if flags is None:
             flags = ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"']
