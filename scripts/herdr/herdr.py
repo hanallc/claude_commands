@@ -712,15 +712,8 @@ class NoComposer:
 
 @dataclass(frozen=True)
 class ComposerRegion:
-    start: int
     end: int
     input: ComposerInput
-
-
-@dataclass(frozen=True)
-class CommandScreen:
-    history: tuple[str, ...]
-    footer: tuple[str, ...]
 
 
 class _OpeningComposer(Enum):
@@ -785,7 +778,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
-                return ComposerRegion(index, end, ComposerInput(draft))
+                return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
     closing_borders = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*[─━-]{3,}\s*", line)]
     if not closing_borders:
@@ -805,7 +798,7 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     if not region:
         return NoComposer()
     region[0] = re.sub(r"^[❯>][ \xa0]?", "", region[0])
-    return ComposerRegion(start, closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
+    return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
 def _composer_input(screen: str) -> ComposerInput | NoComposer:
@@ -813,15 +806,6 @@ def _composer_input(screen: str) -> ComposerInput | NoComposer:
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
-
-
-def _command_history(recent: str, *, codex: bool) -> tuple[str, ...]:
-    region = _composer_region(recent, codex=codex)
-    lines = recent.splitlines()
-    history = lines[:region.start] if isinstance(region, ComposerRegion) else lines
-    while history and not history[-1].strip():
-        _ = history.pop()
-    return tuple(history)
 
 
 def prompt_recipient_process(session_id: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
@@ -3342,19 +3326,26 @@ class Herdr:
             raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
 
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
-        """Read the live footer for the verified conversation."""
-        visible = self._visible_screen(pane)
-        self.check_command_target(pane, terminal, target=target, codex=codex)
-        active = _composer_region(visible, codex=codex)
-        return tuple(_prompt_screen(visible).splitlines()[active.end:]) if isinstance(active, ComposerRegion) else ()
+        """Read the footer from the active terminal screen for the verified conversation."""
+        screen = self.run("pane", "read", pane, "--source", "detection")
+        try:
+            self.check_command_target(pane, terminal, target=target, codex=codex)
+        except subprocess.TimeoutExpired:
+            operation_deadline.check()
+            raise
+        composer = _composer_region(screen, codex=codex)
+        return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
-    def command_screen(self, pane: str, terminal: str, *, target: str) -> CommandScreen:
-        recent = self.read(pane, 60, joined=True, ansi=False)
-        footer = self.command_footer(pane, terminal, target=target, codex=False)
-        return CommandScreen(_command_history(recent, codex=False), footer)
+    def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
+        region = _composer_region(self._visible_screen(pane), codex=codex)
+        if isinstance(region, NoComposer):
+            raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
+        if region.input.text:
+            raise HerdrFailure("has unsent text", "wrong_target")
 
-    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool) -> tuple[str, ...]:
-        """Submit to an empty composer and return the history before submission."""
+    def idle_command(self, pane: str, terminal: str, text: str, *, target: str, codex: bool,
+                     allow_working: bool = False) -> None:
+        """Submit to an empty composer."""
         record = (script_prompts.prepare_record(pane, text, deadline=worker_lifecycle.effective_deadline())
                   if script_prompts.needs_record(text) else None)
         if record is not None:
@@ -3362,15 +3353,15 @@ class Herdr:
         sent = False
         try:
             ready = self.readiness(pane)
-            if not ready["interactive_ready"] or not ready["agent_status"].idle:
+            status = ready["agent_status"]
+            if not ready["interactive_ready"] or not (status.idle or allow_working and status == AgentStatus.WORKING):
+                if allow_working:
+                    raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
-            history = _command_history(self.read(pane, 60, joined=True, ansi=False), codex=codex)
+            if not codex or allow_working:
+                self._check_empty_command_composer(pane, codex=codex)
             self.check_command_target(pane, terminal, target=target, codex=codex)
-            region = _composer_region(self._visible_screen(pane), codex=codex)
-            if isinstance(region, NoComposer):
-                raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
-            if region.input.text:
-                raise HerdrFailure("has unsent text", "wrong_target")
+            self._check_empty_command_composer(pane, codex=codex)
             sent = True
             self._prompt(pane, text)
         except HerdrCommandNotStarted:
@@ -3382,7 +3373,6 @@ class Herdr:
                     record.trim()
                 else:
                     record.path.unlink(missing_ok=True)
-        return history
 
     def _wait_for_submit(self, receipt: Callable[[], PromptSubmitted | TranscriptReadable | TranscriptUnreadable],
                          deadline: float) -> PromptSubmitted | None:
@@ -6110,13 +6100,24 @@ def _session_socket(name: str) -> Path:
 
 
 def session_socket_request(session: str, method: str, **params: object) -> dict[str, object]:
-    """Send a request to the session socket without the herdr binary."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.settimeout(PROGRAM_TIMEOUT_SECONDS)
-        stream.connect(str(_session_socket(session)))
-        stream.sendall((json.dumps({"id": "herdr-tabs", "method": method, "params": params}) + "\n").encode())
-        with stream.makefile("r", encoding="utf-8") as reply:
-            response = decode_object(reply.readline(), f"herdr {method}")
+    """Send a socket request within the operation deadline and the transport limit."""
+    with (operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS),
+          socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream):
+        address = str(_session_socket(session))
+        request = (json.dumps({"id": "herdr-tabs", "method": method, "params": params}) + "\n").encode()
+        stream.settimeout(operation_deadline.remaining())
+        stream.connect(address)
+        stream.settimeout(operation_deadline.remaining())
+        stream.sendall(request)
+        reply = bytearray()
+        while True:
+            stream.settimeout(operation_deadline.remaining())
+            chunk = stream.recv(65536)
+            reply.extend(chunk)
+            if not chunk or b"\n" in chunk:
+                break
+        operation_deadline.check()
+    response = decode_object(reply.partition(b"\n")[0].decode(), f"herdr {method}")
     if "error" in response:
         error = json_object(response["error"], f"herdr {method} error")
         raise HerdrFailure(json_text(error.get("message"), "socket error"))
