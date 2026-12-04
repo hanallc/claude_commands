@@ -17,7 +17,7 @@ set -euo pipefail
 PY="${BASH_SOURCE[0]%/*}/../lib/py"
 
 TEMPLATE_DIR="$HOME/rust/rust-template"
-TEMPLATE_CONFIG="$TEMPLATE_DIR/cargo-generate.toml"
+TEMPLATE_GENERATE_TOML="$TEMPLATE_DIR/cargo-generate.toml"
 TEMPLATE_CI="$TEMPLATE_DIR/.github/workflows/ci.yml.liquid"
 CARGO_VERSION_PATTERN='([0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+-]+)?)'
 
@@ -179,8 +179,8 @@ generate_project() {
   fi
   if [[ ! -d "$DEST" ]]; then
     update_template
-    [[ -f "$TEMPLATE_CONFIG" ]] || {
-      echo "Error: template file not found at $TEMPLATE_CONFIG" >&2; exit 1
+    [[ -f "$TEMPLATE_GENERATE_TOML" ]] || {
+      echo "Error: template file not found at $TEMPLATE_GENERATE_TOML" >&2; exit 1
     }
     if [[ -z "$GENERATION_TOKEN" ]]; then
       GENERATION_TOKEN="$("$PY" -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -193,7 +193,7 @@ generate_project() {
     fi
     if ! command -v cargo-generate &>/dev/null; then
       local cargo_generate_version
-      cargo_generate_version=$(read_template_pin "$TEMPLATE_CONFIG" cargo_generate_version \
+      cargo_generate_version=$(read_template_pin "$TEMPLATE_GENERATE_TOML" cargo_generate_version \
         '/^[[:space:]]*\[template\][[:space:]]*(#.*)?$/,/^[[:space:]]*\[/ {
           s/^[[:space:]]*cargo_generate_version[[:space:]]*=[[:space:]]*"='"$CARGO_VERSION_PATTERN"'"[[:space:]]*(#.*)?$/\1/p
         }')
