@@ -796,19 +796,34 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), beta)
         self.assertFalse(record.exists())
 
-    def test_a_batch_keeps_the_record_when_git_rejects_the_checkpoint_type(self) -> None:
+    def test_a_batch_keeps_an_invalid_record(self) -> None:
         blob = self.git("rev-parse", "HEAD:README.md")
+        alpha = self.checkpoint()
+        beta = self.beta_checkpoint("src/beta.txt", "independent beta change\n")
+        row = self.batch_line("beta", "2", beta)
+        drop = f"in-flight\t-\ndropped\t{alpha}\n"
+        cases = (
+            (f"{blob}\t{self.batch_line('alpha', '2', blob)}\nin-flight\t-\n".encode(), "expected commit type", False),
+            (f"{beta}\t{row}\nbad state\n".encode(), "invalid batch merge state", True),
+            (b"\xff\n", "invalid start byte", True),
+            (f"{alpha}\t{self.batch_line('alpha', '2', alpha)} 'unclosed\n{beta}\t{row}\n{drop}".encode(),
+             "No closing quotation", True),
+        )
         record = self.batch_record()
         record.parent.mkdir(parents=True, exist_ok=True)
-        saved = f"{blob}\t{self.batch_line('alpha', '2', blob)}\nin-flight\t-\n"
-        _ = record.write_text(saved)
-        beta = self.beta_checkpoint("src/beta.txt", "independent beta change\n")
+        clear_step = "check that no batch runs, remove this file, then resend the batch"
+        for saved, detail, bad_record in cases:
+            with self.subTest(detail=detail):
+                _ = record.write_bytes(saved)
 
-        result = self.land_batch([self.batch_line("beta", "2", beta)])
+                result = self.land_batch([row])
 
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("expected commit type", result.stdout)
-        self.assertEqual(record.read_text(), saved)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(detail, result.stdout)
+                self.assertEqual(record.read_bytes(), saved)
+                if bad_record:
+                    self.assertTrue(any(str(record) in line and detail in line and clear_step in line
+                                        for line in result.stdout.splitlines()), result.stdout)
 
     def test_a_stale_batch_allows_a_moved_checkpoint_ref(self) -> None:
         self.promotions = str(self.promote)
