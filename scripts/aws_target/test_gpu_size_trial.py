@@ -301,6 +301,7 @@ elif name == 'cargo':
             print('warning: no tests to run', file=sys.stderr)
             sys.exit(0 if policy == 'warn' else 4)
         if progress_mode == 'final count':
+            print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             print(os.environ['FIXTURE_COUNT_LINES'], file=sys.stderr)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
@@ -408,7 +409,7 @@ elif name == 'cargo':
                     if progress_mode == 'empty package':
                         expected = (0, '', 'warning: no tests to run\n')
                     elif progress_mode == 'final count':
-                        expected = (0, NEXTEST_PASSED, counted + '\n')
+                        expected = (0, NEXTEST_PASSED, NEXTEST_PLAN + counted + '\n')
                     elif records_progress:
                         extra_stderr = stderr_burst if progress_mode == 'split start' else ''
                         if records_counts:
