@@ -34,7 +34,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
-from typing import NamedTuple, Never, cast, override
+from typing import IO, NamedTuple, Never, cast, override
 
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
@@ -915,6 +915,12 @@ def _publication_failure(production: ProductionDocument, review_docs: tuple[Path
     return checkpoint_gate.Stop("change review", "failed", detail, "repair publication and resend the checkpoint")
 
 
+def _report_publisher_output(stream: IO[str], destination: IO[str]) -> None:
+    _ = stream.seek(0)
+    if text := stream.read():
+        print(text, end="", file=destination, flush=True)
+
+
 def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[int, ...], timeout: int) -> str:
     """Return the failure detail after reporting the publisher output."""
     with (tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as payload,
@@ -934,10 +940,8 @@ def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[
             failure = f"publication exceeded its {timeout}-second deadline"
         finally:
             process_group.stop_process_group(child)
-        for stream, destination in ((output, sys.stdout), (errors, sys.stderr)):
-            _ = stream.seek(0)
-            if text := stream.read():
-                print(text, end="", file=destination, flush=True)
+        _report_publisher_output(output, sys.stdout)
+        _report_publisher_output(errors, sys.stderr)
         return failure or (f"publication exited {child.returncode}" if child.returncode else "")
 
 
