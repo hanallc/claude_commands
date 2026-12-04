@@ -1627,7 +1627,8 @@ function resetFilters(){
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
  if(boundRoots.has(content)) return;boundRoots.add(content);

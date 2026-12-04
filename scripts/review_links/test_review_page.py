@@ -6805,6 +6805,29 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
             self.assertFalse(read.for_you(now))
             self.assertEqual(review_later.times()[key], until)
 
+    def test_linked_change_renders_feedback_answer_from_the_delivery_slot(self) -> None:
+        page = self.fixture.page
+        key = 'page-owner/C1'
+        words, answer = 'Adjust the spacing.', 'The spacing is adjusted.'
+        with self.status.locked():
+            slots = self.status.slots(page, 'C1')
+            feedback = change_page.CompletedFeedback('saved-feedback', words, answer)
+            self.status.write_slots(page, 'C1', replace(slots, question=feedback),
+                                    answered_at=datetime.now(user_zone()), answered_by=staff.StaffId('page-owner'))
+        self.assertFalse(change_page.answer_row(page, 'C1').get('Review log'))
+        change = next(item for item in review_items.read(self.root) if item.key == key)
+        source = change.source
+        assert isinstance(source, review_items.ChangeSource)
+        snapshot = review_page.build_snapshot(self.root)
+        inputs = review_page.ReviewBodyInputs(snapshot.browser, snapshot.members, snapshot.words_rows,
+                                              {}, snapshot.zone, snapshot.names)
+
+        exchange = review_page.linked_change_exchange(change, source, inputs)
+
+        self.assertIn(words, exchange)
+        self.assertIn(answer, exchange)
+        self.assertNotIn('question-unread', exchange)
+
     def test_legacy_feedback_gets_a_review_log_on_return(self) -> None:
         key = 'page-owner/C1'
         request = self.status.ask(self.fixture.page, 'C1', 'Adjust the spacing.', kind='feedback')
@@ -7716,6 +7739,20 @@ window.fetch=async(url,options)=>{
   check(answers.textContent.trim()==='Answers 0','Open excludes the waiting question from the Answers count.');
   answers.click();
   check(content.dataset.show==='open' && rows().length===0,'Answers under Open excludes the waiting question.');
+  chip('show','all').click();
+  check(content.dataset.show==='all' && rows().length===1 &&
+   rows()[0].dataset.key===answered && rows()[0].dataset.state==='Waiting',
+   'Answers under All shows the question that waits for a reply.');
+  const answer=rows()[0];
+  check(answer.querySelector('.list-state').textContent==='Answering','The Answers row displays Answering.');
+  check(JSON.parse(answer.dataset.sortValues)[4]==='Answering','State sort uses Answering.');
+  const input=content.querySelector('#list-search');
+  const search=text=>{input.value=text;input.dispatchEvent(new Event('input'));};
+  search('answering');
+  check(rows().length===1 && rows()[0].dataset.key===answered && answers.querySelector('b').textContent==='1',
+   'Search finds the Answering row and the Answers count matches.');
+  search('waiting');
+  check(rows().length===0 && answers.querySelector('b').textContent==='0','Search uses the displayed state.');
  }catch(error){failures.push(String(error));}
  finally{releaseRefresh(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));}
  await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});

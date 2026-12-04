@@ -58,7 +58,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
-from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame,
+from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
                                   question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
@@ -70,7 +71,6 @@ MANIFEST = ".review-link-changes.json"
 PAGE_NAME = "changes.html"
 REBUILDS_NAME = "rebuilds.html"
 BROWSER_MANIFEST = ".review-link-browser.json"
-CONSOLE_FOLDER = "console"
 SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
@@ -83,7 +83,7 @@ IMAGE_QUESTION_ROW_PREFIX = "Images "
 # A question or words with Approved on a picture bring the changed picture when they imply a change.
 PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
                        "Send text alone only when nothing changes. "
-                       "Send the new picture by the same path as the first one.")
+                       "Send the new picture the same way as the first one.")
 
 
 class BrowserManifest(TypedDict):
@@ -1214,6 +1214,8 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
     folder = status.root / image_store.IMAGES_FOLDER / source.item_id
     if (folder / image_store.RECORD).resolve() != Path(source.path):
         raise ValueError("The Images question source has moved.")
+    if image_store.is_removed(folder):
+        raise ClosedQuestionSource("The image was removed.")
     try:
         image = image_store.read_record(folder)
     except FileNotFoundError as error:
@@ -2055,13 +2057,20 @@ class DeliveryReadView:
         return read_change_delivery(path, sources=sources)
 
 
-CHANGE_IMAGE_STYLE = """main:not(:has(>.page-status)):has(.change-image){max-width:1056px}
-:is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
-.change-text{min-width:0}.change-image{display:block;width:280px;max-width:100%}
+CHANGE_IMAGE_STYLE = """.change-image{display:block;width:280px;max-width:100%}
 .change-image img{display:block;box-sizing:border-box;width:280px;max-width:100%;max-height:420px;object-fit:cover;object-position:top left;border:1px solid #8886;border-radius:6px}
+main:not(:has(>.page-status,>.page-top>.page-status)):has(:is(section[data-type="changes"],section[data-change-card])>.change-image){max-width:1056px}
+:is(section[data-type="changes"],section[data-change-card]){max-width:680px}:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){max-width:992px;display:grid;grid-template-columns:minmax(0,680px) 280px;gap:32px;align-items:start}
+.change-text{min-width:0}
 [data-showrunner-filter]{max-width:680px}
-@media(max-width:999px){:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){display:block;max-width:680px}.change-image{margin-top:24px}}
+@media(max-width:999px){:is(section[data-type="changes"],section[data-change-card]):has(>.change-image){display:block;max-width:680px}:is(section[data-type="changes"],section[data-change-card])>.change-image{margin-top:24px}}
 """
+
+
+def change_thumbnail(path: str, alt: str) -> str:
+    url = html.escape(path, quote=True)
+    return (f'<a data-image-zoom class="change-image" href="{url}" target="_blank" rel="noopener">'
+            + f'<img src="{url}" alt="{html.escape(alt, quote=True)}"></a>')
 
 
 def change_content(row: dict[str, str], content: str) -> str:
@@ -2069,9 +2078,7 @@ def change_content(row: dict[str, str], content: str) -> str:
     path = change_review.image_path(row.get(change_review.IMAGE, ""))
     if not path:
         return content
-    alt = html.escape("Screenshot: " + row.get("Change", "Change preview"), quote=True)
-    thumbnail = (f'<a data-image-zoom class="change-image" href="{path}" target="_blank" rel="noopener">'
-                 + f'<img src="{path}" alt="{alt}"></a>')
+    thumbnail = change_thumbnail(path, "Screenshot: " + row.get("Change", "Change preview"))
     return '<div class="change-text">' + content + '</div>' + thumbnail
 
 
@@ -2875,6 +2882,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         raise
     except (change_review.ChangeReviewError, OSError) as error:
         cancel_preparation()
+        if isinstance(error.__cause__, picture_links.PictureWordsUnavailable):
+            raise question_record.AnswerRefused(str(error.__cause__)) from error
         if defer_verdict_cleanup:
             raise question_record.AnswerRefused("The answer could not be saved.") from error
         raise question_record.AnswerRefused(str(error).strip()) from error
