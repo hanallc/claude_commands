@@ -129,16 +129,16 @@ _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
 _LIST_DIGITS = r"[1-9][0-9]*\b(?![-.:]\d|,0\d{2}\b)"
 _LIST_SEPARATOR = r"[ \t]*(?:,[ \t]*(?:(?i:and|or)[ \t]+)?|(?i:\b(?:and|or))[ \t]+|[/+&][ \t]*)"
 _FAST_TRACK_DIGITS = r"[1-9][0-9]*\b"
-_FAST_TRACK_RANGE_END = rf"(?:[ \t]*[-–—][ \t]*L?{_FAST_TRACK_DIGITS})?"
+_FAST_TRACK_RANGE_END = rf"(?:[-–—]L?{_FAST_TRACK_DIGITS})?"
 _FAST_TRACK_RANGE = rf"L?{_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END}"
-_FAST_TRACK_LABEL = r"(?:List(?: items?)?|Items?)[ \t]+"
-_FAST_TRACK_FIRST = re.compile(rf"\b{_FAST_TRACK_LABEL}({_FAST_TRACK_RANGE})", re.IGNORECASE)
-_FAST_TRACK_EXPLICIT = re.compile(rf"\b(?:{_FAST_TRACK_LABEL}|(?=L))({_FAST_TRACK_RANGE})", re.IGNORECASE)
-_FAST_TRACK_MORE = re.compile(rf"{_LIST_SEPARATOR}({_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END})", re.IGNORECASE)
-_FAST_TRACK_SEPARATOR = re.compile(_LIST_SEPARATOR)
-_FAST_TRACK_PUNCTUATION = re.compile(r"[():]")
+_FAST_TRACK_LABEL = r"(?i:List(?: items?)?|Items?)[ \t]+"
+_FAST_TRACK_FIRST = re.compile(rf"\b{_FAST_TRACK_LABEL}({_FAST_TRACK_RANGE})")
+_FAST_TRACK_EXPLICIT = re.compile(rf"\b(?:{_FAST_TRACK_LABEL}|(?=L))({_FAST_TRACK_RANGE})")
+_FAST_TRACK_DIVIDER = r"[ \t]*(?:,[ \t]*(?:(?i:and)[ \t]+)?|(?i:\band)[ \t]+|&[ \t]*)"
+_FAST_TRACK_MORE = re.compile(rf"{_FAST_TRACK_DIVIDER}({_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END})")
+_FAST_TRACK_SEPARATOR = re.compile(_FAST_TRACK_DIVIDER)
+_FAST_TRACK_PUNCTUATION = re.compile(r"[()]")
 _FAST_TRACK_PART = re.compile(r"[ \t]+part[ \t]+[0-9]+\b", re.IGNORECASE)
-_FAST_TRACK_ROWS = re.compile(r"[ \t]+rows?\b", re.IGNORECASE)
 _ITEM_DIGITS = re.compile(r"[0-9]+")
 _LIST_NUMBER = re.compile(rf"\b(?i:list)[ \t]+(?P<numbers>{_LIST_DIGITS}(?:{_LIST_SEPARATOR}{_LIST_DIGITS})*)")
 # The columns an older row keeps its merge hash in, in the order they are read.
@@ -192,6 +192,14 @@ class NoWorkListItem(Enum):
 
 
 @dataclass(frozen=True)
+class InvalidFastTrackRange:
+    text: str
+
+
+type FastTrackReferences = tuple[str, ...] | InvalidFastTrackRange
+
+
+@dataclass(frozen=True)
 class Visible:
     change: str
     check: str
@@ -200,7 +208,7 @@ class Visible:
     image: str = ""
     work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
     fallback_items: tuple[WorkListItem, ...] = ()
-    reason_items: tuple[str, ...] = ()
+    reason_items: FastTrackReferences = ()
 
     def how(self) -> str:
         """The row's How to check cell: how to try the change, then what the user sees."""
@@ -288,55 +296,59 @@ def _work_item(value: str, field: str) -> WorkListItem:
 def fast_track_work_item(reason: str) -> WorkListItem | NoWorkListItem:
     """Read a single item at the start of a fast-track reason."""
     items = _fast_track_reason_items(reason)
-    return WorkListItem(items[0]) if len(items) == 1 and _LIST_ITEM.fullmatch(items[0]) else NoWorkListItem.UNNAMED
+    if isinstance(items, tuple) and len(items) == 1 and _LIST_ITEM.fullmatch(items[0]):
+        return WorkListItem(items[0])
+    return NoWorkListItem.UNNAMED
 
 
-def _fast_track_reason_items(reason: str) -> tuple[str, ...]:
-    if _FAST_TRACK_FIRST.match(reason) is None:
+def _fast_track_reason_items(reason: str) -> FastTrackReferences:
+    first = _FAST_TRACK_FIRST.match(reason)
+    if first is None:
         return ()
     open_notes: list[int] = []
     note_end: dict[int, int] = {}
-    item_part = reason
     for mark in _FAST_TRACK_PUNCTUATION.finditer(reason):
         if mark[0] == "(":
             open_notes.append(mark.start())
-        elif mark[0] == ")":
-            if open_notes:
-                note_end[open_notes.pop()] = mark.end()
-        elif not open_notes:
-            item_part = reason[:mark.start()]
-            break
-    ranges: list[tuple[int, str]] = []
-    for named in _FAST_TRACK_EXPLICIT.finditer(item_part):
-        ranges.append((named.start(1), named[1]))
-        offset = named.end()
-        if qualifier := _FAST_TRACK_ROWS.match(item_part, offset):
+        elif open_notes:
+            note_end[open_notes.pop()] = mark.end()
+    references = [first[1]]
+    offset = first.end()
+    while offset < len(reason):
+        start = len(reason) - len(reason[offset:].lstrip(" \t"))
+        divider = _FAST_TRACK_SEPARATOR.match(reason, offset)
+        if end := note_end.get(start):
+            references.extend(ref[1] for ref in _FAST_TRACK_EXPLICIT.finditer(reason, start + 1, end - 1))
+            offset = end
+        elif qualifier := _FAST_TRACK_PART.match(reason, offset):
             offset = qualifier.end()
-        while True:
-            tail = item_part[offset:]
-            annotation = offset + len(tail) - len(tail.lstrip(" \t"))
-            if annotation in note_end:
-                offset = note_end[annotation]
-            elif qualifier := _FAST_TRACK_PART.match(item_part, offset):
-                offset = qualifier.end()
-            else:
-                bare_items: list[tuple[int, str]] = []
-                while more := _FAST_TRACK_MORE.match(item_part, offset):
-                    bare_items.append((more.start(1), more[1]))
-                    offset = more.end()
-                if not bare_items:
-                    break
-                tail = item_part[offset:].lstrip(" \t")
-                if (not tail or tail.startswith("(") or _FAST_TRACK_PART.match(item_part, offset)
-                        or _FAST_TRACK_SEPARATOR.match(item_part, offset)):
-                    ranges.extend(bare_items)
-                else:
-                    break
-    return tuple(dict.fromkeys("–".join(f"L{number[0]}" for number in _ITEM_DIGITS.finditer(value))
-                               for _, value in sorted(ranges)))
+        elif named := _FAST_TRACK_EXPLICIT.match(reason, divider.end() if divider else start):
+            references.append(named[1])
+            offset = named.end()
+        elif divider:
+            bare_items: list[str] = []
+            while more := _FAST_TRACK_MORE.match(reason, offset):
+                bare_items.append(more[1])
+                offset = more.end()
+            if not bare_items:
+                break
+            tail = reason[offset:].lstrip(" \t")
+            if (tail and not tail.startswith(("(", ":", "-", "–", "—"))
+                    and not _FAST_TRACK_PART.match(reason, offset) and not _FAST_TRACK_SEPARATOR.match(reason, offset)):
+                break
+            references.extend(bare_items)
+        else:
+            break
+    items: dict[str, None] = {}
+    for reference in references:
+        numbers = [number[0] for number in _ITEM_DIGITS.finditer(reference)]
+        if len(numbers) == 2 and int(numbers[0]) >= int(numbers[1]):
+            return InvalidFastTrackRange(reference)
+        items["–".join(f"L{number}" for number in numbers)] = None
+    return tuple(items)
 
 
-def _commit_fast_track_items(message: str) -> tuple[str, ...]:
+def _commit_fast_track_items(message: str) -> FastTrackReferences:
     fast_track = _FAST_TRACK_SUBJECT.match(message)
     if fast_track and f"Fast-Track: {fast_track[1]}" in message.splitlines():
         return _fast_track_reason_items(fast_track[2])
@@ -357,10 +369,11 @@ def _commit_work_item(message: str) -> WorkListItem | NoWorkListItem:
 
 def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWorkListItem) -> Visible:
     reason_items = _commit_fast_track_items(message)
-    multiple = len(reason_items) > 1 or any("–" in entry for entry in reason_items)
-    defaults = () if multiple else tuple(candidate for candidate in (_commit_work_item(message), phase)
-                                         if isinstance(candidate, WorkListItem))
-    return replace(item, fallback_items=defaults, reason_items=reason_items if multiple else ())
+    ambiguous = (isinstance(reason_items, InvalidFastTrackRange) or len(reason_items) > 1
+                 or any("–" in entry for entry in reason_items))
+    defaults = () if ambiguous else tuple(candidate for candidate in (_commit_work_item(message), phase)
+                                          if isinstance(candidate, WorkListItem))
+    return replace(item, fallback_items=defaults, reason_items=reason_items if ambiguous else ())
 
 
 def problem(subject: str, message: str, files: tuple[str, ...], *, timestamp: int = IMAGES_CHECKED_FROM) -> str:
@@ -1866,8 +1879,10 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                             cells[ITEM] = items_api.add_change_item(
                                 _change_item_title(row), owner=owner, review_key=key, source="change review")
                         if binding.reason_items:
-                            named = ", ".join(binding.reason_items)
-                            _print_warning(f"change review: {key}: the fast-track reason names {named}. "
+                            reason = binding.reason_items
+                            detail = (f"has invalid range {reason.text}" if isinstance(reason, InvalidFastTrackRange)
+                                      else "names " + ", ".join(reason))
+                            _print_warning(f"change review: {key}: the fast-track reason {detail}. "
                                            + f"Use change_review.py move-item --row {key} --from {cells[ITEM]} --item L<number>.")
                     if cells[ITEM] != saved:
                         linked[number] = _row(path, columns, cells)
@@ -4577,6 +4592,8 @@ def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListIt
         if cells[ITEM] not in (separate.identity, work.identity):
             raise ChangeReviewError(f"{key}: the Review Item must be {separate.identity} or {work.identity}")
         with items_api.lock_change_backfill():
+            if cells[ITEM] == separate.identity and _review_move_has_answer(cells):
+                raise ChangeReviewError(f"{separate.identity}: the item keeps nate's answer and stays.")
             try:
                 references = _other_review_item_references(target, separate)
             except (ChangeReviewError, OSError, ValueError) as error:
@@ -4627,6 +4644,20 @@ def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListIt
             else:
                 intent.unlink()
                 sync_folder(intent.parent)
+
+
+def _review_move_has_answer(cells: Mapping[str, str]) -> bool:
+    verdict = _plain(cells.get("Verdict", ""))
+    if verdict and verdict != WITHDRAWN:
+        return True
+    for event in review_events.decode(_plain(cells.get("Review log", ""))):
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            return True
+        if event.who.casefold() == "nate" and (
+                event.words.casefold().startswith(("answer:", "feedback:", "not works", "not fixed"))
+                or lands(event.words)):
+            return True
+    return False
 
 
 def _clear_item_link(path: Path, row: str, expected: str) -> str:

@@ -168,12 +168,12 @@ Loop/verbose only:
    `Change-Review: The Units table shows each unit's phase | In a showrunner session on natedev, type /showrunner:units | Each row has a Phase column | image <id>`.
    A line without all three parts is refused.
    Add ` | after <step>` as a fourth field when the change needs a rebuild, restart or deploy.
-   Name the work item with ` | item L123` before the image. Use `Change-Review-Item: L123` as the checkpoint default.
+   Place ` | item L123` after any ` | after <step>` field and before the image. Use `Change-Review-Item: L123` as the checkpoint default.
    One List item carries all changes to its work. Publication creates a separate item only when the work has no item.
    Before the checkpoint, attach one image. Every change review carries one.
    Use one dark mode screenshot at desktop width, or `change_review.py image --output <text file>` for a terminal change.
    Register a screenshot with `change_review.py image --image <png>`.
-   Add ` | image <id>` last, after ` | after <step>` when present.
+   Add ` | image <id>` last.
    Use a change image id or a Mockups page id. A pair supplies its after image.
    The commit hook refuses a visible line without an image.
    The integrate job requires the image for commits dated at or after 2026-11-16 00:00 EST. It uses the Git committer time.

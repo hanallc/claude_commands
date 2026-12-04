@@ -642,6 +642,7 @@ PAGE_SOURCE = "nate via Studio"
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
 PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
+_IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
 _LEGACY_RECEIPT = "List request receipt: "
 _LEGACY_FEEDBACK = "Feedback to morty: "
 _TAG_CHANGE_NOTE = "Tags: "
@@ -7051,6 +7052,8 @@ def change_item_records() -> dict[str, ScannedListRow]:
 
 def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
     item = row.item
+    if _has_change_move_answer(item, key):
+        raise ListError(f"{item.id}: the item keeps nate's answer and stays.")
     path = change_backfill_item_path(row.keeper, item.id)
     if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
         route = ReportRoute(row.keeper, item.producer, item.unit)
@@ -7059,25 +7062,11 @@ def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
                           log=tuple(replace(entry, time=item.opened) for entry in initial.log))
         if item.log[:2] == initial.log:
             expected = initial if item.reviews else replace(initial, reviews=())
-            if isinstance(item.report, ListReport) and item.report.evidence_key == key:
-                expected = replace(expected, report=item.report)
-            answer_times = {entry.time for entry in item.log[2:] if isinstance(entry, ImageAnswerChange)}
-            for index, entry in enumerate(item.log[2:], start=2):
+            for entry in item.log[2:]:
                 event = entry.what
                 if isinstance(event, MarkedRead):
                     expected = replace(expected, unread_since=NoTimestamp.UNSET)
-                elif event == _WORKING_CHANGE and _studio_verdict_follows(item.log, index):
-                    expected = replace(expected, state=ItemState.WORKING)
-                elif isinstance(event, FieldChange) and entry.source == _IMAGE_ANSWER_SOURCE and entry.time in answer_times:
-                    if set(event.fields) != {"next_step"} or not (step := event.fields.get("next_step")):
-                        _refuse_change_move(item.id, ", ".join(event.fields))
-                    else:
-                        expected = replace(expected, next_step=step)
-                elif not (isinstance(entry, ImageAnswerChange)
-                          or isinstance(event, ChangeVerdict) and event.evidence_key == key
-                          or isinstance(event, PageRequest) and (
-                              event.action in ("read", ReportVerdict.WORKS) or _studio_fault_receipt(entry))
-                          or isinstance(event, PageFeedback) and event.action == "read"):
+                elif not (isinstance(event, (PageRequest, PageFeedback)) and event.action == "read"):
                     _refuse_change_move(item.id, ", ".join(event.fields) if isinstance(event, FieldChange)
                                         else _stored_log_line(entry))
                 expected = replace(expected, log=(*expected.log, entry), updated=entry.time)
@@ -7093,17 +7082,25 @@ def _refuse_change_move(identity: str, difference: str) -> Never:
     raise ListError(f"{identity}: the separate item has work or saved activity. Check {difference}.")
 
 
-def _studio_fault_receipt(entry: ItemChange) -> bool:
-    receipt = entry.what
-    return (entry.source == PAGE_SOURCE and isinstance(receipt, PageRequest)
-            and receipt.request.startswith("change-verdict:") and receipt.action == ReportVerdict.NOT_FIXED)
-
-
-def _studio_verdict_follows(log: tuple[ItemChange, ...], index: int) -> bool:
-    if log[index].source != PAGE_SOURCE or index + 1 == len(log):
-        return False
-    receipt = log[index + 1]
-    return receipt.time == log[index].time and _studio_fault_receipt(receipt)
+def _has_change_move_answer(item: ListItem, key: str) -> bool:
+    if (item.closing_words == WORKS_CLOSING_WORDS or _IMAGE_ANSWER_NEXT_STEP in item.next_step
+            or isinstance(item.report, ListReport) and item.report.kind is ReportKind.CHANGE
+            and item.report.evidence_key == key):
+        return True
+    for entry in item.log:
+        event = entry.what
+        if (isinstance(entry, ImageAnswerChange)
+                or entry.source == _IMAGE_ANSWER_SOURCE and not isinstance(event, MarkedRead)
+                or isinstance(event, ChangeVerdict)
+                or isinstance(event, (PageRequest, PageFeedback)) and event.action in (
+                    ReportVerdict.WORKS, ReportVerdict.NOT_FIXED)):
+            return True
+        if (entry.source == "nate" or is_page_source(entry.source)) and (
+                isinstance(event, (QuestionAnswered, GoGiven))
+                or isinstance(event, (PageRequest, PageFeedback)) and event.action == "read"
+                and bool(event.form_words.strip())):
+            return True
+    return False
 
 
 def _moved_change_text(work: ScannedListRow, separate: ListItem, key: str) -> bytes:
@@ -7112,18 +7109,9 @@ def _moved_change_text(work: ScannedListRow, separate: ListItem, key: str) -> by
     before = path.read_bytes() if key in current.reviews else change_backfill_reverse_text(
         work, (key,), "change review move", restore=False)
     activity = tuple(replace(entry, what=f"Read change {key}") if isinstance(entry.what, MarkedRead) else entry
-                     for index, entry in enumerate(separate.log[2:], start=2)
-                     if not (isinstance(entry.what, FieldChange) and (entry.source == _IMAGE_ANSWER_SOURCE
-                             or entry.what == _WORKING_CHANGE and _studio_verdict_follows(separate.log, index))))
+                     for entry in separate.log[2:])
     additions = tuple(entry for entry in activity if entry not in current.log)
     text = before.decode()
-    if isinstance(separate.report, ListReport):
-        if current.report is NoListReport.ABSENT:
-            text = _replace_list_fields(text, issues.located_numbered_note(text),
-                                        {"report": _stored_report(separate.report)})
-        elif current.report != separate.report and (separate.report.kind is not ReportKind.CHANGE
-                                                     or not any(isinstance(entry.what, ChangeVerdict) for entry in activity)):
-            raise ListError(f"{key}: {current.id} already has a different report. Keep {separate.id}.")
     if additions:
         text = text.removesuffix("\n") + "\n" + "".join(_stored_log_line(entry) + "\n" for entry in additions)
     return text.encode()
@@ -9017,7 +9005,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         # A Delivered report waits for Works or Not fixed, so a picture answer keeps it as it is.
         awaits_check = item.state is ItemState.DELIVERED and isinstance(item.report, ListReport)
         if not awaits_check:
-            changes["next_step"] = f"{producer_name}: act on nate's answer to picture {image_id}"
+            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
         keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state is ItemState.DELIVERED and not keeps_delivery:
             changes["state"] = ItemState.WORKING

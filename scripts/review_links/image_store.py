@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import re
 import secrets
 import shutil
-import stat
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -431,11 +429,7 @@ class RegisteredOutput:
 
 def capture_output(output: Path) -> RegisteredOutput:
     """Register an image and hash the input that produced it."""
-    descriptor = os.open(output, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise ValueError(f"{output}: expected a regular output file")
-        data = source.read()
+    data = output.read_bytes()
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
     lines = text.splitlines() or [""]
     width = min(1440, max(640, max(map(len, lines)) * 9 + 48))

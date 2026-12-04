@@ -114,7 +114,7 @@ user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new 
 
 Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
 One List item carries all changes to its work. Publication creates a separate item only when the work has no item.
-Publication refuses to claim a link from an unverified join.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
 Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
 
 ## backfill-items

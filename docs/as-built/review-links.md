@@ -3827,6 +3827,12 @@ With `--merged`, `add` uses the matching change row's item before the commit def
 Fast-track writes `Change-Review-Item: L123` when its reason names one item.
 Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
 Publication also reads these forms in older fast-track commits.
+The reason must start with an item reference that begins with `List` or `Item`.
+References, parenthesized notes, and list separators can continue the list.
+Outside a note, the first other word or colon ends the list.
+A bare item ID must be a separate word with uppercase `L` directly before the digits.
+A range needs a dash with no spaces and an end above its start.
+An invalid range names no item and gives a warning.
 Each row needs its own item when the reason names a range or several items.
 This includes `Items 1671-1673:`, `List 123, 124:`, and `List 123 (with List 124):`.
 A row without its own item gets a separate item. The warning names the items in the reason.
@@ -3846,7 +3852,9 @@ The retry checks the Review Item cell and the List link before it clears the pen
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
 Pass `--list PATH` for a Review file outside the configured Review folder.
 The command moves the link to the work item and updates the Review Item cell.
-The command preserves the work item's state and unread flag. It carries the change's read status and verdict.
+The command preserves the work item's state and unread flag.
+The command refuses a separate item with Nate's answer or verdict. It also refuses a verdict saved only on the Review row.
+If Nate only read the change, the move preserves its read state.
 The command refuses the entire move if the separate item has unrelated activity or another saved record refers to it.
 The command checks the configured Review folder, sibling lists, production documents, and registered external Review files.
 It also checks Review files tracked in the Git repository that contains the configured Review folder.

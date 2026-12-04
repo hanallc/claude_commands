@@ -634,11 +634,6 @@ class ProducerWriterTests(ProducerFixture):
             self.assertEqual((code, printed), (0, "C2\n"))
             self.assertIn("The item edit failed.", errors)
             self.assertEqual(run(*args, str(output)), (0, "C2\n", ""))
-            before = self.listing.read_bytes()
-            code, printed, errors = run(*args, os.devnull)
-            self.assertEqual((code, printed), (1, ""))
-            self.assertIn("expected a regular output file", errors)
-            self.assertEqual(self.listing.read_bytes(), before)
 
     def test_conflicting_or_unsupported_image_options_write_nothing(self) -> None:
         _ = self.listing.write_text(LIST, encoding="utf-8")
@@ -1938,6 +1933,12 @@ class ReadyListTests(ProducerFixture):
             ("amendment-numbers", f"List item {first.number} part 3 amendment to addition 10 (nate_style 9519358): repair",
              False),
             ("description-reference", f"Repair: compare with List {first.number}", False),
+            ("spaced-dash", f"List {first.number} - 3 tests fixed", False),
+            ("description-without-colon", f"List {first.number} moves items 4 and 5", False),
+            ("lowercase-in-description", f"List {first.number} follow-up for l2 cache", False),
+            ("description-with-colon", f"List {first.number} moves items 4 and 5: repair", False),
+            ("lowercase-in-note", f"List {first.number} (see {second.id.lower()} cache): repair", False),
+            ("descending-range", f"Items {second.number}-{first.number}: repair", False),
         ):
             with self.subTest(reason=reason):
                 lines = f"Change-Review: {case} default | Read | Ready"
@@ -1971,6 +1972,11 @@ class ReadyListTests(ProducerFixture):
                     self.assertNotIn(saved.id, (first.id, second.id))
                     self.assertEqual(saved.reviews, (f"top/{default['#']}",))
                     self.assertNotIn("the fast-track reason names", output + warning)
+                elif case == "descending-range":
+                    saved = the_list.load(KEEPER_ID, default[change_review.ITEM])
+                    self.assertNotIn(saved.id, (first.id, second.id))
+                    self.assertEqual(saved.reviews, (f"top/{default['#']}",))
+                    self.assertIn(f"invalid range {second.number}-{first.number}", output + warning)
                 else:
                     self.assertEqual(default[change_review.ITEM], first.id)
                     self.assertIn(f"top/{default['#']}", the_list.load(KEEPER_ID, first.id).reviews)
@@ -3928,13 +3934,14 @@ class ActionTest(unittest.TestCase):
     def test_move_item_moves_both_links_and_preserves_saved_work(self) -> None:
         producer = fixture_member("producer", name="review-keeper", runtime_id=KEEPER_ID)
         showrunner = staff.snapshot().rows_by_id[staff.StaffId(DEMO_ID)]
+        answered = ("verdict", "answer", "studio verdict", "row verdict", "row answer", "answer field")
         for scenario in ("open", "closed", "words", "non-producer", "write failure", "external review",
-                         "read", "verdict", "answer", "two item cells", "third holder", "explicit external list",
-                         "saved external link", "studio verdict", "source restore failure", "tracked external list",
+                         "read", *answered, "two item cells", "third holder", "explicit external list",
+                         "saved external link", "source restore failure", "tracked external list",
                          "invalid review"):
             with self.subTest(scenario=scenario):
                 work = the_list.add(KEEPER_ID, "Original work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
-                if scenario == "closed":
+                if scenario in ("closed", "studio verdict"):
                     _ = the_list.close(KEEPER_ID, work.id, "Finished", source="test")
                     work = the_list.mark_read(KEEPER_ID, work.id, source="nate")
                 code, output, error = run_with_image("add", "--production", DOC, "--list", str(self.path),
@@ -3951,17 +3958,26 @@ class ActionTest(unittest.TestCase):
                 valid_review = self.path.read_bytes()
                 answer_key = "f" * 32
                 answer_words = "Keep the panel visible."
-                if scenario in ("read", "answer", "verdict", "studio verdict"):
-                    if scenario == "answer":
+                if scenario == "read" or scenario in answered:
+                    if scenario in ("answer", "answer field"):
                         change_review.record_review_log(self.path, row, "Question: Is the row ready?", PRODUCTION)
                         change_review.record_review_log(self.path, row, "Answer: The row is ready.", PRODUCTION, "demo")
                         change_review.record_review_log(self.path, row, "Marked read", PRODUCTION)
                         image = fixture_row_image(self.path, row)
                         _ = the_list.save_image_answer(KEEPER_ID, separate, answer_key, answer_words,
                                                        image_id=image, approved=True)
+                        saved_item = the_list.load(KEEPER_ID, separate)
+                        self.assertIn(f"act on nate's answer to picture {image}", saved_item.next_step)
+                        if scenario == "answer field":
+                            _ = paths[2].write_text(the_list.change_backfill_item_text(
+                                replace(saved_item, log=saved_item.log[:2])))
                     elif scenario == "verdict":
                         _ = change_review.record_verdict(self.path, row, "not works", change_review.today(), PRODUCTION,
                                                          file_linked_report=True)
+                    elif scenario == "row verdict":
+                        _ = change_review.record_verdict(self.path, row, "Works", change_review.today(), PRODUCTION)
+                    elif scenario == "row answer":
+                        change_review.record_review_log(self.path, row, "Answer: Keep the panel visible.", PRODUCTION)
                     elif scenario == "studio verdict":
                         root = Path(os.environ["REVIEW_LINKS_ROOT"])
                         target = change_review.LinkedVerdictTarget(KEEPER_ID, separate, "list-" + "d" * 32,
@@ -4051,8 +4067,7 @@ class ActionTest(unittest.TestCase):
                             replace_path(source, target, **options)
 
                         change_review.record_review_log(self.path, row, "Question: Does the panel open?", PRODUCTION)
-                        _ = the_list.save_image_answer(KEEPER_ID, separate, answer_key, answer_words,
-                                                       image_id=fixture_row_image(self.path, row), approved=True)
+                        _ = the_list.mark_read(KEEPER_ID, separate, source="nate")
                         with (mock.patch.object(os, "replace", side_effect=interrupt_source_restore),
                               mock.patch.object(change_review, "sync_folder", side_effect=sync_source_removal)):
                             result = run(*args)
@@ -4066,7 +4081,7 @@ class ActionTest(unittest.TestCase):
                         self.assertEqual(run(*args), (0, f"{key} -> {work.id}\n", ""))
                     else:
                         result = run(*args)
-                    if scenario in ("open", "closed", "read", "answer", "verdict", "studio verdict"):
+                    if scenario in ("open", "closed", "read"):
                         expected = (0, f"change-review/{row} -> {work.id}\n", "")
                         self.assertEqual(result, expected)
                         saved = [path.read_bytes() for path in paths[:2]]
@@ -4083,21 +4098,17 @@ class ActionTest(unittest.TestCase):
                     self.assertEqual(saved_row[change_review.ITEM], work.id)
                     saved_work = the_list.load(KEEPER_ID, work.id)
                     self.assertEqual(saved_work.reviews, (key,))
-                    receipts = [entry for entry in saved_work.log if isinstance(entry, the_list.ImageAnswerChange)]
-                    self.assertEqual([(entry.key, entry.what) for entry in receipts], [(answer_key, answer_words)])
-                elif scenario in ("read", "answer", "verdict", "studio verdict"):
+                    self.assertEqual([entry.what for entry in saved_work.log if entry.what == f"Read change {key}"],
+                                     [f"Read change {key}"])
+                elif scenario == "read":
                     saved_row = next(entry for entry in change_review.review_rows(self.path) if entry["#"] == row)
                     self.assertEqual(saved_row, {**expected_row, change_review.ITEM: work.id})
                     saved_work = the_list.load(KEEPER_ID, work.id)
                     self.assertEqual(saved_work.reviews, (key,))
-                    if scenario == "answer":
-                        receipts = [entry for entry in saved_work.log if isinstance(entry, the_list.ImageAnswerChange)]
-                        self.assertEqual([(entry.key, entry.what) for entry in receipts], [(answer_key, answer_words)])
-                    if scenario == "studio verdict":
-                        words = [entry.what.words for entry in saved_work.log
-                                 if isinstance(entry.what, the_list.ChangeVerdict) and entry.what.evidence_key == key]
-                        self.assertEqual(words, ["The panel is missing."])
                     self.assertNotIn(separate, the_list.change_item_records())
+                elif scenario in answered:
+                    self.assertEqual(result, (1, "", f"{separate}: the item keeps nate's answer and stays.\n"))
+                    self.assertEqual([path.read_bytes() for path in paths], original)
                 elif scenario in ("two item cells", "third holder", "explicit external list", "saved external link",
                                   "tracked external list"):
                     after = [path.read_bytes() if path.exists() else b"" for path in paths]
