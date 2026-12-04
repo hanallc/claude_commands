@@ -8183,14 +8183,40 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.release(grant)
             fixture.allow_next_start()
             fixture.free(11 * GIB)
+            later = fixture.request(need=8 * GIB)
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.Wait)
+            self.assertIn(grant.reservation, fixture.server.slots)
             head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
-            self.assertIsInstance(fixture.server.handle_request(head)[0], wire.Wait)
+            _ = only_admitted(fixture.server.handle_request(head))
+            self.assertFalse(fixture.server.slots)
 
             successor = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(2, 2))
             _ = fixture.server.handle_request(successor)
             self.assertIn(head.episode, fixture.server.reservations)
             self.assertIn(successor.episode, fixture.server.waiters)
             self.assertFalse(fixture.server.slots)
+
+    def test_an_earlier_waiter_uses_the_hold_while_the_successor_waits_for_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
+            _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+            head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+            _ = only_admitted(fixture.server.handle_request(head))
+            self.assertFalse(fixture.server.planned_slots)
+            self.assertNotIn(successor.episode, fixture.server.reservations)
 
     def test_restart_finishes_a_saved_release_with_its_planned_hold(self) -> None:
         with AdmissionFixture() as fixture:
@@ -8216,6 +8242,21 @@ class RoomAndSlotTests(unittest.TestCase):
             release = wire.ReleaseRequest("release-after-end", grant.reservation, 137)
             self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
             self.assertFalse(fixture.server.slots)
+
+    def test_a_queued_step_after_plan_end_creates_no_hold(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart), AdmissionFixture() as fixture:
+                run = fixture.run_owner()
+                request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+                fixture.hold_starts()
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+                self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+                if restart:
+                    fixture.restart()
+                write_pressure_reading(fixture.root / "pressure")
+                grant = only_admitted(fixture.server.handle_request(request))
+                fixture.release(grant)
+                self.assertFalse(fixture.server.slots)
 
     def test_a_cloud_grant_ends_the_planned_local_hold(self) -> None:
         with AdmissionFixture() as fixture:

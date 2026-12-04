@@ -2898,6 +2898,9 @@ CI and ownerless scopes do not count as admitted runs for this exception.
 Each new start sets the next start time through `start_spacing_after`.
 The interval is `recovery_start_seconds`, currently 5 seconds, for launches and build steps alike.
 A completed step leaves a slot when the run has more planned steps.
+The queue releases a planned hold when its memory lets an earlier local step start.
+After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
+Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.
 With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
@@ -2918,7 +2921,8 @@ A continuation within the slot bypasses spacing and pressure.
 A larger continuation holds the slot and requests only its extra memory before new runs.
 A closed connection frees its claim. An idle slot expires or ends with its verified run owner.
 Repeated release cannot recreate a slot. A standalone request has no reusable slot.
-Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
+Restart keeps the live planned holds, active reservations, and run order.
+It drops legacy holds and continuation claims.
 
 Build limits takes the cap from the same render of the Builds page.
 The memory report shows the cap and room from the saved queue pass.

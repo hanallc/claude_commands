@@ -103,6 +103,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         del record["ended_peak"]
     if writing and schema.__name__ == "BetweenStepsSlot" and record.get("plan") == {"kind": "NoStepPlan"}:
         del record["plan"]
+    if writing and schema.__name__ == "BetweenStepsSlot" and record.get("queue_place") == {"kind": "HoldQueuePlaceNotRecorded"}:
+        del record["queue_place"]
+    if writing and schema.__name__ == "BetweenStepsSlot" and record.get("first_step_handoff") is False:
+        del record["first_step_handoff"]
     if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
             and record.get("what") == ""):
         # An identity with no caller text keeps the wire shape of the clients from before the what field.

@@ -1941,11 +1941,17 @@ class NoReservation:
 
 @dataclass(frozen=True)
 class NoEndedStepSlot:
-    """The ended step has no live caller run."""
+    """The ended step leaves no memory hold."""
+
+
+@dataclass(frozen=True)
+class LegacyGapUnavailable:
+    """The service has no legacy gap timing."""
 
 
 def ended_step_slot(row: Reservation, ended_at: float,
-                    policy: AdmissionPolicy | None, *, retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
+                    timing: AdmissionPolicy | LegacyGapUnavailable, *,
+                    retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
     """Keep a live caller's accepted need during the gap after its step ends."""
     if row.get("step_plan_ended"):
         return NoEndedStepSlot()
@@ -1955,9 +1961,17 @@ def ended_step_slot(row: Reservation, ended_at: float,
     plan = row.get("step_plan", records.NoStepPlan())
     if isinstance(plan, records.StepPlan) and plan.number == plan.count and not retry:
         return NoEndedStepSlot()
-    if isinstance(plan, records.NoStepPlan) and policy is None:
-        return NoEndedStepSlot()
     waiter = row.get("queue_waiter", {})
+    queue_place: records.HoldQueuePlace | records.HoldQueuePlaceNotRecorded = records.HoldQueuePlaceNotRecorded()
+    if isinstance(plan, records.StepPlan):
+        since = waiter.get("since", ended_at)
+        queue_place = records.HoldQueuePlace(waiter.get("unit", ""), waiter.get("order_since", since),
+                                           since, row["pid"])
+        expires_at = ended_at
+    elif isinstance(timing, AdmissionPolicy):
+        expires_at = ended_at + timing.timing.slot_gap_seconds
+    else:
+        return NoEndedStepSlot()
     identity = reservation_identity(row)
     absent = records.EndedStepFactNotRecorded()
     job = row.get("job", GATE_JOB_NOT_RECORDED)
@@ -1967,9 +1981,9 @@ def ended_step_slot(row: Reservation, ended_at: float,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
     finalization = row.get("finalization")
-    expires_at = ended_at + policy.timing.slot_gap_seconds if policy is not None else ended_at
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], expires_at, facts,
-                            ended_peak=finalization["peak"] if finalization is not None else 0, plan=plan)
+                            ended_peak=finalization["peak"] if finalization is not None else 0, plan=plan,
+                            queue_place=queue_place)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -2176,6 +2190,45 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
     return memory_room(inputs.host, run_memories(inputs), policy, ci_use=ci_use)
 
 
+def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
+                             admissions: list[WaiterAdmission], now: float, policy: AdmissionPolicy,
+                             next_start: NextStartAt) -> set[str]:
+    """Release the planned holds that let an earlier step start now."""
+    planned = [state for state in inputs.slots if isinstance(between_steps(state).plan, records.StepPlan)]
+    if not planned:
+        return set()
+    positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
+    context = QueueOrderContext(inputs.priority, {})
+    for entry in admissions:
+        row, decision = entry.waiter, entry.decision
+        owner = records.waiter_owner(row)
+        if (not isinstance(entry.state, QueuedWaiter) or not isinstance(decision.room.basis, DoesNotFit)
+                or not isinstance(decision.order_hold, NoOrderHold) or owner in inputs.stopped_clients
+                or not can_use_natedev(row) or owner in inputs.pending_remote_starts):
+            continue
+        released: set[str] = set()
+        for state in planned:
+            slot = between_steps(state)
+            if isinstance(state, ContinuationSlot) and state.owner in positions:
+                earlier = positions[owner] < positions[state.owner]
+            elif isinstance(place := slot.queue_place, records.HoldQueuePlace):
+                order = unit_order(place.unit, "", context, run=slot.run)
+                earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
+            else:
+                earlier = row.get("order_since", row["since"]) < slot.expires_at
+            if not earlier:
+                continue
+            released.add(slot.reservation)
+            remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
+            room = inputs_room(remaining, policy)
+            if isinstance(room, MemoryRoom):
+                walk = admission_walk(remaining, ordered, room, now, policy, room.kept, room.used,
+                                      policy.safety_bytes, next_start)
+                if walk[positions[owner]].decision.state == "admit":
+                    return released
+    return set()
+
+
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
     candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
@@ -2189,14 +2242,14 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start)
         if not inputs.slots:
             break
-        held_owners = {records.waiter_owner(entry.waiter): records.waiter_owner(entry.decision.order_hold.waiter)
+        held_owners = {records.waiter_owner(entry.waiter)
                        for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
-        short = {records.waiter_owner(entry.waiter) for entry in admissions
-                 if isinstance(entry.decision.room.basis, DoesNotFit)}
         returned = {slot.slot.reservation for slot in inputs.slots
                     if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
-                    and (isinstance(slot.slot.plan, records.NoStepPlan) or held_owners[slot.owner] in short)}
+                    and isinstance(slot.slot.plan, records.NoStepPlan)}
+        if not returned and isinstance(room, MemoryRoom):
+            returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
         if not returned:
             break
         # Return the claim before checking the earlier row's room again.

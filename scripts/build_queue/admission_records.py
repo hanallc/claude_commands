@@ -984,6 +984,20 @@ class HoldPredatesStepFacts(_FieldlessTag):
     """The saved hold records its memory but has no facts about the ended step."""
 
 
+class HoldQueuePlaceNotRecorded(_FieldlessTag):
+    """The saved hold has no queue place."""
+
+
+@dataclass(frozen=True)
+class HoldQueuePlace:
+    """The queue place of the step that left the hold."""
+
+    unit: str
+    order_since: float
+    since: float
+    pid: int
+
+
 @dataclass(frozen=True)
 class BetweenStepsSlot:
     """The run retains memory while it waits for its next step."""
@@ -996,6 +1010,8 @@ class BetweenStepsSlot:
     # A retry after a memory stop needs at least this much (List 888).
     ended_peak: int = field(default=0, kw_only=True)
     plan: StepPlan | NoStepPlan = field(default=NoStepPlan(), kw_only=True)
+    queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = field(default=HoldQueuePlaceNotRecorded(), kw_only=True)
+    first_step_handoff: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)

@@ -1415,6 +1415,7 @@ class ServiceState:
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
+    ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -3080,6 +3081,7 @@ class AdmissionServer:
         self.request_slow_seconds: float = float("inf")
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
+        self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
@@ -3209,6 +3211,7 @@ class AdmissionServer:
             self.build_history_generation = state.build_history_generation
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
+            self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
@@ -3372,7 +3375,7 @@ class AdmissionServer:
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
-            mac_outages=self.mac_outages, planned_slots=self.planned_slots)
+            mac_outages=self.mac_outages, planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -3747,6 +3750,9 @@ class AdmissionServer:
 
     def _prune_runs(self) -> None:
         now = self.clock.now()
+        for key, run in tuple(self.ended_step_plans.items()):
+            if not self._run_alive(run):
+                del self.ended_step_plans[key]
         for key, slot in list(self.slots.items()):
             if (not self._run_alive(gate.between_steps(slot).run)
                     or not gate.slot_in_force(slot, now)):
@@ -3881,7 +3887,8 @@ class AdmissionServer:
                           if isinstance(slot, records.BetweenStepsSlot) and slot.run.pid == request.run.pid
                           and slot.run.start_time == request.run.start_time
                           and (isinstance(slot.plan, records.NoStepPlan) or isinstance(request.plan, records.StepPlan)
-                               and request.plan.number >= slot.plan.number)]
+                               and request.plan.number >= slot.plan.number
+                               or isinstance(request.plan, records.NoStepPlan) and slot.first_step_handoff)]
             if not candidates:
                 continue
             key, slot = min(candidates, key=lambda item: (item[1].expires_at, item[0]))
@@ -5623,6 +5630,11 @@ class AdmissionServer:
         cloud = isinstance(request.place, wire.CloudPlace)
         queue_waiter = records.stored_waiter(waiting.row)
         _ = queue_waiter.pop("move_id", None)
+        plan_ended = False
+        if isinstance(request.plan, records.StepPlan) and isinstance(request.run, wire.RunIdentity):
+            queue_waiter["order_since"] = self._order_since(queue_waiter["since"], request.run,
+                                                          records.waiter_job_start(queue_waiter))
+            plan_ended = records.run_owner(request.run.pid, request.run.start_time) in self.ended_step_plans
         # The row need is the profile need, raised to the killed peak for a retry after a memory stop.
         record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else waiting.row["need"],
             profile.repo, profile.step, profile.worktree, store.utc_iso(now), request.sidecar,
@@ -5631,7 +5643,7 @@ class AdmissionServer:
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
             gate_job=admitted_gate_job(request, self.proc.path), trace_sampling=request.trace_sampling,
-            plan=request.plan)
+            plan=request.plan, plan_ended=plan_ended)
         self.writes.register(record)
         if cloud:
             return record
@@ -5839,10 +5851,13 @@ class AdmissionServer:
             if isinstance(record.slot_staff, records.NoEndedStepStaff):
                 row["slot_staff"] = step_staff(record.queue_waiter, self.host)
             config = self.last_usable_configuration
-            slot = gate.ended_step_slot(row, ended_at, config.policy if isinstance(config, records.MemoryConfig) else None,
+            timing = config.policy if isinstance(config, records.MemoryConfig) else gate.LegacyGapUnavailable()
+            slot = gate.ended_step_slot(row, ended_at, timing,
                 retry=isinstance(ending, (FirstStepHandOff, TokenWaiting))
                     or isinstance(ending, ReleaseStatus) and ending.status == 137)
             if isinstance(slot, records.BetweenStepsSlot):
+                if isinstance(ending, FirstStepHandOff) and isinstance(slot.plan, records.StepPlan):
+                    slot = replace(slot, first_step_handoff=True)
                 self.slots[slot.reservation] = slot
         self._prune_watches()
         self._prune_host_evidence()
@@ -9388,6 +9403,8 @@ done
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):
             self._end_plan_slots(request.run, records.NoStepPlan(), end=True)
+            if self._run_alive(request.run):
+                self.ended_step_plans[records.run_owner(request.run.pid, request.run.start_time)] = request.run
             for key, record in self.reservations.items():
                 if record.run == request.run and isinstance(record.plan, records.StepPlan):
                     self.reservations[key] = replace(record, plan_ended=True)

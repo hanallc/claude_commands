@@ -1290,14 +1290,9 @@ try {
           }
         }
         if (stepCountShot) {
-          servedReading = structuredClone(readings.step_count);
+          servedReading = readings.step_count;
           const held = servedReading.walk.find(row => row.between_steps);
           assert.equal(held.reserved, 10);
-          Object.assign(held, {
-            name:'queue: verify hana', unit:'queue', title:{unit:'queue', step:'test hana'},
-            tooltip_unit:'queue', owner_text:'queue', caller:'verify',
-            machine:'natedev', machine_name:'natedev', started_at:servedReading.read_at - 240,
-          });
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const result = await evaluate(`(async () => {
@@ -1306,12 +1301,8 @@ try {
             const tip = 'row:' + ${JSON.stringify(held.key)};
             const row = walk.querySelector('tr[data-tip="' + CSS.escape(tip) + '"]');
             const bar = walk.querySelector('.wrow[data-tip="' + CSS.escape(tip) + '"]');
-            // Use the approved fixture values for the chart label and Done cell.
             const name = bar.querySelector('.name');
-            name.append(${JSON.stringify(held.name.slice(held.unit.length))});
             const done = row.querySelector('.done');
-            done.textContent = '15:14';
-            fitLabels();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const {left, top, right, bottom} = walk.closest('.running-card').getBoundingClientRect();
             const x = Math.floor(left + scrollX), y = Math.floor(top + scrollY);
@@ -1322,7 +1313,7 @@ try {
           })()`);
           assert.equal(result.stage, 'step 2 of 4');
           assert.equal(result.reserve, '10.0 GiB');
-          assert.deepEqual([result.name, result.done, result.width], ['queue: verify hana', '15:14', 1440]);
+          assert.equal(result.width, 1440);
           assert.ok(result.dark);
           const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:result.clip});
           const path = comparison ? resolve(comparison) : join(folder, 'step-count.png');
