@@ -295,9 +295,7 @@ class SetModelTests(unittest.TestCase):
     def assert_panes(self, result: tuple[int, str, str], expected_code: int, expected_output: str) -> None:
         code, out, err = result
         self.assertEqual((code, out), (expected_code, expected_output))
-        for label in ("role default", "producer profiles"):
-            err = err.removeprefix(f"{label}: saved locally\n{label}: publication disabled\n")
-        self.assertEqual(err, "")
+        self.assertEqual(err.removeprefix("role default: saved locally\nrole default: publication disabled\n"), "")
 
     def test_each_harness_verifies_the_selected_model(self) -> None:
         for family, model, initial, commands in (
@@ -497,14 +495,19 @@ class SetModelTests(unittest.TestCase):
         with patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(DAEMON, threads)]):
             self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 1, "brain: the live session has no herdr pane\n")
 
-    def test_f005_keep_existing_overrides_and_seed_only_confirmed_rows(self) -> None:
+    def test_f005_replace_and_add_profiles_for_live_and_absent_producers(self) -> None:
+        _ = self.registry.write_text(REGISTRY.replace(
+            "morty=claude:opus:medium\n", "morty=claude:fable:high\nunselected=claude:opus:medium\n"))
         live = tuple(self.row(name, FakePane("claude", "Fixture history")) for name in ("brain", "new"))
         absent = (self.member("morty"), self.member("stopped"))
-        self.assert_panes(self.invoke("producers", "opus", panes=live, absent=absent), 0, "100 percent\n")
+        self.assert_panes(self.invoke("producers", "fable", "medium", panes=live, absent=absent), 0, "100 percent\n")
+        self.assertEqual(models_registry.producer_defaults().value(), "claude:fable:medium")
         self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
-            "brain": "claude:fable:high",
-            "morty": "claude:opus:medium",
-            "new": "claude:opus:high",
+            "brain": "claude:fable:medium",
+            "morty": "claude:fable:medium",
+            "new": "claude:fable:medium",
+            "stopped": "claude:fable:medium",
+            "unselected": "claude:opus:medium",
         })
 
     def test_f006_refresh_catalog_and_confirm_the_exact_version(self) -> None:
@@ -593,9 +596,8 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *,
-                             preserve_producer_rows: bool) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
+        def fail_publication(path: Path, before: str, after: str, description: str) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")
 
         with patch.object(models_registry, "save_registry", side_effect=fail_publication):
@@ -603,10 +605,13 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((code, out), (1, "morty: unconfirmed\n"))
         self.assertEqual(err.splitlines(), [
             "role default: saved locally", "role default: publication unconfirmed: fixture SSH failure",
-            "producer profiles: saved locally", "producer profiles: publication unconfirmed: fixture SSH failure",
         ])
         self.assertEqual(models_registry.producer_defaults().value(), "codex:sol:high")
-        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["new"], "codex:sol:high")
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
+            "brain": "claude:fable:high",
+            "morty": "codex:sol:high",
+            "new": "codex:sol:high",
+        })
 
     def test_f011_use_the_production_resolver_for_claude_showrunners(self) -> None:
         self.assert_panes(self.invoke("showrunners", "fable"), 0, "100 percent\n")

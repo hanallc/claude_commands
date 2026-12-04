@@ -376,6 +376,7 @@ Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
+For the producers role, the command saves each selected producer's `[producers]` row and the role default together.
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.
 This narrows spec 6a item 3.
