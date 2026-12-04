@@ -4469,10 +4469,6 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             # A stopped save can advance the slot before it saves the native Ask.
             latest = (pending is not None and pending["text"].split() == question.text.split()
                       and (position == max(asks) if position >= 0 else latest_slot and not asks))
-            if position < 0 and not latest:
-                reason = ("matches more than one saved Ask" if len(candidates) > 1
-                          else "does not match any saved Ask")
-                raise question_record.AnswerRefused(f"The delivered question {reason}.")
             if not latest:
                 current.item["followup"] = {"text": question.text, "sent": ""}
             update_registration.record_followup_reply(current.item, text, who, review_unavailable=unavailable)
