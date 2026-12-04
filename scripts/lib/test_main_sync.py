@@ -16,10 +16,10 @@ import unittest.mock
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast, override
 
 from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -451,25 +451,21 @@ class MainSyncTests(unittest.TestCase):
         _ = (self.checkout / "a").write_text("local edit")
         recipient = fixture_member("showrunner", name="linus", runtime_id=NOTICE_SESSION)
         address = f"session:{recipient.current_session}"
-        sender = test_send.SendTests()
-        self.addCleanup(sender.doCleanups)
-        sender.setUp()
+        sender = set_up_fixture(self.addCleanup, test_send.SendTests())
         sender.session(str(recipient.current_session), recipient.name)
         sender.staff_rows[str(recipient.current_session)] = recipient
-        run_git = cast(Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]],
-                       subprocess.run)
+        run_subprocess = cast(Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]],
+                              subprocess.run)
         results: list[send.Result] = []
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-            if command[0] == "git":
-                return run_git(command, **options)
-            self.assertEqual(command[:2], [sys.executable, str(session_send.SEND_SCRIPT)])
+            if command[:2] != [sys.executable, str(session_send.SEND_SCRIPT)]:
+                return run_subprocess(command, **options)
             result = send.send(test_send.local_options(command[2:]))
             results.append(result)
             return subprocess.CompletedProcess(command, send.EXIT[result.outcome], b"", result.detail.encode())
 
-        commands = SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
-        with (unittest.mock.patch.object(main_sync, "subprocess", commands),
+        with (unittest.mock.patch.object(subprocess, "run", run),
               unittest.mock.patch.object(repeat_guard, "isolated", guard_worker_in_process),
               unittest.mock.patch.object(failed_lookup, "send_notice") as notify_failure):
             self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", address]), 1)
