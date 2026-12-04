@@ -119,8 +119,9 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   pairs unchanged. So a restored worker keeps its `model_reasoning_effort`, `service_tier`,
   rate-limit nudge and `notify` settings. An entry without the field resumes with `resume <id>` and
   `--model` only.
-- The record leaves out a `-c projects=...` pair. `codex_trust.trust_arguments` puts its own
-  `projects` pair before every Codex resume, and a recorded pair after it would win after a folder move.
+- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+  `codex_trust.trust_arguments` passes one `projects` value for the launch.
+  It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
   - an `agent_session` equal to the row's `current_session` proves the pane;
   - a `resume` argument proves the pane when the report is empty (`UnreportedResume`: a resumed
