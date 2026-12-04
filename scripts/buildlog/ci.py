@@ -45,7 +45,6 @@ STATE_NAME = "ci_state.json"
 _RERUN_SECONDS = 5 * 60
 _RERUN_PASS_SECONDS = 20
 _RECENT_RUN_SECONDS = 30 * 60
-_RECENT_RUN_LIMIT = 20
 _RUNNER_LOST = "The self-hosted runner lost communication with the server."
 _SAFE_CONCLUSIONS = {"success", "skipped", "neutral"}
 
@@ -591,7 +590,7 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
 def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _RepoRecovery], path: Path) -> None:
     try:
         runs = cast(GhRuns, budget.get(f"repos/{repo}/actions/runs",
-                                      {"per_page": str(_RECENT_RUN_LIMIT)}))["workflow_runs"]
+                                      {"per_page": str(PER_PAGE)}))["workflow_runs"]
     except GhError as error:
         if budget.warm():
             print(f"buildlog ci rerun: {repo}: {error}")
