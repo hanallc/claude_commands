@@ -864,7 +864,12 @@ After the weekly reset, a low reading in the new window can show an alert again.
 If a reading has no reset time, Clear keeps the last reset time in the account's clear record.
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
-The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
+The Accounts table shows the account, quota, usage rate, run-out time, role, next move, weekly reset, available resets, and credit settings.
+The **resets** column shows the saved Fable reset count for Claude and the available reset credits for Codex.
+A dash means the count is unknown.
+The Claude usage request includes `cedar_ember=1`.
+The reader sums `resets_left` for grants with `gives_back_weekly` set to `true`.
+It saves the count with the usage reading.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.

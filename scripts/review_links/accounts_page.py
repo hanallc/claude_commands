@@ -885,10 +885,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
                           if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
-        reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
-        reset_count_text = (
-            '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
-            if row.tool == "claude" else DASH if reset_count is None else str(reset_count))
+        reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
+        reset_count_text = DASH if reset_count is None else str(reset_count)
         current, reset = accounts.weekly_rate_reading(row)
         empty_title = ""
         if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
