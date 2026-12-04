@@ -5206,7 +5206,8 @@ class AdmissionServer:
             ordered.append((order, waiting))
         return sorted(ordered, key=lambda entry: entry[0]), group_orders
 
-    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission], slots: int | None
+    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission],
+                      lane: target_config.LaneLimit | target_config.MissingLane
                       ) -> dict[str, list[WaitingAdmission]]:
         groups: dict[str, list[WaitingAdmission]] = {}
         for waiting in waiting_cloud:
@@ -5226,8 +5227,8 @@ class AdmissionServer:
             reason = ""
             if not owner_may_be_live(self.proc.owner_start(coordinator.pid), coordinator.start_time):
                 reason = "cloud group coordinator no longer exists"
-            elif slots is not None and group.size > slots:
-                reason = f"cloud group needs {group.size} slots but only {slots} are configured"
+            elif isinstance(lane, target_config.CappedLane) and group.size > lane.count:
+                reason = f"cloud group needs {group.size} slots but only {lane.count} are configured"
             elif len(members) > group.size:
                 reason = "cloud group has more members than slots"
             if reason:
@@ -5264,7 +5265,7 @@ class AdmissionServer:
             return False
         config = configuration.config
         slots = configuration.cloud_gate_slots
-        groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), slots)
+        groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), configuration.cloud_gate_lane)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
         used = self._cloud_slots_used()
         started = False

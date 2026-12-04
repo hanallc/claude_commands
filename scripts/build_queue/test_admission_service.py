@@ -8367,6 +8367,38 @@ class CloudAdmissionTests(unittest.TestCase):
             self.assertEqual(set(fixture.server.waiters), {waiting.episode})
             self.assertFalse(fixture.server.reservations)
 
+    def test_cloud_group_waits_at_zero_and_starts_when_the_lane_opens(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure_cloud_lanes(2)
+            blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            group = self.cloud_group(fixture, "trial", 2)
+            requests = [self.cloud_request(fixture, group=group) for _ in range(group.size)]
+            peers = [fixture.connect(request) for request in requests]
+            episodes = {request.episode for request in requests}
+            for peer in peers:
+                reply, = peer.replies()
+                assert isinstance(reply, wire.Wait), reply
+                self.assertEqual(reply.reason, wire.CloudSlotWait(1, 2))
+
+            fixture.configure_cloud_lanes(0)
+            fixture.release(blocker)
+            _ = fixture.run_pass()
+            for peer in peers:
+                reply, = peer.replies()
+                assert isinstance(reply, wire.Wait), reply
+                self.assertEqual(reply.reason, wire.CloudSlotWait(0, 0))
+            self.assertEqual(set(fixture.server.waiters), episodes)
+            self.assertIn(group.key, fixture.server.pending_cloud_groups)
+            self.assertFalse(fixture.server.reservations)
+
+            fixture.configure_cloud_lanes(2)
+            _ = fixture.run_pass()
+            for peer in peers:
+                _ = only_admitted(peer.replies())
+            self.assertEqual(set(fixture.server.reservations), episodes)
+            self.assertFalse(fixture.server.waiters)
+            self.assertNotIn(group.key, fixture.server.pending_cloud_groups)
+
     def test_cloud_group_keeps_order_during_reconnect_and_restart(self) -> None:
         for restart in (False, True):
             with self.subTest(restart=restart), AdmissionFixture() as fixture:
