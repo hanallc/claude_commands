@@ -52,9 +52,11 @@ Act on it as on the user's words.
 **Send Feedback** asks for a new picture unless the feedback asks you to skip it.
 If other words imply a change, change the mockup and send the new picture with your answer.
 Send text alone only when nothing changes.
-Send the new picture by the same path as the first one; for a List item, it goes to the item's producer first.
-Then delete the image with the command in the message.
+Send the new picture the same way as the first one; for a List item, it goes to the item's producer first.
+Put the link of the new picture in the answer text.
 Answer **Ask question** with `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py answer --id <image> --question Q<n> --text "<answer>"`; keep the image for the user.
 The same rule applies: a question that implies a change gets the new picture with the answer.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 To remove your own image, run `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id <id>`.
+The command creates the empty `removed_from_mockups` file in the picture folder.
+The command keeps the picture files. Links in items still open the picture.

@@ -5,7 +5,7 @@ import json
 import hashlib
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
@@ -302,6 +302,7 @@ class DeliverySlots:
     verdict: DeliveryIntent | NoDelivery
     question: NoQuestion | OpenQuestion | AnsweredQuestion = NoQuestion()
     waiting_why: str = ""
+    earlier_questions: dict[str, str] = field(default_factory=dict)
 
     @property
     def validation_requested(self) -> bool:
@@ -367,10 +368,13 @@ def decode(content: str) -> DeliverySlots:
 def decode_value(value: object, *, require_verdict_attempt: bool = False) -> DeliverySlots:
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     reason = waiting_why(fields.get("waiting_why"))
-    if "validation" in fields or "verdict" in fields or "question" in fields:
+    if fields.keys() & {"validation", "verdict", "question", "earlier_questions"}:
+        earlier = fields.get("earlier_questions")
+        questions = {key: text for key, text in cast(dict[str, object], earlier).items()
+                     if isinstance(text, str)} if isinstance(earlier, dict) else {}
         return DeliverySlots(decode_validation(fields.get("validation")),
                              decode_slot(fields.get("verdict"), "verdict", require_attempt=require_verdict_attempt),
-                             decode_question(fields.get("question")), reason)
+                             decode_question(fields.get("question")), reason, questions)
     # Older records contain one intent.
     kind = fields.get("kind")
     if kind == "validation":

@@ -18,6 +18,29 @@ Promotion checks behavior once for a new default-branch tip before it moves live
 The PR script checks the range from the merge base to the PR head.
 It reads the head and base again before merge and supplies the checked head to GitHub.
 
+## Public names in Hana
+
+Under the main push lock, `land_main.py` checks new plain `pub` declarations in Hana libraries before it pushes `refs/heads/main`.
+The push requires the same remote tip that the check used.
+One Git tree comparison finds changed paths. Git reads the manifests and candidate Rust files in batches.
+The check compares names by crate, kind, and name. Fields and methods include the parent type.
+The check includes `pub use`, `pub mod`, and test-build items in library source.
+It accepts moves within a crate and renames to a type name ending in `Error` within the same crate.
+
+Name each declaration in a Studio Approval ask's What.
+Use backticks around `crate kind name` or `crate kind Parent::name`.
+The check requires Nate's saved Studio Go or an entry in `scripts/lib/public_items_start.toml`.
+A `pub use` can use an approval for a declaration of the same name and a different kind in the same crate.
+Known limit: a session that holds the Studio page token can submit a Go as Nate.
+Review of the start file is the guard for changes to the start approvals.
+The check lists the crate, file, and declaration for each missing approval.
+The stop message directs the caller to ask the item's producer to open an Approval ask that names each item.
+
+The check reads added public names. Dwight's review covers changed signatures, new trait impls, enum variants, and trait methods.
+The check skips macro output.
+
+## Behavior review records
+
 A clear record names the saved reviewer reply.
 The reviewer filters transcript files before parsing them and runs each command in one tool call without `write_stdin`.
 For a `requested` finding, the reviewer quotes one source message.
