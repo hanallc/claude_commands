@@ -2125,6 +2125,7 @@ The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
+Old Delivered links open the Studio with the Delivered filter selected.
 The List includes a Closed question item while it has an unread answer.
 
 The item row shows tags as low pills below the title.
@@ -2409,7 +2410,6 @@ The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item. A Paused mark replaces the Working pill.
-The expanded item and the item on the Delivered page use the same pill.
 State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
@@ -2425,7 +2425,7 @@ The address retains the owner, producer, status chip, search, column, and direct
 A row opens to show one column (List 1084, 1087 and 1088):
 1. the latest status card or the newest question card;
 2. the description, Next step and Done when;
-3. the Linked items, the Links and the other sections;
+3. the Sequence, the Links, and the other sections
 4. the words box and the buttons;
 5. the folded log.
 The Log row spans the open item and uses the same chevron as the rows.
@@ -2632,46 +2632,50 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to the chip for its state and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
-The Studio shows **Linked items** in the detail of an open item with Related or After links.
-The heading shows how many links point to Closed items and how many links exist.
-The section is a table in number order with the columns Item, State, ETA and Order (List 1088).
-Each row ends with an **Unlink** button that shows the Kill icon of the Builds page (List 1090).
-On a page 640 px wide or less, the table hides the ETA column and the Link row is one line under the table.
-After Unlink, a fading Undo line takes the place of the row.
-The last row of the table links another item (List 1089).
-Type a number or words, choose a match, choose Related or After, and select **Link**.
-The **Link** button has a border, and its right edge lines up with the Unlink buttons.
-The ETA column fits `No time yet` on one line.
-The matches come from the page rows, without the item and its links.
-`the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
-The **Order** choice makes a link **Related** or **After** (List 941).
-A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
-After sets the Blocked mark on New, Queued or Working items and keeps the state.
-The List clears Blocked and starts the item when all After links finish and no other dependency holds it.
-Changing an After link to Related or removing it can also clear Blocked and start the item.
-An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
-A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
-An item with After links has one more line above the Link row: a clock icon, **When item N is complete, start this item**,
-and a select (List 1126). The choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later and Custom.
-Custom shows a number and a unit (hours, days, weeks) before **later**. A change saves at once (`start-delay` action).
-An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
-Each item is in the latest step that is before all of the items that come after it.
-A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.
-The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
-`the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
-Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
-The item number is the link. The title follows it in plain text.
-State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
-`the_list.reached_main` is the one rule for this mark.
-An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.
-An item on main or Closed shows — as its ETA.
-The page uses the records it already reads for the snapshot.
-A related link appears in Linked items. Links shows blockers and URLs.
-A full snapshot replaces the links that an action response kept, even when the last link is gone.
+The **Sequence** shows the same linked group in each member's detail (List 2257).
+Each step has a left line and a **Step N** header.
+A step with two or more items adds **In parallel** to its header.
+A box shows the type icon, number, title, state, ETA, and owner.
+Blocked or Paused hides the state pill in a Sequence box (List 2341).
+The box keeps its marks, wait line, and check line.
+The State box of the List row shows the New answer indicator for unread replies.
+The Sequence box shows the saved New answer mark as a pill.
+The current box shows **This item**.
+The number in another box opens its detail.
 A missing record shows `#N not found`.
-The number link opens the item.
-A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary of a linked item, so its link opens before the Closed rows load.
+On a narrow page, the steps go down the page.
+
+The plus at the right adds After links from the selected item to the selected step.
+The plus below adds a Related link to a readable member of the step.
+The List checks that the selected item will share the step with all its members.
+Both controls open a search field for item numbers or words.
+The field searches page rows and excludes items in the group.
+The Unlink control hides a box at once.
+The page sends the unlink to the server at once.
+The server holds it for `undo_seconds.remove`, which is five seconds by default.
+The general Undo setting does not change this time.
+Each member page hides the box until the server writes the unlink or refuses it.
+A second tab that requests the same unlink joins the existing hold.
+Undo in either tab cancels the hold and restores the box.
+A retry with the same request ID reads the same result after Undo.
+The page shows the reason if the server refuses the unlink.
+The server saves the unlink after the hold ends, even if the page reloads.
+If the replay connection closes during the write, the box stays hidden until the write handler finishes.
+The step headers update when their item counts change.
+
+The start delay control appears in the current box when it has After links and is open.
+The control and the other boxes' delay notes name only the items they still wait for.
+The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
+Custom accepts a number in hours, days, or weeks.
+A change saves through `start-delay`.
+The row keeps the wait under its state while the item is Blocked.
+
+The Links section shows other blockers and URLs.
+A full snapshot replaces the whole Sequence when its links or any box change.
+An open Sequence refreshes when one of its check lines becomes overdue.
+A Closed item can open outside the results with its Sequence and read-only detail.
+The snapshot keeps the Closed row summary of a linked item.
+Its link can open before the Closed rows load.
 The page requests the detail when the row opens.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
@@ -3361,8 +3365,21 @@ Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
-After Nate answers, the item shows **Working** until the asker closes it.
-The asker can use `the_list close` while that question is **Working**.
+After Nate answers, the item shows **Working** until it closes.
+The asker or the item's producer can use `the_list close` on a **New** question to Nate.
+The asker or the item's producer can also close a **New** row with a closed exchange and a closed source with no answer.
+Only the asker can close a **Working** question to Nate.
+Clear the **Needs me** mark before you close a **Working** question.
+The command checks permission under the source and List locks.
+For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
+If that write fails, the List row stays open and Nate can still answer.
+After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
+The **Closed** log entry credits `--source` for the closing words.
+Repeat the close with the same words if filing fails.
+The command returns success after it verifies the saved words and the receipt for the closed exchange.
+On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+Studio and producer edits preserve the question type until filing confirms the saved close.
+The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
@@ -3410,21 +3427,23 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or the asker closes it.
+The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+An **Answered** Question offers **Mark read** after its unread mark clears.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
+Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new reply arrives before a question can close, Studio asks you to read it before you press **Mark read** again.
+If a new reply arrives, Studio says “A new answer arrived. Read it, then press Mark read again.”
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
@@ -3563,6 +3582,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 - A new registration replaces each older copy with the same owner, List item and title.
   The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
   The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
+  A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -3669,8 +3689,9 @@ The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
-For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
-The question message also includes the title and the look-for points.
+Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
+For a current picture it also gives the image links, the title, the look-for points, and the subject.
+The question message also includes the title, the look-for points and the same change line.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
@@ -3678,8 +3699,27 @@ A private answer record outside the picture folder saves the words, delivery key
 A retry uses the saved delivery key and sends only to recipients that have no confirmation.
 The live picture gets `feedback_at` after all recipients confirm the send.
 The page then hides the card unless a new question answer needs review.
-Delete saves the picture reference, title, and look-for points before it removes the picture folder.
-The server deletes the folder under `images/.review-link-images.lock`.
+Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
+The Mockups page and the waiting count skip records whose folders have this file.
+The server keeps the picture's record and files. Links in items still open the picture, even if the tab has a retry draft.
+The Links box shows one thumbnail for a picture or two side by side for a pair.
+The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
+The Links box shows one row per picture. The first link to that picture supplies the row.
+Relative Mockups links and absolute links to the configured console host and port can show pictures.
+The host match ignores letter case.
+Links to other servers stay plain links.
+The trash button hides the row and sends the signed delete request to the server at once.
+The server holds the request for `undo_seconds.remove`, which starts at five seconds.
+Undo cancels the hold and restores the row.
+The server keeps the hold if the tab closes or reloads. Another delete for the same picture uses that hold.
+The server deletes the picture if any item that joined the hold still shows the picture in its Links box.
+The server includes active picture holds in the Studio HTML.
+After a reload, the page hides the row and offers the remaining Undo time.
+Undo in one tab restores the picture in other tabs that track the hold.
+A failed delete restores the row and shows the error.
+An open List overlay refreshes the Links box when its rows change.
+The Links box omits removed pictures. Picture links in item text still open the kept files.
+Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
@@ -3721,6 +3761,27 @@ An agent deletes an image with this command:
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id ID
 ```
+
+Delete and replacement leave List items as they are.
+`images.py clean-links` counts links to missing pictures. Add `--write` to update the List fields and existing Log entries.
+Both modes refuse if the Mockups images path is missing or is not a directory.
+If the cleanup finds picture links, both modes require at least one link to a live picture or a live replacement.
+A picture counts as live only if its record is readable. A picture with a saved removal mark keeps its links while its folder exists.
+An unreadable record causes cleanup to keep the item unchanged.
+After each rewrite that changes a link, cleanup checks the images folder's device and inode. A missing or different folder stops the item's update.
+A link update keeps the item's unread state and Log entry count.
+When cleanup changes unread Log content, the open page can report that the item changed.
+A link uses the live replacement when one exists. Otherwise it becomes `(picture deleted)`.
+A retry matches the saved words when each submitted link stays the same or names a recorded replacement.
+The retry matches a deleted marker when cleanup finds no live replacement.
+The other words must match exactly.
+For JSON arrays, the retry compares each quoted string and preserves the text between strings.
+If the check cannot read the picture state it needs, the request stops before it changes the List.
+After a send succeeds, feedback completion keeps the latest words without reading the picture state.
+A fresh Ask joins an open question only when the words and recipient match exactly.
+An interrupted Ask requires the exact words in its saved preparation.
+`clean-links` reports failed items and continues, including when it cannot reread a rewritten Log entry.
+The command exits with status 1 if any item fails.
 
 ### Placement disk POC page
 
@@ -3867,29 +3928,48 @@ A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
 Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
 Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
-If neither field names an item, publication uses a recorded phase ID such as `l123` or `l123b`.
+If neither field names an item, use the first number in the recorded phase ID, such as `L123`, `l123b`, or `l123p2`.
 For a manual row, pass `change_review.py add --item L123`.
 With `--merged`, `add` uses the matching change row's item before the commit default.
-Fast-track writes `Change-Review-Item: L123` when its reason starts with `List 123:` or `List item 123:`.
-Publication also reads these prefixes in older fast-track commits.
+Fast-track writes `Change-Review-Item: L123` when its reason names one item.
+Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
+Publication also reads these forms in older fast-track commits.
+The reason must start with an item reference that begins with `List` or `Item`.
+References, parenthesized notes, and list separators can continue the list.
+Outside a note, the first other word or colon ends the list.
+A bare item ID must be a separate word with uppercase `L` directly before the digits.
+A range needs a dash with no spaces and an end above its start.
+An invalid range names no item and gives a warning.
+Each row needs its own item when the reason names a range or several items.
+This includes `Items 1671-1673:`, `List 123, 124:`, and `List 123 (with List 124):`.
+A row without its own item gets a separate item. The warning names the items in the reason.
 Publication attaches each review key to the named work item and saves that number in the row.
 The work item can contain many review keys and can be Closed.
 The link preserves the unread state of a Closed item.
-If the named item is unavailable or another item already holds the key, publication leaves the cell empty and reports the reason.
+If the row names an unavailable item, publication reports the bad cell and tries the commit default and the phase.
+If another item already holds the key, publication reports the conflict and leaves the cell empty.
 When work has no named item, publication uses a direct `ListItem.reviews` key that identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
 This also applies when the named item already holds the old key.
 If an existing link is ambiguous, publication leaves the Item cell empty and reports the conflict.
 Publication creates a separate item when the work has no named item and no item holds its key.
-A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A second edit saves the item number. If that edit fails, publication removes the links it added and retains other List edits.
+Repeat the command to finish publication after a failed write or an interrupted process.
+The retry checks the Review Item cell and the List link before it clears the pending publication.
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
+Pass `--list PATH` for a Review file outside the configured Review folder.
 The command moves the link to the work item and updates the Review Item cell.
 The command preserves the work item's state and unread flag.
-The command removes the separate item only if it still matches its original publication and no other record refers to it.
-The command checks the configured Review folder and the Review files named by registered productions.
-The command refuses the move if it cannot read or validate a discovered Review file.
-A failed write restores the original files.
-A repeat of the same command keeps a completed move.
+The command refuses a separate item with Nate's answer or verdict. It also refuses a verdict saved only on the Review row.
+If Nate only read the change, the move writes a `Read change OWNER/C123` line in the work item's log.
+The command refuses the entire move if the separate item has unrelated activity or another saved record refers to it.
+The command checks the configured Review folder, sibling lists, production documents, and registered external Review files.
+It also checks Review files tracked in the Git repository that contains the configured Review folder.
+The command cannot find an untracked Review file outside these sources if it predates the registry.
+The command refuses the entire move if it cannot read or validate a discovered Review file.
+A failed write restores the original files when possible.
+If the command cannot restore the separate item, it retains the saved work item and Review row.
+Repeat the command to finish the move or its pending commit. The commit includes only the move's Review changes.
 A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
@@ -3946,19 +4026,19 @@ An open Studio item shows the changes that name the item and have a saved link o
 The Changes heading counts Works verdicts as closed.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
-The Verdict column shows a green thumbs-up for Works, a red thumbs-down for Does not work, or **Waiting for you**.
-A change that waits for nate shows a button row under it: **Works**, **Does not work**, **Ask showrunner to check**, **Ask question** and **Send feedback**.
-A change with a verdict shows the same row when you expand it, so you can change the verdict.
-**Works** and **Does not work** set or change a verdict without expanding the change.
-They send the text in **Your words** with the verdict.
-The other three buttons expand the change card and put the cursor in its comment box.
-The Studio loads a Review card when the user opens its change row.
+The Verdict column has three icon buttons with labels that show on hover and focus.
+Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
+An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
+The thumbs set or change a verdict without opening the change card.
+The thumbs-down button saves the words from the item box. An empty box saves a verdict without words.
+The first reply or a late receipt clears the submitted words if the item box still has them.
+The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
+**Showrunner checks** opens the change card and puts the cursor in its comment box.
+The user can also open the Review card from the change title.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
-The blue check icon stays visible until the showrunner saves a verdict.
-**Send feedback** saves and sends the words without changing the state of the change or the List item.
-**Ask question** keeps the question and answer with the change.
-The question and answer appear between the Review log and **Your words**.
+The studio icon stays blue until a verdict ends the check.
+The Review card shows the question and answer between the Review log and **Your words**.
 A new question keeps the previous answer unread.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
@@ -4395,33 +4475,6 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Delivered appears between Builds and Disks. Morty owns the page.
-It reads the List rows named by uncleared changes in the version record.
-It sorts the rows by the last transition into Delivered.
-The rows show the Studio type icon, item number, title and delivery time.
-Each time shows the day and time in the user zone, including today.
-The time column has one width and aligns the text to the right.
-The header shows the total and new counts.
-It shows a count with the Studio icon and color for each type with rows.
-The counts follow the Studio type order.
-The console news record supplies the sparkle marks for the page and its new rows.
-The navigation hides its mark while Delivered is open.
-Delivered records the displayed keys after the focused page shows the rows.
-The navigation reads the current version record for the Delivered mark.
-Click the Studio chevron, item number or row to open or hide the List item.
-The chevron points down when the item is open and right when it is closed.
-Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
-The chevron shows the held item as collapsed and blocks clicks on its row.
-Undo restores the same open item and its draft.
-After the save, the row can open the item again.
-Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
-The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
-An open related item reads its own row and answers on refresh.
-Clear and Clear all use the shared card hold and the version record's clear endpoint.
-They hide the selected rows during Undo. Undo restores the rows and the open item.
-The server checks the clear form before it accepts a hold.
-After a restart, the server releases that hold if the revision still matches.
-When the server confirms a Clear, Delivered removes the rows and updates the counts before refresh.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
@@ -4564,7 +4617,7 @@ That interval starts at one hour.
   Each publish resets the folder modification time.
   The sweep deletes expired folders at its next run.
   A stopped server sweeps at its next start.
-- The sweep never deletes the fixed `console/` folder or the `images/` folder, at any age. Only a delete removes an image.
+- The sweep keeps the fixed `console/` folder and the `images/` folder at any age.
 - At the root, the sweep checks `is_symlink()` before `is_dir()`, so it never follows a symlink. It skips symlinks and entries that are not folders, for example `.index.json`, `.index.lock` and temporary files.
 - A root folder is a flat snapshot when its name is six lowercase letters or digits and it holds no subfolder and no symlink. The sweep deletes a flat snapshot as one folder.
 - Any other root folder is a session folder of the older `<session>/<UTC stamp>-<label>-<unique suffix>/` layout. The sweep checks each child folder on its own, skips child symlinks and never deletes the session folder.
@@ -4686,6 +4739,7 @@ When the last try leaves recipients, `review_links/delivery_stops.py` writes one
 It names the send and counts the recipients not reached.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
+Each picture delete reads `undo_seconds.remove`. It accepts 1 to 60 seconds and starts at 5.
 `undo_seconds_slider_min` and `undo_seconds_slider_max` set the Settings slider range, from 1 to 60 seconds; they start at 1 and 10.
 The minimum must be below the maximum. Otherwise Settings shows an error, and each send uses `undo_seconds`.
 A saved time outside the range also uses `undo_seconds`. `undo_seconds_choices` has no reader.

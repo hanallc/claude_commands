@@ -22,7 +22,6 @@ from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedD
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -74,7 +73,6 @@ class FixtureCardFields(TypedDict):
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
-    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
 
@@ -99,8 +97,7 @@ def rows_with_fixture_cards[**P](
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
-                                                   list_page.ItemSequence.of(item, links)),
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
             change_keys=fields.get("change_keys", frozenset()), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
@@ -117,12 +114,6 @@ FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
-
-
-def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, state and ETA cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -1341,10 +1332,11 @@ async function studioUntil(condition,message){
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
-    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
+    def check_list_browser_actions(self, steps: str, *, open_number: int, undo_seconds: int = 10,
+                                   remove_undo_seconds: int = 5) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
-        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        _ = write_config_fixture(config, f"undo_seconds={undo_seconds}\nundo_seconds.remove={remove_undo_seconds}\n")
         results: list[list[str]] = []
         complete = threading.Event()
         probe = r'''<script>
@@ -1370,8 +1362,11 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
-                    self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
+                    content = markup.replace("</body>", probe + "</body>").encode()
+                    self.html_response(200, self.studio_picture_deletes(content))
                     return None
                 return super().send_head()
 

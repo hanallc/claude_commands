@@ -1,6 +1,7 @@
 """Test The List page with private records and a real browser."""
 from __future__ import annotations
 import base64
+import hashlib
 import html
 import io
 import json
@@ -38,8 +39,8 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, delivered_page, go_ledger, image_store, list_page, org_chart, page_frame,
-                                  serve, settings_page, staff_names, studio_page, version_notice)
+from scripts.review_links import (console, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
+                                  picture_links, serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
@@ -47,12 +48,35 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
-                                                         FIXTURE_DATE, linked_rows, AWAIT_STUDIO_FORM, closes_idle_firefox,
+                                                         AWAIT_STUDIO_FORM, closes_idle_firefox,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
 
 
+def sequence_section(markup: str) -> ElementTree.Element:
+    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
+    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+
+def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
+    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")] for column in section.findall("ol/li")]
+
+
 class ListPageTests(ListPageFixture):
+    def register_picture_links(self, *titles: str) -> tuple[str, ...]:
+        from scripts.review_links.test_review_submissions import PNG
+
+        shot = self.root / "picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root / "reviews")
+        return tuple(f"{images.PAGE_PATH}#image={image_store.register_file(shot, directory, title)['id']}"
+                     for title in titles)
+
+    def render_sequence_detail(self, item: the_list.ListItem) -> str:
+        root = self.root / "reviews"
+        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
+
     def test_replacing_a_stopped_chrome_closes_it(self) -> None:
         process = self.enterContext(launch(["sh", "-c", "exit 7"]))
         self.assertEqual(process.wait(5), 7)
@@ -690,7 +714,7 @@ if(example.filterOn){
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
-            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE, list_page.INLINE_ITEM_STYLE,
+            change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE,
             list_page.DIALOGS, list_page.SCHEDULE_TEMPLATES, list_page.SCRIPT))
 
     def test_studio_shows_list_rows_and_one_set_of_producer_tabs(self) -> None:
@@ -864,26 +888,43 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
-        closed = self.add("Close this check", number=512)
-        _ = self.add("Check the notice", number=713)
+        closed = self.add("Close this check", number=512, item_type=the_list.ItemType.ENHANCEMENT)
+        _ = self.add("Check the notice", number=713, item_type=the_list.NoItemType.ABSENT)
         shown = self.add("Close works after a feedback button", number=716)
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        root = self.root / "reviews"
-        markup = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, shown),
-                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
-        section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
-        parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
-                                        + '</section>')
-        self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
-        self.assertEqual(linked_rows(parsed), [
-            ('#406 not found', '', '—'), ('#512 Close this check', 'Closed', '—'),
-            ('#713 Check the notice', 'Working', FIXTURE_DATE),
-        ])
+        parsed = sequence_section(self.render_sequence_detail(shown))
+        self.assertEqual(sequence_numbers(parsed), [[406, 512, 713, 716]])
+        missing_box, typed, untyped, _ = parsed.findall("ol/li/ol/li")
+        self.assertEqual(missing_box.findtext("span/a"), "#406 not found")
+        self.assertEqual(typed.findtext("span[@class='sequence-title']"), "Close this check")
+        self.assertEqual(untyped.findtext("span[@class='sequence-title']"), "Check the notice")
+        icon = typed.find("span/span[@class='list-type']")
+        assert icon is not None
+        self.assertEqual(icon.attrib["aria-description"], "Enhancement")
+        self.assertEqual(icon.attrib["tabindex"], "0")
+        self.assertEqual(icon.attrib["style"], "color:#efbd63")
+        self.assertNotIn("title", icon.attrib)
+        # The number follows the icon. The title has its own line in the box.
+        self.assertIsNone(icon.tail)
+        top = typed.find("span[@class='sequence-top']")
+        assert top is not None
+        self.assertIs(top[0], icon)
+        self.assertEqual(top[1].text, "#512")
+        self.assertIsNotNone(icon.find("{*}svg/{*}path"))
+        self.assertIsNone(untyped.find("span/span[@class='list-type']"))
+        self.assertEqual([box.findtext("div/span[@class='sequence-state']/span") for box in (missing_box, typed, untyped)],
+                         [None, "Closed", "Working"])
+        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in (missing_box, typed, untyped)],
+                         [None, "ETA —", self.sequence_fixture_eta()])
+
+    def sequence_fixture_eta(self) -> str:
+        times = [list_page.short_list_time(NOW + timedelta(hours=hour), user_zone()) for hour in (1, 2)]
+        return "ETA " + " – ".join(times)
 
     def test_open_item_follows_the_approved_studio_design(self) -> None:
-        """Show tags below the item title and keep the link row and log in the detail."""
+        """Show tags below the item title, the Sequence, and the folded log."""
         _ = self.add("Ship the store", number=1)
         item = self.add("Follow the store", number=2)
         _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
@@ -908,8 +949,10 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         composer = panel.split('<div class="list-composer">', 1)[1]
         self.assertLess(composer.index('<div class="list-composer-bar"><div class="list-actions">'),
                         composer.index('<div class="list-tell">'))
-        links = panel.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
-        self.assertRegex(links, r'<li class="link-add" data-link-add="">.*</li></ul>')
+        links = panel.split(' data-sequence ', 1)[1].split('</section>', 1)[0]
+        self.assertIn('data-sequence-add="after"', links)
+        self.assertIn('data-sequence-add="related"', links)
+        self.assertIn('data-link-add hidden', links)
         unlink = links.split('data-unlink-item="1"', 1)[1].split('</button>', 1)[0]
         self.assertIn('<svg viewBox="0 0 24 24" aria-hidden="true">', unlink)
 
@@ -917,48 +960,101 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         closed = self.add("Close this check", number=210)
         missing = self.add("Remove this fixture record", number=406)
         _ = self.add("Check <this> & that", number=413)
-        _ = self.add("Check the dependency", marks=frozenset({the_list.ItemMark.BLOCKED}), number=414)
+        _ = self.add("Check the dependency", the_list.ItemState.NEW, marks=frozenset({the_list.ItemMark.BLOCKED}),
+                     number=414)
         _ = self.add("Ask for a decision", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=464)
         _ = self.add("Publish the result", the_list.ItemState.DELIVERED, number=467)
         umbrella = self.add("The workflow is consistent and simple", number=494)
-        _ = the_list.update(MORTY.id, umbrella.id, {"related_to": (467, 413, 406, 210, 464, 414)}, source="morty")
+        umbrella = the_list.update(MORTY.id, umbrella.id, {"related_to": (467, 413, 406, 210, 464, 414)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        root = self.root / "reviews"
         with patch.object(list_page, "records", wraps=list_page.records) as read_records:
-            markup = self.render_card_fixture(root, include_counts=False).decode()
+            snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         read_records.assert_called_once()
-        self.assertTrue(read_records.call_args.kwargs["include_closed"])
-        self.assertEqual(markup.count(' data-linked-items>'), 1)
-        panel = markup.split('data-number="494"', 1)[1].split('</tbody>', 1)[0]
-        section = panel.split('<section class="item-links" data-linked-items>', 1)[1].split('</section>', 1)[0]
-        parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
-                                        .replace(' data-item-mark>', ' data-item-mark="">') + '</section>')
-        self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 6 closed')
-        self.assertEqual(linked_rows(parsed), [
-            ('#210 Close this check', 'Closed', '—'), ('#406 not found', '', '—'),
-            ('#413 Check <this> & that', 'Working', FIXTURE_DATE),
-            ('#414 Check the dependency', 'Blocked', FIXTURE_DATE),
-            ('#464 Ask for a decision', 'WorkingNeeds me', FIXTURE_DATE),
-            ('#467 Publish the result', 'Delivered✓ on main', '—'),
-        ])
-        head = parsed.find('ul/li[@data-link-head]')
-        assert head is not None
-        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'State', 'ETA', 'Order', ''])
-        anchors = parsed.findall('ul/li/span/a')
-        self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
-        numbers = (210, 406, 413, 414, 464, 467)
-        self.assertEqual([button.attrib['aria-label'] for button in parsed.findall('ul/li/span/button')],
-                         [f'Unlink #{number}' for number in numbers])
-        self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
-            list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
-        ])
-        linked_states = parsed.findall("ul/li/span[@class='link-state']")
-        for number, state_cell in zip((210, 413, 414, 464, 467), linked_states, strict=True):
-            row = markup.split(f'data-number="{number}"', 1)[1].split('</tr>', 1)[0]
-            for badge in state_cell.findall("span[@class!='link-main']"):
-                rendered = ElementTree.tostring(badge, encoding='unicode').replace(' data-item-mark=""', ' data-item-mark')
-                self.assertIn(rendered, row)
+        self.assertIs(cast(object, read_records.call_args.kwargs["include_closed"]), True)
+        markup = snapshot.split(f'data-number="{umbrella.number}"', 1)[1].split('</tbody>', 1)[0]
+        self.assertEqual(markup.count(' data-linked-items '), 1)
+        self.assertNotIn('class="link-table"', markup)
+        parsed = sequence_section(markup)
+        numbers = (210, 406, 413, 414, 464, 467, 494)
+        self.assertEqual(sequence_numbers(parsed), [list(numbers)])
+        boxes = parsed.findall("ol/li/ol/li")
+        self.assertEqual([[badge.text for badge in box.findall("div/span[@class='sequence-state']/span")]
+                          for box in boxes], [["Closed"], [], ["Working"], ["Blocked"],
+                                              ["Working", "Needs me"], ["Delivered"], ["Working"]])
+        self.assertEqual(boxes[2].findtext("span[@class='sequence-title']"), "Check <this> & that")
+        self.assertEqual(boxes[2].findtext("div/span[@class='sequence-owner']"),
+                         list_page.owner_name(staff.snapshot(), OWNER.id))
+        eta = self.sequence_fixture_eta()
+        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in boxes],
+                         ["ETA —", None, eta, eta, eta, "ETA —", eta])
+        self.assertEqual([button.attrib["aria-label"] for button in parsed.findall("ol/li/ol/li/span/button")],
+                         [f"Unlink #{number}" for number in numbers])
+        anchors = parsed.findall("ol/li/ol/li/span/a")
+        self.assertEqual([anchor.attrib["href"] for anchor in anchors], [
+            list_page.item_link(MORTY.id, number) + ("&reveal=1" if number == 210 else "") for number in numbers])
+        self.assertTrue(all(anchor.attrib.get("aria-haspopup") == "dialog" for anchor in anchors[:-1]))
+
+    def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
+        base = self.add("Check the first item")
+        linked = self.add("Check the second item")
+        linked = the_list.update(MORTY.id, linked.id, {"related_to": (base.number,)}, source="morty")
+        path = the_list.list_folder_identity(MORTY.id)
+        links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
+        with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
+              patch.object(hashlib, "sha256", wraps=hashlib.sha256) as version):
+            first = links.group(base, NOW)
+            self.assertEqual(first.version, links.group(linked, NOW).version)
+            self.assertIs(first, links.group(linked, NOW))
+        steps.assert_called_once_with(base.number)
+        version.assert_called_once()
+
+    def test_sequence_version_changes_when_a_check_becomes_overdue(self) -> None:
+        before = self.add("Check the first item")
+        check = NOW + timedelta(minutes=10)
+        waiting = self.add("Check the second item", next_check=check, marks=frozenset({the_list.ItemMark.BLOCKED}))
+        self.add_after(waiting, before.number)
+        with patch.object(the_list, "now", return_value=check):
+            due = sequence_section(self.render_sequence_detail(before))
+        with patch.object(the_list, "now", return_value=check + timedelta(seconds=1)):
+            overdue = sequence_section(self.render_sequence_detail(before))
+        self.assertIsNotNone(due.find(".//small[@data-list-check]"))
+        self.assertIsNone(due.find(".//small[@data-list-check]/span"))
+        self.assertIn("Check overdue", overdue.findtext(".//small[@data-list-check]/span", ""))
+        self.assertNotEqual(due.attrib["data-sequence-version"], overdue.attrib["data-sequence-version"])
+
+    def test_sequence_closed_box_omits_the_start_delay(self) -> None:
+        before = self.add("Do the first check")
+        closing = self.add("Close the second check")
+        self.add_after(closing, before.number)
+        _ = the_list.update(MORTY.id, closing.id, {"start_delay_hours": 24}, source="morty")
+        closed = the_list.close(MORTY.id, closing.id, "The check passed.", source="morty")
+        self.assertEqual(closed.start_delay_hours, 24)
+        for item in (before, closed):
+            with self.subTest(item=item.number):
+                sequence = sequence_section(self.render_sequence_detail(item))
+                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{closed.number}']")
+                assert box is not None
+                self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), "Closed")
+                self.assertIsNone(box.find("div[@class='sequence-start']"))
+
+    def test_sequence_working_boxes_with_blocked_or_paused_keep_their_other_lines(self) -> None:
+        before = self.add("Check the first item")
+        overdue = NOW - timedelta(hours=2)
+        waiting = self.add("Check the second item", next_check=overdue)
+        self.add_after(waiting, before.number)
+        _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
+        paused = self.add("Check the third item", next_check=overdue, marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = the_list.update(MORTY.id, paused.id, {"related_to": (waiting.number,)}, source="morty")
+        sequence = sequence_section(self.render_sequence_detail(before))
+        for item, mark in ((waiting, "Blocked"), (paused, "Paused")):
+            with self.subTest(mark=mark):
+                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
+                assert box is not None
+                self.assertEqual([pill.text for pill in box.findall("div/span[@class='sequence-state']/span")], [mark])
+                self.assertIn("Check overdue", box.findtext("small[@data-list-check]/span", ""))
+                if mark == "Blocked":
+                    self.assertEqual(box.findtext("div[@class='sequence-start']/small"), f"Waits for item {before.number}")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_resolves_saved_alias_keys_in_filters_and_across_refresh(self) -> None:
@@ -1111,7 +1207,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   'A 304 response keeps the list node.');
  check(detail().firstElementChild===original && words.value==='My unsent draft.' && reads===2,
   'An unchanged refresh keeps the detail node and its draft without a new read.');
- detail().querySelector('[data-linked-items] a').click();
+ detail().querySelector('[data-sequence] [data-list-linked-card]').click();
  const dialog=document.querySelector('[data-list-review-dialog]');
  await wait(()=>dialog.querySelector('[data-feedback-form]'));
  check(dialog.open && dialog.querySelector('[data-number="2"]') && reads===3,
@@ -1157,7 +1253,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_items_open_and_refresh_with_the_page(self) -> None:
         closed = self.add("Close a linked item after the page shows the full title across several lines "
-                          + "and keeps its state in the same column as every other linked item", number=210)
+                          + "and keeps its state in the same column as every other linked item", number=210,
+                          item_type=the_list.NoItemType.ABSENT)
         open_item = self.add("Keep a linked item open", number=413)
         waiting = self.add("Ask for a decision", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=464)
         umbrella = self.add("The workflow is consistent and simple", number=494)
@@ -1166,39 +1263,46 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         _ = the_list.make_top_priority(MORTY.id, umbrella.id)
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
+        _ = the_list.update(MORTY.id, closed.id, {'item_type': the_list.ItemType.BUG}, source='morty')
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const item=number=>document.querySelector('[data-number="'+number+'"]');
  const links=()=>recordDetails(item(494)).querySelector('[data-linked-items]');
  const states=()=>[...links().querySelectorAll('.list-state')].map(badge=>badge.textContent).join(',');
- const heading=()=>links().querySelector('h3').textContent;
- check(states()==='Working,Working,Working,Needs me','The section shows the states from the first page.');
- check(heading()==='Linked items · 0 of 3 closed','The heading counts all links and no Closed items.');
- const [longTitle,shortTitle]=links().querySelectorAll('a');
- check(longTitle.closest('.link-item').offsetHeight>shortTitle.closest('.link-item').offsetHeight,'The long title wraps.');
- const titleStyle=getComputedStyle(longTitle);
+ const heading=()=>links().querySelector('.sequence-parallel').innerText;
+ check(states()==='Working,Working,Working,Needs me,Working','The boxes show the states from the first page.');
+ check(heading()==='STEP 1 · IN PARALLEL','The step shows the parallel heading.');
+ const [longTitle,shortTitle]=links().querySelectorAll('.sequence-title');
+ check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
+ const longLink=longTitle.closest('li').querySelector('a');
+ const titleStyle=getComputedStyle(longLink);
  const topStyle=getComputedStyle(document.querySelector('[data-top-band] .list-top-link'));
  // Item 941 gives each state pill its own color, so the accent comes from --accent.
  const accent=document.createElement('span');accent.style.color='var(--accent)';links().append(accent);
  const accentColor=getComputedStyle(accent).color;accent.remove();
- // List 1088: the linked table shows a bold number link with no underline, in the color of the Top priority link.
- check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
-  titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
-  'The unfocused link is a bold number in the accent color with no underline.');
+ check(longLink!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
+  titleStyle.fontWeight==='600','The unfocused link is a bold number in the accent color.');
+ const typeIcon=number=>links().querySelector('[data-unlink-item="'+number+'"]').closest('li').querySelector('.list-type');
+ check(!typeIcon(210),'The first linked item starts without an icon.');
+ const focusedIcon=typeIcon(413);
+ focusedIcon.focus({preventScroll:true});
+ check(document.activeElement===focusedIcon,'The second linked item starts with focus on its icon.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- check(states()==='Closed,Working,Working,Needs me' && pageReads===1,'One page refresh updates the state badges.');
- check(heading()==='Linked items · 1 of 3 closed','The heading counts the Closed item after refresh.');
+ check(states()==='Closed,Working,Working,Needs me,Working' && pageReads===1,'One refresh updates the state badges.');
+ check(heading()==='STEP 1 · IN PARALLEL','The Closed item stays in the same step after refresh.');
+ check(typeIcon(210)?.dataset.itemType==='bug','The earlier item gains an icon.');
+ check(!focusedIcon.isConnected && document.activeElement===typeIcon(413),
+  'Focus stays on the same linked item after the refresh replaces its icon.');
  const sectionRight=links().getBoundingClientRect().right;
  const badges=[...links().querySelectorAll('.list-state')].map(badge=>badge.getBoundingClientRect());
  const stateBadges=[...links().querySelectorAll('.list-state:not([data-item-mark])')];
  check(stateBadges.every(badge=>badge.getBoundingClientRect().left===badges[0].left),
   'State badges start in the same column.');
  check(badges.every(badge=>sectionRight-badge.right>=8),'Each badge has at least 8 px to the section edge.');
- check([...links().querySelectorAll('li')].every(row=>row.getBoundingClientRect().right===sectionRight),
-  'The row dividers reach the section edge.');
+ check(getComputedStyle(links().querySelector('.sequence-step')).borderLeftWidth==='2px','The step has a line.');
  const openLink=links().querySelectorAll('a')[1];
  openLink.click();
  const dialog=document.querySelector('[data-list-review-dialog]');
@@ -1502,66 +1606,47 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         self.assertEqual(restored.log[-1].what, the_list.FieldChange("Updated", {"title": item.title}))
 
     def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
-        _ = self.add("Ship the store", the_list.ItemState.DELIVERED, number=1)
+        first = self.add("Ship the store", the_list.ItemState.DELIVERED, number=1)
         _ = self.add("Write the reader", number=2)
-        middle = self.add("Show the sequence", number=3)
-        last = self.add("Check the phone layout", number=4)
+        middle = self.add("Show the sequence", the_list.ItemState.NEW, number=3)
+        last = self.add("Check the phone layout", the_list.ItemState.NEW, number=4)
         _ = self.add("Keep a note", number=5)
         self.add_after(middle, 1, 2, related=(5,))
-        self.add_after(last, 3)
-        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-
-        def panel(number: int) -> str:
-            return markup.split(f'data-number="{number}"', 1)[1].split('</tbody>', 1)[0]
-
-        def section(shown: str, name: str) -> ElementTree.Element:
-            body = shown.split(f'<section class="{name}"', 1)[1].split('</section>', 1)[0]
-            return ElementTree.fromstring(re.sub(r' (data-[a-z-]+)(?=[ >])', r' \1=""', f'<section{body}</section>'))
-
-        def text(element: ElementTree.Element, path: str) -> str:
-            found = element.find(path)
-            return '' if found is None else ''.join(found.itertext())
-
-        middle_panel = panel(3)
-        self.assertIn('<small data-list-waits>Waits for item 2</small>', middle_panel.split('</tr>', 1)[0])
-        sequence = section(middle_panel, 'item-sequence')
-        self.assertEqual(text(sequence, 'h3'), 'Sequence · step 2 of 3')
-        self.assertEqual(text(sequence, 'p'), list_page.SEQUENCE_NOTE)
-        steps = sequence.findall('ol/li')
-        self.assertEqual([[text(item, 'span/a') for item in step.findall('ol/li')] for step in steps],
-                         [['#1', '#2'], ['#3'], ['#4']])
-        self.assertEqual([step.get('class') for step in steps],
-                         ['sequence-step parallel', 'sequence-step', 'sequence-step'])
-        self.assertEqual(text(steps[0], 'span'), 'In parallel')
-        items = {text(item, 'span/a'): item for step in steps for item in step.findall('ol/li')}
-        self.assertEqual(items['#1'].get('class'), 'sequence-item done')
-        self.assertEqual((items['#3'].get('class'), items['#3'].get('aria-current')), ('sequence-item here', 'true'))
-        self.assertEqual(text(items['#3'], 'span/span'), 'this item')
-        self.assertEqual([text(items[name], 'span/small') for name in ('#1', '#2', '#3', '#4')],
-                         ['', '', 'Waits for item 2', 'Waits for item 3'])
-        links = section(middle_panel, 'item-links')
-        rows = [(text(line, 'span'), line.get('data-link-after'),
-                 [(option.get('value'), option.get('selected')) for option in line.findall('span/select/option')])
-                for line in links.findall('ul/li')
-                if line.get('data-link-head') is None and line.get('data-link-add') is None
-                and line.get('data-start-delay') is None]
-        self.assertEqual(rows, [
-            ('#1 Ship the store', 'true', [('related', None), ('after', 'selected')]),
-            ('#2 Write the reader', 'true', [('related', None), ('after', 'selected')]),
-            ('#5 Keep a note', None, [('related', 'selected'), ('after', None)]),
-        ])
-        self.assertNotIn('data-sequence', panel(5))
-        self.assertIn('Sequence <span>· step 3 of 3</span>', panel(4))
-        # List 1126: an item with After links has one wait line under its linked items.
-        waits = [line for line in links.findall('ul/li') if line.get('data-start-delay') is not None]
-        self.assertEqual([(line.get('data-start-delay'), text(line, 'span'),
-                           [(option.get('value'), option.text, option.get('selected')) for option in line.findall('select/option')],
-                           [custom.get('hidden') for custom in line.findall('span[@data-start-delay-custom]')])
-                          for line in waits], [
-            ('0', 'When items 1 and 2 are complete, start this item',
-             [('0', 'At once', 'selected'), ('1', '1 hour later', None), ('24', '1 day later', None),
-              ('48', '2 days later', None), ('168', '1 week later', None), ('custom', 'Custom', None)], ['hidden'])])
-        self.assertNotIn('data-start-delay=', panel(5))
+        self.add_after(last, 1, 2)
+        middle = the_list.update(MORTY.id, middle.id, {"start_delay_hours": 1}, source="morty")
+        _ = the_list.update(MORTY.id, last.id, {"start_delay_hours": 1}, source="morty")
+        for entry, current in ((first, 1), (middle, 2)):
+            with self.subTest(current=entry.number):
+                sequence = sequence_section(self.render_sequence_detail(entry))
+                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4, 5]])
+                heading = sequence.find("h3")
+                assert heading is not None
+                self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
+                self.assertEqual(sequence.findtext("p"), list_page.SEQUENCE_NOTE)
+                self.assertEqual([step.text for step in sequence.findall("ol/li/span/span[@data-step-number]")], ["1", "2"])
+                self.assertEqual([item.get("data-sequence-number") for item in sequence.findall(
+                    "ol/li/ol/li[@aria-current='true']")], [str(entry.number)])
+                self.assertEqual([line.text for line in sequence.findall(
+                    "ol/li/ol/li/div[@class='sequence-start']/small[@data-list-waits]")],
+                    ["Starts 1 hour after item 2 is complete"] * (2 if current == 1 else 1))
+                control = sequence.find("ol/li/ol/li/div[@data-start-delay]")
+                if current == 2:
+                    assert control is not None
+                    self.assertEqual(control.findtext("span"), "Starts")
+                    self.assertEqual(control.findall("span")[-1].text, "after item 2")
+                    self.assertEqual(control.findtext("select/option[@selected]"), "1 hour later")
+                    self.assertEqual([(option.get("value"), option.text, option.get("selected"))
+                                      for option in control.findall("select/option")], [
+                        ("0", "At once", None), ("1", "1 hour later", "selected"), ("24", "1 day later", None),
+                        ("48", "2 days later", None), ("168", "1 week later", None), ("custom", "Custom", None)])
+                    custom = control.find("span[@data-start-delay-custom]")
+                    assert custom is not None
+                    self.assertIn("hidden", custom.attrib)
+                    self.assertIsNotNone(custom.find("input[@data-start-delay-count]"))
+                    self.assertEqual([option.text for option in custom.findall("select/option")],
+                                     ["hours", "days", "weeks"])
+                else:
+                    self.assertIsNone(control)
 
     def test_a_start_delay_shows_its_wait_before_and_after_the_clock_starts(self) -> None:
         """List 1126: the row names the wait while the item is Blocked, and where the start time comes from after."""
@@ -1590,34 +1675,28 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         self.assertIn('<small data-start-delay-note>3 days after item 1</small>', row)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_order_choice_makes_a_linked_item_wait_and_start(self) -> None:
+    def test_browser_sequence_start_delay_writes_from_this_item(self) -> None:
         _ = self.add("Write the reader", number=2)
         source = self.add("Show the sequence", number=3, evidence="")
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
-
+        self.add_after(source, 2)
         self.check_list_browser_actions(r'''
  const detail=()=>recordDetails(row());
- const order=()=>detail().querySelector('[data-link-order="2"]');
  const stateBox=()=>row().querySelector('.list-row [data-label="State"]');
  const pills=()=>[...stateBox().querySelectorAll('.list-state')].map(pill=>pill.textContent).join();
- const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
- check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
- choose('after');
- await wait(()=>detail().querySelector('[data-sequence]') && stateBox().querySelector('[data-item-mark]') && !order().disabled);
- check(row().dataset.state==='Working' && pills()==='Blocked',
-  'The Blocked row keeps Working as its saved state and omits its state pill.');
- check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
-       order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
- check(detail().querySelector('[data-sequence] .sequence-item:not(.here) .list-state')?.textContent==='Working',
+ check(row().dataset.state==='Working' && pills()==='Blocked','The State box shows only Blocked.');
+ check(detail().querySelector('[data-sequence-number="2"] .list-state')?.textContent==='Working',
   'The Sequence shows Working for the linked blocker.');
- check(stateBox().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
- choose('related');
- await wait(()=>!detail().querySelector('[data-sequence]') && !stateBox().querySelector('[data-item-mark]') && !order().disabled);
- check(order().value==='related' && pills()==='Working' && !stateBox().querySelector('[data-list-waits]'),
-  'Related clears the wait and restores the Working pill.');
+ check(stateBox().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the blocker.');
+ const choice=()=>detail().querySelector('[data-start-delay-choice]');
+ check(choice().closest('[aria-current="true"]') && choice().value==='0','This item has the delay control.');
+ choice().value='1';choice().dispatchEvent(new Event('change',{bubbles:true}));
+ await wait(()=>detail().querySelector('[data-start-delay="1"]') && choice().value==='1');
+ check(detail().querySelector('[data-start-delay="1"]').textContent.endsWith('after item 2'),
+       'The saved wait names the same item.');
 ''', open_number=source.number)
         saved = the_list.load(MORTY.id, source.id)
-        self.assertEqual((saved.state, saved.marks, saved.related_to, saved.blocked_by), (source.state, set(), (2,), ()))
+        self.assertEqual((saved.state, saved.marks, saved.related_to, saved.start_delay_hours),
+                         (source.state, {the_list.ItemMark.BLOCKED}, (), 1))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
@@ -1633,7 +1712,8 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
  const linked=()=>recordDetails(row).querySelector('[data-linked-items]');
- check(linked()?.textContent.includes('#1 Check the linked item'),'The first snapshot shows the link.');
+ check(linked()?.querySelector('[data-sequence-number="1"] .sequence-title')?.textContent==='Check the linked item',
+  'The first snapshot shows the link.');
  row.closest('[data-list]').dataset.undoEnabled='false';
  const fetchAction=window.fetch;
  let releasePage,requestPage;
@@ -1678,20 +1758,21 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(!closedReads.length && !recordDetails(middle).querySelector('.list-log') &&
   !recordDetails(leaf).querySelector('.list-log'),'The snapshot keeps the Closed summaries without either log.');
  source.querySelector('.list-toggle').click();
- await until(()=>recordDetails(source).querySelector('[data-linked-items] a'));
+ const middleLink=()=>recordDetails(source).querySelector('[data-sequence-number="2"] [data-list-linked-card]');
+ await until(middleLink);
  closedReads.length=0;
- recordDetails(source).querySelector('[data-linked-items] a').click();
+ middleLink().click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  await until(()=>recordDetails(opened())?.querySelector('.list-log'));
- const middleDetail=recordDetails(opened()),link=middleDetail.querySelector('[data-linked-items] a');
+ const middleDetail=recordDetails(opened()),link=middleDetail.querySelector('[data-sequence-number="1"] [data-list-linked-card]');
  check(closedReads.join()==='L2' && middleDetail.textContent.includes('The middle log is complete.') &&
   !middleDetail.querySelector('[data-feedback-form]'),'Opening the middle item reads only its read-only detail.');
- check(link?.textContent==='#1' && link.parentElement?.textContent==='#1 Check the last result' &&
+ check(link?.textContent==='#1' && link.closest('li')?.querySelector('.sequence-title')?.textContent==='Check the last result' &&
   link.closest('li')?.querySelector('.list-state')?.textContent==='Closed','The middle item shows the Closed target and its title.');
  const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
  check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color &&
   linkStyle.textDecorationLine===sourceLinkStyle.textDecorationLine,
-  'The unfocused overlay link keeps the link color and decoration of the linked table.');
+  'The unfocused overlay link keeps the link color and decoration of the original box.');
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
@@ -1715,8 +1796,8 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
   document.querySelector('[data-list-count]').textContent.startsWith('1 of 1 items shown'),
   'The switch off hides the closed item and does not count it.');
  source.querySelector('.list-toggle').click();
- await until(()=>recordDetails(source).querySelector('[data-linked-items] a'));
- recordDetails(source).querySelector('[data-linked-items] a').click();
+ await until(()=>recordDetails(source).querySelector('[data-sequence] [data-list-linked-card]'));
+ recordDetails(source).querySelector('[data-sequence] [data-list-linked-card]').click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The middle log is complete.'),
@@ -1731,7 +1812,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             self.studio_review_check(r"""
  const original=row(18),search=document.querySelector('#list-search');
  await readyDetail(original);
- const link=recordDetails(original).querySelector('[data-list-linked-card]');
+ const link=recordDetails(original).querySelector('[data-sequence-number="2"] [data-list-linked-card]');
  link.scrollIntoView({block:'center',behavior:'instant'});
  await paint();
  const place=location.href,top=scrollY,historySize=history.length,searchWords=search.value;
@@ -1776,7 +1857,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             self.studio_review_check(r"""
  const original=row(18),words='Keep the draft while Clear saves.';
  await readyDetail(original);
- recordDetails(original).querySelector('[data-list-linked-card]').click();
+ recordDetails(original).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  const form=()=>recordDetails(opened()).querySelector('[data-feedback-form]');
  await until(form);
@@ -1798,7 +1879,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(18));
- const link=detail.querySelector('[data-list-linked-card]');
+ const link=detail.querySelector('[data-sequence-number="2"] [data-list-linked-card]');
  link.click();
  await until(()=>dialog.querySelector('[data-list-linked-card]'));
  dialog.querySelector('[data-list-linked-card]:last-of-type[href$="L99"]').click();
@@ -3379,6 +3460,15 @@ window.fetch=()=>new Promise(resolve=>{
 """)
         self.assertEqual(the_list.load(MORTY.id, target.id).title, 'Keep my title draft')
 
+        with self.subTest(title="a newer title names a different picture"):
+            first, second = self.register_picture_links("First picture", "Second picture")
+            item = self.add(f"Check {first}")
+            fields = self.fields(item, "edit-title", words=json.dumps([item.title, "Keep my draft"]))
+            current = the_list.update(MORTY.id, item.id, {"title": f"Check {second}"}, source="morty")
+            with self.assertRaisesRegex(the_list.ListError, "The title changed"):
+                _ = list_page.save_action(self.root / "reviews", urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), current)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_after_a_refused_mark_read(self) -> None:
         target = self.answered_list_question()
@@ -4384,6 +4474,153 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(console.news(status.root, pages, 'review'), ())
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_row_has_three_verdict_icons_with_tooltips(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>change(1),'the change row');
+ const buttons=[...change(1).querySelectorAll('.change-verdicts button')];
+ const labels=['Works','Does not work','Showrunner checks'];
+ check(buttons.length===labels.length,'The Verdict column has three buttons.');
+ check(!change(1).querySelector('[data-change-open="feedback"],[data-change-open="question"]'),
+       'The change row has no feedback or question button.');
+ const colors=new Set(buttons.map(button=>getComputedStyle(button).color));
+ check(colors.size===1,'All unselected icons have the same color.');
+ for(const [index,button] of buttons.entries()){
+  const label=labels[index],tip=button.nextElementSibling;
+  check(button.getAttribute('aria-label')===label && button.getAttribute('aria-pressed')==='false' &&
+        button.querySelector('svg[aria-hidden="true"]'),'The button has an icon, label and unselected state.');
+  check(tip && tip.textContent===label && getComputedStyle(tip).display==='none','The tooltip starts hidden.');
+  button.focus();
+  check(tip && getComputedStyle(tip).display!=='none','Focus shows the tooltip.');
+ }
+ const itemForm=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ check(itemForm.querySelector('[value="tell"]') && itemForm.querySelector('[value="question"]'),
+       'Tell and Ask question stay on the item.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ itemWords().value='The window closes too soon.';
+ itemWords().dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(1,'not works').click();
+ await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the verdict');
+ check(itemWords().value==='','The confirmed verdict clears the item box.');
+ await openChange(2);
+ const changeWords=button(2,'not works').form.elements.feedback;
+ changeWords.value='This draft belongs to the review card.';
+ changeWords.dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(2,'not works').click();
+ await ready(()=>thumb(2,'not works').getAttribute('aria-pressed')==='true','the verdict with no item words');
+ await openChange(2);
+ check(itemWords().value==='','An empty item box stays empty.');
+ check(button(2,'not works').form.elements.feedback.value==='This draft belongs to the review card.',
+       'The review card keeps its draft.');
+ const edit=(field,words)=>{
+  field.value=words;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const fetchPage=window.fetch.bind(window);
+ for(const [number,sent,newer] of [[3,'The first label overlaps.',''],
+                                  [4,'The second label overlaps.','The zoom also matters.']]){
+  await openChange(number);
+  const changeDraft=()=>button(number,'not works').form.elements.feedback;
+  const previousDraft=changeDraft();
+  edit(changeDraft(),'Keep the words in the change card.');
+  edit(itemWords(),sent);
+  let releaseReceipt,receiveReceipt;
+  const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
+  const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  window.fetch=async(url,options)=>{
+   const response=await fetchPage(url,options);
+   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
+    receiveReceipt(await response.clone().json());
+    await delayReceipt;
+   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
+            (await response.clone().json()).words_saved===true){
+    return Response.json(null);
+   }
+   return response;
+  };
+  try{
+   thumb(number,'not works').click();
+   await ready(()=>change(number).querySelector('[data-change-notice]').textContent.includes('not known'),
+               'the unconfirmed verdict');
+   check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
+   if(newer) edit(itemWords(),newer);
+   const receipt=await receiptReady;
+   check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+  }finally{
+   releaseReceipt();
+   window.fetch=fetchPage;
+  }
+  await paint();
+  await refreshList();
+  await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
+  await openChange(number);
+  check(changeDraft()!==previousDraft,'The saved verdict refreshes the change card.');
+  check(itemWords().value===newer,'The late receipt clears only the sent item words for C'+number+'.');
+  check(changeDraft().value==='Keep the words in the change card.','The late receipt preserves the change draft for C'+number+'.');
+ }
+""")
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C1', 'C2')], ['not works: The window closes too soon.', 'not works'])
+            fault, = [delivery for delivery in deliveries if 'The window closes too soon.' in delivery.message]
+            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C3', 'C4')],
+                             ['not works: The first label overlaps.', 'not works: The second label overlaps.'])
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
+        with self.studio_linked_changes_fixture() as (_item, page, status, deliveries):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C3', 'The change is obsolete.', NOW,
+                                                       page.production))
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const icon=(number,label)=>change(number).querySelector('button[aria-label="'+label+'"]');
+ check(icon(1,'Works') && icon(2,'Showrunner checks'),'Both actions have an icon button.');
+ if(!icon(1,'Works') || !icon(2,'Showrunner checks')) return failures;
+ icon(1,'Works').click();
+ await ready(()=>icon(1,'Works').getAttribute('aria-pressed')==='true','the Works verdict');
+ check(!change(1).querySelector('details').open,'Works keeps the row collapsed.');
+ icon(2,'Showrunner checks').click();
+ await ready(()=>button(2,'validate'),'the check form');
+ await paint();
+ check(button(2,'validate').form.elements.feedback===document.activeElement,'The check form receives focus.');
+ press(2,'validate','Check the recipient hint.');
+ await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
+ check(heading()==='Changes · 1 of 5 closed','Only Works counts as closed.');
+ const details=change(2).querySelector('details');
+ if(details.open) details.querySelector('summary').click();
+ const fetchPage=window.fetch.bind(window),posts=[];
+ window.fetch=(url,options)=>{
+  if(url===reviewPagePath && options?.method==='POST') posts.push(options.body.get('outcome'));
+  return fetchPage(url,options);
+ };
+ try{
+  for(const [number,label] of [[2,'Showrunner checks'],[3,'Works'],[3,'Does not work']]){
+   const control=icon(number,label);
+   check(control.getAttribute('aria-disabled')==='true',label+' announces that it is unavailable.');
+   control.focus();
+   check(document.activeElement===control && getComputedStyle(control.nextElementSibling).display!=='none',
+         'Keyboard focus shows the '+label+' tooltip.');
+   control.click();
+  }
+  await paint();
+  check(!details.open && !posts.length,'Unavailable icons open no card and send no verdict.');
+ }finally{window.fetch=fetchPage;}
+""")
+            self.assertTrue(status.slots(page, 'C2').validation_requested)
+            check, = [delivery for delivery in deliveries if 'Check the recipient hint.' in delivery.message]
+            self.assertEqual(check.recipients, (OWNER.id,))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_changes_use_review_actions(self) -> None:
         with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
             browser = self.chrome()
@@ -4395,7 +4632,7 @@ window.fetch=()=>new Promise(resolve=>{
  turn();await paint();
  check(!document.querySelector('.studio-change-card'),'Refreshing closed change rows does not render a card.');
  check([...change(4).querySelectorAll('[aria-pressed]')].every(button=>button.getAttribute('aria-pressed')==='false'),
-       'A change without a verdict has two unselected thumbs.');
+       'A change without a verdict has unselected icons.');
  thumb(1,'works').click();
  await ready(()=>heading()==='Changes · 1 of 5 closed','the Works verdict');
  check(thumb(1,'works').getAttribute('aria-pressed')==='true' && !change(1).querySelector('details').open,
@@ -4407,7 +4644,7 @@ window.fetch=()=>new Promise(resolve=>{
        'The change has the amber Open badge.');
  check(change(2).querySelector('.review-box-meta time')?.textContent==='6 d','The change shows its age.');
  check(change(2).textContent.includes('Your verdict') && !button(2,'later'),'The card has Your verdict and no Later.');
- const words=button(2,'not works').form.elements.feedback;
+ const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The recipient picker still closes.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  thumb(2,'not works').click();
@@ -4538,6 +4775,7 @@ window.fetch=()=>new Promise(resolve=>{
             with the_list.lock_exchange_source(exchange.source_key) as source:
                 _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                             owner=OWNER.id, members=members)
+        _ = the_list.update(MORTY.id, the_list.load(MORTY.id, 'L3').id, {'related_to': (1,)}, source='morty')
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -4554,11 +4792,43 @@ window.fetch=()=>new Promise(resolve=>{
  show('answered').click();await paint();
  const item=row(3);
  check(item.dataset.unreadAnswer==='true','The answer is unread.');
- const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
+ check(item.querySelector('.list-row [data-new-answer]'),'The State box shows New answer.');
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-question-read]'),words=form.elements.words;
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
+ const linkedIcon=detail.querySelector('[data-linked-items] .list-type');
+ for(const [target,description] of [[submit,'Mark read closes this question.'],[linkedIcon,'Question']]){
+  check(Boolean(target),'The tooltip has a control.');
+  if(!target) continue;
+  target.focus();
+  check(getComputedStyle(target,'::after').content===JSON.stringify(description),'Focus shows '+description);
+ }
+ const header=document.querySelector('.page-top'), savedScroll=scrollY, savedPadding=document.body.style.paddingBottom;
+ const hitTest=document.createElement('style');
+ hitTest.textContent='[data-linked-items] .list-type::after{pointer-events:auto!important}';
+ document.head.append(hitTest);
+ document.body.style.paddingBottom='100vh';
+ try{
+  scrollBy({top:linkedIcon.getBoundingClientRect().top-header.getBoundingClientRect().bottom-8,behavior:'instant'});
+  await paint();
+  const bounds=linkedIcon.getBoundingClientRect(), gap=bounds.top-header.getBoundingClientRect().bottom;
+  check(gap>=6 && gap<=10,'The icon sits just below the sticky header.');
+  const tip=getComputedStyle(linkedIcon,'::after');
+  const pixels=names=>names.reduce((sum,name)=>sum+(parseFloat(tip[name])||0),0);
+  const height=pixels(['height','paddingTop','paddingBottom','borderTopWidth','borderBottomWidth']);
+  const width=pixels(['width','paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']);
+  const x=bounds.left+pixels(['left']);
+  const y=tip.bottom==='auto' ? bounds.top+pixels(['top']) : bounds.bottom-pixels(['bottom'])-height;
+  check([x+5,x+width-5].every(left=>[y+5,y+height-5].every(top=>document.elementFromPoint(left,top)===linkedIcon)),
+   'The full tooltip is visible beside the sticky header.');
+ }finally{
+  hitTest.remove();
+  document.body.style.paddingBottom=savedPadding;
+  scrollTo({top:savedScroll,behavior:'instant'});
+ }
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
  check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
@@ -4697,9 +4967,6 @@ window.fetch=()=>new Promise(resolve=>{
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
-        caller = the_list.ListCloseCaller(DWIGHT, True)
-        with self.assertRaisesRegex(the_list.ListError, r"Close a question only from Working state\."):
-            _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
         answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
         answered_prompt = replace(prompt, answer=answer)
         destination = investigation.ListDestination(MORTY.id, item.number)
@@ -4715,11 +4982,107 @@ window.fetch=()=>new Promise(resolve=>{
                                         owner=DWIGHT.id, members=members)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved["item_state"], "Answered")
+        caller = the_list.ListCloseCaller(DWIGHT, True)
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        for marks in (fields.get("marks", "[]"), '["Needs me"]'):
+            with self.subTest(marks=marks):
+                store.write(item.id, {**fields, "marks": marks}, body)
+                with self.assertRaisesRegex(the_list.ListError, r"Close a question only from New or Working state\."):
+                    _ = the_list.close(MORTY.id, item.id, "Close the question.", source=DWIGHT.name, assigned_to=caller)
+        store.write(item.id, fields, body)
         detail = saved.get("detail_html", "")
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('aria-description="Mark read closes this question."', detail)
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
                       the_list.ItemState.WORKING)
+
+        key = "question/read-field-updates"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=members)
+        identity = f"L{row.number}"
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
+        _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        news = console.NewsRequest(status.root)
+        updates = (
+            (OWNER, "--latest-status", "The layout fits.", ()),
+            (MORTY, "--latest-status", "The labels fit.", ("--source", "morty")),
+            (MORTY, "--owner", OTHER.id, ("--source", "morty")),
+        )
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.ANSWERED):
+            stored = working.replace('state: "Working"\n', f'state: "{state.value}"\n', 1)
+            for caller, option, value, source_options in updates:
+                with self.subTest(state=state.value, caller=caller.name, option=option):
+                    _ = path.write_text(stored)
+                    with patch.object(staff, "caller_identity", return_value=caller.current_session):
+                        self.assertEqual(the_list.main(["update", "--id", identity, option, value, *source_options]), 0)
+                    saved = list_page.saved_action_state(row.keeper, identity, status=status, include_detail=True)
+                    self.assertEqual((saved["item_state"], saved["unread"], saved.get("unread_answer")),
+                                     (state.value, "false", "false"))
+                    self.assertFalse(list_page.waiting_updates(news))
+                    detail = saved.get("detail_html", "")
+                    self.assertIn(exchange.question, detail)
+                    if state is the_list.ItemState.WORKING:
+                        self.assertNotIn('value="read">Mark read</button>', detail)
+                    else:
+                        current = the_list.load(row.keeper, identity)
+                        _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
+                        self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.WORKING)
+        _ = path.write_text(working)
+
+        with self.subTest(question="from nate"):
+            key = "submission/question/read-field-updates"
+            reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+                list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+            pending = replace(reply, exchange_id="followup:2", question="Will it fit a phone?",
+                              answer=list_exchange.QuestionWithoutAnswer.OPEN)
+            with the_list.lock_exchange_source(key) as source:
+                row = the_list.file_exchanges(source, (reply, pending), reply.question,
+                                              linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+            identity = f"L{row.number}"
+            path = the_list.folder(row.keeper) / f"{identity}.md"
+            _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            current = the_list.load(row.keeper, identity)
+            self.assertIs(current.state, the_list.ItemState.ANSWERED)
+            self.assertFalse(list_page.waiting_updates(news))
+            _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
+            self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.CLOSED)
+
+        unread_moves = (
+            ("approval ask", "question/approval", list_exchange.Source.STAFF_QUESTION,
+             list_exchange.Direction.QUESTION_TO_NATE, OWNER.id, list_exchange.Nate.USER, "initial", "New"),
+            ("parking", "submission/question/parking", list_exchange.Source.SCOPED_REPLY,
+             list_exchange.Direction.ANSWER_TO_NATE, list_exchange.Nate.USER, OWNER.id, "followup:1", "Working"),
+        )
+        for move, key, exchange_source, direction, asker, recipient, exchange_id, state in unread_moves:
+            with self.subTest(unread_move=move):
+                exchange = list_exchange.Exchange(exchange_source, key, exchange_id, direction, "Which labels fit?",
+                                                  NOW, asker, recipient, list_exchange.QuestionWithoutAnswer.OPEN)
+                with the_list.lock_exchange_source(key) as source:
+                    row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+                identity = f"L{row.number}"
+                if move == "approval ask":
+                    _ = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                                         what="Approve the labels.", why="The labels changed.", config=False,
+                                         requester=row.keeper, source="morty")
+                else:
+                    _ = the_list.park(row.keeper, identity, NOW + timedelta(days=1), source=the_list.PAGE_SOURCE)
+                current = the_list.load(row.keeper, identity)
+                saved = list_page.saved_action_state(row.keeper, identity, status=status, include_detail=True)
+                self.assertEqual((saved["item_state"], saved["unread"], saved.get("unread_answer")),
+                                 (state, "true", "false"))
+                self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
+                with self.assertRaises(the_list.ListError):
+                    _ = list_page.submit(status.root, urlencode(self.fields(current, "read")), status)
+                self.assertEqual(the_list.load(row.keeper, identity), current)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
@@ -5471,6 +5834,135 @@ window.fetch=()=>new Promise(resolve=>{
         anchors = ElementTree.fromstring(f"<section>{section}</section>").findall("ul/li/a")
         self.assertEqual([anchor.get("href") for anchor in anchors], [url])
 
+    def test_item_links_show_picture_thumbnails_and_omit_removed_pictures(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        root = self.root / "reviews"
+        shot = self.root / "picture.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(root)
+        single = image_store.register_file(shot, directory, "Overview")
+        pair = image_store.register_file(shot, directory, "Details", before=shot)
+        removed = image_store.register_file(shot, directory, "Old picture")
+        origin = "http://console.test:8765"
+        single_link = f"{images.PAGE_PATH}#image={single['id']}"
+        pair_link = picture_links.console_link(origin, pair["id"])
+        removed_link = f"{origin}{images.PAGE_PATH}#image={removed['id']}"
+        ordinary = "https://example.test/layout"
+        item = self.add("Check the picture", evidence=f"{single_link} {pair_link} {removed_link} {ordinary}")
+        images.delete(root, removed["id"])
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                                 status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(links.count('<li data-list-picture='), 2)
+        self.assertNotIn(removed_link, links)
+        self.assertNotIn('(picture deleted)', links)
+        self.assertIn(removed_link, detail)
+        self.assertIn(f'href="{single_link}"', links)
+        for record, files in ((single, ('image.png',)), (pair, ('before.png', 'after.png'))):
+            with self.subTest(files=files):
+                row = links.split(f'data-list-picture="{record["id"]}"', 1)[1].split('</li>', 1)[0]
+                self.assertEqual(row.count('data-delete-picture'), 1)
+                self.assertIn('class="lucide lucide-trash"', row)
+                self.assertIn('aria-description="Delete picture"', row)
+                self.assertLess(row.index('item-link-field'), row.index('data-delete-picture'))
+                self.assertLess(row.index('data-delete-picture'), row.index('item-link-address'))
+                self.assertLess(row.index('item-link-address'), row.index('item-picture-thumbnails'))
+                self.assertEqual(row.count('data-image-zoom class="change-image"'), len(files))
+                self.assertEqual('data-image-zoom-group' in row, len(files) > 1)
+                self.assertEqual(re.findall(r'<img src="([^"]+)"', row),
+                                 [images.image_path(record, file) for file in files])
+        self.assertIn(list_page.item_url_html(ordinary, "example.test/layout", "item-link-label")
+                      + '<span class="item-link-field">Evidence</span>'
+                      + f'<span class="item-link-address">{ordinary}</span></li>', links)
+
+    def test_foreign_picture_links_stay_plain_and_cannot_authorize_delete(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("Local picture")
+        picture = relative.rsplit("=", 1)[1]
+        for address in (f"http://foreign.test:8765{relative}", f"http://console.test:9999{relative}"):
+            with self.subTest(address=address), patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+                entry = list_page.ListRecord(MORTY.id, self.add("Check the link", evidence=address))
+                detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                     review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+                links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+                self.assertIn(f'href="{address}"', links)
+                self.assertNotIn('data-list-picture', links)
+                with self.assertRaisesRegex(question_record.AnswerRefused, "no longer in this item's Links box"):
+                    list_page.delete_list_picture(root, entry, picture)
+                self.assertFalse(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_picture_delete_uses_the_same_log_selection_as_the_links_box(self) -> None:
+        root = self.root / "reviews"
+        hidden, visible = self.register_picture_links("Hidden in the log", "Shown in Links")
+        item = the_list.add(MORTY.id, "Check the log", owner=OWNER.id, source="nate",
+                            changes={"description": hidden, "evidence": visible})
+        hidden_event = the_list.ItemChange(NOW, the_list.FieldChange("Updated", {"description": hidden}), "nate")
+        question = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, "")
+        item = replace(item, native_question=question, item_type=the_list.ItemType.QUESTION, log=(hidden_event,))
+        self.assertIn(hidden, list_page.asked_words(item))
+        entry = list_page.ListRecord(MORTY.id, item)
+        detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn(hidden, links)
+        self.assertIn(visible, links)
+        with self.assertRaisesRegex(question_record.AnswerRefused, "no longer in this item's Links box"):
+            list_page.delete_list_picture(root, entry, hidden.rsplit("=", 1)[1])
+        picture = visible.rsplit("=", 1)[1]
+        list_page.delete_list_picture(root, entry, picture)
+        self.assertTrue(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_links_box_matches_the_console_host_without_case(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("One picture")
+        picture = relative.rsplit("=", 1)[1]
+        url = f"http://CoNsOlE.TeSt:8765{relative}"
+        entry = list_page.ListRecord(MORTY.id, self.add("Check the console host", evidence=url))
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            self.assertIn(f'data-list-picture="{picture}"', detail)
+            list_page.delete_list_picture(root, entry, picture)
+        self.assertTrue(image_store.is_removed(images.images_root(root) / picture))
+
+    def test_studio_reads_the_console_host_once_for_all_picture_links(self) -> None:
+        first, second, third = self.register_picture_links("First picture", "Second picture", "Third picture")
+        origin = "http://console.test:8765"
+        _ = self.add("Two pictures", evidence=f"{origin}{first} {origin}{second}")
+        closed = self.add("A closed item with one picture", evidence=origin + third)
+        _ = the_list.close(MORTY.id, closed.id, "Checked.", source="nate")
+        with patch.object(review_link, "link_host", return_value="console.test") as console_host:
+            _ = list_page.render(self.root / "reviews", include_counts=False)
+        console_host.assert_called_once_with()
+
+    def test_unavailable_console_authority_has_its_own_state(self) -> None:
+        relative = f"{images.PAGE_PATH}#image=22950000a001"
+        url = f"http://console.test:8765{relative}"
+        matcher = picture_links.ConsolePictureLinks()
+        with patch.object(review_link, "link_host", side_effect=OSError("The console address is unavailable.")):
+            self.assertIs(matcher.authority, picture_links.ConsoleAuthorityUnavailable.UNAVAILABLE)
+            self.assertIs(matcher.picture_id(url, urlsplit(url)), picture_links.NoPictureLink.ABSENT)
+            self.assertEqual(matcher.picture_id(relative, urlsplit(relative)), "22950000a001")
+
+    def test_links_box_keeps_the_first_url_for_one_picture(self) -> None:
+        root = self.root / "reviews"
+        relative, = self.register_picture_links("One picture")
+        picture = relative.rsplit("=", 1)[1]
+        first = picture_links.console_link("", picture)
+        second = f"http://console.test:8765{relative}"
+        entry = list_page.ListRecord(MORTY.id, self.add("Check the picture", evidence=f"{first} {second}"))
+        with patch.dict(os.environ, {"REVIEW_LINKS_HOST": "console.test"}):
+            detail = list_page.render_item_detail(root, entry, status=change_page.DeliveryStatus(root),
+                                                 review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(links.count(f'data-list-picture="{picture}"'), 1)
+        self.assertEqual(links.count('data-delete-picture'), 1)
+        self.assertIn(f'href="{html.escape(first)}"', links)
+        self.assertNotIn(second, links)
+
     def test_links_include_the_scheduled_next_step(self) -> None:
         urls = ["https://one.test/check", "https://two.test/check"]
         run = the_list.ScheduledRun(NOW + timedelta(days=1), ",".join(urls))
@@ -5665,7 +6157,7 @@ window.fetch=()=>new Promise(resolve=>{
         body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tbody>", 1)[0]
         self.assertEqual(row.count("<h3>Links</h3>"), 1)
-        self.assertIn('<h3>Linked items · 1 of 1 closed</h3>', row)
+        self.assertEqual(sequence_numbers(sequence_section(row)), [[210, item.number]])
         link = html.escape(list_page.item_link(MORTY.id, related.number), quote=True)
         self.assertEqual(row.count(f'href="{link}&amp;reveal=1"'), 1)
         # The log names the relation by its item number, as a link to the item.
@@ -6030,10 +6522,8 @@ window.fetch=()=>new Promise(resolve=>{
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
         self.assertNotIn('class="list-field-eta"', detail)
-        delivery = version_notice.Change(item.number, entry.key, item.title)
-        with patch.object(version_notice, "read", return_value=version_notice.Notice(changes=(delivery,))):
-            page = delivered_page.render_item(root, entry.key, status=status, review_records={}).decode()
-        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tbody>', 1)[0]
+        page = list_page.render(root, include_counts=False, status=status, review_records={}).decode()
+        row = page.split(f'data-key="{entry.key}"', 1)[1].split('</tr>', 1)[0]
         state = row.split('data-label="State">', 1)[1].split('</td>', 1)[0]
         self.assertEqual(re.findall(r'<span class="list-state [^"]+">([^<]+)</span>', state), ["Paused"])
         saved = the_list.load(MORTY.id, item.id)
@@ -7651,6 +8141,12 @@ window.fetch=(url,options)=>{
 
     def test_remove_retry_uses_the_saved_list_page_notice(self) -> None:
         root = self.root / "reviews"
+        directory = images.images_root(root)
+
+        def sweep() -> None:
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+
         item = self.add("Remove the duplicate")
         fields = self.fields(item, "remove", words="Keep the original.")
         message = f"List page: nate removed item {item.number}."
@@ -7663,6 +8159,173 @@ window.fetch=(url,options)=>{
             list_page.deliver(delivery)
             send.assert_called_once()
             self.assertEqual(send.call_args.args[2], message)
+
+        with self.subTest(retry="legacy trimmed words after picture cleanup"):
+            live, = self.register_picture_links("Keep this picture for the cleanup")
+            item = self.add("Remove the picture report", evidence=f"See {live}.")
+            words = "Check /console/images.html#image=abcdef123456"
+            fields = self.fields(item, "remove", words=f"  {words}  ")
+            notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+            _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                               source=the_list.PAGE_SOURCE, notice=notice)
+            sweep()
+            saved = the_list.load(MORTY.id, item.id)
+            _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode({**fields, "words": "Check a different report."}))
+
+            empty = images.images_root(root) / words.split("=")[-1]
+            empty.mkdir()
+            try:
+                with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
+                      self.assertRaisesRegex(picture_links.PictureWordsUnavailable, "Cannot check the picture links")):
+                    _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+            finally:
+                empty.rmdir()
+
+        with self.subTest(retry="literal picture words and a live picture link"):
+            link, = self.register_picture_links("Keep this picture")
+            item = self.add("Remove the picture report")
+            fields = self.fields(item, "remove", words=f"  Check {link}  ")
+            notice = the_list.PageItemNotice(fields["request"], "Removed.", "remove", "Check (picture link)")
+            closed = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                    source=the_list.PAGE_SOURCE, notice=notice)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+
+        for separator in (" and ", ""):
+            with self.subTest(retry="delete only the second picture", separator=separator):
+                first, second = self.register_picture_links("First picture", "Second picture")
+                first_id, second_id = (link.split("=")[-1] for link in (first, second))
+                if not separator:
+                    second = "https://example.invalid" + second
+                item = self.add("Remove the picture report")
+                words = f"Check {first}{separator}{second}"
+                fields = self.fields(item, "remove", words=f"  {words}  ")
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                shutil.rmtree(directory / second_id)
+                sweep()
+                if separator:
+                    shutil.rmtree(directory / first_id)
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, f"Check {first}{separator}(picture deleted)")
+                _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        with self.subTest(retry="the saved link names an intermediate replacement"):
+            original, intermediate = self.register_picture_links("Picture", "Picture")
+            intermediate_id = intermediate.split("=")[-1]
+            item = self.add("Remove the replaced picture report")
+            words = f"Check {original}"
+            fields = self.fields(item, "remove", words=f"  {words}  ")
+            notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+            _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                               source=the_list.PAGE_SOURCE, notice=notice)
+            record = image_store.read_record(directory / intermediate_id)
+            self.assertEqual(images.replace_older_copies(root, record), (original.split("=")[-1],))
+            sweep()
+            newest, = self.register_picture_links("Picture")
+            # Record the next replacement after the sweep.
+            answers = image_store.new_answers(record)
+            answers["replaced_by"] = newest.split("=")[-1]
+            image_store.write_answers(directory, answers)
+            shutil.rmtree(directory / intermediate_id)
+            saved = the_list.load(MORTY.id, item.id)
+            receipt = the_list.remove_receipt(saved, fields["request"])
+            assert isinstance(receipt, the_list.PageFeedback)
+            self.assertEqual(receipt.form_words, f"Check {intermediate}")
+            _ = list_page.submit(root, urlencode(fields))
+            self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for layout in ("nested array", "object keys"):
+            with self.subTest(retry="JSON words after picture cleanup", layout=layout):
+                first, second = self.register_picture_links("First JSON picture", "Second JSON picture")
+                words = (json.dumps(["Check", [first, [second]]]) if layout == "nested array"
+                         else json.dumps([{first: "First region", second: "Second region"}]))
+                item = self.add("Remove the JSON picture report")
+                fields = self.fields(item, "remove", words=words)
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                for link in (first, second):
+                    shutil.rmtree(directory / link.split("=")[-1])
+                sweep()
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, words.replace(first, "(picture deleted)").replace(
+                    second, "(picture deleted)"))
+                _ = list_page.submit(root, urlencode(fields))
+                if layout == "object keys":
+                    changed = words.replace("First region", "Different region")
+                    with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                        _ = list_page.submit(root, urlencode({**fields, "words": changed}))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for chain in ("invalid chain", "live replacement with unreadable answers"):
+            with self.subTest(retry=chain):
+                original, replacement = self.register_picture_links(chain, chain)
+                old_id, new_id = (link.split("=")[-1] for link in (original, replacement))
+                item = self.add("Remove the picture report")
+                words = f"Check {original}"
+                fields = self.fields(item, "remove", words=words)
+                notice = the_list.PageItemNotice(fields["request"], words, "remove", words)
+                _ = the_list.close(MORTY.id, item.id, "Removed by nate on the List page.",
+                                   source=the_list.PAGE_SOURCE, notice=notice)
+                if chain == "invalid chain":
+                    answers = image_store.new_answers(image_store.read_record(directory / old_id))
+                    answers["replaced_by"] = "invalid"
+                    image_store.write_answers(directory, answers)
+                    shutil.rmtree(directory / old_id)
+                    sweep()
+                    expected = "Check (picture deleted)"
+                else:
+                    newer = image_store.read_record(directory / new_id)
+                    self.assertEqual(images.replace_older_copies(root, newer), (old_id,))
+                    sweep()
+                    image_store.write_answers(directory, image_store.new_answers(newer))
+                    answer_file, = directory.glob(f"*{new_id}.json")
+                    answer_file.unlink()
+                    answer_file.mkdir()
+                    expected = f"Check {replacement}"
+                saved = the_list.load(MORTY.id, item.id)
+                receipt = the_list.remove_receipt(saved, fields["request"])
+                assert isinstance(receipt, the_list.PageFeedback)
+                self.assertEqual(receipt.form_words, expected)
+                _ = list_page.submit(root, urlencode(fields))
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
+
+        for mismatch in ('form words', 'later JSON token'):
+            with self.subTest(retry='different text with unreadable picture answers', mismatch=mismatch):
+                link, = self.register_picture_links('Picture to delete')
+                identity = link.split('=')[-1]
+                item = self.add('Remove the picture report')
+                fields = self.fields(item, 'remove')
+                words = json.dumps([f'Check {link}', 'Keep the first report.'])
+                notice = the_list.PageItemNotice(fields['request'], words, 'remove', 'Keep the first report.')
+                closing_words = 'Removed by nate on the List page.'
+                _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=notice)
+                picture_folder = directory / identity
+                record = image_store.read_record(picture_folder)
+                image_store.write_answers(directory, image_store.new_answers(record))
+                shutil.rmtree(picture_folder)
+                sweep()
+                saved = the_list.load(MORTY.id, item.id)
+                answers, = directory.glob(f'*{identity}.json')
+                answers.unlink()
+                answers.mkdir()
+                changed = (replace(notice, form_words='Keep a different report.') if mismatch == 'form words'
+                           else replace(notice, words=words.replace('first report', 'different report')))
+                with self.assertRaisesRegex(the_list.ListError, 'this request already has a different action or words'):
+                    _ = the_list.close(MORTY.id, item.id, closing_words, source=the_list.PAGE_SOURCE, notice=changed)
+                self.assertEqual(the_list.load(MORTY.id, item.id), saved)
 
     def test_list_adds_the_next_number_after_a_page_remove(self) -> None:
         first = self.add("Keep the first item", number=206)
@@ -9059,6 +9722,31 @@ window.fetch=async(_path,options={})=>{
   'The restored row returns focus to Park');
  check(requests.length===1,'The browser does not retry a refusal');
 """)
+        key = "question/expired-park"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (prompt, reply), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const item=row(ITEM_NUMBER);
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-feedback-form]');
+ const read=()=>recordDetails(item).querySelector('[value="read"]');
+ check(read(),'The Question has an unread reply.');
+ form.elements.until.value='2026-11-15';
+ form.requestSubmit(form.querySelector('[value="park"]'));
+ await until(()=>recordDetails(item).querySelector('[data-send-status]')?.textContent.includes('Choose a future parking date.'));
+ check(item.dataset.unread==='true' && read(),'The refused Park keeps Mark read.');
+""".replace("ITEM_NUMBER", str(item.number)))
+        self.assertEqual(the_list.load(row.keeper, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_expired_park_draft_keeps_the_calendar_in_the_tab_order(self) -> None:
@@ -9569,12 +10257,12 @@ window.fetch=async(_path,options={})=>{
                 for key, value in (("EDGE", edge), ("AFTER_PAGE", after), ("REMOVED_ROWS", removed)):
                     steps = steps.replace(key, json.dumps(value).replace("</", "<\\/"))
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before,
-                                             open_number=opened, window_size=(1280, 1300))
+                                             open_number=opened, window_size=(1280, 1370))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_preserves_the_open_row_when_the_page_fits(self) -> None:
         root = self.root / "reviews"
-        items = [self.add(f"List item {number}", number=number) for number in range(1, 12)]
+        items = [self.add(f"List item {number}", number=number) for number in range(1, 9)]
         before = self.render_card_fixture(root, include_counts=False).decode()
         # Item 941: All keeps a closed row, so the rows leave as deleted records.
         for item in items[1:]:
@@ -10161,6 +10849,44 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIsInstance(saved.log[-2].what, the_list.QuestionRequestReceipt)
         self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
 
+        def ask_about(first: str, second: str) -> None:
+            item = self.add("Check both pictures")
+            questions = [f"What changed in {link}?" for link in (first, second)]
+            status = change_page.DeliveryStatus(root)
+
+            def submit(words: str) -> change_page.MessageDelivery:
+                current = the_list.load(MORTY.id, item.id)
+                request = self.fields(current, "question", words=words)
+                sent = list_page.submit(root, urlencode(request), status)
+                assert isinstance(sent, list_page.ListQuestionDelivery)
+                delivery = sent.delivery
+                if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
+                    _ = delivery.job.release()
+                return delivery
+
+            _ = submit(questions[0])
+            delivery = submit(questions[1])
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertEqual([(question.question_id, question.words) for question in saved.questions],
+                             list(zip(("Q1", "Q2"), questions, strict=True)))
+            self.assertIn(questions[1], delivery.message)
+
+        first, second = self.register_picture_links("First picture", "Second picture")
+        with self.subTest(question="a new question names a different picture"):
+            ask_about(first, second)
+
+        directory = images.images_root(root)
+        with self.subTest(question="fresh questions name different steps in a replacement"):
+            older, newer = self.register_picture_links("Replace this picture", "Replace this picture")
+            _ = images.replace_older_copies(root, image_store.read_record(directory / newer.split("=")[-1]))
+            ask_about(older, newer)
+            ask_about(newer, older)
+
+        with self.subTest(question="the picture folder is a file"):
+            _ = directory.rename(self.root / "saved-pictures")
+            _ = directory.write_text("The picture store is unavailable.")
+            ask_about(first, second)
+
     def test_words_actions_keep_updates_that_arrive_after_render_unread(self) -> None:
         root = self.root / "reviews"
         for action in ("question", "tell"):
@@ -10287,6 +11013,52 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIn('The next check passed.', panel)
                 self.assertIn('data-log-index="Q1-answered"', log)
                 self.assertNotIn('data-log-index="Q2-answered"', log)
+
+        key = "submission/question/status-after-answer"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        question = the_list.load(row.keeper, f"L{row.number}")
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
+            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
+            stale_status = self.rendered_list_read(question, status)
+            self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)
+        current = the_list.load(row.keeper, question.id)
+        self.assertEqual(the_list.unread_update(current), the_list.unread_update(question))
+        _ = list_page.submit(root, urlencode(stale_status), status)
+        saved = the_list.load(row.keeper, question.id)
+        self.assertIs(saved.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.unread_answer_ids(saved))
+        self.assertEqual(saved.latest_status, "The labels fit.")
+
+        with self.subTest(change="owner"):
+            question = self.answered_list_question()
+            shown = self.rendered_list_read(question, status)
+            with patch.object(staff, "caller_identity", return_value=MORTY.current_session):
+                self.assertEqual(the_list.main(["update", "--id", question.id, "--source", "morty",
+                                                "--owner", OWNER.id]), 0)
+            current = the_list.load(MORTY.id, question.id)
+            self.assertEqual(current.owner, OWNER.id)
+            self.assertEqual(the_list.unread_update(current), the_list.unread_update(question))
+            words = "Please check the narrow layout."
+            with self.assertRaisesRegex(the_list.ListError,
+                                        r"^The question recipient changed\. Check it again before sending\.$"):
+                _ = list_page.submit(root, urlencode({**shown, "words": words}), status)
+            refused = the_list.load(MORTY.id, question.id)
+            self.assertIs(refused.state, the_list.ItemState.ANSWERED)
+            self.assertEqual(the_list.unread_answer_ids(refused), the_list.unread_answer_ids(question))
+            self.assertNotIn(shown["request"], the_list.feedback_requests(refused))
+            self.assertFalse(the_list.has_mark_read_receipt(refused, shown["request"], words))
+            self.assertEqual(refused, current)
+            _ = list_page.submit(root, urlencode(shown), status)
+            saved = the_list.load(MORTY.id, question.id)
+            self.assertIs(saved.state, the_list.ItemState.CLOSED)
+            self.assertFalse(the_list.unread_answer_ids(saved))
+            self.assertTrue(the_list.has_mark_read_receipt(saved, shown["request"], ""))
 
     def test_answer_returns_a_parked_item_with_its_current_parking(self) -> None:
         root = self.root / "reviews"
@@ -10639,6 +11411,25 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                     list_page.deliver(list_page.submit(root, fields, status))
                     send.assert_not_called()
                 self.assertEqual(the_list.load(MORTY.id, item.id).questions, current.questions)
+
+        with self.subTest(retry="prepared question names the replacement picture"):
+            old, new = self.register_picture_links("Replace the picture", "Replace the picture")
+            directory = images.images_root(root)
+            _ = images.replace_older_copies(root, image_store.read_record(directory / new.split("=")[-1]))
+            item = self.add("Keep the words of the prepared Ask")
+            words = f"Check {new}"
+            fields = self.fields(item, "question", words=words)
+            target = the_list.list_question_target(MORTY.id, item, MORTY.id)
+            saved = target.saved(question_record.Question("Q1", NOW.isoformat(), words))
+            path = status.path(saved.page(), saved.source.row)
+            path.mkdir()
+            with self.assertRaisesRegex(question_record.AnswerRefused, "cannot read the question delivery record"):
+                _ = list_page.submit(root, urlencode(fields), status)
+            path.rmdir()
+            before = the_list.load(MORTY.id, item.id)
+            with self.assertRaisesRegex(the_list.ListError, "this request already has a different action or words"):
+                _ = list_page.submit(root, urlencode({**fields, "words": f"Check {old}"}), status)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before)
 
     def test_restart_resends_a_ready_question_from_before_the_keeper_flag(self) -> None:
         root = self.root / "reviews"
