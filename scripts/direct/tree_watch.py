@@ -116,21 +116,27 @@ def content(path: bytes) -> bytes:
         return b"link " + os.readlink(path)
     if os.path.isfile(path):
         with open(path, "rb") as handle:
-            return hashlib.sha256(handle.read()).digest()
+            return hashlib.file_digest(handle, "sha256").digest()
     return b"absent"
 
 
 def blob(path: bytes) -> bytes:
     """Git's entry for a present file; empty when absent."""
     if os.path.islink(path):
-        data, mode = os.readlink(path), b"120000"
-    elif os.path.isfile(path):
-        with open(path, "rb") as handle:
-            data = handle.read()
-        mode = b"100755" if os.access(path, os.X_OK) else b"100644"
-    else:
+        return b"120000 blob " + git_blob_id(os.readlink(path)).encode()
+    if not os.path.isfile(path):
         return b""
-    return mode + b" blob " + git_blob_id(data).encode()
+    with open(path, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        digest = hashlib.sha1(b"blob %d\0" % size, usedforsecurity=False)
+        remaining = size
+        while chunk := handle.read(min(256 * 1024, remaining)):
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if remaining or handle.read(1):
+            raise OSError(f"file size changed while hashing: {os.fsdecode(path)}")
+    mode = b"100755" if os.access(path, os.X_OK) else b"100644"
+    return mode + b" blob " + digest.hexdigest().encode()
 
 
 class TreeInputs:
@@ -213,7 +219,8 @@ class TreeInputs:
         status = run("git", "--no-optional-locks", "-C", self.top, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames")
         changed = sorted({entry[3:] for entry in status.split(b"\0") if len(entry) > 3 and not entry[3:].startswith(self.own)})
         entries: dict[bytes, bytes] = {}
-        if self.package or watch:
+        package_cache = cache and bool(self.package)
+        if package_cache or watch:
             try:
                 tree = run("git", "--no-optional-locks", "-C", self.top, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
             except subprocess.SubprocessError:
@@ -226,6 +233,8 @@ class TreeInputs:
                     entry, path = line.split(b"\t", 1)
                     entries[path] = entry
             for path in changed:
+                if not ((package_cache and self.counts(path)) or (watch and self.watched(path))):
+                    continue
                 entry = blob(os.path.join(self.top, path))
                 if entry:
                     entries[path] = entry

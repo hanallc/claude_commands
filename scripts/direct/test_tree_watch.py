@@ -124,12 +124,37 @@ class TreeWatchTests(TreeWatchFixture):
                 self.assert_fires(process, fired, before)
 
     def test_out_of_scope_edit_table_does_not_fire(self) -> None:
-        for relative in ("docs/design.md", "plans/work.md", "scripts/helper.py",
-                         "unrelated/src/lib.rs", "session/board.log"):
+        for relative, sparse_size in (("docs/design.md", 0), ("plans/work.md", 0), ("scripts/helper.py", 0),
+                                      ("unrelated/src/lib.rs", 0), ("session/board.log", 0),
+                                      ("unrelated/trace.json", 2 * 1024**3)):
             with self.subTest(path=relative):
                 process, fired, before = self.start_watcher(os.getpid())
                 path = self.root / relative
-                _ = path.write_text(path.read_text() + "changed\n")
+                if sparse_size:
+                    path.touch()
+                    os.truncate(path, sparse_size)
+                    limit = (
+                        "import os, resource, sys\n"
+                        "limit = 1024**3\n"
+                        "resource.setrlimit(resource.RLIMIT_AS, (limit, limit))\n"
+                        "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                    )
+                    for package in ("--workspace", "unrelated"):
+                        arguments = [str(tree_watch.__file__), "--key", "--with-tree-content",
+                                     *self.key_arguments(package)]
+                        metadata = json.dumps(self.metadata)
+                        limited = subprocess.run(
+                            [sys.executable, "-c", limit, *arguments], input=metadata, env=self.environment,
+                            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+                        )
+                        self.assertEqual(limited.returncode, 0, limited.stdout + limited.stderr)
+                        unlimited = subprocess.run(
+                            [sys.executable, *arguments], input=metadata, env=self.environment,
+                            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+                        )
+                        self.assertEqual(limited.stdout, unlimited.stdout)
+                else:
+                    _ = path.write_text(path.read_text() + "changed\n")
                 self.assert_observes_without_firing(process)
                 self.assertFalse(fired.exists(), "out-of-scope edit cancelled the run")
                 self.assertEqual(self.key(), before)
