@@ -17690,6 +17690,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_accounts_order_keeps_known_outcomes_at_the_post_limit(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=2\nstudio_order_reply_seconds=0.5\n")
         _ = write_config_fixture(conf.path("machines"))
+        holder = fixture_member("showrunner", name="tile")
+        caller = roster.ClaudeSession(holder.current_session)
         send = self.root / "send.py"
         _ = send.write_text(
             "import signal, sys\n"
@@ -17699,7 +17701,10 @@ addEventListener('DOMContentLoaded', async () => {
             + "status, code = {'codex:ok': ('SENT: fixture', 0), 'codex:queue': ('QUEUED: offline', 1),\n"
             + "                'codex:repeat': ('SKIPPED: repeat window', 0),\n"
             + "                'codex:refused': ('REFUSED: no route', 2),\n"
-            + "                'codex:stopped': ('SENT: sent to tile', 0)}[address]\n"
+            + "                'codex:stopped': ('SENT: socket receipt', 0)}[address]\n"
+            + "if address == 'codex:stopped':\n"
+            + "    assert '--report-recipient' in sys.argv\n"
+            + f"    print('SEND_WORKER_HOLDER: {holder.id}', file=sys.stderr)\n"
             + "print(status)\nraise SystemExit(code)\n", encoding="utf-8")
         entries = [roster.RosterEntry("natedev", "codex", "freestanding", name, "running",
                                     roster.Messageable(f"codex:{name}"), str(self.root), roster.NoShowrunner(),
@@ -17707,7 +17712,7 @@ addEventListener('DOMContentLoaded', async () => {
                    for name in ("ok", "queue", "repeat", "refused", "slow")]
         entries.append(roster.RosterEntry(
             "natedev", "codex", "worker", "stopped", "stopped", roster.Messageable("codex:stopped"),
-            str(self.root), roster.NoShowrunner(), roster.UnderDirector("tile", "tile", "session:tile"),
+            str(self.root), roster.UnderShowrunner("tile", "tile", roster.sender_address(caller)), roster.NoDirector(),
             roster.WorkerAssignment("impl", str(self.root)), thread=roster.CodexThread("stopped")))
         peer_done = threading.Event()
 
@@ -17719,6 +17724,7 @@ addEventListener('DOMContentLoaded', async () => {
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
+              patch.object(roster, "sender_identity", return_value=caller),
               patch.object(roster, "roster", return_value=roster.Roster(entries, [])),
               patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')),
               patch.object(broadcast, "_peer_recipients", side_effect=slow_roster),

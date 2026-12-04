@@ -56,6 +56,33 @@ class StudioRoleOrderTests(StaffTestCase):
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "review_links.conf", overrides)
 
+    def test_studio_order_report_names_the_worker_holder(self) -> None:
+        self._write_order_config("studio_order_seconds=60\n")
+        leader = fixture_member("showrunner", name="fixture")
+        director = fixture_member("unit", name="fixture-director", parent=leader.id,
+                                  worktree=staff.PresentWorktree("natedev", self.root))
+        member = fixture_worker("impl", director.id)
+        caller = roster.ClaudeSession(leader.current_session)
+        worker_address = f"staff:{member.id}"
+
+        def run_send(address: str, _sender: str, _text: str, *route: str,
+                     deadline: float) -> subprocess.CompletedProcess[str]:
+            self.assertGreater(deadline, time.monotonic())
+            self.assertIn("--report-recipient", route)
+            receipt = f"SEND_WORKER_HOLDER: {director.id}\n" if address == worker_address else ""
+            return subprocess.CompletedProcess([], 0, "SENT: socket receipt\n", receipt)
+
+        with (patch.object(roster, "machine_name", return_value="natedev"),
+              patch.object(roster.remote, "other_machine", return_value="mac"),
+              patch.object(shutdown, "_apply_role_workers", return_value=shutdown.RoleWorkerResult(set(), [])),
+              patch.object(broadcast, "_read_roster", return_value=roster.Roster([], [])),
+              patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
+              patch.object(broadcast, "_run_send", side_effect=run_send)):
+            result = shutdown.run_role_order("pause", "workers", expected="", caller=caller)
+        session = f"{member.name} [{worker_address}]"
+        self.assertIn(broadcast.SessionDelivery(session, "forwarded", director.name), result.deliveries)
+        self.assertEqual(result.detail, f"{session} - sent to {director.name}")
+
     def test_mac_sends_the_order_only_within_the_ssh_startup_allowance(self) -> None:
         self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
                                  + "studio_order_reply_seconds=1\n")

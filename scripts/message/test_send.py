@@ -10428,13 +10428,43 @@ class PaneWorkerMessageTests(unittest.TestCase):
               mock.patch.object(send, "_send", return_value=send.Result("sent", "fixture")) as forward):
             ordinary = send.deliver_worker_text(worker, staff.snapshot(), "Pause.", sender="nate", timeout=1)
         self.assertEqual(ordinary, send.Result("sent", "fixture"))
-        address = f"staff:{worker.id}"
-        with mock.patch.object(send, "deliver_worker_text", return_value=ordinary):
-            result = self.deliver(address, shutdown.studio_role_message("pause", "workers"),
-                                  "--announcement", "--key", f"{shutdown.STUDIO_ORDER_QUEUE_KEY}:{address}")
-        self.assertEqual(result, send.Result("sent", f"sent to {director.name}"))
         options = cast(send.Options, forward.call_args.args[0])
         self.assertEqual(options.selection, send.WorkerHolderRecipient(f"session:{director.current_session}", director.id))
+
+    def test_ordinary_keyed_announcement_keeps_the_delivery_result(self) -> None:
+        address = f"staff:{self.row.id}"
+        receipt = send.Result("sent", "socket receipt")
+        with mock.patch.object(send, "deliver_worker_text", return_value=receipt):
+            result = self.deliver(address, "Maintenance starts soon.", "--announcement",
+                                  "--key", f"{shutdown.STUDIO_ORDER_QUEUE_KEY}:{address}")
+        self.assertEqual(result, receipt)
+
+    def test_worker_holder_receipt_survives_local_and_peer_delivery(self) -> None:
+        worker = self.row
+        address = f"staff:{worker.id}"
+
+        def capture(arguments: list[str]) -> tuple[int, str, str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                code = send.main(arguments)
+            return code, output.getvalue(), errors.getvalue()
+
+        def run_ssh(command: list[str], stdin: str, timeout: float) -> tuple[int, str, str]:
+            self.assertGreater(timeout, 0)
+            self.assertEqual(command[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
+            args = shlex.split(command[-1])[2:]
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture", "CODEX_THREAD_ID": "peer-runtime"}):
+                return capture([*args, "--text", stdin])
+
+        _ = write_config_fixture(self.fixture.root / "conf/machines.conf")
+        for route, detail in ((["--here"], "socket receipt"), (["--machine", "mac"], "on mac: socket receipt")):
+            with (self.subTest(route=route),
+                  mock.patch.object(send, "deliver_worker_text", return_value=send.Result("sent", "socket receipt")),
+                  mock.patch.object(send, "run", side_effect=run_ssh) as ssh):
+                code, output, errors = capture([*route, "--to", address, "--from", "nate", "--report-recipient",
+                                                "--text", "Maintenance starts soon."])
+                self.assertEqual(ssh.call_count, int(route[0] == "--machine"))
+            self.assertEqual((code, output), (0, f"SENT: {detail}\n"))
+            self.assertIn(f"SEND_WORKER_HOLDER: {self.fixture.parent.id}", errors.splitlines())
 
     def test_resume_replaces_pause_in_the_offline_worker_directors_queue(self) -> None:
         from scripts.herdr import worker_panes
@@ -10497,6 +10527,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
                 self.assertEqual(ssh.call_count, int(is_peer))
                 delivery, = deliveries
+                assert isinstance(delivery, broadcast.SessionDelivery)
                 self.assertEqual(delivery.outcome, "skipped", delivery.detail)
                 self.assertIn(f"{director.name} is the caller", delivery.detail)
                 self.assertEqual(send.pending(f"staff:{director.id}"), "")

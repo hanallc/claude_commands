@@ -5553,6 +5553,9 @@ def recipient_report(errors: str) -> tuple[str, str]:
     return receiver, "\n".join(diagnostics)
 
 
+WORKER_HOLDER_REPORT = "SEND_WORKER_HOLDER: "
+
+
 def remote(message: Message, host: str, options: Options) -> Result:
     """Forward delivery and queue ownership; this invocation owns its accounting."""
     selection = options.selection
@@ -5629,9 +5632,10 @@ def remote(message: Message, host: str, options: Options) -> Result:
     code, out, err = run(command, message.text, send_budget.remote_seconds(options.timeout))
     receiver, err = recipient_report(err)
     error_lines = err.splitlines()
+    holder_reports = [line for line in error_lines if line.startswith(WORKER_HOLDER_REPORT)]
     repeat_guard_held = REPEAT_GUARD_REPORT in error_lines
-    if repeat_guard_held:
-        err = "\n".join(line for line in error_lines if line != REPEAT_GUARD_REPORT)
+    if repeat_guard_held or holder_reports:
+        err = "\n".join(line for line in error_lines if line != REPEAT_GUARD_REPORT and line not in holder_reports)
     failure: FailureText = NO_FAILED_PUSH
     if message.to == USER and "send.py: failed push JSON: " in err:
         if isinstance(options.action, NoUserRecipient):
@@ -5645,6 +5649,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return UncertainRelayDelivery("failed", f"ssh {host}: {why}")
         return Result("held" if isinstance(failure, FailedPush) and failure.held else "failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
+    if parsed.outcome == "sent" and options.report_recipient and len(holder_reports) == 1:
+        print(holder_reports[0], file=sys.stderr)
     if parsed.outcome == "absent" and not options.skip_closed:
         return Result("failed", f"ssh {host}: unexpected ABSENT result")
     detail = parsed.detail
@@ -7439,9 +7445,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                                          excluded_session=options.excluded_session,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt)
             assert isinstance(result, Result)
-            if (announcement and key == f"studio-role-order:{options.to}" and result.outcome == "sent"
-                    and not isinstance(result, PaneTextDelivered) and (holder := membership.parent_of(route.row)) is not None):
-                result = result._replace(detail=f"sent to {holder.name}")
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float) -> Result:
@@ -7597,6 +7600,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         log(replace(message, to=reported_to), result, started, log_route)
     if options.report_recipient:
         print("SEND_RECIPIENT: " + (result.receiver or reported_to), file=sys.stderr)
+        if (isinstance(route, PaneWorkerRecipient) and result.outcome == "sent" and not isinstance(result, PaneTextDelivered)
+                and (holder := membership.parent_of(route.row)) is not None):
+            print(WORKER_HOLDER_REPORT + holder.id, file=sys.stderr)
     return result._replace(receiver="")
 
 

@@ -141,6 +141,16 @@ class SessionDelivery(NamedTuple):
         return f"{self.session} - {self.outcome}" + (f": {self.detail}" if self.detail else "")
 
 
+@dataclass(frozen=True)
+class WorkerHolderDelivery:
+    session: str
+    holder_id: staff.StaffId
+    outcome: Literal["forwarded"] = "forwarded"
+
+
+BroadcastSessionDelivery = SessionDelivery | WorkerHolderDelivery
+
+
 def decode_session_deliveries(value: object) -> tuple[SessionDelivery, ...]:
     if not isinstance(value, list):
         raise ValueError("The broadcast reply has no delivery list.")
@@ -349,11 +359,11 @@ def broadcast(
 
 
 def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple[str, ...],
-                      deadline: float, *, address: str, message_key: str) -> SessionDelivery:
+                      deadline: float, *, address: str, message_key: str) -> BroadcastSessionDelivery:
     label = recipient.label()
     try:
         options = (*route, "--key", message_key) if message_key else route
-        done = _run_send(address, sender, text, *options, deadline=deadline)
+        done = _run_send(address, sender, text, *options, "--report-recipient", deadline=deadline)
     except (TimeoutError, subprocess.TimeoutExpired):
         return SessionDelivery(label, "not confirmed", "Delivery timed out.")
     except OSError as error:
@@ -362,10 +372,10 @@ def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple
     if isinstance(result, send_result.ConfirmedSendOutcome):
         outcome, detail = result.header.outcome, " ".join(result.header.detail.split())
         if outcome == "sent":
-            if detail.startswith("on "):
-                detail = detail.partition(": ")[2]
-            if detail.startswith("sent to "):
-                return SessionDelivery(label, "forwarded", detail.removeprefix("sent to "))
+            holders = [line.removeprefix("SEND_WORKER_HOLDER: ") for line in done.stderr.splitlines()
+                       if line.startswith("SEND_WORKER_HOLDER: ")]
+            if len(holders) == 1 and holders[0]:
+                return WorkerHolderDelivery(label, staff.StaffId(holders[0]))
             return SessionDelivery(label, "sent")
         if outcome in ("queued", "kept"):
             return SessionDelivery(label, "kept", detail)
@@ -396,7 +406,7 @@ def _peer_recipients(membership: staff.StaffSnapshot) -> roster.Roster:
 
 def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, message_kind: SessionMessageKind,
                   *, deadline: float, caller: roster.SenderIdentity | None = None,
-                  queue_key: str = "") -> tuple[SessionDelivery, ...]:
+                  queue_key: str = "") -> tuple[BroadcastSessionDelivery, ...]:
     """Send messages and report every known recipient within the time limit."""
     here, peer = roster.machine_name(), roster.remote.other_machine()
     identity = roster.sender_identity(os.environ) if caller is None else caller
@@ -404,12 +414,12 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
     sender_native = caller_address.partition(":")[2]
     saved = _saved_recipients(membership, sender_native)
     saved_addresses = {native: recipient.address for targets in saved.values() for native, recipient in targets.items()}
-    deliveries: list[SessionDelivery] = []
+    deliveries: list[BroadcastSessionDelivery] = []
     pool = ThreadPoolExecutor(max_workers=AT_ONCE)
     try:
         rosters = {pool.submit(_read_roster, roster.ThisMachine(), membership): here,
                    pool.submit(_peer_recipients, membership): peer}
-        sends: dict[Future[SessionDelivery], Recipient] = {}
+        sends: dict[Future[BroadcastSessionDelivery], Recipient] = {}
         while rosters or sends:
             pending = cast(list[Future[object]], [*rosters, *sends])
             ready, _ = wait(pending, timeout=max(0, deadline - time.monotonic()),

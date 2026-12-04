@@ -816,13 +816,22 @@ def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, s
         try:
             seconds = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("studio_order_seconds")
             deadline = worker_lifecycle.effective_deadline(time.monotonic() + seconds)
-            deliveries = broadcast.broadcast_all("nate", finished.message(), current,
-                                                 review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=deadline,
-                                                 caller=caller, queue_key=STUDIO_ORDER_QUEUE_KEY)
+            receipts = broadcast.broadcast_all("nate", finished.message(), current,
+                                              review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=deadline,
+                                              caller=caller, queue_key=STUDIO_ORDER_QUEUE_KEY)
+            deliveries = tuple(_studio_order_delivery(receipt, current) for receipt in receipts)
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             failures.append(f"Studio announcement: {error}")
     failures.extend(delivery.line() for delivery in deliveries if delivery.outcome not in ("sent", "kept"))
     return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished, deliveries)
+
+
+def _studio_order_delivery(receipt: broadcast.BroadcastSessionDelivery, membership: staff.StaffSnapshot
+                           ) -> broadcast.SessionDelivery:
+    if isinstance(receipt, broadcast.WorkerHolderDelivery):
+        holder = membership.by_id(receipt.holder_id)
+        return broadcast.SessionDelivery(receipt.session, "forwarded", holder.name if holder is not None else "its director")
+    return receipt
 
 
 @dataclass(frozen=True)
