@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -443,6 +444,16 @@ def change_image(root: Path, identity: str) -> str:
     return f"/{CHANGE_FOLDER}/{identity}/{file.name}" if file is not None else ""
 
 
+def registered_change_digest(identity: str) -> str:
+    """Hash the image that the change store published."""
+    folder = change_routing.review_root().resolve() / CHANGE_FOLDER
+    image = _checked_image_file(folder / identity) if IDENTITY.fullmatch(identity) else None
+    if image is None:
+        raise ValueError(f"{identity}: no such change image")
+    with image.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
 def copy_page_image(identity: str) -> str:
     """Copy a Mockups page file into the change store and return its new id, or an empty string."""
     if not IDENTITY.fullmatch(identity):
@@ -466,7 +477,19 @@ def remove_change(root: Path, identity: str) -> None:
 
 def register_output(output: Path) -> str:
     """Render command output as a dark terminal image and register it."""
-    text = output.read_text(encoding="utf-8", errors="replace").expandtabs(4)
+    return capture_output(output).identity
+
+
+@dataclass(frozen=True)
+class RegisteredOutput:
+    identity: str
+    input_digest: str
+
+
+def capture_output(output: Path) -> RegisteredOutput:
+    """Register an image and hash the input that produced it."""
+    data = output.read_bytes()
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
     lines = text.splitlines() or [""]
     width = min(1440, max(640, max(map(len, lines)) * 9 + 48))
     with tempfile.TemporaryDirectory(prefix="change-output-") as temporary:
@@ -491,4 +514,4 @@ def register_output(output: Path) -> str:
         window_height = min(4096, max(MIN_OUTPUT_IMAGE_HEIGHT, int(size[1])))
         run_process_group([*chrome, f"--window-size={width},{window_height}", f"--screenshot={shot}", page.as_uri()],
                           timeout=30).check_returncode()
-        return register_change(shot)
+        return RegisteredOutput(register_change(shot), sha256(data).hexdigest())

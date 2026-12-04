@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -181,11 +182,13 @@ class ChangeImageTests(ImagesFixture):
 
     def test_output_registers_a_dark_terminal_image_with_a_private_profile(self) -> None:
         output = self.temporary / "output.txt"
-        _ = output.write_text("$ verify\nAll <checks> passed & ready\n")
+        content = b"$ verify\r\nAll <checks> passed & ready\r"
+        _ = output.write_bytes(content)
 
         def chrome(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             page = Path(arguments[-1].removeprefix("file://"))
             self.assertIn("All &lt;checks&gt; passed &amp; ready", page.read_text())
+            self.assertIn(b"$ verify\nAll &lt;checks&gt; passed &amp; ready\n", page.read_bytes())
             self.assertIn("background:#161b22", page.read_text())
             profile = next(value.split("=", 1)[1] for value in arguments if value.startswith("--user-data-dir="))
             self.assertTrue(Path(profile).is_relative_to(page.parent))
@@ -203,6 +206,21 @@ class ChangeImageTests(ImagesFixture):
         self.assertTrue(image_store.change_image(self.root, identity))
         arguments = cast(list[str], run.call_args.args[0])
         self.assertFalse(Path(arguments[-1].removeprefix("file://")).parent.exists())
+
+        pipe = self.temporary / "output.pipe"
+        os.mkfifo(pipe)
+        writer = [sys.executable, "-c", "from pathlib import Path; import sys; "
+                  + "Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))", str(pipe), content.hex()]
+        with subprocess.Popen(writer) as process:
+            try:
+                with patch("scripts.review_links.image_store.run_process_group", side_effect=chrome):
+                    captured = image_store.register_output(pipe)
+                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, 0)
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+        self.assertTrue(image_store.change_image(self.root, captured))
 
     def test_output_sizes_wrapped_lines_with_a_minimum_height_and_a_cap(self) -> None:
         output = self.temporary / "wrapped.txt"

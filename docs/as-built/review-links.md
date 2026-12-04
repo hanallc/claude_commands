@@ -3880,29 +3880,48 @@ A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
 Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
 Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
-If neither field names an item, publication uses a recorded phase ID such as `l123` or `l123b`.
+If neither field names an item, use the first number in the recorded phase ID, such as `L123`, `l123b`, or `l123p2`.
 For a manual row, pass `change_review.py add --item L123`.
 With `--merged`, `add` uses the matching change row's item before the commit default.
-Fast-track writes `Change-Review-Item: L123` when its reason starts with `List 123:` or `List item 123:`.
-Publication also reads these prefixes in older fast-track commits.
+Fast-track writes `Change-Review-Item: L123` when its reason names one item.
+Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
+Publication also reads these forms in older fast-track commits.
+The reason must start with an item reference that begins with `List` or `Item`.
+References, parenthesized notes, and list separators can continue the list.
+Outside a note, the first other word or colon ends the list.
+A bare item ID must be a separate word with uppercase `L` directly before the digits.
+A range needs a dash with no spaces and an end above its start.
+An invalid range names no item and gives a warning.
+Each row needs its own item when the reason names a range or several items.
+This includes `Items 1671-1673:`, `List 123, 124:`, and `List 123 (with List 124):`.
+A row without its own item gets a separate item. The warning names the items in the reason.
 Publication attaches each review key to the named work item and saves that number in the row.
 The work item can contain many review keys and can be Closed.
 The link preserves the unread state of a Closed item.
-If the named item is unavailable or another item already holds the key, publication leaves the cell empty and reports the reason.
+If the row names an unavailable item, publication reports the bad cell and tries the commit default and the phase.
+If another item already holds the key, publication reports the conflict and leaves the cell empty.
 When work has no named item, publication uses a direct `ListItem.reviews` key that identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
 This also applies when the named item already holds the old key.
 If an existing link is ambiguous, publication leaves the Item cell empty and reports the conflict.
 Publication creates a separate item when the work has no named item and no item holds its key.
-A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A second edit saves the item number. If that edit fails, publication removes the links it added and retains other List edits.
+Repeat the command to finish publication after a failed write or an interrupted process.
+The retry checks the Review Item cell and the List link before it clears the pending publication.
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
+Pass `--list PATH` for a Review file outside the configured Review folder.
 The command moves the link to the work item and updates the Review Item cell.
 The command preserves the work item's state and unread flag.
-The command removes the separate item only if it still matches its original publication and no other record refers to it.
-The command checks the configured Review folder and the Review files named by registered productions.
-The command refuses the move if it cannot read or validate a discovered Review file.
-A failed write restores the original files.
-A repeat of the same command keeps a completed move.
+The command refuses a separate item with Nate's answer or verdict. It also refuses a verdict saved only on the Review row.
+If Nate only read the change, the move writes a `Read change OWNER/C123` line in the work item's log.
+The command refuses the entire move if the separate item has unrelated activity or another saved record refers to it.
+The command checks the configured Review folder, sibling lists, production documents, and registered external Review files.
+It also checks Review files tracked in the Git repository that contains the configured Review folder.
+The command cannot find an untracked Review file outside these sources if it predates the registry.
+The command refuses the entire move if it cannot read or validate a discovered Review file.
+A failed write restores the original files when possible.
+If the command cannot restore the separate item, it retains the saved work item and Review row.
+Repeat the command to finish the move or its pending commit. The commit includes only the move's Review changes.
 A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
