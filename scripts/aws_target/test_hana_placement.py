@@ -903,6 +903,10 @@ class HanaGpuPlacementTests(CostFixture):
     def test_nextest_mode_selects_the_granted_spot_types(self) -> None:
         from scripts.aws_target import gpu_size_trial
 
+        with self.gpu_settings.open('a') as config:
+            _ = config.write('hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.24,"g6.2xlarge":0.29}\n'
+                             + '# range: 0.01..6\ngpu_size_trial_limit_usd=6\n'
+                             + '# whole: 10..120\nhana_gpu_lifetime_minutes=90\n')
         for mode, types in (('none', ('c7a.4xlarge',)), ('only', ('g4dn.2xlarge', 'g6.2xlarge'))):
             with self.subTest(mode=mode):
                 exclusion = ('-E', 'not (group(=gpu) | group(/^gpu-/))') if mode == 'none' else ()
@@ -922,6 +926,9 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(request.fields()['gpu_test_mode'], mode)
                 self.assertEqual(request.arguments, (*self.command[3:], *exclusion))
                 self.assertEqual(gpu_size_trial.nextest_request({'hana_nextest': request.fields()}), request)
+                caps = {'c7a.4xlarge': Decimal('0.25')} if mode == 'none' else {
+                    'g4dn.2xlarge': Decimal('0.24'), 'g6.2xlarge': Decimal('0.29')}
+                self.assertEqual(gpu_size_trial.hana_nextest_limits(request).spot_max_usd_per_hour, caps)
                 claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
                 with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
                     receipt = gpu_size_trial.cleanup_receipt(self.trials / claim)

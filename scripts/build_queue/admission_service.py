@@ -5478,6 +5478,7 @@ class AdmissionServer:
                 unit=identity.unit, project=project, execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
+                assignment_key=key if hana_gpu else "",
                 remote_claim=(saved.provider if assignment.destination.target in ("mac", "hana-gpu")
                               else placement.NoProviderClaim()),
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
