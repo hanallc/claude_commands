@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 import fcntl
@@ -126,7 +126,7 @@ sys.meta_path.insert(0, ObserveImports())
 print("placement image", flush=True)
 """)
         write_memory_config(root / "build_admission.conf")
-        _ = (root / "build_targets.conf").write_text(
+        _ = write_config_fixture(root / "build_targets.conf",
             "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
             + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
             + UNREACHABLE_WAIT_FIXTURE)
@@ -827,10 +827,11 @@ print("placement image", flush=True)
                     _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                     _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                     _ = write_config_fixture(fixture.root / "mac_test.conf",
-                        f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                    _ = (fixture.root / "build_targets.conf").write_text(
+                        f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                    _ = write_config_fixture(fixture.root / "build_targets.conf",
                         "targets=natedev,mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                        + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+                        + "kind.natedev=local\nplatform.natedev=linux\n"
+                        + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
                 occupied = fixture.occupy_host()
                 fixture.free(0)
                 request = fixture.request()
@@ -1042,10 +1043,11 @@ print("placement image", flush=True)
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
-                    f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                _ = (fixture.root / "build_targets.conf").write_text(
+                    f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                    + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+                    + "kind.natedev=local\nplatform.natedev=linux\n"
+                    + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
                 finish_probe = threading.Event()
                 _ = fixture.callback(finish_probe.set)
@@ -1107,10 +1109,10 @@ print("placement image", flush=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             settings = fixture.root / "mac_test.conf"
             _ = write_config_fixture(settings,
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                + UNREACHABLE_WAIT_FIXTURE)
+                + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
             command = ["cargo", "nextest", "run"] if from_runner else ["cargo", "check"]
             request = fixture.request(step=command[1])
             saved = fixture.root / "assignment.json"
@@ -1263,8 +1265,8 @@ print("placement image", flush=True)
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             _ = write_config_fixture(fixture.root / "mac_test.conf",
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                 + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
@@ -1301,10 +1303,11 @@ print("placement image", flush=True)
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
             _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
             _ = write_config_fixture(fixture.root / "mac_test.conf",
-                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-            _ = (fixture.root / "build_targets.conf").write_text(
+                f"linux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+                + "kind.natedev=local\nplatform.natedev=linux\n"
+                + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
             request = fixture.request(step="check")
             fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                 key, fixture.clock.now(), "the test has not published provider evidence")
@@ -1333,8 +1336,8 @@ print("placement image", flush=True)
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
-                    f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-                _ = (fixture.root / "build_targets.conf").write_text(
+                    f"linux_only.{fixture.root.name}=\n", template="mac_test")
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
@@ -1362,8 +1365,8 @@ print("placement image", flush=True)
         _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
         _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
         _ = write_config_fixture(fixture.root / "mac_test.conf",
-            f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
-        _ = (fixture.root / "build_targets.conf").write_text(
+            f"linux_only.{fixture.root.name}=\n", template="mac_test")
+        _ = write_config_fixture(fixture.root / "build_targets.conf",
             "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
             key, fixture.clock.now(), "the test has not published provider evidence")
@@ -1730,7 +1733,8 @@ print("placement image", flush=True)
 
     def test_build_generation_precedes_history_and_survives_transport_reconnect(self) -> None:
         for expired_cache in (False, True):
-            with self.subTest(expired_cache=expired_cache), AdmissionFixture() as fixture:
+            with (self.subTest(expired_cache=expired_cache), AdmissionFixture() as fixture,
+                  ExitStack() as cleanups):
                 owner = fixture.request()
                 profile: records.InferFromArgv | wire.Profile = records.INFER_FROM_ARGV
                 if expired_cache:
@@ -1739,6 +1743,7 @@ print("placement image", flush=True)
                         estimated_at=fixture.clock.now() - records.read_memory_config().policy.timing.estimate_refresh_seconds - 1)
                 transport = self.use_transport(fixture, Exchange(reply_bytes(wire.BuildHistoryReply(7))),
                     Exchange(reply_bytes(WAIT), b""), Exchange(reply_bytes(GRANTED)))
+                _ = cleanups.callback(self.doCleanups)
                 def history_peak(*_args: object, **_kwargs: object) -> records.ExpectedPeak:
                     self.assertIsInstance(transport.requests[-1], wire.BuildHistoryRequest)
                     return records.ExpectedPeak(12 * GIB, "fallback", 0)
@@ -1755,7 +1760,6 @@ print("placement image", flush=True)
                 self.assertEqual(first, second)
                 assert isinstance(second.profile, records.StepProfile)
                 self.assertEqual(second.profile.build_history_generation, records.BuildHistoryGeneration(7))
-                self.doCleanups()
 
     def test_cached_build_estimate_keeps_its_original_history_generation(self) -> None:
         with AdmissionFixture() as fixture:

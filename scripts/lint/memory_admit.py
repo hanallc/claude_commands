@@ -35,6 +35,7 @@ from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, Li
 from scripts.lint.build_shape import (BuildShape, recorded_build_shape)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
+from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, MacOnly, PinnedTarget
 from scripts.build_hold.override_guard import require_shared_state_write
 from scripts.lib import conf
@@ -626,7 +627,8 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 @dataclass(frozen=True)
 class UsableAdmissionConfiguration:
     config: MemoryConfig
-    cloud_gate_slots: int
+    cloud_gate_slots: int | None
+    hana_gpu_slots: int | None
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
@@ -644,16 +646,18 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
     try:
         with conf.diagnostics(report=False) as messages:
             settings = conf.read("build_admission")
-            cloud_gate_slots = settings.whole("cloud_gate_slots")
+            registry = conf.read("build_targets")
+            cloud_gate_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands"))
+            hana_gpu_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
             peak_history_share_percent = settings.whole("peak_history_share_percent")
             progress_profile_sweep_seconds = settings.number("progress_profile_sweep_seconds")
             remote_start_hold_seconds = settings.whole("remote_start_hold_seconds")
-        config = records.read_memory_config(report=False)
+        config = records.read_memory_config(report=False, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
-            cloud_gate_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
+            cloud_gate_slots, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
             progress_profile_sweep_seconds, remote_start_hold_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
@@ -2200,9 +2204,13 @@ def start_spacing_after(now: float, policy: AdmissionPolicy) -> NextStartAt:
 
 def gpu_test_reservation(row: Reservation, gpu: GpuTestSlots) -> bool:
     """Count an admitted local step of a GPU repository that runs tests."""
+    return gpu.holds(gpu_test_repository(row), row["step"])
+
+
+def gpu_test_repository(row: Reservation) -> str:
+    """Read the repository recorded at admission."""
     waiter = row.get("queue_waiter")
-    repository = waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
-    return gpu.holds(repository, row["step"])
+    return waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
 
 
 def repository_run_owner(row: Reservation | Waiter) -> str:
@@ -2258,7 +2266,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     new_started = False
     gpu = policy.gpu_tests
     # The reservation is the slot: it ends at release or when its owner exits.
-    gpu_used = sum(gpu_test_reservation(row, gpu) for row in inputs.reservations)
+    gpu_used = Counter(gpu.count_key(gpu_test_repository(row))
+                       for row in inputs.reservations if gpu_test_reservation(row, gpu))
     limits = policy.repository_runs
     repository_runs = reserved_repository_runs(inputs, limits)
     run_limit_waiters: dict[str, str] = {}
@@ -2290,7 +2299,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         wait = inputs.local_waits.get(owner)
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
         if "gpu_claim" in row:
-            can_start = local and not remote_start_pending and disk_allows_start and wait is None
+            can_start = local and not remote_start_pending and disk_allows_start and wait is None and limits.enabled
             fits = readable and extra <= remaining
             decision = AdmissionDecision("admit" if can_start else "hold",
                 extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
@@ -2315,8 +2324,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         # A run that already holds a place does not wait behind a new run of its repository (rule 7).
         follows_run_limit = runs is not None and not exempt and run_owner not in runs
         run_wait: records.RunLimitFree | records.RunLimitWait = records.RunLimitFree()
-        if (follows_run_limit and isinstance(limit, records.RepositoryRunLimit)
-                and runs is not None and run_owner not in runs and len(runs) >= limit.maximum):
+        if (isinstance(limit, records.RepositoryRunLimit) and runs is not None
+                and (limit.maximum == 0 or follows_run_limit and len(runs) >= limit.maximum)):
             run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine)
         folder = inputs.cargo_folders.get(owner) if local_route else None
         folder_busy = folder in inputs.occupied_cargo_folders
@@ -2340,7 +2349,10 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         ready = (local and disk_allows_start and wait is None and not remote_start_pending and fresh
                  and (within or readable and clear and room_passes) and (reused or not spacing))
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
-        gpu_wait = GpuSlotWait(gpu_used, gpu.slots) if gpu_step and gpu_used >= gpu.slots else GpuSlotFree()
+        gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
+        gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit)
+                    if gpu_step and gpu_limit is not None and gpu_used[gpu_key] >= gpu_limit
+                    else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
         ahead = first_held_other_than_gpu if GPU_WAIT_MAY_PASS and not gpu_step else first_held
         if follows_run_limit and (limited := first_held_by_run_limit.get(repository)) is not None:
@@ -2377,7 +2389,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         if can_start:
             memory_head_seen = True
             remaining += held + released - need
-            gpu_used += gpu_step
+            gpu_used[gpu_key] += gpu_step
             if runs is not None:
                 runs.add(run_owner)
             if not reused:

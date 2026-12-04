@@ -34,7 +34,7 @@ from typing import ClassVar, cast, override
 from scripts.lint import memory_admit as gate
 
 from scripts.lint.memory_test_support import (
-    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_pressure_reading,
+    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
@@ -614,6 +614,9 @@ class AdmissionFixture(ExitStack):
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})
+
+    def configure_cloud_lanes(self, maximum: int) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", f"lanes.claude-aws.claude_commands={maximum}\n")
 
     def scope_events(self) -> ScopeEvents:
         events = ScopeEvents(self.server.epoll)

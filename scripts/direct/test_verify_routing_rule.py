@@ -259,7 +259,7 @@ class RemoteCommandTests(VerifySshTargetsFixture):
 
 def add_peer_target(root: Path) -> None:
     """Register a second Mac target."""
-    _ = write_config_fixture(root / "linux.conf", "offload=on\nhost=fake-peer\nlinux_only.case=\nlinux_only.hana=\n",
+    _ = write_config_fixture(root / "linux.conf", "host=fake-peer\nlinux_only.case=\nlinux_only.hana=\n",
                              template="mac_test")
     targets_file = root / "build_targets.conf"
     _ = targets_file.write_text(targets_file.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
@@ -298,7 +298,7 @@ raise SystemExit(75)
             repository = eligibility.repository_identity(self.root)
             assert isinstance(repository, eligibility.KnownRepository), repository
             _ = write_config_fixture(settings,
-                f"enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
+                f"execution_transport=hana-control\nhost=fake-hana\n"
                 + f"repository_identity={repository.key}\nkinds=check,lint\nstep_memory_gib=24\n", template="hana_aws")
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
                 "--package", "sample", "--settings", str(settings), "--target", "peer",

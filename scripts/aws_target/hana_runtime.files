@@ -23,6 +23,7 @@ scripts/alerts/switch.py
 scripts/astra/astra_work.py
 scripts/astra/design_roles.py
 scripts/aws_target/__init__.py
+scripts/aws_target/config.py
 scripts/aws_target/gate_pin.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
@@ -31,6 +32,7 @@ scripts/aws_target/hana_result.py
 scripts/aws_target/hana_runner.py
 scripts/aws_target/hana_runner_entry.py
 scripts/aws_target/hana_source.py
+scripts/aws_target/machines.py
 scripts/berth/work_order.py
 scripts/build_hold/build_hold.py
 scripts/build_hold/override_guard.py

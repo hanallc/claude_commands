@@ -28,6 +28,7 @@ from scripts.aws_target.controller_lock import HanaCommandAccess, hana_command_l
 from scripts.aws_target.ledger_test_support import CostFixture, git_only, install_hana_spending_settings, text_setting
 from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_lifecycle_image
 from scripts.build_targets import build_targets, target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.build_queue import admission_protocol as wire, admission_records as records, placement
 from scripts.buildlog import store
 from scripts.lib import conf, process_start
@@ -35,7 +36,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.build_hold.owning_session import OwningSession
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -69,7 +70,7 @@ class HanaPlacementTests(CostFixture):
         _ = self.workload.write_text(self.workload.read_text()
             + f'execution_transport=hana-control\nrepository_identity={KEY}\nkinds=check,lint\n'
             + f'# whole: 1..5\npreview_max_age_s={PREVIEW_SECONDS}\n'
-            + '# whole: 1..1\nmax_steps=1\n')
+            )
         self.clock = TestClock()
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(self.clock.now, (), 'private inventory', True))
@@ -155,10 +156,10 @@ class HanaPlacementTests(CostFixture):
             _ = target_config.read_execution_transport(self.target)
 
     def test_disabled_and_wrong_repository_create_no_provider_calls(self) -> None:
-        text_setting(self.workload, 'enabled', 'off')
+        self.configure_targets('enabled.hana-aws=off')
         self.assertEqual(hana.fixed_policy(hana.HanaControlTransport(self.workload, 'fixture-hana'), str(self.root), 'check'),
             hana.HanaStepRefused('off'))
-        text_setting(self.workload, 'enabled', 'on')
+        self.configure_targets('enabled.hana-aws=on')
         with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('hana', 'wrong-origin')):
             self.assertEqual(hana.fixed_policy(hana.HanaControlTransport(self.workload, 'fixture-hana'), str(self.root), 'check'),
                 hana.HanaStepRefused('repo'))
@@ -674,15 +675,15 @@ class HanaGpuPlacementTests(CostFixture):
         self.trials = self.root / 'trials'
         gpu_target = target_config.SshTarget('hana-gpu', 'linux', self.gpu_settings)
         _ = self.gpu_settings.write_text(
-            'enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
-            + f'hana_gpu_repository={KEY}\nhana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
-            + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
+            'execution_transport=hana-gpu\n'
+            + f'hana_gpu_repository={KEY}\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
+            + 'machines=c7a.4xlarge cpu 16\n'
             + '# range: 1..60\napi_timeout_s=30\n')
         self.account_dir.mkdir(parents=True)
         self.grants = self.account_dir / 'gate-deployment.json'
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge'],
                                               'instance_types': ['c7a.4xlarge']}))
-        _ = (self.root / 'build_targets.conf').write_text(
+        _ = write_config_fixture(self.root / 'build_targets.conf',
             'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
             + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
             + f'settings.hana-gpu={gpu_target.settings}\n' + UNREACHABLE_WAIT_FIXTURE)
@@ -743,12 +744,11 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(self.candidate(command=(*self.command, option)).eligibility,
                                  placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
 
-    def test_refuses_when_setup_is_off_or_missing_a_type(self) -> None:
+    def test_fixed_gpu_policy_checks_the_grant_types_and_standard_spot_price_caps(self) -> None:
         from scripts.aws_target import gpu_size_trial
         from scripts.lib import conf
 
         grants = self.grants.read_text()
-        settings = self.gpu_settings.read_text()
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         cargo = ('cargo', 'check', '--workspace')
@@ -756,16 +756,43 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
                          placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         _ = self.grants.write_text(grants)
-        with self.subTest(cap=0):
-            _ = self.gpu_settings.write_text(settings.replace('"c7a.4xlarge":0.25', '"c7a.4xlarge":0'))
-            request = gpu_size_trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',),
-                step=gpu_size_trial.CargoStep('check'))
-            with self.assertRaisesRegex(conf.Unusable, 'GPU trial prices must be greater than zero') as refusal:
-                _ = gpu_size_trial.hana_nextest_limits(request)
-            self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
-                             placement.FixedExclusion(str(refusal.exception)))
-        _ = self.gpu_settings.write_text(settings.replace('hana_gpu_route_enabled=on', 'hana_gpu_route_enabled=off'))
-        self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'cap.hana-gpu.hana=0\n')
+        request = gpu_size_trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',),
+            step=gpu_size_trial.CargoStep('check'))
+        with self.assertRaisesRegex(conf.Unusable, 'cap.hana-gpu.hana') as refusal:
+            _ = gpu_size_trial.hana_nextest_limits(request)
+        self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
+                         placement.FixedExclusion(str(refusal.exception)))
+
+    def test_gpu_and_cpu_claims_share_the_four_place_hana_lane(self) -> None:
+        _ = write_config_fixture(self.root / 'build_targets.conf',
+            'lanes.hana-gpu.hana=4\nlanes.hana-gpu.hana.gpu_tests=4\n')
+        three = ('Hana GPU check', 'Hana GPU test', 'Hana GPU build')
+        for gpu_tests in (True, False):
+            self.assertEqual(adapter.hana_claim_refusal(three, gpu_tests=gpu_tests), '')
+            self.assertEqual(adapter.hana_claim_refusal((*three, 'Hana GPU test'), gpu_tests=gpu_tests),
+                             'All Hana GPU claims are in use')
+
+    def test_hana_routes_skip_off_gpu_and_cpu_types(self) -> None:
+        _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace(
+            'g6.2xlarge gpu 8', 'g6.2xlarge gpu 8, g6.4xlarge gpu 16 off').replace(
+            'c7a.4xlarge cpu 16', 'c7a.4xlarge cpu 16, m7a.4xlarge cpu 16 off'))
+        transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
+        self.assertEqual(adapter.gpu_setup(transport), ('g4dn.2xlarge', 'g6.2xlarge'))
+        self.assertEqual(adapter.gpu_setup(transport, standard_spot=True), ('c7a.4xlarge',))
+
+    def test_live_setup_checks_the_switch_and_lane_for_gpu_and_standard_spot(self) -> None:
+        registry = self.root / 'build_targets.conf'
+        transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
+        for overrides in ('enabled.hana-gpu=off\n', 'enabled.hana-gpu=on\nlanes.hana-gpu.hana=0\n'):
+            with self.subTest(overrides=overrides):
+                _ = write_config_fixture(registry, overrides)
+                self.assertEqual(self.candidate().eligibility, placement.AllowedHost())
+                self.assertEqual(self.candidate(kind='check', command=('cargo', 'check')).eligibility,
+                                 placement.AllowedHost())
+                self.assertEqual(adapter.gpu_setup(transport), hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
+                self.assertEqual(adapter.gpu_setup(transport, standard_spot=True),
+                                 hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str | TypeError, *, error_after_service: bool = False,
                      confirm_cleanup: bool = True, refuse_start: bool = False,
@@ -928,6 +955,15 @@ class HanaGpuPlacementTests(CostFixture):
                     receipt.unlink()
                     receipt.parent.rmdir()
                 _ = self.grants.write_text(grants)
+
+    def test_hana_refuses_an_off_box_type(self) -> None:
+        _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace(
+            'g6.2xlarge gpu 8', 'g6.2xlarge gpu 8 off'))
+        requests: list[object] = []
+        status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', ''), requests=requests)
+        self.assertEqual((status, stdout, requests), (75, '', []))
+        self.assertIn('--box-type g6.2xlarge is off in cloud_gate.conf', stderr)
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
 
     def test_a_cargo_kind_sends_its_judgment_to_a_standard_spot_box(self) -> None:
         from scripts.aws_target import gpu_size_trial
@@ -1131,7 +1167,8 @@ class HanaGpuPlacementTests(CostFixture):
                 if refuse_release:
                     mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
 
-        with self.subTest(case='unexpected error'), mock.patch.object(adapter, 'gpu_claim_limit', return_value=1):
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'lanes.hana-gpu.hana=1\n')
+        with self.subTest(case='unexpected error'):
             path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
             self.assignment = replace(self.assignment, attempt='unexpected-error')
             error = TypeError('fixture nextest error')

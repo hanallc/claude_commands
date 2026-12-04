@@ -27,10 +27,27 @@
     "roots.gate.mac-linux": 67
   },
   "build_targets": {
+    "cap.claude-aws.claude_commands": 49,
+    "cap.hana-gpu.hana": 75,
+    "cap.hana-gpu.hana.gpu_tests": 75,
+    "enabled.claude-aws": 53,
+    "enabled.hana-aws": 34,
+    "enabled.hana-gpu": 3,
+    "enabled.mac": 65,
     "enabled.mac-linux": 72,
+    "lanes.claude-aws.claude_commands": 49,
+    "lanes.hana-gpu.hana": 75,
+    "lanes.hana-gpu.hana.gpu_tests": 75,
+    "lanes.natedev.claude_commands": 52,
+    "lanes.natedev.hana": 51,
+    "lanes.natedev.hana.gpu_tests": 75,
+    "needs.claude-aws.claude_commands": 49,
+    "needs.hana-gpu.hana": 75,
+    "needs.hana-gpu.hana.gpu_tests": 75,
     "notices.mac": 32
   },
   "cloud_gate": {
+    "cap.trial": 80,
     "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
@@ -39,7 +56,9 @@
     "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 91,
     "instance_types.default": 62,
-    "max_gate_minutes": 37
+    "machines": 62,
+    "max_gate_minutes": 37,
+    "test_machines": 78
   },
   "console": {
     "page.accounts.owner": 7,

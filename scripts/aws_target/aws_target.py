@@ -30,10 +30,10 @@ from typing import cast, final
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target import hana_spend, key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -62,11 +62,6 @@ HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
-
-
-def machine_settings() -> tuple[conf.ConfigRead, conf.ConfigRead]:
-    """Read the cloud gate and Hana settings, whose enabled keys switch the two AWS machines."""
-    return conf.read_or_repository('cloud_gate'), conf.read_or_repository('hana_aws')
 
 
 def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
@@ -188,16 +183,13 @@ def file_price_read_action(failures: Sequence[SnapshotFailure], *, key: str) -> 
 
 
 def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Include Hana GPU types when the price configuration has the new key."""
-    hana = values.origin('hana_gpu_instance_types', str.split)
-    return tuple(dict.fromkeys((*values.words('gpu_instance_types'),
-                                *(hana.value if not isinstance(hana, conf.UnavailableValue) else ()))))
+    """Read the GPU types for price reports."""
+    return machines.listed('gpu', values)
 
 
 def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Every type a cloud gate can launch or compare."""
-    return tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'),
-                                *gpu_price_sizes(values))))
+    """Read the CPU and GPU types for price reports."""
+    return (*machines.listed('cpu', values), *gpu_price_sizes(values))
 
 
 def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:
@@ -719,7 +711,7 @@ class AccountRefresh:
         self.start_read = start_read
 
     def tick(self) -> None:
-        if not isinstance(aws_switch(*machine_settings()), AwsOn):
+        if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
@@ -754,7 +746,7 @@ def key_refusal_holds(directory: Path) -> bool:
     refusal = key_refusal.read(directory)
     if isinstance(refusal, key_refusal.NoKeyRefusal):
         return False
-    switch = aws_switch(*machine_settings())
+    switch = aws_switch("claude-aws", "hana-aws", "hana-gpu")
     if not isinstance(switch, AwsOn):
         # An unusable value is no proof that a person turned the machines off.
         if isinstance(switch, AwsOff) and not refusal.off_seen:
@@ -862,9 +854,8 @@ def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecuto
 
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
     """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
-    cloud_gate_settings, hana_settings = machine_settings()
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
-    if not isinstance(aws_switch(cloud_gate_settings, hana_settings), AwsOn):
+    if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
         return 0
     # After a refused key, each call is refused too; only the controller tick clears the record.
     if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
@@ -881,7 +872,7 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
                 continue
             print(f'aws_target: {label} failed: {type(error).__name__}', file=sys.stderr)
             status = max(status, 1)
-    if not isinstance(aws_switch(cloud_gate_settings), AwsOn):
+    if not isinstance(aws_switch("claude-aws"), AwsOn):
         return status
     try:
         placement_snapshot(settings_path, directory)

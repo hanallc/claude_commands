@@ -9,13 +9,13 @@ from typing import Literal
 from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
 from scripts.mac_test.claim_state import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
 
 GATE_MACHINES = ("natedev", "mac-linux", "aws")
 GATE_CALLER_EXCLUSION = "the run asks for it"
-CLOUD_GATE_OFF_REASON = "cloud gates are off (cloud_gate.conf enabled=off)"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
 
@@ -195,6 +195,7 @@ class UnknownAssignedSettingsGeneration:
 
 
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
+LANE_CLOSED = "repository lane is closed"
 # The claim failure reason when the assigned Mac Linux guest took no run.
 MAC_LINUX_NO_ANSWER = "mac_linux_no_answer"
 MAC_LINUX_START_UNCONFIRMED = "mac_linux_start_unconfirmed"
@@ -500,6 +501,7 @@ class HostEvidenceKey:
     settings: ProviderSettings = ConfiguredProviderSettings()
     local_hold_owner: SubmittingOwner | NoLocalHoldOwner = NoLocalHoldOwner()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
+    mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
 
 
 @dataclass(frozen=True)

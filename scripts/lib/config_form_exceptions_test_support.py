@@ -391,7 +391,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "lanes.natedev.widget-enhancements",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
-            "max_runs.natedev.cargo-liner",
             "peak_hold_seconds.test-affected",
             "program_first_peak_gib.hand-made",
             "program_first_peak_gib.rust-analyzer",

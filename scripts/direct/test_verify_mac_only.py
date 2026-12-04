@@ -55,7 +55,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             encoding="utf-8",
         )
         mac_settings = (
-            "offload=on\nhost=mac\n"
+            "host=mac\n"
             + "# range: 5e-324..\nconnect_timeout_s=6\n"
             + "# range: 5e-324..\nleftover_timeout_s=10\n"
             + "# range: 5e-324..\nprobe_timeout_s=15\n"

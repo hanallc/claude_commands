@@ -25,7 +25,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, only_ad
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.cloud_progress import NoCloudProgress
 from scripts.build_queue.progress_profile import NoCounter
-from scripts.build_queue.queue_fixture import fixture_reservation, head_reading, write_memory_config, write_process
+from scripts.build_queue.queue_fixture import fixture_reservation, head_reading, write_process
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import HanaControlTransport
@@ -34,7 +34,7 @@ from scripts.lib import conf, process_start
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, eligibility, mac_test
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 
 def wait_names(groups: Mapping[str, limits_view.WaitGroup]) -> dict[str, list[str]]:
@@ -115,10 +115,8 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertIn(step.folder, {checkout.folder for checkout in limits_view.active_checkouts(base)})
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
-        config = fixture.root / "build_admission.conf"
-        write_memory_config(config, gpu_test_repositories="hana", gpu_test_slots="2")
-        _ = config.write_text(config.read_text() +
-            f"\nmax_runs.{fixture.server.host}.hana={maximum}\nmax_runs.exempt_unit=natemerge\n")
+        _ = write_config_fixture(fixture.root / "build_targets.conf",
+            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\nlanes.exempt_unit=natemerge\n")
 
     def hana_request(self, fixture: AdmissionFixture, step: str = "gate") -> wire.AdmitRequest:
         request = fixture.request(need=0, step=step)
@@ -287,6 +285,10 @@ class BuildLimitsTests(unittest.TestCase):
 
     def test_mac_only_verify_wait_uses_the_machine_that_holds_the_run(self) -> None:
         base = head_reading()
+        explanation = base.explanation
+        policy = explanation.policy
+        base = replace(base, explanation=replace(explanation, policy=replace(policy,
+            repository_runs=replace(policy.repository_runs, by_machine_and_repository={"natedev.hana": 2}))))
         reason = records.RunLimitWait(2, 2, "hana", "natedev")
         step = replace(base.view.waiting[0], project="hana", route=target_config.MAC_ONLY, reason=reason,
                        verify=records.VerifyCall("test", "fixture", 1, 1))
@@ -329,11 +331,31 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertNotIn("hana", shown.mac.off_repositories)
         self.assertEqual(shown.mac.waits, {})
 
+    def test_guest_run_counts_only_against_the_guest_lane(self) -> None:
+        started = process_start.process_start(os.getpid())
+        assert isinstance(started, process_start.Started)
+        scope = claim_state.RepositoryScope("claude_commands")
+        claim: claim_state.ProcessBoundClaim = {"claim_id": "mac-linux-guest", "episode": "episode",
+            "attempt": "attempt", "submitting_session": "guest", "pid": os.getpid(), "proc_start": started.start,
+            "what": "gate", "worktree": "/fixture", "since": "2026-11-22T12:00:00+00:00"}
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", Path("mac.conf")),
+            (targets.Free(),), (claim_state.HeldClaim(scope, Path("/guest.json"), claim),), eligibility.NO_BACKOFF)
+        with AdmissionFixture():
+            mac = limits_view.read_mac(snapshot)
+        base = head_reading()
+        step = records.RunningStep("guest", "guest", "gate", "/fixture", 0, records.MeasuredMemory(0),
+                                   pid=os.getpid(), assignment_target="mac-linux")
+        reading = replace(base, view=replace(base.view, running=(step,)))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), guest_lanes=1)
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=mac)
+        row = next(item for item in shown.repositories if item.name == "claude_commands")
+        self.assertEqual((row.mac.used, row.mac_linux.used), (0, 1))
+
     def test_mac_rules_use_the_file_stamp_and_claim_counts_refresh(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        settings = directory / "mac.conf"
-        _ = settings.write_text("linux_only.hana=\n", encoding="utf-8")
-        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", settings),
+        settings = directory / "build_targets.conf"
+        _ = settings.write_text("enabled.mac=on\nlanes.mac.hana=1\n", encoding="utf-8")
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", directory / "mac.conf"),
                                           (targets.Free(),), (), eligibility.NO_BACKOFF)
         started = process_start.process_start(os.getpid())
         assert isinstance(started, process_start.Started)
@@ -341,16 +363,16 @@ class BuildLimitsTests(unittest.TestCase):
             "submitting_session": "build", "pid": os.getpid(), "proc_start": started.start, "what": "test",
             "worktree": "relative", "since": "2026-11-22T12:00:00+00:00", "remote_host": "fixture-host"}
         held = claim_state.HeldClaim(claim_state.WHOLE_MAC, directory / "claim.json", record)
-        origins = limits_view.Origins()
-        with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read:
-            first = limits_view.read_mac(snapshot, origins)
-            with_claim = limits_view.read_mac(replace(snapshot, claims=(held,)), origins)
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(directory)}),
+              mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read):
+            first = limits_view.read_mac(snapshot)
+            with_claim = limits_view.read_mac(replace(snapshot, claims=(held,)))
             read.assert_called_once_with(settings)
-            _ = settings.write_text("linux_only.bevy_brp=\n", encoding="utf-8")
-            changed = limits_view.read_mac(snapshot, origins)
+            _ = settings.write_text("enabled.mac=on\nlanes.mac.bevy_brp=1\n", encoding="utf-8")
+            changed = limits_view.read_mac(snapshot)
             self.assertEqual(read.call_count, 2)
             settings.unlink()
-            unavailable = limits_view.read_mac(snapshot, origins)
+            unavailable = limits_view.read_mac(snapshot)
             self.assertEqual(read.call_count, 2)
         self.assertEqual((first.limits, first.claims), ({"hana": 1}, ()))
         self.assertEqual(with_claim.limits, first.limits)
@@ -375,7 +397,7 @@ class BuildLimitsTests(unittest.TestCase):
             snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", Path("mac.conf")),
                                               (targets.Free(),), held, eligibility.NO_BACKOFF)
             with mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": "/nonexistent"}):
-                mac = limits_view.read_mac(snapshot, limits_view.Origins())
+                mac = limits_view.read_mac(snapshot)
             # A kept claim has no working session, so it never shows under Running.
             self.assertEqual([claim.working_session for claim in mac.claims],
                              ["" if claim.use is limits_view.MacClaimUse.KEPT else "build" for claim in mac.claims])
@@ -708,12 +730,11 @@ class BuildLimitsTests(unittest.TestCase):
                 _ = subprocess.run(["git", "-C", str(folder), "remote", "add", "origin",
                                     f"https://example.invalid/team/{folder.name}"], env=env, check=True,
                                    capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-            origins = limits_view.Origins().refresh((str(source), str(quiet)))
             settings = root / "mac.conf"
             _ = settings.write_text("linux_only.project=linux_package\nlinux_only.quiet=\n", encoding="utf-8")
-            _ = (root / "build_targets.conf").write_text(
-                "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE,
-                encoding="utf-8")
+            _ = write_config_fixture(root / "build_targets.conf",
+                "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
+                + "lanes.mac.project=1\nlanes.mac.quiet=1\n" + UNREACHABLE_WAIT_FIXTURE)
             claims = root / "claims"
             claims.mkdir()
             since = datetime(2026, 11, 22, 12, tzinfo=UTC)
@@ -738,7 +759,7 @@ class BuildLimitsTests(unittest.TestCase):
             waits = limits_view.visible_waits(queue_view.QueueModel(queue, {}), {}, {})
 
             def show(snapshot: targets.TargetSnapshot) -> limits_view.BuildLimits:
-                mac = limits_view.read_mac(snapshot, origins)
+                mac = limits_view.read_mac(snapshot)
                 return limits_view.build_limits(queue, (snapshot,), waits, {},
                     {"build": "Build name", "cleanup": "Cleanup name"}, saved, UTC, mac=mac)
 
@@ -1013,10 +1034,10 @@ class BuildLimitsTests(unittest.TestCase):
         with (mock.patch.object(hana_placement, "controller_for", return_value=controller),
               mock.patch.object(claim_state, "state_paths"),
               mock.patch.object(claim_state, "read_claims", side_effect=[(claim,), (claim,), (), ()])):
-            self.assertEqual(limits_view.hana_use("fixture", transport, policy), 1)
-            self.assertIs(limits_view.hana_use("fixture", transport, policy), limits_view.ReadingState.OMITTED)
+            self.assertEqual(limits_view.hana_use("fixture", transport, origin), 1)
+            self.assertIs(limits_view.hana_use("fixture", transport, origin), limits_view.ReadingState.OMITTED)
 
-        route = limits_view.HanaRoute("fixture", transport, policy)
+        route = limits_view.HanaRoute("fixture", transport, origin, 1)
         hana_routes = (route,)
         routes = limits_view.AwsRoutes(hana_routes, frozenset({"fixture"}))
         refresh = limits_view.LimitsRefresh(10, 10)
@@ -1058,7 +1079,7 @@ class BuildLimitsTests(unittest.TestCase):
                 cell = hana_cell(cloud_limits(both, {route: 0, alias: alias_used}))
                 self.assertEqual((cell.used, cell.limit), (0, 1) if alias_used == 0 else (None, None))
                 self.assertEqual(cell.other_used, 1)
-        other = replace(alias, settings=replace(policy, repository_key="https://example.invalid/team/other"))
+        other = replace(alias, repository_key="https://example.invalid/team/other")
         across_rows = replace(both, hana=(route, other))
         across = cloud_limits(across_rows, {route: 0, other: 0})
         cells = {row.name: row.aws for row in across.repositories}
