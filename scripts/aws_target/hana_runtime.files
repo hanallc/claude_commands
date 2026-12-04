@@ -1,3 +1,4 @@
+scripts/agents/staff_record.py
 scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
 scripts/alerts/switch.py
@@ -95,7 +96,6 @@ scripts/lib/session_folder.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py
 scripts/lib/ssh_text.py
-scripts/lib/staff_record.py
 scripts/lib/suite_runners.py
 scripts/lib/test_hang_guard.py
 scripts/lib/test_phase.py

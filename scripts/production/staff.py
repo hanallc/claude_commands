@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
-from scripts.lib import git_files, ssh_text, staff_record
-from scripts.lib.staff_record import (
+from scripts.agents import staff_record
+from scripts.agents.staff_record import (
     GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
     GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
     GuardMembership as GuardMembership,
@@ -46,6 +46,7 @@ from scripts.lib.staff_record import (
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
+from scripts.lib import git_files, ssh_text
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:

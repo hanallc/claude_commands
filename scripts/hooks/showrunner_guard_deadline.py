@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Literal, cast
 
-from scripts.lib.staff_record import (
+from scripts.agents.staff_record import (
     GuardMembership as GuardMembership,
     MatchingShowrunner as MatchingShowrunner,
     declares_merge_checkout,

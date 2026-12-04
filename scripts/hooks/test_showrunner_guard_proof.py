@@ -250,7 +250,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
 
     def link_script_dependencies(self) -> None:
         # Python loads all scripts from one checkout.
-        for folder in ("scripts", "scripts/hooks", "scripts/lib"):
+        for folder in ("scripts", "scripts/agents", "scripts/hooks", "scripts/lib"):
             for source in (ROOT / folder).iterdir():
                 target = self.main / folder / source.name
                 if not target.exists() and source.name != "__pycache__":

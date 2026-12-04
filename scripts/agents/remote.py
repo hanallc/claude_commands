@@ -44,7 +44,7 @@ def is_staff_host() -> bool:
     """Check whether the staff record belongs to this process."""
     if os.environ.get("STAFF_FILE"):
         return True
-    from scripts.lib.staff_record import OWNER_MACHINE
+    from scripts.agents.staff_record import OWNER_MACHINE
 
     with conf.diagnostics(report=False):
         return other_machine() != OWNER_MACHINE

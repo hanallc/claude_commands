@@ -39,6 +39,7 @@ OPEN_FILES = frozenset((
     "scripts/accounts/role_map.py",
     "scripts/agents/inventory.py",
     "scripts/agents/shutdown.py",
+    "scripts/agents/staff_record.py",  # The staff authority constant moved from staff.py.
     "scripts/aws_target/aws_page.py",
     "scripts/aws_target/aws_prices.html",
     "scripts/aws_target/aws_target.py",
@@ -107,7 +108,6 @@ OPEN_FILES = frozenset((
     "scripts/lib/live_settings.py",
     "scripts/lib/live_state_tests.py",
     "scripts/lib/main_publish.py",
-    "scripts/lib/staff_record.py",  # The staff authority constant moved from staff.py.
     "scripts/lib/zone.py",
     "scripts/lint/memory_admit.py",
     "scripts/lint/sweep.py",

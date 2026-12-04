@@ -1914,7 +1914,7 @@ GUARD_FILES = (
     "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/post-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/hook_dispatch.py",
-    "scripts/lib/staff_record.py",
+    "scripts/agents/staff_record.py",
     "config/showrunner_write_guard.conf",
 )
 
