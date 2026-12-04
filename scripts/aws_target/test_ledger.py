@@ -21,6 +21,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
@@ -759,9 +760,11 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
         at = self.start + 10
+        destination = 'eu-central-1'
         copy = ledger.GpuClosureCopy('copy', scope, 'gpu-bucket', 'closure.export',
-            ledger.GpuBundleTransfer(75_000_000_000, Decimal('1.50')), at, COUNTED_IN_DAILY_LIMIT)
-        with self.book.gpu_input_uploads(lambda: at):
+            ledger.GpuBundleTransfer(75_000_000_000, Decimal('1.50')), at, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
+        with self.book.gpu_input_uploads(destination, copy.key, trial=scope.trial_id, action='copy', clock=lambda: at):
             admitted = self.book.reserve_gpu_closure_copy(self.settings, copy)
             self.assertEqual(admitted, copy)
             for state in ('pending', 'complete'):
@@ -826,8 +829,10 @@ class LedgerTests(CostFixture):
         request = ledger.GateReservation('gpu-daily', self.start, self.start + 3600, limit / 2, Decimal(0),
             mode='gpu-size-trial', region='us-east-2', trial=ledger.GateTrialBudget('trial', limit))
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        destination = 'eu-central-1'
         copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', limit), 'gpu-bucket', 'closure.export',
-            ledger.GpuBundleTransfer(150_000_000_000, limit / 2), self.start, COUNTED_IN_DAILY_LIMIT)
+            ledger.GpuBundleTransfer(150_000_000_000, limit / 2), self.start, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
         for cap, daily, monthly in (('daily_limit', limit / 3, limit), ('monthly_limit', limit, limit / 3)):
             with self.subTest(cap=cap):
                 self.costs({'daily_limit_usd': str(daily), 'monthly_limit_usd': str(monthly)})
@@ -841,7 +846,8 @@ class LedgerTests(CostFixture):
         midnight = instant('2026-02-01T00:00:00+00:00')
         crossing = replace(copy, reserved_at=midnight - 1, transfer=ledger.GpuBundleTransfer(10**10, Decimal('.20')))
         competing = ledger.GateReservation('new-month', midnight + 1, midnight + 3601, Decimal('.15'), Decimal(0))
-        with self.book.gpu_input_uploads(lambda: midnight - 1):
+        with self.book.gpu_input_uploads(destination, crossing.key, trial=crossing.trial.trial_id,
+                                        action='copy', clock=lambda: midnight - 1):
             self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, crossing), crossing)
             for cap, daily, monthly in (('daily_limit', '.30', '2'), ('monthly_limit', '2', '.30')):
                 with self.subTest(crossing_month=cap):
@@ -859,20 +865,35 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
 
         day = 86400
-        for name, progress, expected in (('before first part', 0, None),
-                                         ('lost part reply', 2_500_000_000, Decimal('.05'))):
+        for name, progress, expected, lock_region, lock_key in (
+            ('before first part', 0, None, destination, 'another.export'),
+            ('lost part reply', 2_500_000_000, Decimal('.05'), 'us-west-2', crossing.key),
+            ('retry the same copy', 2_500_000_000, Decimal('.05'), destination, crossing.key),
+            ('older copy still holds the controller', 2_500_000_000, Decimal('.05'), destination, crossing.key),
+        ):
             with self.subTest(abandoned_copy=name):
                 abandoned = replace(crossing, copy_id=name, reserved_at=midnight + day)
                 later = midnight + 36 * day
                 booking = replace(competing, attempt=name, at=later, expires=later + 3600)
                 self.costs({'monthly_limit_usd': '2'})
-                with self.book.gpu_input_uploads(lambda: abandoned.reserved_at):
+                with self.book.gpu_input_uploads(destination, abandoned.key, trial=abandoned.trial.trial_id,
+                                                action='copy', clock=lambda: abandoned.reserved_at):
                     self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, abandoned), abandoned)
                     if progress:
                         self.book.start_gpu_closure_copy_part(abandoned.identity, progress, abandoned.reserved_at + 1)
                     self.costs({'monthly_limit_usd': '.30'})
                     self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
-                self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                if name == 'older copy still holds the controller':
+                    with control_lock(self.state / 'gpu-size-trial' / 'uploads'):
+                        decision = self.book.reserve_gate(self.settings, booking)
+                        self.assertEqual(decision, ledger.GateCapReached('monthly_limit'))
+                        pending, = (row for row in self.book.read_snapshot().gpu_closure_copies
+                                    if row.identity == abandoned.identity)
+                        self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                action = 'copy' if (lock_region, lock_key) == (destination, crossing.key) else 'upload'
+                with self.book.gpu_input_uploads(lock_region, lock_key, trial='another-trial', action=action,
+                                                clock=lambda: later):
+                    self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
                 charges = [row for row in self.book.read_snapshot().gpu_closure_copies if row.identity == abandoned.identity]
                 if expected is None:
                     self.assertEqual(charges, [])
@@ -1014,9 +1035,10 @@ class LedgerTests(CostFixture):
                 self.assertFalse(days['2026-01-15'].provisional_bill)
                 self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
 
+        destination = 'eu-central-1'
         old_copy = ledger.GpuClosureCopy('old', ledger.GateTrialBudget('old', Decimal('6')), 'frankfurt', 'closure',
             ledger.GpuBundleTransfer(10**10, Decimal('.20')), self.start - 20, COUNTED_IN_DAILY_LIMIT,
-            route=ledger.GpuClosureCopyRoute('us-east-2', 'eu-central-1'))
+            route=ledger.GpuClosureCopyRoute('us-east-2', destination))
         gate = ledger.GateReservation('active', self.start, self.start + 3600, Decimal(0), Decimal(0))
         self.assertIsInstance(self.book.reserve_gate(self.settings, gate), ledger.GateReserved)
         new_copy = replace(old_copy, copy_id='new', trial=ledger.GateTrialBudget('new', Decimal('6')),
@@ -1028,7 +1050,8 @@ class LedgerTests(CostFixture):
                  ('parts on both days', ((5 * 10**9, -10, -9), (10**10, -5, 5)), 10, Decimal('.10'), Decimal('.10')))
         for timing, parts, settle_offset, billed, today in cases:
             with self.subTest(timing=timing):
-                with self.book.gpu_input_uploads(lambda: old_copy.reserved_at):
+                with self.book.gpu_input_uploads(destination, old_copy.key, trial=old_copy.trial.trial_id,
+                                                action='copy', clock=lambda: old_copy.reserved_at):
                     self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, old_copy), old_copy)
                     for end_byte, requested, finished in parts:
                         self.book.start_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + requested)
@@ -1056,7 +1079,8 @@ class LedgerTests(CostFixture):
                 self.assertEqual(ledger.period_cost(tuple(original.charge(self.start + 120, reserve=False)),
                                                    self.start, self.start + 120), today)
 
-                with self.book.gpu_input_uploads(lambda: new_copy.reserved_at):
+                with self.book.gpu_input_uploads(destination, new_copy.key, trial=new_copy.trial.trial_id,
+                                                action='copy', clock=lambda: new_copy.reserved_at):
                     self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, new_copy), new_copy)
                     self.book.start_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 141)
                     self.book.finish_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 145)
