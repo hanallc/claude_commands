@@ -449,7 +449,7 @@ def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
     return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
 
 
-def eta_text(eta: the_list.Eta, today: datetime) -> str:
+def eta_text(eta: the_list.Eta | the_list.LegacyEtaWord, today: datetime) -> str:
     if isinstance(eta, datetime):
         return list_time(eta, today)
     if isinstance(eta, the_list.EtaRange):
@@ -514,8 +514,9 @@ def displayed_work(item: the_list.ListItem, schedule: DisplayedSchedule) -> tupl
     if isinstance(schedule, UpcomingSeriesRun):
         return schedule.selected.run.start, schedule.selected.run.words
     if isinstance(schedule, ExhaustedSeries):
-        return the_list.EtaStatus.NO_TIME_YET, schedule.series.first.words
-    return item.eta, item.next_step
+        return the_list.EtaStatus.NO_ETA_YET, schedule.series.first.words
+    eta = the_list.working_eta(item.eta) if item.state is the_list.ItemState.WORKING else item.eta
+    return eta, item.next_step
 
 
 def check_row_html(item: the_list.ListItem, today: datetime, *, parked: bool) -> str:
@@ -576,7 +577,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         owner = cast(the_list.ItemOwner, value)
         return names.html(owner, owner_name(names.members, owner))
     if field == "eta":
-        eta = cast(the_list.Eta, value)
+        eta = cast(the_list.Eta | the_list.LegacyEtaWord, value)
         return item_text_html(eta.text) if isinstance(eta, the_list.EtaDescription) else html.escape(eta_text(eta, today))
     if field == "parked_until":
         if not isinstance(value, (datetime, the_list.ParkUntilDelivered)):
@@ -905,9 +906,20 @@ def needs_me_html(item: the_list.ListItem) -> str:
             + html.escape(item.needs_me_sentence) + '</p></section>')
 
 
+def item_eta_text(item: the_list.ListItem, today: datetime) -> str:
+    """Show the item's ETA in the top-priority band or Org chart."""
+    eta, _ = displayed_work(item, the_list.NoSchedule.UNSET)
+    return "—" if the_list.ItemMark.PAUSED in item.marks else eta_cell_text(eta, today)
+
+
 def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:
-    """Show a time only for Working or scheduled work; the model gives other states no ETA."""
-    return not isinstance(eta, the_list.EtaStatus) and (scheduled or item.state == the_list.ItemState.WORKING)
+    """Show the ETA for active or scheduled work."""
+    if the_list.ItemMark.PAUSED in item.marks:
+        return False
+    working = item.state is the_list.ItemState.WORKING
+    if isinstance(eta, the_list.EtaStatus):
+        return working
+    return working or scheduled
 
 
 def eta_sort_value(eta: the_list.Eta, today: datetime, *, timed: bool) -> tuple[int, float | str]:
@@ -1203,6 +1215,11 @@ def work_item_menu(number: int) -> str:
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
+def unpause_button(item: the_list.ListItem) -> str:
+    return ('<button name="action" value="unpause">Unpause</button>'
+            if the_list.ItemMark.PAUSED in item.marks else "")
+
+
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[the_list.UnreadAnswerId],
@@ -1277,7 +1294,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     return (FEEDBACK_FORM + studio_question + '>' + hidden + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + remove + read + top
+            + '<div class="list-composer-bar"><div class="list-actions">' + remove + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
@@ -2071,7 +2088,7 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
         icon = type_icon(the_list.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
-        eta = "—" if the_list.before_done(found) else html.escape(eta_cell_text(found.eta, sequence.today))
+        eta = "—" if the_list.before_done(found) else html.escape(item_eta_text(found, sequence.today))
         owner = html.escape(owner_name(members, found.owner))
         waiting = sequence.waits[number]
         if here:
@@ -2194,7 +2211,8 @@ class LinkedChangeReply:
 
 @dataclass(frozen=True)
 class UnreadItemReplies:
-    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(default_factory=dict)
+    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(
+        default_factory=dict[the_list.UnreadAnswerId, datetime])
     linked: tuple[LinkedChangeReply, ...] = ()
 
     def __bool__(self) -> bool:
@@ -2715,8 +2733,9 @@ def review_version(item: the_list.ListItem) -> str:
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
                           mark: TopPriorityMark, change_read: str = '') -> str:
     top = top_button(mark)
+    unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
-    if not parking_label and not unread and not top and not repair:
+    if not parking_label and not unread and not top and not repair and not unpause:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
@@ -2727,7 +2746,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + read + top
+            + '<div class="list-actions">' + read + top + unpause
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -3727,7 +3746,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
-    elif action in ("read", "park", "unpark", "unschedule", "start-now", "top"):
+    elif action in ("read", "park", "unpark", "unpause", "unschedule", "start-now", "top"):
         words = new_item_dialog.optional_feedback(words)
     elif action != the_list.ReportVerdict.NOT_FIXED:
         words = words.strip()
@@ -3796,6 +3815,10 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action == "start-delay":
         changed_item = the_list.save_start_delay(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif action == "unpause":
+        changed_item = the_list.unpause_item(keeper, identity, request, words)
+        notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
+        delivery = _with_action_words(keeper, changed_item, request, notice, words)
     elif (kind := work_item_kind(action)) is not None:
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
         delivery = change_page.NoMessageDelivery()
@@ -3945,7 +3968,9 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
 def _with_action_words(keeper: staff.StaffId, item: the_list.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
     if words and isinstance(notice := the_list.action_words_notice(item, request), the_list.PageFeedback) and notice.can_deliver():
-        return ListActionWithWords(action, ListFeedbackDelivery(keeper, item.id, notice.request))
+        delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
+                    else ListFeedbackDelivery(keeper, item.id, notice.request))
+        return ListActionWithWords(action, delivery)
     return action
 
 
@@ -3969,6 +3994,11 @@ def alert_showrunners(item: the_list.ListItem, members: staff.StaffSnapshot) -> 
 
 def deliver(submission: ListActionSubmission) -> None:
     _ = deliver_with_outcome(submission)
+
+
+def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
+    status = change_page.DeliveryStatus(review_link.review_root())
+    deliver(review_actions.StudioNoticeDelivery(keeper, identity, request, status))
 
 
 def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
@@ -4026,7 +4056,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
                                                  tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words or feedback.studio_save_notice,
+                                                 confirm=repair or separate_words or feedback.studio_save_notice
+                                                 or feedback.action == "unpause",
                                                  pending_recipients=pending_recipients if feedback.carries_action_words else None)
         if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
@@ -4464,12 +4495,13 @@ def css_string(value: str) -> str:
 
 def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames) -> str:
     item = entry.item
+    eta = item_eta_text(item, today)
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
                     + '<div class="list-top-meta">' + item_state_badges(item)
-                    + '<small>ETA ' + html.escape(eta_cell_text(item.eta, today)) + '</small></div>')
+                    + '<small>ETA ' + html.escape(eta) + '</small></div>')
 
 
 def top_band_rules(producers: Iterable[the_list.ItemOwner]) -> str:
@@ -4765,13 +4797,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     producer_color = names.label_color("producer")
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
-        f'{" data-list-eta" if label == eta_label else ""}>'
+        + f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
         + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
     )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
-                             f'{colored_producer if label == producer_label else label}</th>'
+                             + f'{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
@@ -5370,7 +5402,7 @@ width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;backgr
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
 /* List 1088: the approved Studio design of the List rows and the open item. */
-.list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}
+.list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:103px}
 @media(min-width:961px){
 .list-number-column{width:70px}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
@@ -6277,7 +6309,8 @@ function previewPriorityBand(item){
  link.textContent='#'+number+' '+title;
  band.querySelector('.list-top-next').append(...item.querySelector('[data-label="Next step"]').cloneNode(true).childNodes);
  const eta=band.querySelector('small');
- eta.before(item.querySelector('.list-state').cloneNode(true));
+ for(const pill of item.querySelectorAll('.list-row [data-label="State"] > .list-state'))
+  eta.before(pill.cloneNode(true));
  eta.textContent='ETA '+item.querySelector('.list-eta-text').textContent;
  return band;
 }
@@ -7726,6 +7759,8 @@ function bindFeedbackForm(form,view=tableView){
    item.dataset.unreadDelivery=confirmed.unreadDelivery;
    item.dataset.unreadAnswer=confirmed.unreadAnswer;
    if(!metadataOnly && unpark) unpark.hidden=confirmed.state!=='Scheduled' && (!isParked(confirmed) || confirmed.state==='Closed');
+   const unpause=form.querySelector('[value="unpause"]');
+   if(!metadataOnly && unpause) unpause.hidden=!itemMarks(item.dataset).includes('Paused');
    syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort);
   };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
@@ -7784,6 +7819,7 @@ function bindFeedbackForm(form,view=tableView){
     sortValues[6]=result.next_step_sort;
    }
    item.dataset.sortValues=JSON.stringify(sortValues);
+   if(Array.isArray(result.eta_sort) && !prioritySaves.has(item.dataset.producer) && priorityBandNumber(priorityBand(item.dataset.producer))===item.dataset.number) showPriorityBand(item.dataset.producer,previewPriorityBand(item));
    if(typeof result.parked_until==='string'){
     let note=item.querySelector('[data-parked-note]');
     const text=result.parked_until ? 'Parked until '+result.parked_until : '';
@@ -8088,7 +8124,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
    retainDraft();
-   const carriesActionWords=['read','park','unpark','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
+   const carriesActionWords=['read','park','unpark','unpause','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
    const priorityWithWords=action==='top' && Boolean(carriesActionWords);
    if(priorityWithWords) rememberPriorityWords(data);
    const stampAtSubmit=draftStamp;
