@@ -3504,6 +3504,17 @@ else:
             folders.sweep_temporary_build_folders(shared, wait=False)
             self.assertEqual(list(shared.iterdir()), [])
 
+        with self.subTest(lease="release write fails"), ExitStack() as run_scope:
+            retired = run_scope.enter_context(testing_folders.test_run_folder(parent))
+            with (mock.patch.object(folders, "_publish_lease", side_effect=OSError(errno.ENOSPC, "no space for the lease")),
+                  self.assertRaises(OSError) as failed_release):
+                run_scope.close()
+            self.assertEqual(failed_release.exception.errno, errno.ENOSPC)
+            with testing_folders.test_run_folder(parent) as later:
+                refuse("use", retired, {**environment, folders.TEST_RUN_FOLDER_ENV: str(later)})
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            self.assertEqual(list(shared.iterdir()), [])
+
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"
         run = private / folders.TEST_RUNS_NAME / "r1"

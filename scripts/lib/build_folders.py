@@ -649,10 +649,17 @@ def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[],
             lease = _read_folder_lease(folder, directory)
             pid = lease.get("pid")
             start = lease.get("process_start")
-            return (lease.get("test_run") is True and lease.get("released") is False
+            if not (lease.get("test_run") is True and lease.get("released") is False
                     and type(pid) is int and isinstance(start, str) and bool(start)
                     and stat.S_ISDIR(os.stat(folder.name, dir_fd=directory, follow_symlinks=False).st_mode)
-                    and running_starts().get(pid) == start)
+                    and running_starts().get(pid) == start):
+                return False
+            descriptor = build_folder_lock.open_lock(folder, directory, create=False)
+            try:
+                return (not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, build_folder_lock.NO_WAIT)
+                        and build_folder_lock.lock_current(folder, directory, descriptor))
+            finally:
+                os.close(descriptor)
     except (OSError, ValueError):
         return False
 
