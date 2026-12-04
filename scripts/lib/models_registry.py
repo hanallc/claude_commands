@@ -337,6 +337,17 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
     return [] if value == autocompact.AUTO else ["--autocompact", value]
 
 
+def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
+    """Save one role window through the shared registry writer."""
+    from scripts.lib import autocompact
+
+    value = autocompact.checked(str(window))
+    path = registry_path()
+    before = registry_text(path)
+    after = registry_rows.replay(before, [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")], False)
+    return save_registry(path, before, after, f"set {role} auto-compact window to {value}")
+
+
 def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> LaunchSettings:
     """Validate a model and effort through the launch resolver."""
     resolver = ('AGENT_FAMILY="$(_agents_agent_families_inline "$2")"; '

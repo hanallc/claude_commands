@@ -43,7 +43,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
+from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -723,22 +723,23 @@ class PageCaptures:
 
 
 @dataclass(frozen=True)
-class UsageStoreRevision:
+class AccountsFileRevision:
     device: int
     inode: int
     modified_ns: int
     size: int
 
 
-class MissingUsageStore(Enum):
-    ABSENT = "usage store absent"
+class MissingAccountsFile(Enum):
+    ABSENT = "accounts input file absent"
 
 
 @dataclass(frozen=True)
 class AccountsRevision:
-    """The usage store and the move progress records; a change in either renders the page again."""
+    """The inputs that require a new Accounts render when they change."""
 
-    usage: UsageStoreRevision | MissingUsageStore
+    usage: AccountsFileRevision | MissingAccountsFile
+    models: AccountsFileRevision | MissingAccountsFile
     moves: tuple[tuple[str, int, int], ...]
 
 
@@ -746,17 +747,21 @@ class AccountsRevisionUnavailable(OSError):
     """The server cannot check for a change in the Accounts data."""
 
 
-def _accounts_revision() -> AccountsRevision:
+def _accounts_file_revision(path: Path, label: str) -> AccountsFileRevision | MissingAccountsFile:
     try:
-        info = usage_store.store_file().stat()
+        info = path.stat()
     except FileNotFoundError:
-        usage: UsageStoreRevision | MissingUsageStore = MissingUsageStore.ABSENT
+        return MissingAccountsFile.ABSENT
     except OSError as error:
-        raise AccountsRevisionUnavailable("Cannot check the usage store file.") from error
-    else:
-        usage = UsageStoreRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        raise AccountsRevisionUnavailable(f"Cannot check the {label} file.") from error
+    return AccountsFileRevision(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def _accounts_revision() -> AccountsRevision:
+    usage = _accounts_file_revision(usage_store.store_file(), "usage store")
+    models = _accounts_file_revision(models_registry.registry_path(), "model registry")
     try:
-        return AccountsRevision(usage, moves.progress_revision())
+        return AccountsRevision(usage, models, moves.progress_revision())
     except OSError as error:
         raise AccountsRevisionUnavailable("Cannot check the move progress files.") from error
 
@@ -4220,6 +4225,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         clear_fields = {"group", "clear"}
         move_fields = {"group", "move_now"}
         credit_fields = {"credit_account", "credit_use"}
+        context_fields = {"context_role", "context_tokens"}
         login_fields = {"read_logins"}
         clear_moves_fields = {"clear_moves"}
         try:
@@ -4234,7 +4240,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         action = set(fields)
         if (action not in (color_fields, quota_fields, retry_fields, save_fields, reset_fields, clear_fields, move_fields,
-                           credit_fields, login_fields, clear_moves_fields)
+                           credit_fields, context_fields, login_fields, clear_moves_fields)
                 or any(len(values) != 1 for values in fields.values())
                 or (action == clear_fields and fields["clear"] != ["first"])
                 or (action == login_fields and fields["read_logins"] != ["now"])):
@@ -4244,7 +4250,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.accounts_post_failure(400, reason, {"reason": reason})
             return
-        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields)):
+        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields, clear_moves_fields, context_fields)):
             if action == retry_fields:
                 self.json_response(403, {"reason": _retry_failure_text("Open the retry button on this console.")})
             else:
@@ -4260,6 +4266,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = accounts_page.save_color(fields["key"][0], fields["value"][0])
         elif action == credit_fields:
             result = accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0])
+        elif action == context_fields:
+            result = accounts_page.save_context(fields["context_role"][0], fields["context_tokens"][0])
         elif action == login_fields:
             result = accounts_page.read_logins_now()
         elif action == clear_moves_fields:
@@ -4281,11 +4289,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 reply["credit_use"] = isinstance(result.live, agent_accounts.CreditsOn)
                 server.accounts_cache = AccountsPageCache()
             self.json_response(503, reply)
+        elif isinstance(result, accounts_page.ContextWindowSaved):
+            self.json_response(200, {"state": "saved", "window": result.window, "notice": result.notice})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             status = 400 if isinstance(result, accounts_page.Refused) else 503
             if action == move_fields:
                 self.accounts_post_failure(status, result.reason, {})
-            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields):
+            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})
             else:
                 self.json_response(status, {"reason": result.reason})

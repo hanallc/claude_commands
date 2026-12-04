@@ -744,7 +744,10 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
+        source_config = Path(__file__).resolve().parents[2] / "config"
+        _ = copy_config_fixture(source_config, configuration)
+        registry = configuration / "models.conf"
+        _ = shutil.copyfile(source_config / registry.name, registry)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
         _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
@@ -755,6 +758,7 @@ class AccountsPageTests(unittest.TestCase):
             encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.review_root),
+            "MODELS_CONFIG_FILE": str(registry),
             "HOME": str(scratch / "fixture-home"), "AGENT_NOTES_DIR": str(scratch / "agents"),
         })))
 
@@ -2401,6 +2405,84 @@ window.fetch=(url,options)=>{
         self.assertEqual(orders["role"], [1, 0, 2])
         self.assertEqual(orders["role-reverse"], [0, 1, 2])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=sort_reading())):
+            markup = accounts_page.page()
+        posts: list[bytes] = []
+
+        def post(payload: bytes) -> tuple[int, bytes]:
+            posts.append(payload)
+            if len(posts) == 1:
+                return 503, b'{"reason":"Fixture write failed."}'
+            return 200, b'{"state":"saved","window":284000,"notice":""}'
+
+        probe = b"""<script>
+(async()=>{
+ const errors=[];
+ const check=(ok,label)=>{if(!ok) throw Error(label);};
+ const save=button=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{if(!button.disabled){observer.disconnect();resolve();}});
+  observer.observe(button,{attributes:true,attributeFilter:['disabled']});
+  button.click();
+  if(!button.disabled){observer.disconnect();reject(Error('Save must wait for the server.'));}
+ });
+ try{
+  const pencil=document.querySelector('[data-context-edit]');
+  const saved=document.querySelector('#context-value-units');
+  const draft=document.querySelector('#context-draft-units');
+  check(pencil?.getAttribute('aria-pressed')==='false','Edit mode starts closed.');
+  check(saved.textContent==='251k','Round the saved value.');
+  check(saved.nextElementSibling.textContent==='Saves 283,800 so the session compacts at 250,800','Keep the exact tooltip.');
+  pencil.click();
+  check(draft.textContent==='251k','Round the draft value.');
+  const editor=draft.closest('[data-context-editor]');
+  const minus=editor.querySelector('[data-context-step="-1"]');
+  const plus=editor.querySelector('[data-context-step="1"]');
+  const button=editor.querySelector('[data-context-save]');
+  for(let step=0;step<40;step++) minus.click();
+  check(draft.textContent==='200k' && minus.disabled,'Stop at 200k.');
+  plus.click();
+  check(draft.textContent==='225k','Increase by 25k.');
+  for(let step=0;step<40;step++) plus.click();
+  check(draft.textContent==='950k' && plus.disabled,'Stop at 950k.');
+  await save(button);
+  check(draft.textContent==='251k' && saved.dataset.contextValue==='283800','Restore the last value after a failure.');
+  check(document.querySelector('[data-color-save-error]').textContent==='Fixture write failed.','Show the write error.');
+  await save(button);
+  check(saved.isConnected && saved.dataset.contextValue==='284000','Update the same page after Save.');
+  check(draft.nextElementSibling.textContent==='Saves 284,000 so the session compacts at 251,000','Show the saved window.');
+ }catch(error){errors.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
+        self.assertEqual(posts, [b"context_role=unit&context_tokens=950000", b"context_role=unit&context_tokens=251000"])
+
+    def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", new=render), redirect_stderr(StringIO())):
+            good = cache.get()
+            self.assertIn(b'data-context-value="283800"', good)
+            registry.unlink()
+            unavailable = cache.get()
+            self.assertIn(b'data-context-value="283800"', unavailable)
+            self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
+            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+            recovered = cache.get()
+            self.assertIn(b'data-context-value="308000"', recovered)
+            self.assertNotIn(b"data-read-error=", recovered)
+
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
             replace(status_row("claude1"), roles=("units", "producers"),
@@ -3638,9 +3720,9 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
  const checkUnits=()=>{
   const units=rows('roles').find(row=>row.cells[0].textContent==='units');
   const other=units?.nextElementSibling;
-  check(units?.cells[3].textContent==='claude1' && units.cells[5].textContent==='2' &&
-   other?.cells[3].textContent==='claude2' && other.cells[5].textContent==='9' &&
-   [...other.cells].slice(0,3).every(cell=>!cell.firstChild),
+  check(units?.cells[4].textContent==='claude1' && units.cells[6].textContent==='2' &&
+   other?.cells[4].textContent==='claude2' && other.cells[6].textContent==='9' &&
+   [...other.cells].slice(0,4).every(cell=>!cell.firstChild),
    'the second units account stays under the selected row');
   check(rows('roles').at(-1).hasAttribute('data-summary'),'the roles summary remains last');
  };
@@ -3833,7 +3915,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
    'claude-fable-5-1::max,claude-opus-5-5::low,::high,gpt-6.2-sol::medium,unknown::-,total::',
    'model IDs and efforts are grouped');
   check(rows().at(-1).cells[7].textContent===document.querySelector('[data-sort-table=roles] tbody')
-   .lastElementChild.cells[7].textContent,'both tables show the same total');
+   .lastElementChild.cells[8].textContent,'both tables show the same total');
   check(rows()[0].cells[4].querySelector('.inactive').textContent==='0','zero has a muted tone');
   check(table().querySelectorAll('[data-color-key="model.claude-opus-5-5"]').length===1,'each model has one swatch');
   check(header('model').getAttribute('aria-sort')==='ascending','model ascending is the default');
@@ -4981,8 +5063,8 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'the swatch column without a heading sits between account and left');
   check(heads.slice(4,12).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets',
    'Accounts keeps the quota, role, and reset columns in order');
-  check(roleHeads.join(',')==='role,,busy, last 24 h,account,next,busy,idle,total',
-   'Roles shows the role, its busy line, account, next and counts');
+  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
+   'Roles shows the role, max context, its busy line, account, next and counts');
   check(getComputedStyle(cell).textAlign==='left' && getComputedStyle(swatch).marginLeft==='0px' &&
    Math.abs(swatch.getBoundingClientRect().left-cell.getBoundingClientRect().left-parseFloat(getComputedStyle(cell).paddingLeft))<1,
    'the swatch aligns with the cell content on the left');

@@ -83,7 +83,7 @@ from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -17808,6 +17808,38 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
+
+    def test_accounts_post_saves_the_displayed_context_plus_reserve(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nproducer=300000\nunit=283800\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+        form = "context_role=unit&context_tokens=251000"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, _ = self.post(accounts_page.PAGE_PATH, form)
+            self.assertEqual(status, 403)
+            for invalid in ("context_role=spare&context_tokens=251000", "context_role=unit&context_tokens=250800",
+                            "context_role=unit&context_tokens=975000", form + "&context_tokens=275000"):
+                with self.subTest(form=invalid):
+                    status, _ = self.post(accounts_page.PAGE_PATH, invalid, origin=origin)
+                    self.assertEqual(status, 400)
+            self.assertEqual(registry.read_text(encoding="utf-8"), original)
+
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 284000, "notice": ""}))
+            self.assertIs(self.server.accounts_cache, cache)
+            saved_text = registry.read_text(encoding="utf-8")
+            self.assertEqual(models_registry.parse_registry(saved_text)["compact_windows"],
+                             {"producer": "300000", "unit": "284000"})
+            self.assertEqual(models_registry.compact_window_arguments("unit"), ["--autocompact", "284000"])
+
+            with patch.object(models_registry, "write_text_atomic", side_effect=OSError("Fixture disk error.")):
+                status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000", origin=origin)
+            self.assertEqual((status, json.loads(content)), (503, {"reason": "Max context could not be saved. Fixture disk error."}))
+            self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
+            self.assertIs(self.server.accounts_cache, cache)
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
