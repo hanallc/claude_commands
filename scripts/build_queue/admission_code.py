@@ -16,6 +16,7 @@ ADMISSION_CODE_PATHS = (
     "build_queue/admission_service.py", "build_queue/queue_place.py", "build_queue/placement.py",
     "build_queue/execution_identity.py",
     "aws_target/hana_placement.py", "aws_target/hana_placement_adapter.py", "aws_target/hana_box.py", "aws_target/hana_spend.py",
+    "aws_target/hana_spot_policy.py",
     "aws_target/hana_execution.py", "build_targets/target_config.py", "build_targets/build_targets.py",
     "build_targets/execution_transport.py",
     "build_queue/scope_activity.py", "build_queue/queue_snapshot.py", "build_queue/progress_profile.py", "build_queue/snapshot_codec.py",

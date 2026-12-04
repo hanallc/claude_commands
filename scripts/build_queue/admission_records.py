@@ -1530,6 +1530,8 @@ class RunningStep:
     execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionNotStarted()
     assignment_host: str = ""
     assignment_target: str = field(default="", kw_only=True)
+    # Older snapshots have no episode and attempt key.
+    assignment_key: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)

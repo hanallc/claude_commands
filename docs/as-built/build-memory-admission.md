@@ -3055,14 +3055,22 @@ On 2026-11-23, Nate asked again for the Unit column to go because the row start 
 At 10:00 he asked why the Slot column still showed; natedev has no slots, so each of its rows showed `—`.
 On 2026-11-23, Nate said: “where it is running should be what shows in the running column”.
 On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): the `Machine` column shows icons, not names.
-`MACHINE_ICONS` in `memory_live.html` gives each known machine its icon.
+`MACHINE_ICONS` in `memory_live.html` gives each known target its default icon.
 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
 - `mac-linux` uses the Apple silhouette with a small Tux badge (List 1038).
-- `aws` and `claude-aws` use the cloud with a small Tux badge.
-- `hana-aws` uses the cloud with a 🌸 badge.
-- `hana-gpu` uses the cloud with a ⚡ badge.
+- `aws` uses a plain cloud.
+- `claude-aws` uses the cloud with a small Tux badge.
+- Hana AWS runs use the cloud with a 🌸 badge on CPU machines and a ⚡ badge on GPU machines (List 2377).
+- If the machine type is unlisted, `hana-aws` keeps the 🌸 badge and `hana-gpu` keeps the ⚡ badge.
+
+The feed reads the kind of a reported Hana instance type from `scripts/aws_target/machines.py`.
+Admission and the feed select the Hana Spot lane from the submitted Cargo command.
+A waiting or starting step uses the lane's kind from `needs.<target>.<lane>` in `build_targets.conf` until the provider reports the instance type.
+The Hana GPU test lane uses ⚡. The standard Hana lane uses 🌸.
+A kept place shows a plain cloud for `hana-gpu` while it has no next step.
+When a waiting step takes that place, its Machine icon uses the step's lane.
 
 A hidden `<svg>` defines the Tux, Apple, and cloud symbols.
 The Tux and the Apple show in their own colors, not the machine color. The Tux has a white outline on every machine. The cloud uses the machine color.
@@ -3071,7 +3079,7 @@ Each SVG icon and SVG badge references its symbol with `<use href>`.
 CSS uses the icon's `data-badge` value for emoji badges.
 Each icon records its machine in `data-machine` and uses that name in `aria-label`.
 A running row shows one bright icon in a faint box for the machine that runs the step.
-The feed's `machine` field is the one source for that machine.
+The feed's `machine` field names the machine target. The `machine_kind` field supplies its CPU or GPU kind when available.
 The row hover names the running machine under `Runs on`.
 The `Folder` field follows `Runs on` and shows the full working path.
 The page shortens the machine's home directory to `~`.

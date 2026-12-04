@@ -1925,6 +1925,15 @@ document.getElementById("result").textContent =
         self.assertEqual((row["failed_step"], row["failed_at"], row["kept_until"]), ("lint", "22:07 PST", "22:37 PST"))
         self.assertEqual([row.get("place") for row in page["waiters"]], [1, 3, 4, 5])
         self.assertEqual(page["waiters"][0].get("order_note"), "Took the place of its failed run.")
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        for kinds, badge in (({}, ""), ({"hana-gpu": "cpu"}, ' data-badge="🌸"')):
+            with self.subTest(next_lane=kinds):
+                held = {**row, "targets": ["hana-gpu"], "target_machine_kinds": kinds}
+                _tips, table = self.render_assignment_table({**payload, "held_places": [held]})
+                cell = table.split(f'data-tip="held:{row["key"]}" tabindex="0"', 1)[1].split("</tr>", 1)[0]
+                self.assertEqual(machine_icons(cell), [("dim", "hana-gpu")])
+                self.assertIn(f'data-machine="hana-gpu"{badge} role="img"', cell)
+                self.assertIn('<use href="#machine-cloud">', cell)
 
     def test_kept_place_feed_names_the_verify_and_step_of_its_run(self) -> None:
         # List 834: a kept place fills the Verify and Step cells as a run row does.
@@ -2130,6 +2139,30 @@ document.getElementById("result").textContent =
         hover = tips["walk"][page["walk"].index(row)]
         self.assertEqual(hover[0], "hana · test  running 39m")
         self.assertEqual([line for line in "\n".join(hover).splitlines() if "builds" in line], ["Caller  builds"])
+
+        rows = cast(list[dict[str, object]], payload["walk"])
+        hana = next(row for row in rows if row["machine"] == "hana-gpu").copy()
+        _ = hana.pop("machine_kind", None)
+        scaler = next(row for row in rows if row["machine"] == "claude-aws")
+        running = [
+            {**hana, "key": "hana-cpu", "machine_name": "c7a.4xlarge", "machine_kind": "cpu"},
+            {**hana, "key": "hana-gpu", "machine_name": "g6.2xlarge", "machine_kind": "gpu"},
+            {**hana, "key": "hana-unlisted", "machine_name": "c7a.12xlarge"},
+            {**scaler, "key": "claude-cpu", "machine_name": "c7a.4xlarge", "machine_kind": "cpu"},
+        ]
+        _tips, table = self.render_assignment_table({**payload, "walk": running})
+        for key, target, badge in (
+            ("hana-cpu", "hana-gpu", 'data-badge="🌸"'),
+            ("hana-gpu", "hana-gpu", 'data-badge="⚡"'),
+            ("hana-unlisted", "hana-gpu", 'data-badge="⚡"'),
+            ("claude-cpu", "claude-aws", '<use href="#machine-linux">'),
+        ):
+            with self.subTest(icon=key):
+                cell = table.split(f'data-tip="row:{key}" tabindex="0"', 1)[1].split("</tr>", 1)[0]
+                self.assertEqual(machine_icons(cell), [("run", target)])
+                self.assertIn(badge, cell)
+                if target == "claude-aws":
+                    self.assertNotIn("data-badge=", cell)
 
     def gpu_preparation_page(self) -> memory_feed.MemoryPage:
         base = reservation_reading(project="hana")
@@ -2380,6 +2413,7 @@ document.getElementById("result").textContent =
                     linked, unlinked_row = [row for row in page["walk"] if row.get("scaler_run")]
                     local = [row for row in page["walk"] if row.get("queued") and row.get("machine") == "natedev"]
                     self.assertEqual(linked.get("machine_name"), "c7a.4xlarge")
+                    self.assertNotIn("machine_kind", linked)
                     observed = linked.get("launch")
                     assert observed is not None
                     self.assertRegex(observed["launch_id"], r"^[0-9a-f]{24}$")
@@ -2492,16 +2526,148 @@ document.getElementById("result").textContent =
             evidence.gate_reservations.append(ledger.GateReservation(attempt, now - 60, now + 60, Decimal("0.5"),
                 Decimal(0), state=ledger.GateRunning(instance), instance_type=size,
                 trial=ledger.GateTrialBudget(claim.claim_id, Decimal(1)), region=region))
-        for source in ("online", "booking", "different instance"):
+        for source, launched_type, expected_name, expected_kind in (
+            ("online", "g6.2xlarge", "g6.2xlarge", "gpu"),
+            ("CPU launch", "c7a.4xlarge", "c7a.4xlarge", "cpu"),
+            ("unlisted launch", "c7a.12xlarge", "c7a.12xlarge", None),
+            ("booking", "g6.2xlarge", "g6.2xlarge", "gpu"),
+            ("different instance", "g6.2xlarge", size, "gpu"),
+        ):
             with self.subTest(source=source):
                 if source == "booking":
                     online.unlink()
-                elif source == "different instance":
-                    _ = launch.write_text(json.dumps({"region": region, "instance_type": "g6.2xlarge", "instance": "i-other"}))
+                launched_instance = "i-other" if source == "different instance" else instance
+                _ = launch.write_text(json.dumps({"region": region, "instance_type": launched_type,
+                                                  "instance": launched_instance}))
                 page = self.read_aws_rows_without_processes(reading)
                 row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
-                self.assertEqual(row.get("machine_name"), size if source == "different instance" else "g6.2xlarge")
+                self.assertEqual(row.get("machine_name"), expected_name)
+                self.assertEqual(row.get("machine_kind"), expected_kind)
                 self.assertEqual("launch" in row, source != "different instance")
+
+    def test_hana_route_icons_use_the_lane_before_launch(self) -> None:
+        base, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "check")
+        entry, = base.explanation.running
+        check = ("cargo", "check")
+        tests = ("cargo", "nextest", "run", "--workspace")
+        cpu_tests = ("env", "HANA_GPU_TEST_MODE=none", *tests)
+        cases: tuple[tuple[placement.StepCommandKind, str, int, int, tuple[str, ...], str, str, str, bool], ...] = (
+            ("check", "", 1, 1, check, "—", "cpu", "🌸", False),
+            ("test", "", 1, 1, tests, "—", "gpu", "⚡", False),
+            ("test", " --gpu-tests none", 1, 1, cpu_tests, "—", "cpu", "🌸", False),
+            ("final", "", 1, 2, check, "—", "cpu", "🌸", False),
+            ("final", "", 2, 2, tests, "—", "gpu", "⚡", False),
+            ("test", "", 1, 1, cpu_tests, "—", "cpu", "🌸", False),
+            ("check", " --box-type g6.2xlarge", 1, 1, check, "g6.2xlarge", "cpu", "🌸", True),
+            ("check", " --box-type g6.2xlarge", 1, 1, check, "g6.2xlarge", "cpu", "🌸", False),
+        )
+        admission = store.root() / "admission"
+        state = admission_service.read_state(admission)
+        request, = state.placement_requests.values()
+        saved, = state.assignments.values()
+        for verb, options, position, total, command, machine_name, kind, badge, has_run_id in cases:
+            verify = admission_records.VerifyCall(verb, f"verify {verb}{options} --target hana-gpu", position, total)
+            with self.subTest(verify=verify, command=command, has_run_id=has_run_id):
+                pinned = machine_name != "—"
+                starting = replace(entry.step, verify=verify, started_at=0,
+                    remote_claim=placement.NoProviderClaim() if pinned else claim,
+                    owner_run=entry.step.owner_run if has_run_id else NoLiveBuildRun())
+                constraints = replace(request.constraints, command_kind=verify.verb, command=command)
+                starting_request = replace(request, constraints=constraints, identity=replace(request.identity, verify=verify))
+                if pinned and not has_run_id:
+                    starting_request = replace(starting_request, run=wire.NO_RUN)
+                waiter = admission_records.WaitingStep(8100, "fixture", "fixture", verify.verb, starting.folder,
+                    base.explanation.now - 30, admission_records.GIB, admission_records.NeedsMemory(),
+                    verify=verify, placement_targets=("hana-gpu",), took_place="failed")
+                ranked: admission_records.RankedWaiter = {"pid": waiter.pid, "start_time": "23457",
+                    "since": waiter.since, "need": waiter.need, "move_id": "hana-wait", "order_since": waiter.since,
+                    "order": admission_records.NormalOrder()}
+                waiting_request = replace(starting_request, episode="hana-wait",
+                    owner=placement.SubmittingOwner("natedev", waiter.pid, ranked["start_time"]), since=waiter.since,
+                    identity=wire.Identity(waiter.session_id, waiter.session_name, waiter.step, waiter.folder, verify=verify))
+                place = admission_service.waiter_place(ranked, waiting_request.episode)
+                _ = (admission / "state.json").write_text(wire.encode_record(replace(state,
+                    places={"hana-wait": place}, placement_requests={request.episode: starting_request,
+                        waiting_request.episode: waiting_request},
+                    assignments={"current": replace(saved, permission=placement.PermissionAvailable(),
+                                                    provider=starting.remote_claim)})))
+                reading = replace(base, view=replace(base.view, running=(starting,), waiting=(waiter,)),
+                    explanation=replace(base.explanation, running=(replace(entry, step=starting),)),
+                    ordered=((Path("/fixture/hana-wait"), ranked),))
+                page = self.read_aws_rows_without_processes(reading)
+                row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                waiting, = page["waiters"]
+                self.assertEqual((row.get("machine_name"), row.get("machine_kind")), (machine_name, kind))
+                self.assertEqual(waiting.get("target_machine_kinds"), {"hana-gpu": kind})
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                _tips, table = self.render_assignment_table(payload)
+                self.assertIn(f'machine-icon run" data-machine="hana-gpu" data-badge="{badge}"', table)
+                self.assertIn(f'machine-icon dim" data-machine="hana-gpu" data-badge="{badge}"', table)
+
+    def test_hana_starts_of_the_same_verify_call_keep_their_badges(self) -> None:
+        _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        admission = store.root() / "admission"
+        state = admission_service.read_state(admission)
+        request, = state.placement_requests.values()
+        saved, = state.assignments.values()
+        verify = admission_records.VerifyCall("test", "verify test --target hana-gpu", 1, 1)
+        tests = ("cargo", "nextest", "run", "--workspace")
+        kinds = ("cpu", "gpu")
+        badges = {"cpu": "🌸", "gpu": "⚡"}
+        requests: dict[str, wire.PlacementRequest] = {}
+        assignments: dict[str, admission_records.SavedPlacementAssignment] = {}
+        current: dict[str, str] = {}
+        readings: list[admission_records.QueueRead] = []
+        with AdmissionFixture() as fixture, fixture.loop_turn():
+            commands = (("env", "HANA_GPU_TEST_MODE=none", *tests), tests)
+            for pid, (kind, command) in enumerate(zip(kinds, commands, strict=True), start=8123):
+                episode = f"hana-{kind}"
+                caller = fixture.fixture_owner(pid, "12345")
+                owner = placement.SubmittingOwner(fixture.server.host, caller.pid, caller.start_time)
+                since = fixture.clock.now()
+                assignment = replace(saved.assignment, episode=episode, owner=owner, since=since)
+                key = execution_identity.attempt_key(episode, assignment.attempt)
+                current[episode] = key
+                requests[episode] = replace(request, episode=episode, owner=owner, since=since, run=wire.NO_RUN,
+                    identity=replace(request.identity, verify=verify),
+                    constraints=replace(request.constraints, command_kind="test", command=command))
+                assignments[key] = admission_records.SavedPlacementAssignment(assignment)
+
+            orders = (assignments, dict(reversed(assignments.items())))
+            fixture.server.placement_requests.update(requests)
+            fixture.server.current_assignments.update(current)
+            for ordered in orders:
+                fixture.server.assignments.clear()
+                fixture.server.assignments.update(ordered)
+                _ = fixture.run_pass()
+                readings.append(queue_snapshot.read_view_snapshot(fixture.state_dir).reading)
+
+        state = replace(state, placement_requests=requests, current_assignments=current)
+        keys: dict[str, str] = {}
+        for reading, ordered, expected in zip(readings, orders, (kinds, kinds[::-1]), strict=True):
+            with self.subTest(order=expected):
+                self.assertEqual(tuple(step.assignment_key for step in reading.view.running
+                                       if step.assignment_target == "hana-gpu"), tuple(ordered))
+                _ = (admission / "state.json").write_text(wire.encode_record(replace(state, assignments=ordered)))
+                page = self.read_aws_rows_without_processes(reading)
+                rows = [row for row in page["walk"] if row.get("machine") == "hana-gpu"]
+                self.assertEqual(tuple(row.get("machine_kind") for row in rows), expected)
+                self.assertEqual(len({row.get("key") for row in rows}), 2)
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                _tips, table = self.render_assignment_table(payload)
+                for row, kind in zip(rows, expected, strict=True):
+                    assert "key" in row
+                    key = row["key"]
+                    self.assertEqual(key, keys.setdefault(kind, key))
+                    cell, = re.finditer(rf'<tr[^>]* data-tip="row:{key}"[^>]*>(.*?)</tr>', table, re.S)
+                    self.assertIn(f'machine-icon run" data-machine="hana-gpu" data-badge="{badges[kind]}"', cell[1])
+
+        stale = replace(state, assignments=assignments, current_assignments={"hana-gpu": current["hana-gpu"]})
+        _ = (admission / "state.json").write_text(wire.encode_record(stale))
+        page = self.read_aws_rows_without_processes(readings[0])
+        cpu, gpu = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        self.assertNotIn("machine_kind", cpu)
+        self.assertEqual(gpu.get("machine_kind"), "gpu")
 
     def test_gpu_selection_skips_the_holder_and_trial_request(self) -> None:
         reading, claim, holder = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
@@ -2707,6 +2873,7 @@ document.getElementById("result").textContent =
                 page = self.read_aws_rows_without_processes(reading)
                 row, = (row for row in page["walk"] if row.get("machine") == "aws")
                 self.assertEqual(row.get("machine_name"), size)
+                self.assertNotIn("machine_kind", row)
                 self.assertEqual(row.get("launch"), {"launch_id": launch_id, **expected})
                 self.assertEqual(row.get("spot_price"), {"usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE, "zone": zone})
                 payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))

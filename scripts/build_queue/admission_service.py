@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
+from scripts.aws_target.hana_spot_policy import HanaSpotLane
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -2323,11 +2324,9 @@ def hana_gpu_region_busy_reason(region: Pinned) -> str:
 
 
 def hana_cpu_request(request: wire.PlacementRequest) -> bool:
-    from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command
+    from scripts.aws_target.hana_placement_adapter import requested_hana_spot_lane
 
-    kind = request.constraints.command_kind
-    cargo = gpu_cargo_command(kind, request.constraints.command) if isinstance(kind, str) else None
-    return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
+    return requested_hana_spot_lane(request.constraints) is HanaSpotLane.STANDARD
 
 
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
@@ -5506,6 +5505,7 @@ class AdmissionServer:
                 unit=identity.unit, project=project, execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
+                assignment_key=key if hana_gpu else "",
                 remote_claim=(saved.provider if assignment.destination.target in ("mac", "hana-gpu")
                               else placement.NoProviderClaim()),
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),

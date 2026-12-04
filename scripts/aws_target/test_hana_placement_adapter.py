@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import StringIO
 import json
 from pathlib import Path
@@ -18,7 +19,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import treekey
 from scripts.copies import copies
-from scripts.lib import process_start
+from scripts.lib import conf, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
@@ -32,6 +33,19 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with fixture.gpu_settings.open('a') as config:
             _ = config.write(f'# whole: 1..\nhana_gpu_runs_per_region={runs_per_region}\n')
         return fixture
+
+    def test_launch_policy_reads_the_selected_spot_lane(self) -> None:
+        fixture = self.fixture()
+        _ = write_config_fixture(fixture.root / 'build_targets.conf',
+            'cap.hana-gpu.hana=0.13\ncap.hana-gpu.hana.gpu_tests=0.24\n')
+        settings = conf.read(fixture.gpu_settings)
+        for gpu_tests, types, cap in (
+            (False, ('c7a.4xlarge',), Decimal('0.13')),
+            (True, ('g4dn.2xlarge', 'g6.2xlarge'), Decimal('0.24')),
+        ):
+            with self.subTest(gpu_tests=gpu_tests):
+                policy = adapter.hana_spot_policy(settings, gpu_tests=gpu_tests)
+                self.assertEqual((policy.types, policy.cap), (types, cap))
 
     def test_queue_keeps_the_spot_reason_until_the_claim_is_released(self) -> None:
         fixture = self.fixture()

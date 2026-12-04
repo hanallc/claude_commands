@@ -15350,12 +15350,16 @@ class AdmissionConfigurationTests(unittest.TestCase):
                     self.assertEqual(service.drain_check(fixture.state_dir, service=True,
                         include_gate_callers=True, proc=fixture.proc), 0)
                 self.assertEqual(output.getvalue(), "drained\n")
-                imported = scripts / "lint/memory_admit.py"
-                _ = imported.write_bytes(imported.read_bytes() + b"\n# Changed admission code.\n")
-                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-                    self.assertEqual(service.drain_check(fixture.state_dir, service=True,
-                        include_gate_callers=True, proc=fixture.proc), 1)
-                self.assertIn(f"clients: 1: {caller.pid}", output.getvalue())
+                for relative in ("lint/memory_admit.py", "aws_target/hana_spot_policy.py"):
+                    with self.subTest(module=relative):
+                        imported = scripts / relative
+                        original = imported.read_bytes()
+                        _ = imported.write_bytes(original + b"\n# Changed admission code.\n")
+                        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                            self.assertEqual(service.drain_check(fixture.state_dir, service=True,
+                                include_gate_callers=True, proc=fixture.proc), 1)
+                        self.assertIn(f"clients: 1: {caller.pid}", output.getvalue())
+                        _ = imported.write_bytes(original)
 
     def test_drain_counts_a_caller_without_a_recorded_admission_version(self) -> None:
         with AdmissionFixture() as fixture:

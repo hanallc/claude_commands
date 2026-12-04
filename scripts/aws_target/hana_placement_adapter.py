@@ -15,6 +15,7 @@ from scripts.aws_target.config import SpotPolicy, lane_spot_policy
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.aws_target.gpu_command_policy import nextest_name_filters, refuse_gpu_command_overrides
+from scripts.aws_target.hana_spot_policy import HanaSpotLaneReading, hana_spot_lane
 
 from scripts.aws_target.hana_placement import (
     ExecutionTransport, HanaControlTransport, HanaHostGeneration,
@@ -591,6 +592,17 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
     return GpuCargoCommand(verb, arguments, mode)
 
 
+def requested_hana_spot_lane(constraints: placement.PlacementConstraints) -> HanaSpotLaneReading:
+    """Select the lane for a command that the Hana runner accepts."""
+    kind = constraints.command_kind
+    if not isinstance(kind, str):
+        return "unresolved"
+    cargo = gpu_cargo_command(kind, constraints.command)
+    if not isinstance(cargo, GpuCargoCommand):
+        return "unresolved"
+    return hana_spot_lane(gpu_tests=not cargo.standard_spot)
+
+
 def price_caps(text: str) -> dict[str, Decimal]:
     """Read the price cap for each instance type."""
     from scripts.lib import conf
@@ -611,8 +623,7 @@ def price_caps(text: str) -> dict[str, Decimal]:
 
 def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolicy:
     """Read the Hana lane that runs this step."""
-    lane = 'hana-gpu.hana.gpu_tests' if gpu_tests else 'hana-gpu.hana'
-    policy = lane_spot_policy(lane, settings)
+    policy = lane_spot_policy(hana_spot_lane(gpu_tests=gpu_tests).value, settings)
     if gpu_tests:
         for size in policy.types:
             machine = machines.spec(size, settings)
