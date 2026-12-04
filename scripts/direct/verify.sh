@@ -3972,6 +3972,10 @@ placement_once() {
                         && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
                             || "$refusal" == 'retry deadline has not passed'
                             || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
+                    case "$refusal" in
+                        'retry deadline has not passed') refusal=busy ;;
+                        'the Mac must answer before the run can start') refusal=unreachable ;;
+                    esac
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
                     # Give a waiting Mac-only step one probe before the backoff ends.
                     if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then

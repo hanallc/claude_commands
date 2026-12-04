@@ -18,6 +18,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.buildlog.mac_outcome import OffloadDeclined, offload_record
 from scripts.direct import verify_mac_offload_test_support
 from scripts.direct.verify_mac_offload_test_support import (
     CARGO_STUB, VERIFY, VerifyMacOffloadFixture, install_fixed_cargo,
@@ -684,18 +685,48 @@ fi
 
     def test_term_during_busy_wait_stops_every_child(self) -> None:
         self.route_waits_through_sleep()
-        process = self.start_verify("test", "sample", "--mac", "why", extra={
-            "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
-            "TEST_PAUSE_ROUTING_SLEEP": "1"})
-        self.addCleanup(self.stop_verify, process)
-        self.wait_for_path(self.runner_state / "routing-sleep", (process,))
-        process.send_signal(signal.SIGTERM)
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(process.returncode, 143, output + errors)
-        self.assertEqual(self.last_call()["outcome"], "interrupted")
-        self.assertEqual(self.last_call()["status"], 143)
-        self.assertEqual(self.local_runs(), [])
-        self.assert_nothing_outlives(guardian=process.session_id)
+        admission = caller_admission(self, self.root, self.environment)
+        controls = caller_provider_controls(self, admission)
+        filter_reply = admission.server.reply_filter
+
+        def give_outage_refusal(reply: wire.Reply) -> wire.Reply:
+            # The queue can close an offer with the same reason when it records an outage.
+            if (isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.PlacementResourceWait)
+                    and reply.wait.reason == placement.MAC_OUTAGE_WAIT):
+                reason = reply.wait.reason
+                return wire.DispatchStatus(placement.UnknownAssignment(reply.episode, ""),
+                    placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason,
+                    placement.RetryAt(0))
+            return filter_reply(reply)
+
+        with mock.patch.object(admission.server, "reply_filter", new=give_outage_refusal):
+            for refusal, expected in (("busy", "busy"), ("retry deadline has not passed", "busy"),
+                                      (placement.MAC_OUTAGE_WAIT, "unreachable")):
+                with self.subTest(refusal=refusal):
+                    self.clear_observations()
+                    sleeping = self.runner_state / "routing-sleep"
+                    sleeping.unlink(missing_ok=True)
+                    if refusal != "busy":
+                        controls.set_host("mac", placement.TemporaryExclusion(refusal))
+                    process = self.start_verify("test", "sample", "--mac", "why", extra={
+                        "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
+                        "TEST_PAUSE_ROUTING_SLEEP": "1"})
+                    self.addCleanup(self.stop_verify, process)
+                    self.wait_for_path(sleeping, (process,))
+                    process.send_signal(signal.SIGTERM)
+                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(process.returncode, 143, output + errors)
+                    call = self.last_call()
+                    self.assertEqual(call["outcome"], "interrupted")
+                    self.assertEqual(call["status"], 143)
+                    self.assertEqual(self.local_runs(), [])
+                    self.assert_nothing_outlives(guardian=process.session_id)
+                    if refusal != "busy":
+                        self.assertEqual(self.runner_events(), [])
+                        self.assertEqual(call["mac_reason"], expected)
+                        parsed = offload_record(call["mac"], call["mac_reason"], call["local_reason"],
+                                               call["mac_s"], call["outcome"])
+                        self.assertIsInstance(parsed, OffloadDeclined)
 
     def test_missing_runner_refuses_instead_of_running_locally(self) -> None:
         self.runner.unlink()
