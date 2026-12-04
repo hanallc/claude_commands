@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
+from inspect import getsource
 from math import inf
 from pathlib import Path
 from typing import IO
@@ -308,6 +309,11 @@ def _text(stream: IO[bytes]) -> str:
 
 def _send_checked_group(group: int, signum: int) -> None:
     os.killpg(group, signum)
+
+
+def process_group_signal_source() -> str:
+    """Return three definitions for remote callers. Call send_process_group and never call _send_checked_group."""
+    return "\n\n".join(getsource(function) for function in (check_process_group, _send_checked_group, send_process_group))
 
 
 def main(argv: Sequence[str]) -> int:

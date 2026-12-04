@@ -1936,7 +1936,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
             page = memory_feed.reading()
 
-        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
+        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"),
+            assignment_target="hana-gpu", remote_use=RemoteUse(8, 6 * admission_records.GIB, PidNotReported(), now - 5),
+            counter=progress_profile.ProgressCounter("test:1", 770, 1395))
         with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
             explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
         reply = wire.encode_reply(wire.ViewReply(with_job))
@@ -1963,6 +1965,10 @@ process.stdout.write($("leftover-rows").innerHTML);
 
         page = with_job
         row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        self.assertEqual(row.get("used"), 6.0)
+        self.assertEqual(row.get("read_at"), page["read_at"] - 5)
+        self.assertEqual(row.get("progress"), {"kind": "RowProgress", "phase": "testing", "unit": "tests",
+                                               "done": 770, "total": 1395, "percent": 77000 / 1395})
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
@@ -2435,14 +2441,14 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
-                 1800, "$0.20", 0, 0),
-                ("instance in ledger", priced, 1800, "$0.20", 1, 0),
+                 1800, "$0.200", 0, 0),
+                ("instance in ledger", priced, 1800, "$0.200", 1, 0),
                 ("older journal", {}, None, "—", 1, 0),
-                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.00", 1, 0),
+                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.000", 1, 0),
                 ("beyond configured tolerance", {**priced, "launched_at": now + 2.5}, None, "—", 1, 0),
                 ("one day ahead", {**priced, "launched_at": now + 86_400}, None, "—", 1, 0),
-                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.00", 1, 5),
-                ("missing selection", priced, 1800, "$0.20", 1, 0),
+                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.000", 1, 5),
+                ("missing selection", priced, 1800, "$0.200", 1, 0),
             ):
                 with self.subTest(case=case):
                     if case == "missing selection":
@@ -2540,7 +2546,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                 owner=worker))
         ledger.write_spot_prices(book.directory, (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
         launch_id = sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
-        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.20"), ({}, {}, "—")):
+        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.200"), ({}, {}, "—")):
             with self.subTest(cost=cost):
                 _ = (folder / "launch.json").write_text(json.dumps({"instance": instance, "region": region, "zone": zone,
                     "arguments": {"InstanceType": size}, **timing}))
@@ -3548,6 +3554,46 @@ process.stdout.write(JSON.stringify({
                 self.assertNotIn("96.0%", page["pressure"])
 
 
+    def remote_verify_kill_page(self, target: Literal["hana-gpu", "mac"], *, verified: bool = True
+                                ) -> tuple[memory_feed.MemoryPage, str]:
+        """Publish a remote Verify step and the checked stop route of its local owner."""
+        now = captured_reading().explanation.now
+        name = "startup" if target == "mac" else "builds"
+        owner = staff.StaffRow(staff.StaffId(name), "unit", name, staff.StaffRoot(),
+                               current_session=staff.StaffId(name))
+        run = LiveBuildRun(101 if target == "mac" else 102, "77", 0)
+        step = admission_records.RunningStep(name, name, "nextest", "/fixture/hana", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, project="hana", owner_run=run, unit=name,
+            assignment_target=target, assignment_host=target, mac_placement="episode/attempt" if target == "mac" else "",
+            remote_claim=placement.ProviderClaimReference("mac" if target == "mac" else "ssh", target, WHOLE_MAC,
+                execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt"),
+            verify=admission_records.VerifyCall("test", "verify test hana", 1, 1), job=StepJob("test"))
+        candidate = kill_action.GateRunCandidate(run.pid, run.start_time, step.session_id, "verify.sh")
+        stop = kill_action.GateKillTarget(candidate, kill_action.GateChild(run.pid, run.start_time, "verify.sh"),
+                                         owner.id, f"{name}, a unit director", name, "unit director")
+        build = queue_view.MacBuild(710001, "/Users/nate/hana", now - 20, "cargo nextest run", "hana",
+                                    queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.PLACEMENT,
+                                    gate_placement=step.mac_placement)
+        reading = captured_reading(running=(step,))
+        native = queue_view.MacBuildReading(now, (build,) if target == "mac" else ())
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=native),
+              mock.patch.object(kill_action, "verify_owner_target",
+                                return_value=stop if verified else kill_action.NoStopRoute())):
+            return memory_feed.reading(), candidate.reference
+
+    def test_remote_verify_rows_show_the_verified_kill(self) -> None:
+        for target in ("hana-gpu", "mac"):
+            for verified in (True, False):
+                with self.subTest(target=target, verified=verified):
+                    page, reference = self.remote_verify_kill_page(target, verified=verified)
+                    row, = (row for row in page["walk"] if row.get("machine") == target
+                            and (target != "mac" or row.get("kind") == "mac-build"))
+                    self.assertEqual(row.get("kill_ref"), reference if verified else None)
+
     def test_native_mac_row_shows_stage_unit_and_memory_without_changing_local_totals(self) -> None:
         baseline = reservation_reading()
         now = baseline.explanation.now
@@ -4391,8 +4437,26 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(configuration.report_refresh_seconds, 600)
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
+        for request_refresh, expected in ((False, [1, 1, 2]), (True, [1, 2, 2])):
+            with self.subTest(request_refresh=request_refresh):
+                self.check_report_refresh(request_refresh, expected)
+
+    def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+
+        def request() -> None:
+            if request_refresh:
+                self.assertEqual(memory_feed.main(["refresh-report"]), 0)
+
+        cycles = iter((request, lambda: None))
+
+        def advance(_seconds: float) -> None:
+            if action := next(cycles, None):
+                action()
+            else:
+                raise FeedStopped
+
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
@@ -4402,7 +4466,7 @@ const refresh = createPageRefresh(tick);
                   100.0, 100.0, 100.0, 100.0,
                   301.0, 301.0, 301.0, 301.0,
               )) as clock,
-              mock.patch.object(time, "sleep", side_effect=[None, None, FeedStopped]),
+              mock.patch.object(time, "sleep", side_effect=advance),
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
@@ -4413,7 +4477,7 @@ const refresh = createPageRefresh(tick);
                 _ = memory_feed.main([])
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
-        self.assertEqual(report_calls_per_cycle, [1, 1, 2])
+        self.assertEqual(report_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]
@@ -4997,7 +5061,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
                   mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
                   mock.patch.object(memory_feed, "host_name", return_value=machine),
-                  mock.patch.object(kill_action, "between_steps_target", return_value=route) as between):
+                  mock.patch.object(kill_action, "verify_owner_target", return_value=route) as between):
                 page = memory_feed.reading()
             row, = [row for row in page["walk"] if row.get("between_steps")]
             self.assertEqual(row.get("kill_ref"), expected)
@@ -5034,7 +5098,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
                   mock.patch.object(memory_feed, "host_name", return_value="natedev"),
                   mock.patch.object(gate, "process_table", return_value={}),
-                  mock.patch.object(kill_action, "between_steps_target", return_value=hold),
+                  mock.patch.object(kill_action, "verify_owner_target", return_value=hold),
                   mock.patch.object(kill_action, "gate_target", return_value=remote)):
                 page = memory_feed.reading()
                 row, = page["walk"]
@@ -8714,11 +8778,12 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(list(directory.glob("*.png")), [])
 
     def test_every_running_test_run_row_with_a_stop_route_shows_kill(self) -> None:
-        # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
+        # The Mac and GPU Verify rows use the same control. CI needs a job cancellation route.
         _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
         self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
-                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None],
-                                           ["outside:ffff", "Kill this run"]])
+                                               ["row:every-guest", "Kill this run"], ["row:every-gpu", "Kill this run"],
+                                               ["row:every-mac", "Kill this run"], ["row:every-ci-linux", None],
+                                               ["row:every-ci-mac", None], ["outside:ffff", "Kill this run"]])
 
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
@@ -8989,6 +9054,18 @@ def write_browser_fixture(folder: Path) -> None:
             if isinstance(row["pid"], int):
                 row["pid"] = pid
         pages["verify_calls"] = json.loads(memory_feed.page_json(verify_page))
+        gpu_page, _ = fixture.remote_verify_kill_page("hana-gpu")
+        mac_page, _ = fixture.remote_verify_kill_page("mac")
+        gpu_page["walk"].extend(row for row in mac_page["walk"] if row.get("kind") == "mac-build")
+        gpu_page.setdefault("staff_names", {}).update(mac_page.get("staff_names", {}))
+        ci_inputs = reservation_reading(project="hana").explanation.decided_from
+        ci_step = replace(ci_inputs.running[0], ci_runner="hana-linux-2")
+        ci_reading = gate.queue_read_from(replace(ci_inputs, running=(ci_step,)), admission_policy_fixture())
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(ci_reading)),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+            ci_page = memory_feed.reading(configuration)
+        gpu_page["walk"].extend(row for row in ci_page["walk"] if row.get("ci_label"))
+        pages["remote_verify_kill"] = json.loads(memory_feed.page_json(gpu_page))
         pages["guest_gate"] = json.loads(memory_feed.page_json(fixture.guest_gate_page(memory_age=2.25, vcpus=8)))
         pages["three_target_gate_wait"] = json.loads(memory_feed.page_json(
             fixture.gate_wait_page(placement.AllowedHost())))

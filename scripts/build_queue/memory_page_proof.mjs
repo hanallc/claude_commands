@@ -39,6 +39,7 @@
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
+// Use --kill-remote-shot with an output PNG path to capture the Running rows.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -111,7 +112,8 @@ const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : u
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 // List 1010: each running row kind shows Kill when its run has a stop route.
-const killEveryRow = previousPage === '--kill-every-row';
+const killRemoteShot = previousPage === '--kill-remote-shot';
+const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot;
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
@@ -316,7 +318,7 @@ async function checkRunningHeader(navigate, evaluate, call, shotPath) {
   assert.ok(start.dark && start.tableHeight > 600 && start.headerTop > start.frameBottom, JSON.stringify(start));
   assert.equal(start.rows, 15);
   assert.equal(start.bandContent, 'none');
-  assert.deepEqual(start.gpu, ['30m','g6.2xlarge','$0.10']);
+  assert.deepEqual(start.gpu, ['30m','g6.2xlarge','$0.096']);
   if (!shotPath) assert.deepEqual(await quietScroll(), {moved:true, reads:0, writes:0});
   const held = await inspect('held');
   assert.ok(Math.abs(held.headerTop - held.frameBottom) <= 1 && held.firstRowBottom < 0, JSON.stringify(held));
@@ -1157,6 +1159,13 @@ try {
   const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
     .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
       recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
+  if (killEveryRow) {
+    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
+      const pid = row.machine === 'mac' ? 101 : 102;
+      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
+        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
+    }
+  }
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -1972,24 +1981,30 @@ try {
           const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
           const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
           const guest = readings.guest_gate.walk.find(row => row.guest_run);
-          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build');
-          assert.ok(local && aws && guest && mac, 'The fixture needs a Verify, an AWS test run, a guest test run and a Mac row.');
-          // The feed gives each row with a stop route its Kill reference; the Mac route comes with verify's mac_kill.py.
+          const remote = readings.remote_verify_kill;
+          const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
+          const mac = remote.walk.find(row => row.kind === 'mac-build');
+          const ciLinux = remote.walk.find(row => row.machine === 'natedev' && row.ci_label);
+          const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
+          assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
             {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
+            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
             // The feed names a guest row by its job, never "gate" (List 834).
             {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
               name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
               name_parts:[{kind:'text',text:'queue: test all'}]},
-            {...mac, key:'every-mac', kill_ref:undefined, started_at:fixtureTime - 60},
+            {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
+            {...mac, key:'every-mac', started_at:fixtureTime - 60},
+            {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
+            {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
           // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
           const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
           const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
           servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names}};
+            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const result = await evaluate(`(async () => {
@@ -1999,22 +2014,23 @@ try {
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          assert.deepEqual(result, [
+            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
+            ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
+            ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
+            ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
           if (comparison) {
-            // An optional dark desktop shot of the Running table and the outside table for the change review.
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
-              const bottom = document.querySelector('#outside-queue').getBoundingClientRect();
+              const rows = document.querySelectorAll('#walk tr[data-tip^="row:every-"]');
+              const bottom = (${killRemoteShot} ? rows[rows.length - 1] : document.querySelector('#outside-queue'))
+                .getBoundingClientRect();
               return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
                 height:bottom.bottom-top.top,scale:1};
             })()`);
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          assert.deepEqual(result, [
-            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
-            ['row:every-guest', 'Kill this run'],
-            // Expected gap until List 1010 row m: the Mac row has no stop route yet.
-            ['row:every-mac', null], ['outside:ffff', 'Kill this run']]);
           console.log(JSON.stringify({pass:true, rows:result}));
           break browserProof;
         }
@@ -5107,13 +5123,21 @@ try {
                 }
                 columns.finishedRunCleared=costCell()===null && !runningRows.displays.has('cost-aws')
                   && !runningRows.origins.has('cost-aws');
-                await read(original);
-                const shownTable=document.querySelector('.walk-table');
-                const box=${comparisonImages} ? shownTable.getBoundingClientRect() : null;
-                const bottom=box ? shownTable.querySelector('tr[data-tip="row:cost-local"]').getBoundingClientRect().bottom : 0;
+                delete performance.now;
+                const precisionRow={...priced(original,'0.323').walk[0],key:'cost-precision',pid:53,
+                  name:'hana check',started_at:original.read_at-360,
+                  launch:{launch_id:'precision',elapsed_seconds:360}};
+                const roundingSeconds=119*60;
+                const roundingRow={...priced(original,'0.03').walk[0],key:'cost-rounding',pid:54,
+                  started_at:original.read_at-roundingSeconds,
+                  launch:{launch_id:'rounding',elapsed_seconds:roundingSeconds}};
+                await read({...original,walk:[...original.walk,precisionRow,roundingRow]});
+                result('cost rounds to three decimals','cost-precision');
+                result('cost rounds up at the midpoint','cost-rounding');
+                const box=${comparisonImages} ? document.querySelector('.walk-table').getBoundingClientRect() : null;
                 return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
                   clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
-                    width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
+                    width:Math.ceil(box.width)+8,height:Math.ceil(box.height)+8,scale:1} : undefined};
               } finally {
                 reportReply.resolve(new Response(null,{status:503}));
                 Date.now=dateNow;
@@ -5131,36 +5155,38 @@ try {
             assert.equal(runColumns.hourly,'$0.60 / hr');
             assert.deepEqual(runColumns.costLabels,['Spot price']);
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
-            assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.30','$0.31','$0.32']);
+            assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
             for (const [name,state,machine,cost] of [
-              ['queue draws while the report waits','Live','c7a.4xlarge','$0.30'],
-              ['report arrives after several queue reads','Live','c7a.4xlarge','$0.30'],
-              ['delayed Live sample','Live','c7a.4xlarge','$0.32'],
-              ['Live rate decrease','Live','c7a.4xlarge','$0.16'],
+              ['queue draws while the report waits','Live','c7a.4xlarge','$0.300'],
+              ['report arrives after several queue reads','Live','c7a.4xlarge','$0.300'],
+              ['delayed Live sample','Live','c7a.4xlarge','$0.320'],
+              ['Live rate decrease','Live','c7a.4xlarge','$0.160'],
               ['Live price missing','Live','c7a.4xlarge','—'],
-              ['Live price returns','Live','c7a.4xlarge','$0.17'],
-              ['Late rate change','Late','c7a.4xlarge','$0.17'],
-              ['Late replacement without a price','Late','c7a.4xlarge','$0.17'],
-              ['Late replacement','Late','c7a.4xlarge','$0.17'],
-              ['first row while Late','Late','c7a.2xlarge','$0.20'],
+              ['Live price returns','Live','c7a.4xlarge','$0.170'],
+              ['Late rate change','Late','c7a.4xlarge','$0.170'],
+              ['Late replacement without a price','Late','c7a.4xlarge','$0.170'],
+              ['Late replacement','Late','c7a.4xlarge','$0.170'],
+              ['first row while Late','Late','c7a.2xlarge','$0.200'],
               ['first untimed row while Late','Late','c7a.2xlarge','—'],
-              ['Live replacement at the same read_at','Live','c7a.8xlarge','$0.21'],
-              ['first Late launch returns to Live','Live','c7a.2xlarge','$0.21'],
+              ['Live replacement at the same read_at','Live','c7a.8xlarge','$0.210'],
+              ['first Late launch returns to Live','Live','c7a.2xlarge','$0.210'],
               ['Live row without elapsed time','Live','c7a.8xlarge','—'],
-              ['Live replacement tick','Live','c7a.8xlarge','$0.22'],
-              ['retained response with an error','Failed','c7a.8xlarge','$0.22'],
-              ['HTTP failure','Failed','c7a.8xlarge','$0.22'],
-              ['return to Live at the same read_at','Live','c7a.8xlarge','$0.23'],
-              ['tick after return to Live','Live','c7a.8xlarge','$0.24'],
-              ['Reading','Reading','c7a.8xlarge','$0.24'],
-              ['Paused','Paused','c7a.8xlarge','$0.25'],
-              ['Live replacement during a move','Live','c7a.12xlarge','$0.30'],
-              ['old queue preview','Live','c7a.12xlarge','$0.30'],
-              ['tick after the old queue preview','Live','c7a.12xlarge','$0.32'],
-              ['retained response during a move','Failed','c7a.12xlarge','$0.32'],
-              ['finished run during a move','Live','c7a.12xlarge','$0.32'],
-              ['finished run after a preview redraw','Live','c7a.12xlarge','$0.32'],
+              ['Live replacement tick','Live','c7a.8xlarge','$0.220'],
+              ['retained response with an error','Failed','c7a.8xlarge','$0.220'],
+              ['HTTP failure','Failed','c7a.8xlarge','$0.220'],
+              ['return to Live at the same read_at','Live','c7a.8xlarge','$0.230'],
+              ['tick after return to Live','Live','c7a.8xlarge','$0.240'],
+              ['Reading','Reading','c7a.8xlarge','$0.240'],
+              ['Paused','Paused','c7a.8xlarge','$0.250'],
+              ['Live replacement during a move','Live','c7a.12xlarge','$0.300'],
+              ['old queue preview','Live','c7a.12xlarge','$0.300'],
+              ['tick after the old queue preview','Live','c7a.12xlarge','$0.320'],
+              ['retained response during a move','Failed','c7a.12xlarge','$0.320'],
+              ['finished run during a move','Live','c7a.12xlarge','$0.320'],
+              ['finished run after a preview redraw','Live','c7a.12xlarge','$0.320'],
+              ['cost rounds to three decimals','Live','c7a.4xlarge','$0.032'],
+              ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
             assert.equal(runColumns.untimed,'$0.60 / hr');
