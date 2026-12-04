@@ -4248,7 +4248,8 @@ window.fetch=()=>new Promise(resolve=>{
             picture['questions'] = [question_record.stored(question)]
             image_store.write_record(directory / picture['id'], picture)
         selected, other = (picture['id'] for picture in pictures)
-        with patch.object(change_page, 'send_with_retries', return_value=[]):
+        with (patch.dict(os.environ, {'REVIEW_LINKS_HOST': '127.0.0.1'}),
+              patch.object(change_page, 'send_with_retries', return_value=[])):
             result = images.submit(root, urlencode({'image': selected, 'action': 'approved',
                 'token': images.request_token(images.console_token(root), selected),
                 'feedback_round': images.feedback_round({'Q1'})}), status)
