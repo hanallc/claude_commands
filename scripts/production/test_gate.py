@@ -40,7 +40,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, process_group, scratch, testing_folders
+from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
@@ -951,6 +951,24 @@ Path({str(marker)!r}).write_text(merge)
         admitted.assert_called_once()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
+
+    def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
+        def publish_legacy(args: gate.GateArguments) -> Path:
+            args.legacy_direct_main = args.merge_branch == "main"
+            return self.quiet_production
+
+        for branch, checkout in (("integration", self.checkout), ("main", self.main)):
+            with (self.subTest(branch=branch),
+                  mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
+                  mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
+                  mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+                result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
+                if branch == "main":
+                    submit.assert_called_once_with(checkout)
+                else:
+                    submit.assert_not_called()
 
     def test_the_gate_and_a_tests_only_run_name_an_owner_with_no_session(self) -> None:
         # A gate under systemd, or with no session, still names who started its queue requests.
