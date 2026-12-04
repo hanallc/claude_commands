@@ -704,10 +704,9 @@ class PageOwnerLabels(TypedDict):
     worker: str
 
 
-# The machine names that rows show in the Machine column, and the words for them in "can run on" text.
+# The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-TARGET_WORDS = {MAC_TARGET: "Mac"}
 HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
 AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
@@ -1062,7 +1061,7 @@ class RunsOn:
 
     def text(self) -> str:
         """Name the allowed machines without the reason."""
-        words = " or ".join(TARGET_WORDS.get(target, target) for target in self.targets)
+        words = " or ".join(self.targets)
         words += " only" if len(self.targets) == 1 else ""
         return words
 
@@ -5049,7 +5048,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"
             elif "machine_name" not in running_row:
-                running_row["machine_name"] = "Mac" if host_label in (MAC_TARGET, MAC_LINUX_TARGET) else host_label
+                running_row["machine_name"] = host_label
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.

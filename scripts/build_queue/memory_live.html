@@ -293,7 +293,7 @@ __PAGE_FRAME_STYLE__
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
-/* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
+/* The machine color map ignores case, so "AWS" matches "aws".
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
@@ -1000,7 +1000,7 @@ function machineIcon(name, state = "") {
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or Mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev only" give each machine name its color.
 function machineParts(text) {
   return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
@@ -2221,7 +2221,7 @@ function hasGateReasons(row) {
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on === 'natedev or Mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2262,7 +2262,7 @@ function stepTooltip(key, data) {
     && unsampledState(row) === MISSING_MEMORY_LABEL;
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
-  const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
+  const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
   const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
