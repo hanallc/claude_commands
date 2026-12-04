@@ -1940,6 +1940,7 @@ For archives over 5 GB, the worker prepares URLs for a multipart upload in that 
 The guest rejects redirects and checks the stored size through a presigned HEAD before it reports success.
 The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
 The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
+A successful result also reports the bucket name, SHA-256, and upload minutes.
 A build failure returns Cargo's exit status and the last lines of output.
 An upload failure returns a failure status with the build measurements, the intended S3 key, and the upload error.
 The worker uses the published measurements if the box ends during upload.
@@ -1948,6 +1949,27 @@ On restart, the worker removes a local archive result that it cannot parse.
 The worker then checks S3 for the final result and uses the build report if the final result is missing.
 The reservation uses the root volume size for S3 writes, retention, and transfer across regions.
 The worker replaces this allowance with an estimate based on the verified size after upload.
+
+`gpu_size_trial.py archive-run --repo PATH --archive-result JSON --instance-types TYPES` runs the GPU tests from that result.
+Save the successful `archive` command output in the JSON file.
+The worker prepares the same source revision and selects a GPU box in the archive bucket region.
+A different region causes `HanaArchiveRegionMismatch` before launch.
+The GPU guest uses a presigned GET and checks the archive size and SHA-256 before test execution.
+Both guests extract `source.tar` to `/var/lib/gpu-size-trial/source`.
+The GPU guest uses `--archive-file` and `--workspace-remap` with the CI profile and the `gpu` and `gpu-render` groups.
+It uses the normal Hana GPU environment and requires pass evidence for each selected test.
+The guest reserves time to publish the result before the worker stops the box.
+The download, checksum, tests, and progress uploads share a deadline.
+At the deadline, the guest signals nextest to stop the tests before the guest publishes the result.
+The result keeps the measurements if the test deadline expires or the pass evidence is incomplete.
+The result includes the archive size, build, upload, download, and test minutes, and the storage cost estimate.
+The test time includes nextest archive extraction and test discovery.
+The worker reads the archive modification time and expiration from S3 before launch.
+It refuses an archive that expires before the GPU box stop time.
+The estimate includes retained storage, the archive upload requests, one HEAD, and one GET.
+It uses the regional S3 rates from the ledger when available.
+The GPU reservation adds the HEAD and GET charges to the box allowance.
+The archive build reservation includes the storage and upload charges.
 
 The ledger stores the mode, trial budget, and root size with each reservation.
 The USD6 check includes completed costs and full open reservations under the accounting lock.
