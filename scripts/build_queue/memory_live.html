@@ -2276,7 +2276,7 @@ function progressRows(row, data) {
   return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
-function stepTooltip(key, data, {machineWaits = [], spotPrice} = {}) {
+function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
@@ -2294,7 +2294,9 @@ function stepTooltip(key, data, {machineWaits = [], spotPrice} = {}) {
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
-  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const awsRegion = displayedAws ? displayedAws.region : row.aws_region;
+  const regionFields = awsRegion ? [field('AWS region', awsRegion)] : [];
+  const spotPrice = displayedAws?.spotPrice;
   const spotPriceFields = spotPrice ? [field('Spot price', `$${spotPrice.usd_per_hour} / hr`)] : [];
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...spotPriceFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
@@ -2835,8 +2837,8 @@ function waitingMachineTooltip(key, data) {
 }
 function pageTooltipHtml(key, data) {
   if (key.startsWith("row:")) {
-    const spotPrice = runningRows.displays.get(key.slice("row:".length))?.price;
-    const rows = stepTooltip(key, shownReading(data), {spotPrice});
+    const displayedAws = runningRows.displays.get(key.slice("row:".length))?.aws;
+    const rows = stepTooltip(key, shownReading(data), {displayedAws});
     return rows.length ? tipRowsHtml(rows) : "";
   }
   if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
@@ -4417,7 +4419,8 @@ function runningRowsFor(d, live, now, preview) {
     const hasRate = Number.isFinite(rate) && rate >= 0;
     const seconds = timed && live ? (now - launches.get(launchId)) / 1000 : elapsed;
     const shownCost = timed && hasRate ? rate * seconds / 3600 : null;
-    displays.set(row.key, {launchId, machine:runningMachine(row), price:hasRate ? price : null, shownCost});
+    const aws = {region:row.aws_region, spotPrice:hasRate ? price : null};
+    displays.set(row.key, {launchId, machine:runningMachine(row), aws, shownCost});
   }
   const previewOnly = new Set();
   if (preview) {
@@ -4461,7 +4464,7 @@ function refreshRunningCosts() {
   for (const [key, display] of runningRows.displays) {
     if (display.shownCost === null || runningRows.previewOnly.has(key)) continue;
     const origin = runningRows.origins.get(key).get(display.launchId);
-    display.shownCost = Number(display.price.usd_per_hour) * (now - origin) / 3600000;
+    display.shownCost = Number(display.aws.spotPrice.usd_per_hour) * (now - origin) / 3600000;
   }
   for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
     const text = runningCostText(runningRows.displays.get(cell.dataset.costRow));

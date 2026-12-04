@@ -5237,12 +5237,15 @@ try {
                 result('Late rate change');
                 const lateRate=value(costRowKey(),'Spot price');
                 hideTip();
-                const replacement=updateRow(priced(lower,'0.60'),{machine_name:'c7a.8xlarge',
+                const replacement=updateRow(lower,{machine_name:'c7a.8xlarge',aws_region:'eu-west-1',
+                  spot_price:{...lower.walk[0].spot_price,usd_per_hour:'0.60',zone:'eu-west-1b'},
                   launch:{launch_id:'replacement',elapsed_seconds:1200}});
                 await read(updateRow(replacement,{spot_price:undefined}));
                 result('Late replacement without a price');
                 await read(replacement);
                 result('Late replacement');
+                columns.lateReplacementAws=['AWS region','Spot price'].map(label=>value(costRowKey(),label));
+                hideTip();
                 const first={...replacement.walk[0],key:'cost-first-late',pid:52,machine_name:'c7a.2xlarge',
                   launch:{...replacement.walk[0].launch,launch_id:'first-late'}};
                 const firstSeen={...replacement,walk:[...replacement.walk,first]};
@@ -5408,6 +5411,7 @@ try {
               ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
+            assert.deepEqual(runColumns.lateReplacementAws,['eu-south-2','$0.30 / hr']);
             assert.equal(runColumns.untimed,'$0.60 / hr');
             assert.equal(runColumns.previewRate,'$1.20 / hr');
             assert.equal(runColumns.finishedRunCleared,true);
