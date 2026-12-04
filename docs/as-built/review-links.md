@@ -3854,7 +3854,7 @@ Pass `--list PATH` for a Review file outside the configured Review folder.
 The command moves the link to the work item and updates the Review Item cell.
 The command preserves the work item's state and unread flag.
 The command refuses a separate item with Nate's answer or verdict. It also refuses a verdict saved only on the Review row.
-If Nate only read the change, the move preserves its read state.
+If Nate only read the change, the move writes a `Read change OWNER/C123` line in the work item's log.
 The command refuses the entire move if the separate item has unrelated activity or another saved record refers to it.
 The command checks the configured Review folder, sibling lists, production documents, and registered external Review files.
 It also checks Review files tracked in the Git repository that contains the configured Review folder.

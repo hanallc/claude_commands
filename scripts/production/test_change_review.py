@@ -1939,6 +1939,10 @@ class ReadyListTests(ProducerFixture):
             ("description-with-colon", f"List {first.number} moves items 4 and 5: repair", False),
             ("lowercase-in-note", f"List {first.number} (see {second.id.lower()} cache): repair", False),
             ("descending-range", f"Items {second.number}-{first.number}: repair", False),
+            ("slash-separator", f"List {first.number} / {second.number}: repair", True),
+            ("or-separator", f"List {first.number} or {second.number}: repair", True),
+            ("plus-separator", f"List {first.number} + {second.number}: repair", True),
+            ("quantity-or-more", f"List {first.number} and 4 or more buttons", False),
         ):
             with self.subTest(reason=reason):
                 lines = f"Change-Review: {case} default | Read | Ready"

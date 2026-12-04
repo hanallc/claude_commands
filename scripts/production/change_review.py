@@ -134,9 +134,8 @@ _FAST_TRACK_RANGE = rf"L?{_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END}"
 _FAST_TRACK_LABEL = r"(?i:List(?: items?)?|Items?)[ \t]+"
 _FAST_TRACK_FIRST = re.compile(rf"\b{_FAST_TRACK_LABEL}({_FAST_TRACK_RANGE})")
 _FAST_TRACK_EXPLICIT = re.compile(rf"\b(?:{_FAST_TRACK_LABEL}|(?=L))({_FAST_TRACK_RANGE})")
-_FAST_TRACK_DIVIDER = r"[ \t]*(?:,[ \t]*(?:(?i:and)[ \t]+)?|(?i:\band)[ \t]+|&[ \t]*)"
-_FAST_TRACK_MORE = re.compile(rf"{_FAST_TRACK_DIVIDER}({_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END})")
-_FAST_TRACK_SEPARATOR = re.compile(_FAST_TRACK_DIVIDER)
+_FAST_TRACK_MORE = re.compile(rf"{_LIST_SEPARATOR}({_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END})")
+_FAST_TRACK_SEPARATOR = re.compile(_LIST_SEPARATOR)
 _FAST_TRACK_PUNCTUATION = re.compile(r"[()]")
 _FAST_TRACK_PART = re.compile(r"[ \t]+part[ \t]+[0-9]+\b", re.IGNORECASE)
 _ITEM_DIGITS = re.compile(r"[0-9]+")
@@ -333,8 +332,10 @@ def _fast_track_reason_items(reason: str) -> FastTrackReferences:
             if not bare_items:
                 break
             tail = reason[offset:].lstrip(" \t")
+            separator = _FAST_TRACK_SEPARATOR.match(reason, offset)
+            next_reference = separator is not None and _FAST_TRACK_EXPLICIT.match(reason, separator.end()) is not None
             if (tail and not tail.startswith(("(", ":", "-", "–", "—"))
-                    and not _FAST_TRACK_PART.match(reason, offset) and not _FAST_TRACK_SEPARATOR.match(reason, offset)):
+                    and not _FAST_TRACK_PART.match(reason, offset) and not next_reference):
                 break
             references.extend(bare_items)
         else:

@@ -169,7 +169,7 @@ Loop/verbose only:
    A line without all three parts is refused.
    Add ` | after <step>` as a fourth field when the change needs a rebuild, restart or deploy.
    Place ` | item L123` after any ` | after <step>` field and before the image. Use `Change-Review-Item: L123` as the checkpoint default.
-   One List item carries all changes to its work. Publication creates a separate item only when the work has no item.
+   One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
    Before the checkpoint, attach one image. Every change review carries one.
    Use one dark mode screenshot at desktop width, or `change_review.py image --output <text file>` for a terminal change.
    Register a screenshot with `change_review.py image --image <png>`.
