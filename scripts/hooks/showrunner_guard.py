@@ -33,7 +33,7 @@ from typing import Literal, Protocol, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
 from scripts.hooks import showrunner_guard_deadline, showrunner_guard_writes
-from scripts.hooks.showrunner_guard_deadline import CODEX_TOOLS as CODEX_TOOLS, CodexEnrollmentProbe
+from scripts.hooks.showrunner_guard_deadline import CODEX_TOOLS as CODEX_TOOLS, CodexEnrollmentProbe, Unknown as Unknown
 from scripts.hooks.showrunner_guard_writes import SESSION_ID
 from scripts.lib import git_files
 
@@ -73,12 +73,6 @@ class Allow:
 
 @dataclass(frozen=True)
 class Deny:
-    reason: str
-
-
-@dataclass(frozen=True)
-class Unknown:
-    scope: Literal["identity", "target"]
     reason: str
 
 
@@ -319,7 +313,7 @@ def _enrollment(
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return Unknown("identity", "the payload has no valid session ID")
     try:
-        member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership
+        member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership | Unknown
         member = showrunner_guard_deadline.GuardMembership.NEEDS_AUTHORITY
         if probe is not None:
             member = probe.member
@@ -331,6 +325,8 @@ def _enrollment(
                 pass
         if member is showrunner_guard_deadline.GuardMembership.UNENROLLED:
             return NotEnrolled()
+        if isinstance(member, Unknown):
+            return member
 
         from scripts.production import staff
 
@@ -1779,8 +1775,7 @@ class HookResponse(TypedDict):
 
 def emit(decision: Decision) -> None:
     if isinstance(decision, Unknown):
-        reason = " ".join(decision.reason.splitlines())
-        print(f"showrunner guard: unknown {decision.scope}: {reason}", file=sys.stderr)
+        print(decision.diagnostic(), file=sys.stderr)
     elif isinstance(decision, Deny):
         response: HookResponse = {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": decision.reason}}
@@ -2158,37 +2153,6 @@ def restore_sdlc(backup: Path, live_doc: Path, session: str) -> None:
         write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 
-def replay_recovery(checkout: Path, backup: Path, *, check: bool) -> None:
-    """Check both patches in order before applying them to the checkout."""
-    env = _git_environment()
-    index_patch = backup.absolute() / "index.patch"
-    worktree_patch = backup.absolute() / "worktree.patch"
-
-    def git(root: Path, *args: str) -> bytes:
-        return subprocess.check_output(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
-            env=env, timeout=30,
-        )
-
-    def apply(root: Path, patch: Path, *options: str) -> None:
-        if patch.stat().st_size:
-            _ = git(root, "apply", *options, str(patch))
-
-    filters = showrunner_guard_writes.git_filter_overrides(checkout, env, time.monotonic() + 30)
-    apply(checkout, index_patch, "--check", "--cached")
-    tracked = git(checkout, "ls-files", "-z", "--", *CLAUDE_RECOVERY_FILES)
-    paths = [os.fsdecode(name) for name in tracked.split(b"\0") if name]
-    with tempfile.TemporaryDirectory(prefix="showrunner-guard-replay-") as directory:
-        trial = Path(directory)
-        if paths:
-            _ = git(checkout, *filters, "checkout-index", f"--prefix={trial}/", "--", *paths)
-        apply(trial, index_patch)
-        apply(trial, worktree_patch, "--check")
-    if not check:
-        apply(checkout, index_patch, "--index")
-        apply(checkout, worktree_patch)
-
-
 class RecoveryOptions(Protocol):
     action: str
     check: bool
@@ -2208,17 +2172,11 @@ def _recovery_command(arguments: Sequence[str]) -> int:
     _ = restore.add_argument("backup", type=Path)
     _ = restore.add_argument("live_doc", type=Path)
     _ = restore.add_argument("session")
-    replay = commands.add_parser("replay-recovery")
-    _ = replay.add_argument("--check", action="store_true")
-    _ = replay.add_argument("backup", type=Path)
     options = cast(RecoveryOptions, cast(object, parser.parse_args(arguments)))
     try:
         if options.action == "recover":
             return recover(Path.home() / ".claude", options.sessions, check=options.check)
-        if options.action == "replay-recovery":
-            replay_recovery(Path.home() / ".claude", options.backup, check=options.check)
-        else:
-            restore_sdlc(options.backup, options.live_doc, options.session)
+        restore_sdlc(options.backup, options.live_doc, options.session)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"showrunner guard: {options.action}: {error}", file=sys.stderr)
         return 1
@@ -2233,7 +2191,7 @@ def main(
 ) -> int:
     if sys.argv[1:] == ["record-ready"]:
         return _record_installed_guard()
-    if sys.argv[1:2] in (["recover"], ["restore-sdlc"], ["replay-recovery"]):
+    if sys.argv[1:2] in (["recover"], ["restore-sdlc"]):
         return _recovery_command(sys.argv[1:])
     emit(claude_front(sys.stdin.read(), resolver=resolver, policy=policy,
                       policy_timeout_seconds=policy_timeout_seconds))

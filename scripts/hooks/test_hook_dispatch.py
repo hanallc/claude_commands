@@ -1156,7 +1156,7 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             )
             dispatch.main()
         """)
-        for invalid in ("{", '"soon"'):
+        for invalid in ("", "{", '"soon"'):
             with self.subTest(deadline=invalid):
                 result = self.run_python(["-c", driver, "stop", invalid], {})
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -1167,7 +1167,7 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
 
 class ShowrunnerGuardDispatchTests(GuardFixture):
-    def test_alternate_staff_host_uses_local_enrollment_and_titles_without_ssh(self) -> None:
+    def test_linux_hosts_use_local_enrollment_and_titles_without_ssh(self) -> None:
         record = self.home / ".local/state/staff/staff.json"
         record.parent.mkdir(parents=True, exist_ok=True)
         _ = record.write_bytes(Path(self.environment["STAFF_FILE"]).read_bytes())
@@ -1180,13 +1180,15 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             from scripts.agents import remote
             from scripts.hooks import herdr_tab_title, showrunner_guard_deadline as quick
             from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+            from scripts.lib import machines
             from scripts.production import staff
 
             os.environ.pop("STAFF_FILE")
             session = json.load(sys.stdin)["session_id"]
             environment = {"HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": "agents"}
             with (
-                patch.object(remote, "local_machine", return_value="staff-alternate"),
+                patch.object(remote, "local_machine", return_value=sys.argv[1]),
+                patch.object(machines, "_platform", return_value="linux"),
                 patch.object(staff, "_remote", side_effect=OSError("SSH unavailable")) as ssh,
                 patch.object(herdr_tab_title.herdr, "shared_session", return_value="agents"),
                 patch.object(herdr_tab_title.herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
@@ -1202,8 +1204,10 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                 retitle.assert_called_once_with("w1:p1", row.name, tab=True)
                 ssh.assert_not_called()
         """)
-        result = self.run_fixture(["-c", driver], {"session_id": self.session_id})
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), result.stderr)
+        for host in ("staff-alternate", "mac-linux-guest"):
+            with self.subTest(host=host):
+                result = self.run_fixture(["-c", driver, host], {"session_id": self.session_id})
+                self.assert_allow(result)
 
     def test_local_guard_defers_malformed_rows_to_the_authority(self) -> None:
         record = Path(self.environment["STAFF_FILE"])
@@ -1221,6 +1225,20 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                                         session_id=self.legacy_session)
                 self.assert_unknown(result, "identity")
                 self.assertIn(error, result.stderr)
+
+    def test_local_guard_defers_a_legacy_showrunner_with_a_duplicate_unit_session(self) -> None:
+        record = Path(self.environment["STAFF_FILE"])
+        document = cast(dict[str, object], json.loads(record.read_text()))
+        rows = cast(list[dict[str, object]], document["rows"])
+        owner = next(row for row in rows if row["current_session"] == self.session_id)
+        unit = {"kind": "unit", "id": fixture_runtime_id("duplicate-unit"), "name": "duplicate-unit",
+                "parent": owner["id"], "unit_type": "direct", "current_session": self.legacy_session}
+        for duplicate_rows in ([*rows, unit], [unit, *rows]):
+            _ = record.write_text(json.dumps({**document, "rows": duplicate_rows}))
+            result = self.run_front("dispatch", "Edit", {"file_path": str(self.main / "source.py")},
+                                    session_id=self.legacy_session)
+            self.assert_unknown(result, "identity")
+            self.assertIn(f"duplicate current session: {self.legacy_session}", result.stderr)
 
     def test_guard_child_faults_refuse_only_calls_with_known_protected_scope(self) -> None:
         driver = textwrap.dedent("""
@@ -1343,22 +1361,33 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             """)
             self.assert_allow(self.run_fixture(["-c", driver], {"session_id": self.legacy_session}))
 
-    def test_missing_machine_configuration_uses_staff_authority(self) -> None:
+    def test_unreadable_machine_configuration_gives_an_identity_fault(self) -> None:
         default_record = self.home / ".local/state/staff/staff.json"
         default_record.parent.mkdir(parents=True, exist_ok=True)
         _ = default_record.write_bytes(Path(self.environment["STAFF_FILE"]).read_bytes())
+        (Path(self.environment["CONF_DIR"]) / "machines.conf").mkdir()
         driver = textwrap.dedent("""
-            import os
-            from scripts.agents import remote
+            import os, sys
+            from scripts.hooks import showrunner_guard_deadline as quick
 
-            remote.local_machine = lambda: "natedev"
             os.environ.pop("STAFF_FILE")
+            session = sys.argv.pop()
+            result = quick.check_local_enrollment(session)
+            assert isinstance(result, quick.Unknown) and result.scope == "identity", result
         """) + GUARD_DRIVER
-        result = self.run_fixture(["-c", driver, "dispatch", json.dumps(self.fixtures), ""], {
-            "session_id": self.session_id, "tool_name": "Edit", "cwd": str(self.main),
-            "tool_input": {"file_path": str(self.main / "commands/new.md")},
-        })
-        self.assertIn("commands/new.md", self.assert_deny(result))
+        codex = str(HOOKS / "pre-tool-use-showrunner-guard-codex.py")
+        diagnostics: list[str] = []
+        for front, tool in (("dispatch", "Edit"), ("claude", "Edit"), (codex, "Bash")):
+            with self.subTest(front=front):
+                result = self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), "", self.session_id], {
+                    "session_id": self.session_id, "tool_name": tool, "cwd": str(self.main),
+                    "tool_input": {"file_path": str(self.main / "commands/new.md"), "command": "git add source.py"},
+                })
+                self.assert_unknown(result, "identity")
+                self.assertIn("machines.conf", result.stderr)
+                diagnostics.append(result.stderr)
+        self.assertEqual(len(diagnostics), 3)
+        self.assertEqual(len(set(diagnostics)), 1, diagnostics)
 
     def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
         target = self.main / "commands/new.md"
@@ -1392,8 +1421,8 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
 
             def run_without_guard():
                 if host == "unenrolled Mac":
-                    from scripts.agents import remote
-                    remote.local_machine = lambda: "mac"
+                    from scripts.lib import machines
+                    machines._platform = lambda: "darwin"
                     os.environ.pop("STAFF_FILE")
                 builtins.__import__ = refuse_staff_import
                 run_dispatch()

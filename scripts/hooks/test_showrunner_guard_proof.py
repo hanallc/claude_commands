@@ -70,6 +70,9 @@ sys.argv = [path, *args]
 if machine := os.environ.get("GUARD_PROOF_MACHINE"):
     from scripts.agents import remote
     remote.local_machine = lambda: machine
+if platform := os.environ.get("GUARD_PROOF_PLATFORM"):
+    from scripts.lib import machines
+    machines._platform = lambda: platform
 
 if args:
     from scripts.hooks import hook_dispatch
@@ -371,7 +374,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         call = "mac-edit"
         configuration = Path(self.environment["CONF_DIR"])
         _ = write_config_fixture(configuration / "machines.conf")
-        with patch.dict(self.environment, {"GUARD_PROOF_MACHINE": "mac"}):
+        with patch.dict(self.environment, {"GUARD_PROOF_MACHINE": "mac", "GUARD_PROOF_PLATFORM": "darwin"}):
             del self.environment["STAFF_FILE"]
             self.assert_allow(self.hook("Claude", "Edit", inputs, session=self.legacy_session, call=call))
             with target.open("a") as output:
@@ -379,6 +382,30 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             self.assert_allow(self.hook("Claude", "Edit", inputs, session=self.legacy_session,
                                         call=call, post=True))
         self.assertTrue(target.read_text().endswith("# Mac fixture edit.\n"))
+
+    def test_alternate_hostname_protects_the_same_checkout_as_the_machine_alias(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "machines.conf"
+        owner_machine = staff.OWNER_MACHINE
+        _ = write_config_fixture(config, f"{owner_machine}.hosts={owner_machine} staff-alternate\n")
+        with patch.dict(os.environ, self.environment, clear=True):
+            owner = staff.by_current_session(self.session_id)
+            assert owner is not None
+            _ = staff.set_doc(owner.id, staff.LiveDoc(owner_machine, self.owner_doc))
+        record = Path(self.environment["XDG_STATE_HOME"]) / "staff/staff.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = shutil.copyfile(self.environment["STAFF_FILE"], record)
+        target = self.main / "settings.json"
+        for client, tool in (("Claude", "Edit"), ("Codex", "apply_patch")):
+            refusals: list[str] = []
+            for host in (owner_machine, "staff-alternate"):
+                with self.subTest(client=client, host=host), patch.dict(self.environment, {
+                    "GUARD_PROOF_MACHINE": host, "GUARD_PROOF_PLATFORM": "linux",
+                }):
+                    del self.environment["STAFF_FILE"]
+                    denial = self.assert_deny(self.hook(client, tool, self.edit_input(tool, target)))
+                    self.assertIn(str(target), denial)
+                    refusals.append(denial)
+            self.assertEqual(refusals[:1], refusals[1:])
 
     def test_source_registrations_guard_edits_and_compare_the_snapshot(self) -> None:
         _ = shutil.copyfile(ROOT / "settings.json", self.main / "settings.json")

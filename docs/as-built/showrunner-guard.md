@@ -146,11 +146,26 @@ Set `pre_guard_revision` and `recovery_dir` to the printed values before the rev
    ```
 
 7. Reapply the saved local edits after the clean main check.
-   The command checks both patches in order against the index before it applies them.
-   Add `--check` to check the patches without applying them to the checkout.
+   The command checks both patches in order against `HEAD` in a temporary directory.
+   Append `--check` to the last line to check the patches only.
 
    ```sh
-   scripts/lib/py -B scripts/hooks/showrunner_guard.py replay-recovery "$recovery_dir"
+   sh -eu -c '
+     checkout=$1
+     index_patch=$2/index.patch
+     worktree_patch=$2/worktree.patch
+     test -r "$index_patch" && test -r "$worktree_patch" || exit 1
+     trial=$(mktemp -d)
+     trap '\''rm -rf "$trial"'\'' EXIT
+     git -C "$checkout" archive -o "$trial/base.tar" HEAD -- settings.json scripts/hooks/hook_dispatch.py
+     tar -xf "$trial/base.tar" -C "$trial"
+     git -C "$trial" init -q
+     if test -s "$index_patch"; then git -C "$trial" apply "$index_patch"; fi
+     if test -s "$worktree_patch"; then git -C "$trial" apply --check "$worktree_patch"; fi
+     if test "${3-}" = --check; then exit 0; fi
+     if test -s "$index_patch"; then git -C "$checkout" apply --index "$index_patch"; fi
+     if test -s "$worktree_patch"; then git -C "$checkout" apply "$worktree_patch"; fi
+   ' sh "$HOME/.claude" "$recovery_dir"
    ```
 
 Keep new production creation paused until devtools completes the guard proof again.

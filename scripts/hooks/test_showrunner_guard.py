@@ -534,14 +534,26 @@ class ShowrunnerGuardTests(GuardFixture):
         self.assertFalse(marker.exists())
         print(result.stdout, end="")
 
-    def test_replay_recovery_checks_both_patches_without_changing_the_checkout(self) -> None:
+    def test_documented_patch_replay_works_without_the_phase_policy(self) -> None:
         self.create_main()
+        for relative, fixture in (
+            ("settings.json", b'{}\n'),
+            ("scripts/hooks/hook_dispatch.py", b'# Phase-base dispatcher.\n'),
+            ("scripts/hooks/showrunner_guard.py", b'# Phase-base policy.\n'),
+        ):
+            path = self.main / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            phase_base = os.environ.get("GUARD_REPLAY_PHASE_BASE")
+            source = subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{phase_base}:{relative}"], env=self.environment,
+                timeout=TEST_HANG_GUARD_SECS,
+            ) if phase_base else fixture
+            _ = path.write_bytes(source)
         settings = self.main / "settings.json"
-        initial = '{"initial": true}\n'
-        staged = '{"staged": true}\n'
-        working = '{"working": true}\n'
-        _ = settings.write_text(initial)
-        _ = self.git("add", "settings.json")
+        initial = json_object(cast(object, json.loads(settings.read_text())))
+        staged = json.dumps({**initial, "fixture": "staged"}, indent=2) + "\n"
+        working = staged.replace('"fixture": "staged"', '"fixture": "working"')
+        _ = self.git("add", "settings.json", "scripts/hooks")
         _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                      "commit", "-m", "Add the settings")
         _ = settings.write_text(staged)
@@ -550,14 +562,27 @@ class ShowrunnerGuardTests(GuardFixture):
         backup = self.root / "patches"
         backup.mkdir()
         _ = (backup / "index.patch").write_text(self.git("diff", "--binary", "--cached") + "\n")
-        _ = (backup / "worktree.patch").write_text(self.git("diff", "--binary") + "\n")
+        worktree_patch = backup / "worktree.patch"
+        working_diff = self.git("diff", "--binary") + "\n"
+        _ = worktree_patch.write_text(working_diff)
         _ = self.git("restore", "--staged", "--worktree", "settings.json")
         before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
-        command = str(ROOT / "scripts/hooks/showrunner_guard.py")
-        result = self.run_fixture(["-B", command, "replay-recovery", "--check", str(backup)])
+        guide = (ROOT / "docs/as-built/showrunner-guard.md").read_text()
+        step = guide.split("7. Reapply the saved local edits", 1)[1]
+        command = textwrap.dedent(step.split("```sh\n", 1)[1].split("```", 1)[0]).strip()
+
+        def replay(*, check: bool) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["sh", "-c", command + (" --check" if check else "")], cwd=self.root,
+                                  env={**self.environment, "recovery_dir": str(backup)}, text=True,
+                                  capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+
+        result = replay(check=True)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
-        result = self.run_fixture(["-B", command, "replay-recovery", str(backup)])
+        _ = worktree_patch.write_text("Invalid worktree patch.\n")
+        self.assertNotEqual(replay(check=True).returncode, 0)
+        _ = worktree_patch.write_text(working_diff)
+        result = replay(check=False)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(settings.read_text(), working)
         self.assertEqual(self.git("show", ":settings.json"), staged.strip())

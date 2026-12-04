@@ -40,15 +40,29 @@ class GuardMembership(Enum):
     NEEDS_AUTHORITY = "needs authority"
 
 
+class OtherMatchingMember(Enum):
+    MATCH = "matching session in another staff role"
+
+
 @dataclass(frozen=True)
 class MatchingShowrunner:
     fields: dict[str, object]
 
 
 @dataclass(frozen=True)
+class Unknown:
+    scope: Literal["identity", "target"]
+    reason: str
+
+    def diagnostic(self) -> str:
+        reason = " ".join(self.reason.splitlines())
+        return f"showrunner guard: unknown {self.scope}: {reason}"
+
+
+@dataclass(frozen=True)
 class CodexEnrollmentProbe:
     deadline: float
-    member: MatchingShowrunner | GuardMembership
+    member: MatchingShowrunner | GuardMembership | Unknown
     staff_text: dict[Path, str]
 
     def retain_staff_text(self) -> None:
@@ -70,7 +84,7 @@ def probe_codex_enrollment(raw: str, *, check_legacy: bool) -> CodexEnrollmentPr
         deadline = time.monotonic() + hook_io_overhead()
     except (OSError, ValueError, RecursionError):
         return None
-    member: MatchingShowrunner | GuardMembership = GuardMembership.NEEDS_AUTHORITY
+    member: MatchingShowrunner | GuardMembership | Unknown = GuardMembership.NEEDS_AUTHORITY
     with retain_local_staff_read():
         try:
             with enrollment_read_limit(deadline):
@@ -267,30 +281,33 @@ def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner 
     if not isinstance(rows, list):
         return GuardMembership.NEEDS_AUTHORITY
 
-    def classify(value: object) -> MatchingShowrunner | GuardMembership:
+    def classify(value: object) -> MatchingShowrunner | GuardMembership | OtherMatchingMember:
         try:
             fields = staff_row_fields(value)
         except ValueError:
             return GuardMembership.NEEDS_AUTHORITY
         row = cast(dict[str, object], value)
-        if fields["kind"] == "showrunner" and fields.get("current_session", fields["id"]) == session:
-            return MatchingShowrunner(row)
-        return GuardMembership.UNENROLLED
+        if fields.get("current_session", fields["id"]) != session:
+            return GuardMembership.UNENROLLED
+        return MatchingShowrunner(row) if fields["kind"] == "showrunner" else OtherMatchingMember.MATCH
 
     relevant = filter(lambda member: member is not GuardMembership.UNENROLLED,
                       map(classify, cast(list[object], rows)))
     first = next(relevant, GuardMembership.UNENROLLED)
-    if isinstance(first, MatchingShowrunner) and next(relevant, GuardMembership.UNENROLLED) is not GuardMembership.UNENROLLED:
+    if first is GuardMembership.NEEDS_AUTHORITY or next(relevant, None) is not None:
         return GuardMembership.NEEDS_AUTHORITY
-    return first
+    return GuardMembership.UNENROLLED if first is OtherMatchingMember.MATCH else first
 
 
-def local_guard_candidate(session: str) -> MatchingShowrunner | GuardMembership:
+def local_guard_candidate(session: str) -> MatchingShowrunner | GuardMembership | Unknown:
     from scripts.agents import remote
 
     override = os.environ.get("STAFF_FILE")
-    if not override and not remote.is_staff_host():
-        return GuardMembership.UNENROLLED
+    try:
+        if not remote.is_staff_host():
+            return GuardMembership.UNENROLLED
+    except (OSError, ValueError) as error:
+        return Unknown("identity", str(error))
     path = Path(override).expanduser() if override else default_staff_record_path()
     return guard_member(staff_fields(read_staff_text(path)), session)
 
@@ -316,7 +333,7 @@ class GuardEnrollmentCheck(Enum):
     TIMED_OUT = "timed out"
 
 
-def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
+def check_local_enrollment(session: object) -> GuardEnrollmentCheck | Unknown:
     """Skip only when the local record proves the session has no enrollment."""
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return GuardEnrollmentCheck.NEEDS_GUARD
@@ -326,6 +343,8 @@ def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
         deadline = time.monotonic() + hook_io_overhead()
         with enrollment_read_limit(deadline):
             member = local_guard_candidate(session)
+            if isinstance(member, Unknown):
+                return member
             if (member is GuardMembership.UNENROLLED
                     or isinstance(member, MatchingShowrunner)
                     and has_no_merge_checkout(member)):

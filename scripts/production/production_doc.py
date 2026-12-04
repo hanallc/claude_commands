@@ -284,7 +284,9 @@ def local_production_documents() -> tuple[staff.StaffRow, ...]:
     try:
         machine = remote.local_machine()
         return tuple(row for row in staff.local_snapshot().find(kind="showrunner")
-                     if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine)
+                     if isinstance(row.doc, staff.LiveDoc)
+                     and (row.doc.machine == machine
+                          or staff.worktree_host(row.doc.machine) == staff.worktree_host(machine)))
     except staff.StaffAbsent:
         return ()
     except (OSError, ValueError) as error:

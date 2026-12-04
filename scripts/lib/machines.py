@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from scripts.lib import conf
 
 
+OWNER_MACHINE = "natedev"
+
+
 @dataclass(frozen=True)
 class Workstation:
     alias: str

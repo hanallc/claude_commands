@@ -312,7 +312,7 @@ def _report_hook(path: Path, payload: str, output: BinaryIO,
     os._exit(0)
 
 
-def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> bytearray:
+def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> bytearray | None:
     end = pending.find(b"\n")
     with selectors.DefaultSelector() as selector:
         _ = selector.register(descriptor, selectors.EVENT_READ)
@@ -322,7 +322,7 @@ def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> b
                 raise HookDeadlineExpired()
             block = os.read(descriptor, 65536)
             if not block:
-                return bytearray()
+                return None
             end = block.find(b"\n")
             if end >= 0:
                 end += len(pending)
@@ -343,20 +343,20 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
         if pid == 0:
             input_pipe.close()
             _report_hook(path, payload, output_pipe, timeout, deadline)
-        report = bytearray()
+        report: bytearray | None = None
         try:
             output_pipe.close()
             pending = bytearray()
             if callable(timeout):
                 budget = _read_hook_report(reader, deadline, pending)
-                if budget:
+                if budget is not None:
                     child_deadline = cast(object, json.loads(budget))
                     if not isinstance(child_deadline, (int, float)) or isinstance(child_deadline, bool) or not math.isfinite(child_deadline):
                         raise ValueError("Invalid hook deadline.")
                     report = _read_hook_report(reader, child_deadline, pending)
             else:
                 report = _read_hook_report(reader, deadline, pending)
-            if report:
+            if report is not None:
                 code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
                 if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
                     raise ValueError("Invalid hook result.")
@@ -536,10 +536,8 @@ def _showrunner_result(result: HookResult, payload: str) -> HookResult:
     if isinstance(decision, showrunner_guard.Deny):
         return HookResult(result.filename, 2, "", decision.reason)
     if isinstance(decision, showrunner_guard.Unknown):
-        reason = " ".join(decision.reason.splitlines())
         warning = f"{result.filename} hook error: {detail}"
-        return HookResult(result.filename, 0, json.dumps({"systemMessage": warning}),
-                          f"showrunner guard: unknown {decision.scope}: {reason}")
+        return HookResult(result.filename, 0, json.dumps({"systemMessage": warning}), decision.diagnostic())
     return HookResult(result.filename, 1, "", detail)
 
 
@@ -592,6 +590,12 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
 
                 enrollment = enrollment_check.check_local_enrollment(session)
                 if enrollment is enrollment_check.GuardEnrollmentCheck.UNENROLLED:
+                    continue
+                if isinstance(enrollment, enrollment_check.Unknown):
+                    detail = " ".join(enrollment.reason.splitlines())
+                    diagnostic = (enrollment.diagnostic() if spec.missing_report_is_fault
+                                  else enrollment_check.GUARD_REPORT_PREFIX + detail)
+                    results.append(HookResult(spec.filename, 0, "", diagnostic, show_diagnostics=spec.show_diagnostics))
                     continue
                 if enrollment is enrollment_check.GuardEnrollmentCheck.TIMED_OUT:
                     detail = enrollment_check.ENROLLMENT_TIMEOUT

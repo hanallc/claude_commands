@@ -106,6 +106,7 @@ OPEN_FILES = frozenset((
     "scripts/lib/conf_fixture.py",
     "scripts/lib/live_settings.py",
     "scripts/lib/live_state_tests.py",
+    "scripts/lib/machines.py",  # The staff authority constant moved from staff.py.
     "scripts/lib/main_publish.py",
     "scripts/lib/zone.py",
     "scripts/lint/memory_admit.py",
@@ -134,7 +135,6 @@ OPEN_FILES = frozenset((
     "scripts/production/hand_made_guest.py",
     "scripts/production/hand_made_mac.py",
     "scripts/production/log_backup.py",
-    "scripts/production/staff.py",
     "scripts/production/the_list.py",
     "scripts/rebuild/need.py",
     "scripts/review_links/branch_page.py",

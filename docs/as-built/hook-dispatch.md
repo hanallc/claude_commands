@@ -18,6 +18,7 @@ Each remaining hook runs in a child process.
 The registration marks which hooks can report guard diagnostics.
 The PreToolUse guard registration treats a missing report as a fault and runs the scope check.
 The dispatcher reports an invalid deadline or result frame as a hook error.
+A blank line is an invalid frame. End of stream without a frame uses the missing report rule.
 The other hooks still treat a timeout as no result.
 
 ## The tables

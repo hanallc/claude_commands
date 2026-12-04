@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Requ
 from uuid import UUID, uuid4
 
 from scripts.lib import git_files, ssh_text
+from scripts.lib.machines import OWNER_MACHINE as OWNER_MACHINE
 from scripts.hooks import showrunner_guard_deadline
 from scripts.hooks.showrunner_guard_deadline import (
     GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
@@ -53,7 +54,6 @@ if TYPE_CHECKING:
     import argparse
     from scripts.accounts import role_map
 
-OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
 PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
 
@@ -1286,12 +1286,7 @@ def is_owner() -> bool:
     """An explicit STAFF_FILE is local state owned by this process."""
     from scripts.agents import remote
 
-    if _file_override():
-        return True
-    try:
-        return remote.is_staff_host()
-    except (OSError, ValueError):
-        return False
+    return remote.is_staff_host()
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
