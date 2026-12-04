@@ -560,67 +560,36 @@
   },
   "quota.claude_expiry": {
     "forecast": {
-      "objections": [
-        {
-          "quote": "Sun 11-22 07:00 EST",
-          "rule": "times-carry-zone"
-        },
-        {
-          "quote": "claude3",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "claude3 runs out Sun 11-22 07:00 EST",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "claude3 runs out Sun 11-22 07:00 EST",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:41 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "ed0fdbcbbd91a62882535eefe6215c9bf9a0d92346506daae4fb07f4766e7fcc",
-      "time": "2026-11-23T20:44:29.445094-05:00"
+      "objections": [],
+      "reviewer": "user-spec: nate approved both messages on the List 1109 review page.",
+      "sha256": "6a9305a79f3a407e7d4644dca4f76334ca0b38b83a719017fccbc346caf3d6f4",
+      "time": "2026-12-03T11:00:00-05:00"
+    },
+    "today": {
+      "objections": [],
+      "reviewer": "user-spec: nate approved both messages on the List 1109 review page.",
+      "sha256": "6a9305a79f3a407e7d4644dca4f76334ca0b38b83a719017fccbc346caf3d6f4",
+      "time": "2026-12-03T11:00:00-05:00"
+    },
+    "two_roles": {
+      "objections": [],
+      "reviewer": "user-spec: nate approved both messages on the List 1109 review page.",
+      "sha256": "6a9305a79f3a407e7d4644dca4f76334ca0b38b83a719017fccbc346caf3d6f4",
+      "time": "2026-12-03T11:00:00-05:00"
     }
   },
   "quota.claude_next_move": {
     "uncovered_empty": {
-      "objections": [
-        {
-          "quote": "claude4 has 0% left with no move",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "claude4 has 0% left with no move",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "/agents move <group> <account>",
-          "rule": "every-choice-says-what-it-does"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:13 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "a79d00c93d90f5a53a37f91f4fb597351ec09110c636bcba9e1da98df0b1835e",
-      "time": "2026-11-24T14:20:13.250560-05:00"
+      "objections": [],
+      "reviewer": "user-spec: nate approved both messages on the List 1109 review page.",
+      "sha256": "a926f5231e8992e6f9342ba32e79070ca89587eab8b6173464328dae02aec3bc",
+      "time": "2026-12-03T11:00:00-05:00"
     },
     "uncovered_low": {
-      "objections": [
-        {
-          "quote": "claude3 has 2% left with no move",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "/agents move <group> <account>",
-          "rule": "every-choice-says-what-it-does"
-        },
-        {
-          "quote": "<group> <account>",
-          "rule": "reader-starts-cold"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:13 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "a79d00c93d90f5a53a37f91f4fb597351ec09110c636bcba9e1da98df0b1835e",
-      "time": "2026-11-24T14:20:05.106741-05:00"
+      "objections": [],
+      "reviewer": "user-spec: nate approved both messages on the List 1109 review page.",
+      "sha256": "a926f5231e8992e6f9342ba32e79070ca89587eab8b6173464328dae02aec3bc",
+      "time": "2026-12-03T11:00:00-05:00"
     }
   },
   "quota.codex_credits_forecast": {

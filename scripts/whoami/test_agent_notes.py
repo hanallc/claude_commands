@@ -522,7 +522,7 @@ class AgentNotesTests(unittest.TestCase):
             return {"claudeAiOauth": {"accessToken": "fixture"}}
 
         def usage_response(request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
-            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage")
+            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
             self.assertEqual(timeout, 15)
             return io.BytesIO(json.dumps({"seven_day": {
                 "utilization": 25, "resets_at": self.future.isoformat()}}).encode())

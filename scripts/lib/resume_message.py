@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 from scripts.direct import assign_gate, phase_reservation, progress_history
 from scripts.lib.script_envelope import script_prompt
@@ -95,6 +95,7 @@ class WorkersHeld:
 NO_ACCOUNT_MOVE = NoAccountMove()
 NO_WORKERS = ResumeWorkers()
 NO_OWN_PASS = NoOwnPass()
+_ACTIVE = staff.Active()
 
 
 def worker_mode() -> ResumeWorkers | WorkersHeld:
@@ -108,11 +109,24 @@ def launcher_prompt(worker: staff.StaffId, dispatch_id: str, command: Sequence[s
             + f"Run this saved command from your session shell: {shlex.join(command)}")
 
 
-def resume_message(why: str, *, move: NoAccountMove | AccountMove = NO_ACCOUNT_MOVE,
+def paused_message(pause: staff.Paused, backend: Literal["claude", "codex"] = "claude") -> str:
+    paused = f"You are paused: {pause.why}." if pause.why else "You are paused."
+    recipient = ' "codex:$CODEX_THREAD_ID"' if backend == "codex" else ""
+    return (f"{paused} Start no work until the pause ends. "
+            + f"Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py pending{recipient}` "
+            + "to check for pending messages. Messages held for the pause stay held.")
+
+
+def resume_message(why: str, *, pause: staff.Paused | staff.Active = _ACTIVE,
+                   backend: Literal["claude", "codex"] = "claude",
+                   move: NoAccountMove | AccountMove = NO_ACCOUNT_MOVE,
                    workers: ResumeWorkers | WorkersHeld = NO_WORKERS, context: str = "",
                    own_pass: BusyPass | NoOwnPass = NO_OWN_PASS,
                    unit: staff.StaffRow | None = None, detached: str = "") -> str:
     moved = f" You were moved from {move.source} to {move.destination}." if isinstance(move, AccountMove) else ""
+    if isinstance(pause, staff.Paused):
+        stopped = f"You were stopped and resumed because {why}." if why else "You were stopped and resumed."
+        return script_prompt(f"{stopped}{moved} {paused_message(pause, backend)}")
     if isinstance(own_pass, BusyPass):
         opening = context or f"You were stopped and resumed because {why}.{moved}"
         return script_prompt(f"{opening}\nContinue pass {own_pass.dispatch_id} in this conversation. Keep the same pass id."
