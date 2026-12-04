@@ -3884,6 +3884,51 @@ renderWalk = reading => { painted = reading; };
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
 
+    def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
+        reason = "memory safety floor (3.0 GiB)"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": reason, "reason": reason,
+             "targets": ["natedev"], "machine_waits": [
+                 {"machine": "natedev", "place": {"kind": "OutsideMemoryLine"}, "reason": reason}]},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "first_in_line": True}]}
+        html, hover, machine_hover = cast(list[str], self.page_expression(
+            """(renderWalk(data), [$('walk').innerHTML, tooltipHtml('wait:fixture-wait-0', data),
+            waitingMachineTooltip('wait:fixture-wait-0', {...data, machinePlacesPending:true})])""",
+            data, walk=True))
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        for index, place in enumerate(("—", "1")):
+            self.assertEqual(page.findtext(f".//tr[@data-tip='wait:fixture-wait-{index}']/td[@class='place']"), place)
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='wait-note']"), reason)
+        tooltip = ElementTree.fromstring(hover)
+        self.assertNotIn("Place in line", [label.text for label in tooltip.findall("dt")])
+        self.assertIn(reason, [value.text for value in tooltip.findall("dd")])
+        machine_tip = ElementTree.fromstring(machine_hover)
+        self.assertEqual([cell.text for cell in machine_tip.findall(".//tbody/tr/td")[1:]], ["—", reason])
+
+    def test_place_one_shows_its_reason_after_a_gpu_floor_wait(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+
+    def test_first_numbered_waiter_shows_its_reason_after_a_kept_place(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "held_places": [{**self.kept_place_row(), "position": 1}], "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 2, "why": "memory", "reason": reason},
+            {"name": "demo build", "need": 9, "since": 102, "place": 3, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//tr[@data-tip='held:4242-99']/td[@class='place']"), "1")
+        self.assertEqual(page.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "2")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+        self.assertIsNone(page.find(".//div[@data-tip='wait:fixture-wait-2']//span[@class='wait-note']"))
+
     def test_a_mac_only_wait_hover_names_what_holds_the_mac_below_can_run_on(self) -> None:
         reason = "held by research for Mac CI restore"
         for because in ("Mac is held", reason, ""):

@@ -42,6 +42,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
+from scripts.production.gate_test_support import nightly_child_checkout, nightly_child_process, write_nightly_child_fixture
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -92,9 +93,15 @@ def run_aws_handoff_fixture(arguments: list[str], mode: gate.SuiteMode) -> None:
     assert (args.repo, actual_mode, target) == (str(Path.cwd()), mode, gate.AwsGateAssignment(assignment.assignment))
 
 
+def _skip_gate_signal_handlers(*, settle_sigint: bool = False) -> nullcontext[None]:
+    del settle_sigint
+    return nullcontext()
+
+
 def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
     """Enter the direct placement and stop before the build or guest launch."""
-    def hold(*_args: object) -> int:
+    def hold(*args: object, **options: object) -> int:
+        del args, options
         ready.touch()
         _ = sys.stdin.read()
         raise AssertionError("The parent did not terminate the gate")
@@ -103,13 +110,20 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
         with gate.gate_suite_target(args, Path(args.repo), target):
             return hold()
 
-    # The tests-only route still has a legacy SIGTERM handler. Test owner exit without it.
-    with (mock.patch.object(gate, 'unwind_gate_on_sigterm', nullcontext),
+    source = Path(arguments[arguments.index("--repo") + 1])
+    if "--nightly" in arguments:
+        arguments.extend(("--nightly-copy-commit", gate.checked_git(source, "rev-parse", "HEAD")))
+
+    # Test owner exit without the legacy SIGTERM handler.
+    with (mock.patch.object(gate, 'unwind_gate_on_sigterm', _skip_gate_signal_handlers),
           mock.patch.object(gate, 'run_tests_only', side_effect=hold),
           mock.patch.object(gate, 'gate_production', return_value=ready.parent),
           mock.patch.object(gate, 'merge_checkpoint', side_effect=hold_placed),
-          mock.patch.object(gate, 'nightly', side_effect=hold_placed),
-          mock.patch.object(gate, '_nightly_unit', return_value='fixture'),
+          nightly_child_checkout(source),
+          mock.patch.object(gate, 'run_gate_suites', side_effect=hold),
+          mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
+          mock.patch.object(gate, '_sweep_nightly_build_folders'),
+          mock.patch.object(nightly_run, 'tell_not_run'),
           mock.patch.object(gate, 'test_run_folder', return_value=nullcontext()),
           mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
           mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
@@ -218,7 +232,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     finally:
                         events.append('release')
 
-                def interrupt(*_args: object) -> int:
+                def interrupt(*args: object, **options: object) -> int:
+                    del args, options
                     events.append('interrupt')
                     raise GateResultUnknown('The fixture gate stopped')
 
@@ -226,7 +241,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     with gate.gate_suite_target(args, Path.cwd(), target):
                         return interrupt()
 
-                with (mock.patch.dict(os.environ, clear=True),
+                with (mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True),
                       mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('natedev',), ())),
                       mock.patch.object(first_step, 'admitted_run', side_effect=admit),
                       mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),
@@ -235,15 +250,20 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, 'run_tests_only', side_effect=interrupt),
                       mock.patch.object(gate, 'gate_production', return_value=Path.cwd()),
                       mock.patch.object(gate, 'merge_checkpoint', side_effect=interrupt_placed),
-                      mock.patch.object(gate, 'nightly', side_effect=interrupt_placed),
-                      mock.patch.object(gate, '_nightly_unit', return_value='fixture'),
+                      nightly_child_checkout(Path.cwd()),
+                      mock.patch.object(gate, 'run_gate_suites', side_effect=interrupt),
+                      mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
+                      mock.patch.object(nightly_run, 'tell_not_run'),
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'test_run_folder', return_value=nullcontext()),
                       mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
                       mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
-                      mock.patch.object(gate, 'unwind_gate_on_sigterm', nullcontext),
+                      mock.patch.object(gate, 'unwind_gate_on_sigterm', _skip_gate_signal_handlers),
                       redirect_stderr(io.StringIO())):
-                    self.assertEqual(gate.main(arguments), GATE_UNSETTLED_LAUNCH_STATUS)
+                    command = arguments
+                    if '--nightly' in arguments:
+                        command = (*arguments, '--nightly-copy-commit', gate.checked_git(Path.cwd(), 'rev-parse', 'HEAD'))
+                    self.assertEqual(gate.main(command), GATE_UNSETTLED_LAUNCH_STATUS)
                     self.assertEqual(events, ['admit', 'interrupt', 'release'])
 
     def test_gate_step_preserves_incomplete_child_status_when_cancellation_fails(self) -> None:
@@ -1157,22 +1177,25 @@ class GateDefaultPlacementTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             clone = repo / 'nightly'
-            clone.mkdir()
-            command = ('gate.py', '--nightly', '--merge-branch', 'main', '--unit', 'fixture')
-            args = gate.GateArguments(repo=str(repo), merge_branch='main', unit='fixture', command=command)
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(['git', 'init', '-q', str(clone)], check=True, env=environment)
+            commit = commit_repository(clone, 'Nightly checkout', allow_empty=True, env=environment)
+            command = ('gate.py', '--nightly', '--merge-branch', 'main', '--unit', 'fixture',
+                       '--nightly-copy-commit', commit)
+            args = gate.GateArguments(repo=str(repo), merge_branch='main', unit='fixture', command=command,
+                                      nightly_copy_commit=commit)
             assignment = placed('mac-linux')
             admitted = inherited_admission(assignment)
-            with (mock.patch.object(gate, 'nightly_git'), mock.patch.object(gate, 'checked_git', return_value='tree'),
-                  mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
-                  mock.patch.object(copies, 'standing', return_value=nullcontext(clone)),
+            with (mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
+                  mock.patch.object(gate, '_sweep_nightly_build_folders'),
                   mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                   mock.patch.object(gate, 'push_nightly_result') as publish,
                   mock.patch.object(first_step, 'gate_targets',
                                     return_value=placement.GateTargets(('mac-linux', 'natedev'), ())),
                   mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
-                  mock.patch.object(gate, 'current_gate_placement', return_value=assignment),
+                  mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
                   mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
-                self.assertEqual(gate.nightly(args, gate.NO_GATE_ASSIGNMENT), 0)
+                self.assertEqual(gate.nightly(args, clone), 0)
             admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
@@ -1182,6 +1205,11 @@ class GateDefaultPlacementTests(unittest.TestCase):
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(['git', 'init', '-q', directory], check=True, env=environment)
+            commit = commit_repository(repo, 'Nightly checkout', allow_empty=True, env=environment)
+            _ = gate.checked_git(repo, 'update-ref', 'refs/remotes/origin/main', commit)
+            write_nightly_child_fixture(repo)
             arguments = ['--nightly', '--merge-branch', 'main', '--unit', 'fixture', '--repo', directory]
             refused = gate.MacLinuxTookNoRun('fixture guest took no run')
             pending = gate.GateSettlementPending('fixture guest end remains unproven')
@@ -1200,7 +1228,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             for error, status, failed in cases:
                 with (self.subTest(status=status, failed=failed),
                       mock.patch.object(gate, 'checked_gate_target', return_value=gate.placement_target(placed('mac-linux'))),
-                      mock.patch.object(gate, 'nightly_git'), mock.patch.object(gate, 'checked_git', return_value='tree'),
+                      mock.patch.object(gate, 'nightly_git'), nightly_child_process(),
                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                       mock.patch.object(copies, 'standing', return_value=scope('copy', failed)),
                       mock.patch.object(scratch, 'copy_lock', return_value=scope('lock', failed)),

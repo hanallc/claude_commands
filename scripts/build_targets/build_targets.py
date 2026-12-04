@@ -24,6 +24,7 @@ from contextlib import ExitStack, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
@@ -332,13 +333,43 @@ def probe_target(target: SshTarget) -> TargetState:
     return target_state(target)
 
 
+class GuestSlotStatusReader(Protocol):
+    def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
+
+
+def guest_slot_status(state: TargetState,
+                      labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
+    """Show the guest slot from the queue state, even when its claim file is gone."""
+    from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
+    from scripts.buildlog import store
+
+    reader = cast(GuestSlotStatusReader, cast(object, import_module("scripts.build_queue.admission_service")))
+    try:
+        slots = reader.saved_guest_slots(store.root() / "admission")
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as error:
+        if isinstance(state, Free):
+            return format_state("mac-linux", StateUnreadable(str(error)))
+        return ""
+    if not slots:
+        return ""
+    line = "mac-linux: busy"
+    for started_at, name in sorted(slots):
+        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    if isinstance(state, (Unreachable, StateUnreadable)):
+        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+    return line + kept_claims_suffix(state.kept_claims, labels)
+
+
 def command_status(probe: bool = False) -> int:
 
 
-    from scripts.buildlog import mac_idle
+    from scripts.buildlog import mac_idle, mac_idle_alert
     from scripts.lib.user_zone import user_zone
+    from scripts.mac_test import eligibility
     from scripts.message import roster
-    from scripts.build_targets.targets import Free, Held, HolderSession, Running
+    from scripts.build_targets.targets import Free, Held, HolderSession, Running, utc_now
 
     try:
         targets = read_targets()
@@ -364,11 +395,25 @@ def command_status(probe: bool = False) -> int:
     except Exception:
         identities = {}
     labels = {state: identities[session_id] for state, session_id in holders.items() if session_id in identities}
-    alert = mac_idle.view_alert_line(time.time(), user_zone())
+    zone = user_zone()
+    alert = mac_idle.view_alert_line(time.time(), zone)
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
-        print(format_state(name, state, labels))
+        guest = guest_slot_status(state, labels) if name == "mac-linux" else ""
+        if guest:
+            print(guest)
+            continue
+        backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
+                   if name == "mac" else eligibility.NO_MIRROR_BUSY_BACKOFF)
+        if isinstance(backoff, eligibility.NoMirrorBusyBackoff):
+            print(format_state(name, state, labels))
+        else:
+            busy = mac_idle_alert.mirror_busy_text(backoff.repository, backoff.until, zone)
+            if isinstance(state, Free):
+                print(f"{name}: {busy}" + kept_claims_suffix(state.kept_claims, labels))
+            else:
+                print(format_state(name, state, labels) + f" · {busy}")
     return 0
 
 

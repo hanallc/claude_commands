@@ -180,6 +180,12 @@ The service reads the limit through its configuration check before each pass.
 The pass uses the checked values if the file changes during that pass.
 The next check handles an unusable cloud setting like other unusable settings.
 
+When a gate waits for natedev, its wait line and Builds row also show a known AWS refusal.
+The text is `AWS: off` or a count such as `AWS claude_commands: 8 of 8`.
+The count uses the same slot use and limit as AWS admission.
+The service saves the refusal at local admission in the `aws_gate_state` field of the admitted record in `queue_times.jsonl`.
+A gate that excludes AWS by request has no AWS refusal text or field.
+
 `cloud_progress.publish(sidecar, progress)` writes `<sidecar>.cloud.json` with the shared atomic writer.
 `CloudProgress(state, size_vcpus, failed_modules, updated_at)` stores the cloud state.
 `CloudState` names `requesting`, `setup`, `running`, and `uploading`.
@@ -363,15 +369,42 @@ At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
 The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
 This also applies when the start report is missing.
+The page also shows `cleanup unconfirmed` when a guest slot needs end proof for `unreachable_wait_seconds`.
+Before it sends a Placement recovery alert to builds, the queue reads the end proof journal for that attempt.
+A `proven` or `not started` row gives `EndProofSaved` and prevents the alert, including after a service restart.
+A live launch holder can still prevent settlement.
+The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
+The alert links to one For-you action for the attempt.
+The action shows `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest <row-id>`.
+Use the eight-character attempt ID from the alert or `build_targets.py status`.
+The ID must match exactly one saved attempt, including closed attempts in the search.
+The matching attempt must hold the guest slot.
+The command checks that the launch holder ended.
+It reads QEMU processes on the saved Mac route.
+If the journal identifies the Mac and the QEMU process, the Mac UUID must match and the saved process must have ended.
+For a legacy row, all running QEMU processes must start after the arm time.
+The Mac UUID must match if the legacy row has one.
+If the legacy row has no Mac identity, the end proof rests on Nate's hand check.
+The queue uses the proof when the pending start marker clears.
+The command reports whether the saved queue state still holds the slot.
+The queue completes the action after it saves slot closure.
+It saves pending action completions across restarts and retries failed writes on each pass.
+The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
+A failed start or an existing unit does not use the interval.
+The queue saves each successful reconcile start in the admission state at once.
+A saved start later than the current wall clock permits an immediate retry.
 The queue releases the slot after it settles the attempt with end proof.
 The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
 Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
 It saves these values when the managed process serves the recorded guest.
 The arm request checks the Mac UUID and checks the process before and after SSH.
-If a different machine ID answers, retirement proof requires the saved Mac UUID and QEMU process identity.
-Recovery checks the recorded Mac route and hardware UUID.
-Launchd must own the only current QEMU process, and the saved process must have ended.
-If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
+If a different machine ID answers, recovery checks the recorded Mac route.
+Recovery checks the Mac hardware UUID saved for the same attempt.
+A replacement guest cannot release a slot when the attempt has no saved Mac UUID.
+Launchd must own the only current QEMU process.
+If the record identifies the saved QEMU process, that process must have ended.
+For a legacy row without a saved QEMU identity, the current process must start after the last `awaiting arm` row.
+An unreadable QEMU start or an invalid saved identity leaves the slot held.
 Recovery records each warning reason once per attempt across service starts.
 The guest on the current process's loopback port must report a different machine ID.
 The manager and process must stay the same during this check.
@@ -567,7 +600,12 @@ The service retains the run's process watch between steps.
 If a run starts with a local gate request, the grant saves its queue row ID and repository name in `RunPlace`.
 Each later step receives its own queue row ID.
 The service uses the rank to sort queued steps of the run.
-The run holds memory for a 10-second gap between steps. It holds no CPU token during that gap.
+A planned run keeps its memory hold until the next grant, including a grant on another target.
+An earlier request can take the memory from a later continuation that claims a hold.
+The last step releases the hold when it ends.
+A caller can end its plan early. Later releases from the active reservation create no hold.
+The caller's exit also releases the hold.
+Requests from older callers use the 10-second gap. The run holds no CPU token during the gap.
 A younger run that fits in memory can start during the gap.
 The service logs each such grant once with both run IDs, the earlier gate's repository, and the machine.
 When the run ends, waiting steps use their own arrival times for order again.
@@ -652,12 +690,14 @@ The first run can start despite insufficient room when no admitted run or held s
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
 
-An ended step retains its slot for `slot_gap_seconds`, currently ten seconds.
+An ended step with another planned step retains its slot until the next grant.
+The service restores a planned slot when a restart completes a saved release.
+A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.
 That extra requires sufficient room and clear readable pressure.
-The gap deadline or the run's process end releases an unused slot.
-A closed connection ends its wait and releases its claim.
+The run's process exit releases an unused slot. The deadline also releases an unused slot with no plan.
+A closed connection ends its wait and releases its claim. A planned slot remains available to the run.
 
 Every pass reads one `MemoryConfig` from the `memory` group in `config/build_admission.conf`.
 `read_admission_configuration()` returns `UsableAdmissionConfiguration` or `UnusableAdmissionConfiguration`.
@@ -835,7 +875,8 @@ An expired estimate requires a client refresh through the service.
 
 `/build:bump` selects a waiting step by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
-A session or folder selector can also use the saved queue order.
+A session or folder selector also requires the complete published view. Without it, the command refuses the bump.
+A selector that matches a GPU floor wait refuses, because that step has no place to bump.
 Set and clear append to `admission/person_actions.jsonl` under a file lock.
 Each record contains an id, actor, time, and reason.
 A set also contains the selected step's queue key and position.
@@ -2011,6 +2052,13 @@ A missing key or a value of zero closes the lane to new runs.
 Use `unlimited` to admit runs without a repository limit.
 `lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
 `lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
+A run limit holds only candidates on that machine.
+A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
+The head keeps its place for natedev.
+A local run limit lets the head check its other candidates while the local token check or reading is pending.
+The wait reply shows a known Mac resource wait before the natedev run limit.
+It also shows that Mac wait when the capped local candidate needs a reading.
+If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
@@ -2999,7 +3047,17 @@ CI and ownerless scopes do not count as admitted runs for this exception.
 
 Each new start sets the next start time through `start_spacing_after`.
 The interval is `recovery_start_seconds`, currently 5 seconds, for launches and build steps alike.
-A completed step leaves its run a slot for `slot_gap_seconds`, currently 10 seconds.
+A completed step leaves a slot when the run has more planned steps.
+The queue releases a planned hold when its memory lets an earlier local step start.
+When the successor waits in the queue, the queue uses its current place, including queue moves.
+The queue releases the smallest single hold that lets the step start.
+If one hold is insufficient, the queue tests holds from largest to smallest until the step can start.
+After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
+Steps that receive a grant after the plan ends leave no hold.
+The Stage column shows the next step and the count, such as `step 2 of 4`.
+With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
+A timed hold records its expiry. A planned hold records the end time of the previous step.
+The codec keeps the old `expires_at` field and uses the saved plan to identify the lifetime.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
 The snapshot decoder restores a missing caller name from the matching reservation.
 If the reservation has no usable name, the decoder looks up the fixed staff ID in the supplied staff snapshot.
@@ -3018,7 +3076,8 @@ A continuation within the slot bypasses spacing and pressure.
 A larger continuation holds the slot and requests only its extra memory before new runs.
 A closed connection frees its claim. An idle slot expires or ends with its verified run owner.
 Repeated release cannot recreate a slot. A standalone request has no reusable slot.
-Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
+Restart keeps the live planned holds, active reservations, and run order.
+It drops legacy holds and continuation claims.
 
 The memory report shows the cap and room from the saved queue pass.
 It uses the saved queue and CI readings.
@@ -3060,14 +3119,21 @@ On 2026-11-23, Nate asked again for the Unit column to go because the row start 
 At 10:00 he asked why the Slot column still showed; natedev has no slots, so each of its rows showed `—`.
 On 2026-11-23, Nate said: “where it is running should be what shows in the running column”.
 On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): the `Machine` column shows icons, not names.
-`MACHINE_ICONS` in `memory_live.html` gives each known machine its icon.
+`MACHINE_ICONS` in `memory_live.html` gives each known target its default icon.
 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
 - `mac-linux` uses the Apple silhouette with a small Tux badge (List 1038).
-- `aws` and `claude-aws` use the cloud with a small Tux badge.
-- `hana-aws` uses the cloud with a 🌸 badge.
-- `hana-gpu` uses the cloud with a ⚡ badge.
+- `aws` uses a plain cloud.
+- `claude-aws` uses the cloud with a small Tux badge.
+- Hana AWS runs use the cloud with a 🌸 badge on CPU machines and a ⚡ badge on GPU machines (List 2377).
+- If the machine type is unlisted, `hana-aws` keeps the 🌸 badge and `hana-gpu` keeps the ⚡ badge.
+
+The feed reads the Hana CPU and GPU type lists from `cloud_gate.conf`.
+A waiting or starting step uses the kind that Hana placement selects for its submitted Cargo command.
+GPU tests show ⚡. Commands that use Standard Spot show 🌸.
+A kept place shows a plain cloud for `hana-gpu` while it has no next step.
+When a waiting step takes that place, its Machine icon uses the step's kind.
 
 A hidden `<svg>` defines the Tux, Apple, and cloud symbols.
 The Tux and the Apple show in their own colors, not the machine color. The Tux has a white outline on every machine. The cloud uses the machine color.
@@ -3076,7 +3142,7 @@ Each SVG icon and SVG badge references its symbol with `<use href>`.
 CSS uses the icon's `data-badge` value for emoji badges.
 Each icon records its machine in `data-machine` and uses that name in `aria-label`.
 A running row shows one bright icon in a faint box for the machine that runs the step.
-The feed's `machine` field is the one source for that machine.
+The feed's `machine` field names the machine target. The `machine_kind` field supplies its CPU or GPU kind when available.
 The row hover names the running machine under `Runs on`.
 The `Folder` field follows `Runs on` and shows the full working path.
 The page shortens the machine's home directory to `~`.
@@ -3320,17 +3386,26 @@ Gate runs start with a ranked peak from their host's recorded peaks from the las
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
 
-The GPU trial preparation is a `build` row of its repository, such as `hana`.
-A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
-The request carries no field for this; the service finds the claim by itself on each pass.
-It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
-The assignment's holder must be the step's own process on this host.
-Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
-Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
-It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
-When it starts, its need reduces the room for rows behind it.
-The hand command and the size comparison hold no place, so their preparation waits in the line.
-The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+GPU input preparation uses a `build` row for its repository.
+Hana GPU Verify takes an AWS claim before each compiling step, including local mend and Clippy repair.
+For local mend and Clippy repair, the local memory grant ends the previous step's planned hold.
+The service checks the current assignment, consumed permission, and saved claim on each pass.
+The local step's process must match the claim holder on this host.
+The service marks the local request with `gpu_claim: "hana-gpu"` while these checks pass.
+The holder skips memory order, pressure, start spacing, and local run and GPU slot limits.
+The holder waits if its need would leave less available memory than the safety floor.
+The admission reply shows the safety floor from `safety_gib`.
+The floor wait has no place in the memory line and cannot become its head.
+A natedev hold, disk floor, or occupied Cargo folder can still delay the step.
+Local lint sends its resolved Cargo output folder with its admission request.
+The service refuses an invalid absolute Cargo folder before the admission pass.
+The folder stays with the request if the claim ends while the step waits.
+Admission saves the step's memory reserve when it grants the step.
+The step's need reduces the room for later steps, including steps in the same pass.
+Later passes also subtract the part of each claim holder's need that measured use does not cover.
+If AWS turns off while local lint waits, admission refuses the request with the AWS off reason.
+If the claim ends or the owner differs, the local request follows ordinary admission order.
+Hand runs and size comparisons use ordinary admission for input preparation.
 The feed uses the assignment's claim ID to find the GPU trial folder.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
 Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.

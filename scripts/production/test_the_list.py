@@ -373,6 +373,28 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
         self.assertNotIn(end.number, the_list.after_links(MORTY.id))
 
+    def test_sequence_follows_after_links_and_includes_related_links_on_the_open_item(self) -> None:
+        after = the_list.SequenceLink(2, 1, the_list.LinkOrder.AFTER)
+        related = the_list.SequenceLink(2, 3, the_list.LinkOrder.RELATED)
+        remote = the_list.SequenceLink(3, 4, the_list.LinkOrder.RELATED)
+        index = the_list.SequenceLinkIndex((after, related, remote))
+        self.assertEqual(index.group(2), (after, related))
+        self.assertEqual(index.steps(2), ((1,), (2, 3)))
+        self.assertEqual(index.group(1), (after,))
+        self.assertEqual(index.steps(1), ((1,), (2,)))
+        self.assertEqual(index.group(4), ())
+        self.assertEqual(index.steps(4), ((4,),))
+        self.assertEqual(index.group(3), (remote,))
+        self.assertEqual(index.steps(3), ((3, 4),))
+
+    def test_sequence_excludes_an_incoming_related_link(self) -> None:
+        related = the_list.SequenceLink(4, 2, the_list.LinkOrder.RELATED)
+        index = the_list.SequenceLinkIndex((related,))
+        self.assertEqual(index.group(2), ())
+        self.assertEqual(index.steps(2), ((2,),))
+        self.assertEqual(index.group(4), (related,))
+        self.assertEqual(index.steps(4), ((2, 4),))
+
     def test_link_item_adds_a_related_or_after_link_and_refuses_bad_numbers(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
         other = self.add("Other", changes={"state": the_list.ItemState.WORKING})
@@ -412,18 +434,27 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.load(MORTY.id, later.id), loaded)
         request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([parallel.number, "related", [later.number]]))
         _ = the_list.save_sequence_add(MORTY.id, first.id, request)
-        self.assertEqual(the_list.load(MORTY.id, parallel.id).related_to, (later.number,))
+        saved = the_list.load(MORTY.id, later.id)
+        self.assertEqual(saved.related_to, (parallel.number,))
+        self.assertEqual(the_list.load(MORTY.id, parallel.id), parallel)
+        _ = the_list.save_sequence_add(MORTY.id, first.id, request)
+        self.assertEqual(the_list.load(MORTY.id, later.id), saved)
         links, _ = the_list.folder_sequence_links(MORTY.id)
-        for item in (first, peer, later, parallel):
-            self.assertEqual(links.steps(item.number), (tuple(column), (later.number, parallel.number)))
+        for item in (first, peer):
+            self.assertEqual(links.steps(item.number), (tuple(column), (later.number,)))
+        self.assertEqual(links.steps(later.number), (tuple(column), (later.number, parallel.number)))
+        self.assertEqual(links.steps(parallel.number), ((parallel.number,),))
         with self.assertRaisesRegex(the_list.ListError, "The Sequence changed"):
-            _ = the_list.save_sequence_add(MORTY.id, peer.id, replace(request, request=uuid4().hex))
+            _ = the_list.save_sequence_add(MORTY.id, later.id, replace(request, request=uuid4().hex))
 
     def test_sequence_unlink_removes_all_edges_and_keeps_the_other_members(self) -> None:
         first = self.add("First")
+        follower = self.add("Follow the first item", changes={
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
         middle = self.add("Middle", changes={
             "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
-        other = self.add("Other", changes={"related_to": (middle.number,)})
+        other = self.add("Other", changes={
+            "blocked_by": (the_list.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
         last = self.add("Last", changes={
             "blocked_by": (the_list.ItemDependency(middle.number, the_list.AFTER_CONDITION),),
             "marks": frozenset({the_list.ItemMark.BLOCKED})})
@@ -433,10 +464,11 @@ class TheListTests(unittest.TestCase):
         saved = the_list.save_sequence_unlink(MORTY.id, last.id, request)
         self.assertEqual(the_list.after_numbers(saved), ())
         self.assertNotIn(the_list.ItemMark.BLOCKED, saved.marks)
-        self.assertEqual(the_list.load(MORTY.id, other.id).related_to, ())
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, other.id)), ())
         self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, middle.id)), ())
         links, _ = the_list.folder_sequence_links(MORTY.id)
-        self.assertEqual(links.steps(first.number), ((first.number, other.number, last.number),))
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, follower.id)), (first.number,))
+        self.assertEqual(links.steps(last.number), ((first.number, follower.number, other.number, last.number),))
         self.assertEqual(links.steps(middle.number), ((middle.number,),))
         self.assertEqual(the_list.save_sequence_unlink(MORTY.id, last.id, request), saved)
 
@@ -446,16 +478,45 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, added.id, {"blocked_by": (
             the_list.ItemDependency(prior.number, the_list.AFTER_CONDITION),)}, source="morty")
         anchor = self.add("Check the work", number=3)
-        peer = self.add("Read the result", number=4, changes={"related_to": (anchor.number,)})
+        _ = self.add("Read the result", number=4)
         _ = self.add("Check the first step", number=5)
         last = self.add("Check the last step", number=6, changes={"blocked_by": tuple(
-            the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in (4, 5))})
+            the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in (3, 4, 5))})
         links, _ = the_list.folder_sequence_links(MORTY.id)
-        self.assertEqual(links.steps(peer.number), ((3, 4, 5), (6,)))
+        self.assertEqual(links.steps(anchor.number), ((3, 4, 5), (6,)))
         request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([1, "related", [3, 4, 5]]))
-        with self.assertRaisesRegex(the_list.ListError, "cannot run in parallel with all items in step 1"):
-            _ = the_list.save_sequence_add(MORTY.id, last.id, request)
+        _ = the_list.save_sequence_add(MORTY.id, last.id, request)
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(anchor.number), ((added.number, 3, 4, 5), (6,)))
+        self.assertEqual(links.steps(added.number), ((prior.number,), (added.number,)))
         self.assertEqual(the_list.load(MORTY.id, added.id).related_to, ())
+
+    def test_sequence_parallel_add_uses_the_link_owners_view(self) -> None:
+        before = self.add("Complete the first item")
+        anchor = self.add("Open the second item", changes={
+            "blocked_by": (the_list.ItemDependency(before.number, the_list.AFTER_CONDITION),)})
+        added = self.add("Add the third item", changes={"related_to": (before.number,)})
+        request = the_list.PageRequest(uuid4().hex, "sequence-add",
+                                       json.dumps([added.number, "related", [anchor.number]]))
+        saved = the_list.save_sequence_add(MORTY.id, anchor.id, request)
+        self.assertEqual(saved.related_to, (added.number,))
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(anchor.number), ((before.number,), (anchor.number, added.number)))
+        self.assertEqual(the_list.load(MORTY.id, added.id), added)
+
+    def test_sequence_unlink_keeps_a_related_items_other_links(self) -> None:
+        local = self.add("Keep the other local link")
+        remote = self.add("Keep the remote link")
+        target = self.add("Unlink this item", changes={"related_to": (remote.number,)})
+        source = self.add("Open this item", changes={"related_to": (target.number, local.number)})
+        _ = the_list.update(MORTY.id, target.id, {"related_to": (remote.number, source.number)}, source="morty")
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([target.number, [link.fields() for link in links.group(source.number)]])
+        request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
+        saved = the_list.save_sequence_unlink(MORTY.id, source.id, request)
+        self.assertEqual(saved.related_to, (local.number,))
+        self.assertEqual(the_list.load(MORTY.id, target.id).related_to, (remote.number, source.number))
+        self.assertEqual(the_list.save_sequence_unlink(MORTY.id, source.id, request), saved)
 
     def test_sequence_parallel_add_refuses_an_unreadable_step(self) -> None:
         before = self.add("Check the first step")
@@ -475,26 +536,30 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual(the_list.load(MORTY.id, added.id), added)
         _ = path.write_bytes(stored)
         _ = the_list.save_sequence_add(MORTY.id, later.id, request)
-        self.assertEqual(the_list.load(MORTY.id, added.id).related_to, (before.number,))
+        self.assertEqual(the_list.load(MORTY.id, before.id).related_to, (added.number,))
+        self.assertEqual(the_list.load(MORTY.id, added.id), added)
 
     def test_sequence_unlink_uses_a_readable_survivor(self) -> None:
         bad = self.add("Read this record")
         hub = self.add("Unlink this item", changes={"related_to": (bad.number,)})
-        first = self.add("Keep the first item", changes={"related_to": (hub.number,)})
-        second = self.add("Keep the second item", changes={"related_to": (hub.number,)})
+        first = self.add("Keep the first item")
+        second = self.add("Keep the second item")
+        hub = the_list.update(MORTY.id, hub.id, {"related_to": (bad.number, first.number, second.number)}, source="morty")
         _ = (the_list.folder(MORTY.id) / f"{bad.id}.md").write_bytes(b"\xff")
         links, _ = the_list.folder_sequence_links(MORTY.id)
-        words = json.dumps([hub.number, [link.fields() for link in links.group(first.number)]])
+        words = json.dumps([hub.number, [link.fields() for link in links.group(hub.number)]])
         request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
-        _ = the_list.save_sequence_unlink(MORTY.id, first.id, request)
+        _ = the_list.save_sequence_unlink(MORTY.id, hub.id, request)
         self.assertEqual(the_list.load(MORTY.id, first.id).related_to, (bad.number, second.number))
         self.assertEqual(the_list.load(MORTY.id, second.id).related_to, ())
         self.assertEqual(the_list.load(MORTY.id, hub.id).related_to, ())
 
     def test_sequence_unlink_restores_all_records_when_the_second_write_fails(self) -> None:
         first = self.add("Check the first item")
-        middle = self.add("Unlink this item", changes={"related_to": (first.number,)})
-        last = self.add("Check the last item", changes={"related_to": (middle.number,)})
+        middle = self.add("Unlink this item", changes={
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        last = self.add("Check the last item", changes={
+            "blocked_by": (the_list.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
         request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
@@ -529,8 +594,10 @@ class TheListTests(unittest.TestCase):
 
     def test_sequence_unlink_continues_rollback_after_a_restore_fails(self) -> None:
         first = self.add("Check the first item")
-        middle = self.add("Unlink this item", changes={"related_to": (first.number,)})
-        last = self.add("Check the last item", changes={"related_to": (middle.number,)})
+        middle = self.add("Unlink this item", changes={
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        last = self.add("Check the last item", changes={
+            "blocked_by": (the_list.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
         request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
@@ -6093,6 +6160,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
              {"start": "2026-03-08T02:30:00-08:00[America/Los_Angeles]", "do": "Check the figures."}),
             ("parked_until", START.replace(tzinfo=None), START.replace(tzinfo=None).isoformat()),
             ("closing_words", " ", " "),
+            ("closer_name", None, "first\nsecond"),
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
             ("work_group", "first\nsecond", "first\nsecond"),
@@ -6102,28 +6170,35 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
             action = {"parked_until": "Parked", "closing_words": "Closed"}.get(field, "Updated")
-            with self.subTest(field=field, value=stored, path="item"):
-                if action == "Parked":
-                    assert isinstance(native, datetime)
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.park(MORTY.id, item.id, native, source="nate")
-                elif action == "Closed":
-                    assert isinstance(native, str)
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.close(MORTY.id, item.id, native, source="nate")
-                elif isinstance(native, the_list.ScheduledRun):
-                    with self.assertRaisesRegex(the_list.ListError, "start does not exist"):
-                        _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.SCHEDULED, "schedule": native},
-                                            source="morty")
-                else:
-                    changes = cast(the_list.ItemChanges, cast(object, {field: native}))
-                    with self.assertRaises(the_list.ListError):
-                        _ = the_list.update(MORTY.id, item.id, changes, source="morty")
+            fields = {field: stored}
+            if field == "closer_name":
+                action = "Closed"
+                fields = {"closing_words": "Done.", "closer_name": stored}
+            else:
+                with self.subTest(field=field, value=stored, path="item"):
+                    if action == "Parked":
+                        assert isinstance(native, datetime)
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.park(MORTY.id, item.id, native, source="nate")
+                    elif action == "Closed":
+                        assert isinstance(native, str)
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.close(MORTY.id, item.id, native, source="nate")
+                    elif isinstance(native, the_list.ScheduledRun):
+                        with self.assertRaisesRegex(the_list.ListError, "start does not exist"):
+                            _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.SCHEDULED, "schedule": native},
+                                                source="morty")
+                    else:
+                        changes = cast(the_list.ItemChanges, cast(object, {field: native}))
+                        with self.assertRaises(the_list.ListError):
+                            _ = the_list.update(MORTY.id, item.id, changes, source="morty")
             with self.subTest(field=field, value=stored, path="log"):
-                row = {"time": START.isoformat(), "source": "morty", "action": action, "fields": {field: stored}}
+                row = {"time": START.isoformat(), "source": "morty", "action": action, "fields": fields}
                 _ = path.write_text(before.removesuffix("\n") + "\n- " + json.dumps(row) + "\n")
                 try:
-                    with self.assertRaises(the_list.ListError):
+                    refusal = (self.assertRaisesRegex(the_list.ListError, r"\bcloser_name must have one nonempty line\Z")
+                               if field == "closer_name" else self.assertRaises(the_list.ListError))
+                    with refusal:
                         _ = the_list.load(MORTY.id, item.id)
                 finally:
                     _ = path.write_text(before)

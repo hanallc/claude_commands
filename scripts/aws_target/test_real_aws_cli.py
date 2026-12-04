@@ -64,6 +64,8 @@ SCENARIOS = {
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_only_the_deployments_lazy_gpu_buckets',
         'test_down_removes_resources_and_preserves_spend_and_other_profiles',
+        'test_down_removes_only_the_deployments_lazy_gpu_buckets',
+        'test_retire_gate_regions_deletes_verified_stacks_and_reports_storage',
         'test_create_saved_image_tags_the_image_and_snapshot',
         'test_a_limit_change_during_the_foundation_deploy_refuses_the_next_change',
         'test_create_reservation_failures_report_events_reason_status_and_redact',
@@ -118,6 +120,9 @@ SCENARIOS = {
         'test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles',
         'test_results_and_resolution_precede_next_launch',
         'test_hana_quota_counts_pending_and_running_instances_with_scaler_reads',
+        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
+        'test_archive_run_books_the_get_and_reports_the_archive_cost',
+        'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
     'test_spot_end.SpotEndTests': (
         'test_a_failed_create_leaves_no_request_box_disk_bucket_or_stack',

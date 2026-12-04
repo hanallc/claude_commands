@@ -47,6 +47,7 @@ from scripts.lib import conf
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, LiveBuildRun, NoLiveBuildRun
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service, queue_view, queue_evidence
+from scripts.build_queue import admission_records as records
 from scripts.build_queue import queue_place as shell_place
 from scripts.build_targets.target_config import MAC_ONLY, PinnedTarget
 from scripts.build_queue.admission_test_support import queue_decision, AdmissionFixture, InjectedCrash, only_admitted, caller_admission
@@ -5455,7 +5456,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         admission = caller_admission(self, self.root, self.environment)
-        grants: list[tuple[str, wire.RunIdentity | wire.NoRun]] = []
+        grants: list[tuple[str, wire.RunIdentity | wire.NoRun, records.StepPlan | records.NoStepPlan]] = []
         observed_grants: set[str] = set()
 
         def capture(reply: wire.Reply) -> wire.Reply:
@@ -5464,7 +5465,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                 record, = (record for record in admission.server.reservations.values()
                     if record.reservation_id == grant.reservation)
                 observed_grants.add(grant.reservation)
-                grants.append((record.step, record.run))
+                grants.append((record.step, record.run, record.plan))
             return reply
 
         admission.server.reply_filter = capture
@@ -5481,8 +5482,9 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                     output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, 0, output + errors)
                 self.assertEqual([grant[0] for grant in grants], [step])
-                for name, run in grants:
+                for name, run, plan in grants:
                     self.assertIsInstance(run, wire.RunIdentity, name)
+                    self.assertEqual(plan, records.StepPlan(1, 1), name)
                 self.assertEqual(admission.caller_reservations(), {})
 
 
@@ -6670,7 +6672,7 @@ class QueueExplanationTests(MemoryQueueFixture):
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
         path, preparation = inputs.ordered[1]
-        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
+        urgent: admission_records.Waiter = {**preparation, "need": 55 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
         inputs = replace(inputs, ordered=[inputs.ordered[0], (path, urgent), inputs.ordered[2]])
         started = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
         head, prep, following = started.rows
@@ -6679,6 +6681,25 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(following.decision.state, result.rows[2].decision.state)
         self.assertEqual(following.decision.order_hold, result.rows[2].decision.order_hold)
         self.assertEqual(following.decision.room.room, result.rows[2].decision.room.room - urgent["need"])
+
+    def test_later_steps_wait_for_the_memory_of_a_gpu_claim_step_started_in_the_same_pass(self) -> None:
+        _ = self.waiting(300, 30 * GIB, 20, step="build", gpu_claim="hana-gpu")
+        _ = self.waiting(400, 30 * GIB, 10)
+        self.processes[500] = "next-prep"
+        _ = self.waiting(500, 30 * GIB, 5, step="build", gpu_claim="hana-gpu")
+        inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+
+        policy = admission_policy_fixture()
+        policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0))
+        result = gate.admission_pass(inputs, inputs.now, policy)
+
+        prep, ordinary, next_prep = result.rows
+        self.assertIsInstance(prep.admission, gate.ProposedAdmission)
+        self.assertIsInstance(ordinary.admission, gate.NotAdmitted)
+        self.assertIsInstance(next_prep.admission, gate.NotAdmitted)
+        self.assertEqual(ordinary.decision.room.room, 27 * GIB)
+        self.assertIsInstance(next_prep.reason, admission_records.NeedsMemory)
+        self.assertIsInstance(next_prep.decision.order_hold, admission_records.NoOrderHold)
 
     def test_disk_holds_a_gpu_claim_step_without_making_it_an_order_hold(self) -> None:
         _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu", build_history_current=False)
@@ -6692,6 +6713,23 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(following.reason, disk)
         self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold"])
         self.assertIsInstance(following.decision.order_hold, admission_records.NoOrderHold)
+
+    def test_an_occupied_cargo_folder_holds_only_the_gpu_claim_step(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu")
+        _ = self.waiting(400, 2 * GIB, 5)
+        folder = placement.CargoFolder(self.root / "busy")
+        snapshot = self.snapshot_inputs()
+        owner = admission_records.waiter_owner(snapshot.ordered[0][1])
+        inputs = replace(snapshot, host=admission_records.HostMemory(60 * GIB, 60 * GIB),
+            cargo_folders={owner: folder}, occupied_cargo_folders=frozenset({folder}))
+
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+
+        prep, following = result.rows
+        assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
+        self.assertIsInstance(prep.reason.cause, placement.CargoFolderWait)
+        self.assertIsInstance(prep.admission, gate.NotAdmitted)
+        self.assertIsInstance(following.admission, gate.ProposedAdmission)
 
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
         # The head starts on another machine. It keeps its place and its need on natedev (List 705).

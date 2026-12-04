@@ -30,7 +30,7 @@ from scripts.production import change_review, delivery_state, footer_counts, rep
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import image_store, images, new_item_dialog, page_frame, page_version, pasted_image
+from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -76,6 +76,8 @@ def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
         return
     boundaries = ITEM_URL_BOUNDARY.finditer(text)
     boundary = next(boundaries, None)
+    closers = item_links.code_closing_offsets(text) if "`" in text else iter(())
+    closer = next(closers, None)
     while boundary is not None:
         piece, boundary = boundary, next(boundaries, None)
         scheme = piece["scheme"]
@@ -84,6 +86,10 @@ def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
         start, end = piece.start("scheme"), len(text)
         if boundary is not None:
             end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
+        while closer is not None and closer < start:
+            closer = next(closers, None)
+        if closer is not None:
+            end = min(end, closer)
         candidate = text[start:end]
         url = candidate.rstrip(".,):!?;]*'")
         if "[" in url and "]" not in url:
@@ -665,7 +671,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
         visible_fields = [(field, value) for field, value in fields.items()
-                          if field != "schedule" and not repeats_question(value, asked)]
+                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (the_list.ScheduledRun, the_list.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -931,8 +937,11 @@ def eta_sort_value(eta: the_list.Eta, today: datetime, *, timed: bool) -> tuple[
 
 
 def item_card_href(entry: ListRecord) -> str:
-    link = item_link(entry.keeper, entry.item.number)
-    return html.escape(link + "&reveal=1" if entry.item.state is the_list.ItemState.CLOSED else link)
+    return html.escape(item_link_target(entry.keeper, entry.item).fragment())
+
+
+def item_link_target(keeper: staff.StaffId, item: the_list.ListItem) -> item_links.ItemLinkTarget:
+    return item_links.ItemLinkTarget(keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
 
 
 def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | None, words: str = "") -> str:
@@ -1402,8 +1411,9 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
             continue
         pending = answer is None and question.question_id not in failed
         waiting = " — waiting for an answer" if pending else ""
+        words = question_text_html(question.words, answer_links)
         body = (f'<section class="page-question" data-question="{identity}"><h3>Question {identity}{waiting}</h3>'
-                + question_time_html(question.asked_at, today) + f'<p>{item_text_html(question.words)}</p>')
+                + question_time_html(question.asked_at, today) + f'<p>{words}</p>')
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'
@@ -1414,19 +1424,59 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
 
 @dataclass(frozen=True)
 class AnswerLinks:
-    """Item 1021: the folder of the shown item and its links, so an answer can link the new item that it names."""
+    """Resolve item links in the questions and answers of one List folder."""
 
     keeper: staff.StaffId
     links: ListLinks
+
+    def target(self, number: int) -> item_links.ItemLinkTarget | None:
+        item = self.links.read(number)
+        return item_link_target(self.keeper, item) if item is not None else None
+
+
+def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget, ...]:
+    """Give the targets that can change the links in a card's prose."""
+    item = entry.item
+    texts = [(the_list.item_description(item), True)]
+    for question in item.questions:
+        texts.append((question.words, False))
+        if question.answer is not None:
+            texts.append((question.answer.text, False))
+    for exchange in item.filed_exchanges:
+        if exchange.source is list_exchange.Source.LIST:
+            continue
+        texts.extend(((exchange.question, False), (exchange.question, True)))
+        if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+            texts.extend(((exchange.answer.text, False), (exchange.answer.text, True)))
+    numbers = {number for words, paragraphs in texts if words
+               for number in item_links.reference_numbers(item_text_html(words, paragraphs=paragraphs))}
+    targets = AnswerLinks(entry.keeper, links)
+    return tuple(target for number in sorted(numbers) if (target := targets.target(number)) is not None)
+
+
+def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
+    if entry.item.state is the_list.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
+        return ()
+    keys = {exchange.source_key for exchange in entry.item.filed_exchanges
+            if exchange.source is not list_exchange.Source.LIST
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN}
+    return tuple(target for key in sorted(keys) for target in reviews.inline_question_targets(key, entry.key))
+
+
+def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+    markup = item_text_html(text, paragraphs=paragraphs)
+    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
+            if links is not None else markup)
 
 
 def answer_html(text: str, answer_links: AnswerLinks | None) -> str:
     """Show the answer, then each new item that it names as a link with its title."""
     numbers = new_item_answer.numbers(text)
     if not numbers or answer_links is None:
-        return f'<p>{item_text_html(text)}</p>'
+        return f'<p>{question_text_html(text, answer_links)}</p>'
     keeper, links = answer_links.keeper, answer_links.links
-    return (f'<p>{item_text_html(new_item_answer.body(text))}</p>'
+    return (f'<p>{question_text_html(new_item_answer.body(text), answer_links)}</p>'
             + ''.join(f'<p data-new-item="{number}">New item: {list_item_link(keeper, number, links.read(number))}</p>'
                       for number in numbers))
 
@@ -1476,13 +1526,13 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
-        question = item_text_html(exchange.question)
+        question = question_text_html(exchange.question, answer_links)
         body = f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3><p>{question}</p>'
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + item_text_html(exchange.question, paragraphs=True), today,
+                                           + question_text_html(exchange.question, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -1511,7 +1561,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             if answered_at is not None:
                 newest = answered_at if newest is None else max(newest, answered_at)
                 rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
-                                                  + item_text_html(answer.text, paragraphs=True), today,
+                                                  + question_text_html(answer.text, answer_links, paragraphs=True), today,
                                                   question="Answer")))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, unread and bool(answer_key), tuple(rows), unread and bool(answer_key)))
@@ -1901,34 +1951,39 @@ class ListLinks:
     read: Callable[[int], the_list.ListItem | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
-    _sequences: dict[int, SequenceGroup] = field(default_factory=dict, init=False)
+    _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
 
     @cached_property
-    def _held_by_member(self) -> dict[int, tuple[HeldSequenceUnlink, ...]]:
-        groups: dict[int, list[HeldSequenceUnlink]] = {}
+    def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
+        holds: dict[the_list.SequenceLink, list[HeldSequenceUnlink]] = {}
         for unlink in self.held_unlinks:
-            for number in {number for edge in unlink.target.links for number in (edge.item, edge.target)}:
-                groups.setdefault(number, []).append(unlink)
-        return {number: tuple(holds) for number, holds in groups.items()}
+            for edge in unlink.target.removed_links:
+                holds.setdefault(edge, []).append(unlink)
+        return holds
+
+    @cached_property
+    def _sequence_with_holds(self) -> the_list.SequenceLinkIndex:
+        # Keep the removed links in the view until the server finishes the write.
+        return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
     def group(self, item: the_list.ListItem, today: datetime) -> SequenceGroup:
-        cached = self._sequences.get(item.number)
+        index = self._sequence_with_holds
+        edges = index.group(item.number)
+        key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
+        cached = self._sequences.get(key)
         if cached is not None and cached.today == today:
             return cached
-        held = self._held_by_member.get(item.number, ())
-        edges = held[0].target.links if held else self.sequence.group(item.number)
-        index = the_list.SequenceLinkIndex(edges) if held else self.sequence
+        held = tuple(dict.fromkeys(unlink for edge in edges for unlink in self._held_by_edge.get(edge, [])))
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
         group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
                               edges, held, today)
-        for step in steps:
-            self._sequences.update(dict.fromkeys(step, group))
+        self._sequences[key] = group
         return group
 
     def has_sequence(self, number: int) -> bool:
-        return number in self._held_by_member or bool(self.sequence.group(number))
+        return bool(self._sequence_with_holds.group(number))
 
     @staticmethod
     def of_records(entries: Iterable[ListRecord],
@@ -2016,11 +2071,21 @@ class HeldSequenceUnlink:
 
 @dataclass(frozen=True)
 class SequenceUnlinkTarget:
-    """Identify an unlink from any member of the same saved group."""
+    """Identify the member to unlink and the Sequence on the source card."""
 
     folder: Path
+    keeper: staff.StaffId
+    source: int
     number: int
     links: tuple[the_list.SequenceLink, ...]
+
+    @property
+    def removed_links(self) -> frozenset[the_list.SequenceLink]:
+        return frozenset(link for link in self.links if link.involves(self.number))
+
+    def replacement_links(self) -> set[the_list.SequenceLink]:
+        kept = the_list.sequence_links_after_unlink(self.keeper, self.links, self.source, self.number)
+        return kept.difference(self.links)
 
     @staticmethod
     def read(body: str) -> SequenceUnlinkTarget | None:
@@ -2029,7 +2094,8 @@ class SequenceUnlinkTarget:
         fields = list_action_fields(body)
         keeper, identity, _, _ = _list_request(fields)
         number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(the_list.list_folder_identity(keeper), number, links)
+        return SequenceUnlinkTarget(the_list.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
+                                    number, links)
 
 
 type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
@@ -2037,7 +2103,7 @@ type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
 
 @dataclass(frozen=True)
 class SequenceGroup:
-    """The layout, records and version shared by the members of a linked group."""
+    """The layout, records and version of the Sequence shown for an item."""
 
     steps: tuple[tuple[int, ...], ...]
     items: Mapping[int, the_list.ListItem]
@@ -2078,13 +2144,13 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
                   + KILL_ICON + '</button>') if sequence.links else ''
         if found is None:
             href = html.escape(item_link(entry.keeper, number))
-            return (container + f'<span class="sequence-top"><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
+            return (container + '<span class="sequence-top"><a class="list-number-reference"'
+                    + f' data-list-linked-card aria-haspopup="dialog" href="{href}">'
                     + f'#{number} not found</a>{remove}</span></li>')
         you = '<span class="sequence-here">this item</span>' if here else ''
         href = item_card_href(ListRecord(entry.keeper, found))
-        link = f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
-        if here:
-            link = f'<a href="{href}">#{number}</a>'
+        dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
+        link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
         icon = type_icon(the_list.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
@@ -2846,7 +2912,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
-        change_keys=change_keys, description=description_section(entry, secret), links=links,
+        change_keys=change_keys, description=description_section(entry, secret, links), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
 
 
@@ -2863,7 +2929,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        change_keys=change_keys, description=description_section(entry, secret), links=links,
+                        change_keys=change_keys, description=description_section(entry, secret, links), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
 
 
@@ -2924,12 +2990,13 @@ TITLE_PENCIL = (
 )
 
 
-def description_body_html(item: the_list.ListItem) -> str:
+def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
     text = the_list.item_description(item)
-    return item_text_html(text, paragraphs=True) if text else '<span class="description-empty">No description yet.</span>'
+    return (question_text_html(text, links, paragraphs=True) if text
+            else '<span class="description-empty">No description yet.</span>')
 
 
-def description_section(entry: ListRecord, secret: str) -> str:
+def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str:
     """Show the description of the ask; an open item also carries the signed editor."""
     item = entry.item
     before = html.escape(the_list.item_description(item), quote=True)
@@ -2943,9 +3010,11 @@ def description_section(entry: ListRecord, secret: str) -> str:
                   ' novalidate hidden><textarea name="description" rows="6" aria-label="Item description" required>'
                   '</textarea><div><button type="submit">Save</button>'
                   '<button type="button" data-cancel-description>Cancel</button></div></form>'
-                  '<p data-description-error role="status" hidden></p>')
+                  '<p data-description-error role="status" hidden></p>'
+                  '<p data-description-held hidden></p>')
+    description = description_body_html(item, AnswerLinks(entry.keeper, links))
     return (f'<section class="list-field-description" data-description="{before}"><h3>Description{button}</h3>'
-            f'<div class="description-box" data-description-text>{description_body_html(item)}</div>{editor}</section>')
+            f'<div class="description-box" data-description-text>{description}</div>{editor}</section>')
 
 
 TITLE_EDITOR_TEMPLATE = (
@@ -2970,6 +3039,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               hidden: bool = False, links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
+              inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply) -> str:
     item = entry.item
     pill = reply.state_pill
@@ -3090,13 +3160,17 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     hidden_attr = ' hidden' if hidden else ''
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in keys if key in reviews))
+    prose_targets = prose_link_targets(entry, links)
+    prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
+                     if prose_targets or inline_targets else '')
     sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
     version_data = (item, mark, visibility, parked, sequence,
                     linked_review_versions, replies.read_data(), change_versions,
-                    linked_picture_version(pictures, entry, today, names, progress.next_step))
+                    linked_picture_version(pictures, entry, today, names, progress.next_step), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
+            + f' data-list-prose-version="{prose_version}"'
             + f'{hidden_attr}><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
@@ -3850,7 +3924,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["title_sort"] = item.title.casefold()
         if edits_description:
             state["description"] = the_list.item_description(item)
-            state["description_html"] = description_body_html(item)
+            state["description_html"] = description_body_html(item, AnswerLinks(keeper, ListLinks.loaded(keeper)))
         if edits_links:
             entry = ListRecord(keeper, item)
             today = the_list.now().astimezone(user_zone())
@@ -4759,6 +4833,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         hidden=not (visible or linked),
                         links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
+                        inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply)
         if linked:
             linked_row = row
@@ -4774,8 +4849,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
-        # A Related to link opens its closed item before the Closed rows load.
-        if the_list.destination_key(entry.destination) in targets:
+        # A link can open its Closed item before the Closed rows load.
+        if the_list.destination_key(entry.destination) in targets or selection.reveals(entry, False):
             rows.append(closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
@@ -5168,7 +5243,7 @@ padding-left:8px;border-left:2px solid var(--accent)}
 border-radius:6px;font-size:13px}
 .sequence-item.here{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .sequence-top{display:flex;align-items:center;gap:6px}
-.sequence-top a{color:var(--accent);font-size:14px;font-weight:600}
+.sequence-top>a{font-size:14px}
 .sequence-top .list-type{margin:0}
 .sequence-top [data-unlink-item]{flex:none;min-height:26px;margin-left:auto}
 .sequence-here+[data-unlink-item]{margin-left:0}
@@ -5241,6 +5316,7 @@ stroke-linejoin:round}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
 a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
+''' + item_links.NUMBER_STYLE + '''
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
 .item-picture-thumbnails{display:flex;gap:8px;margin-top:8px}
@@ -5818,7 +5894,7 @@ function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  pending.hidden=!count;
 }
 function tagRows(key){
- const overlay=activeListCard?.item;
+ const overlay=activeListCard()?.item;
  return [rowIn(content,key),overlay?.dataset.key===key ? overlay : null].filter(Boolean);
 }
 function syncTagEditors(key){
@@ -5884,7 +5960,7 @@ function updateListTags(item,tags){
 }
 function placeUndoNotices(){
  for(const [notice,{key,fixed}] of undoItems){
-  const place=fixed && activeListCard?.item?.dataset.key===key
+  const place=fixed && activeListCard()?.item?.dataset.key===key
    ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
   if(notice.parentNode!==place) place.append(notice);
  }
@@ -6128,6 +6204,7 @@ decodeListKeys(content);
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
+const hasClosedRow=(list,key)=>closedFilterRows(list).some(row=>row.key===resolveListKey(list,key));
 // The switch hides the Closed chip and its rows. Answered rows stay visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
@@ -6320,7 +6397,7 @@ function priorityRows(producer,numbers){
   if(!candidate) continue;
   const selector='[data-list-item][data-producer='+CSS.escape(producer)+'][data-number="'+CSS.escape(candidate)+'"]';
   for(const row of content.querySelectorAll(selector)) rows.add(row);
-  if(activeListCard?.item?.matches(selector)) rows.add(activeListCard.item);
+  if(activeListCard()?.item?.matches(selector)) rows.add(activeListCard().item);
  }
  return rows;
 }
@@ -6384,11 +6461,11 @@ function clearItemPriorityDisplay(item,keeper){
  rowIn(content,item.dataset.key)?.querySelector('.list-top-mark')?.remove();
 }
 function listOverlayBlocksRefresh(){
- return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
+ return activeListCard() && !clearsAwaitingSnapshot.has(activeListCard().item?.dataset.key);
 }
 const overlayParkRefreshes=new WeakSet();
 function refreshAfterOverlayPark(){
- const item=activeListCard?.item;
+ const item=activeListCard()?.item;
  if(saving || !item || !overlayParkRefreshes.has(item) || dateTimePickerOpen(recordDetails(item))) return;
  overlayParkRefreshes.delete(item);
  void pageRefresh.refresh(true);
@@ -6808,11 +6885,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value ||
    shown.querySelector('[data-unread-replies]')?.innerHTML!==incoming.querySelector('[data-unread-replies]')?.innerHTML;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
+  const proseChanged=snapshot.dataset.listProseVersion!==item.dataset.listProseVersion;
   const linksChanged=previousLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision!==
                      nextLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision;
   const sequenceChanged=shown.querySelector('[data-sequence]')?.dataset.sequenceVersion!==
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
-  const replaceDetails=answersChanged || sequenceChanged;
+  const replaceDetails=answersChanged || sequenceChanged || proseChanged;
   if(!replaceDetails && !changesChanged && !linksChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
@@ -6843,6 +6921,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+    row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
         'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','questionUpdate',
         'unparkReplyChip','unparkReplyPill']){
@@ -7993,7 +8072,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
-   for(const row of new Set([item,view.openItem,tableView.openItem,activeListCard?.item])){
+   for(const row of new Set([item,view.openItem,tableView.openItem,activeListCard()?.item])){
     if(row?.dataset.key!==key) continue;
     const detail=recordDetails(row);
     const current=detail?.querySelector('[data-feedback-form]');
@@ -8246,7 +8325,7 @@ function bindFeedbackForm(form,view=tableView){
    };
    const followRepairDelivery=async pending=>{
     function currentCard(){
-     const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+     const card=activeListCard()?.item?.dataset.key===key ? activeListCard() : null;
      return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
     }
     const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
@@ -8268,7 +8347,7 @@ function bindFeedbackForm(form,view=tableView){
      const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,request,
       settle(result){
        if(!latestRequest()) return;
-       const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+       const card=activeListCard()?.item?.dataset.key===key ? activeListCard() : null;
        const tableRow=tableView.openItem?.dataset.key===key ? tableView.openItem : rowIn(content,key) ?? item;
        const row=card?.item ?? tableRow,resultView=card?.view ?? tableView;
        const label='Item '+row.dataset.number;
@@ -8824,7 +8903,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
 document.addEventListener('submit',async event=>{
  const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
  if(!form) return;
- const view=listOverlay.contains(form) ? activeListCard?.view : tableView;
+ const view=listOverlay.contains(form) ? activeListCard()?.view : tableView;
  if(!view || (view===tableView && !content.contains(form))) return;
  event.preventDefault();
  const item=recordFromDetail(form),box=form.closest('[data-ask]'),button=form.querySelector('button');
@@ -8934,14 +9013,14 @@ function fillListCounts(footer,markup){
  return updates;
 }
 function updateLinkedRows(rows,updates){
- const overlay=activeListCard?.item;
+ const overlay=activeListCard()?.item;
  for(const row of rows){
   const version=row.dataset.listReviewVersion;
   if(!version) continue;
   const update=updates.get(row.dataset.key);
   applyLinkedReviewUpdate(row,update,tableView);
   if(overlay?.dataset.key===row.dataset.key && overlay.dataset.listReviewVersion===version)
-   applyLinkedReviewUpdate(overlay,update,activeListCard.view);
+   applyLinkedReviewUpdate(overlay,update,activeListCard().view);
  }
 }
 function applyLinkedReviewUpdate(row,update,view){
@@ -9002,7 +9081,7 @@ function applyStudioDelta(list,shown,delta){
 function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
- activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
+ activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
  reviewRefreshError.textContent='';
  reviewRefreshError.hidden=true;
 }
@@ -9012,7 +9091,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const params=new URLSearchParams();
  if(delivery) params.set('delivery',delivery.delivery);
  const query=params.size ? '?'+params : '';
- const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeListCard && !activeReview &&
+ const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
  const headers=etag ? {'If-None-Match':etag} : undefined;
@@ -9044,12 +9123,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }catch(error){refreshNeeded=true;throw error;}
  if(fresh) decodeListKeys(fresh);
  if(listOverlayBlocksRefresh()){
-  const {item,view}=activeListCard;
+  const {item,view}=activeListCard();
   if(!item) return;
   const revision=item.dataset.detailRevision;
   const overlayCurrent=()=>current() && !saving && view.openItem===item &&
    item.dataset.detailRevision===revision && !listEditorOpen(item);
-  const snapshot=fresh && rowIn(fresh,item.dataset.key);
+  let snapshot=fresh && rowIn(fresh,item.dataset.key);
+  if(!snapshot && fresh && hasClosedRow(fresh,item.dataset.key)){
+   try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
+  }
   if(!snapshot || !overlayCurrent()) return;
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
@@ -9074,7 +9156,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
- const overlay=activeListCard?.item;
+ if(open && !rowIn(fresh,open.dataset.key) && hasClosedRow(fresh,open.dataset.key)){
+  const closed=await readListRow(open.dataset.key,signal).catch(()=>null);
+  if(!current() || held() || open!==tableView.openItem) return newer;
+  if(closed){
+   closed.dataset.closedRow='';
+   fresh.querySelector('.list-table table').append(closed);
+  }
+ }
+ const overlay=activeListCard()?.item;
  const pending=[open,overlay].map(item=>{
   const next=item && rowIn(fresh,item.dataset.key);
   if(!next || recordDetails(next).firstElementChild ||
@@ -9157,7 +9247,7 @@ function applyListSnapshot(fresh){
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
  controls.scrollTop=tabScroll;
- const clearingOverlay=activeListCard?.item;
+ const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;
  const overlaySnapshot=clearsAwaitingSnapshot.has(clearingKey) && rowIn(content,clearingKey);
  for(const key of clearsAwaitingSnapshot){
@@ -9169,7 +9259,7 @@ function applyListSnapshot(fresh){
  }
  clearsAwaitingSnapshot.clear();
  if(overlaySnapshot && recordDetails(overlaySnapshot).firstElementChild){
-  const view=activeListCard.view;
+  const view=activeListCard().view;
   view.presentItemRevision(clearingOverlay,overlaySnapshot.dataset.detailRevision,
    renderListDetail(overlaySnapshot.dataset.detailRevision,recordDetails(overlaySnapshot).innerHTML,{view}));
  }
@@ -9212,7 +9302,9 @@ const studioCardSource=''' + json.dumps(review_page.ReviewBodyView.STUDIO_QUESTI
 const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
-let activeReview,activeListCard,refreshingReview=false;
+let activeDialogCard=null,restoreDialogHost,refreshingReview=false;
+function activeListCard(){return activeDialogCard?.kind==='list' ? activeDialogCard : null;}
+function activeReview(){return activeDialogCard?.kind==='review' ? activeDialogCard : null;}
 const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
@@ -9230,11 +9322,14 @@ const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
 function showListReviewDialog(){
+ if(reviewDialog.open) return;
+ restoreDialogHost=fitReviewDialog();
  reviewDialog.showModal();
  syncReviewOpen();syncReviewFullscreen();
 }
 function closeListReviewDialog(){
  reviewDialog.close();
+ restoreDialogHost();
  syncReviewOpen();syncReviewFullscreen();
 }
 function fitReviewDialog(){
@@ -9280,21 +9375,24 @@ function restoreReviewLink({key,selector,detail,position},reveal=false){
  focus(target);
  if(!link && row?.hasAttribute('data-list-review-version') && listCounts){
   void listCounts.then(()=>{
-   if(!activeReview && listOwnsFocus() && document.activeElement===target){
+   if(!activeReview() && listOwnsFocus() && document.activeElement===target){
     const link=visibleLink(findRow());
     if(link) focus(link);
    }
   });
  }
 }
+function reviewLinkFocus(link){
+ const place=reviewLinkPlace(link);
+ return {key:place.key,restore:reveal=>restoreReviewLink(place,reveal)};
+}
 function showReviewCard(card){
- activeReview=card;
+ activeDialogCard=card;
  card.frame.hidden=false;
  card.scrollTop=scrollY;
- card.rowTop=visibleRecordRow(rowIn(content,card.link.key))?.getBoundingClientRect().top;
+ card.rowTop=visibleRecordRow(rowIn(content,card.returnFocus.key))?.getBoundingClientRect().top;
  reviewTitle.textContent=card.title;
  card.frame.reviewDraft?.reveal();
- card.restoreHost=fitReviewDialog();
  reviewClose.disabled=card.frame.hasAttribute('data-saving');
  showListReviewDialog();
  if(card.frame.hasAttribute('data-focus-review-draft')){
@@ -9303,34 +9401,32 @@ function showReviewCard(card){
  }
 }
 function hideReviewCard(card){
- if(activeReview!==card) return;
+ if(activeDialogCard!==card) return;
  card.frame.reviewDraft?.hide(reviewRefreshError);
- activeReview=null;
- closeListReviewDialog();
- card.restoreHost();
  card.frame.hidden=true;
- if(!listHost?.hidden && document.visibilityState==='visible'){
-  const currentTop=visibleRecordRow(rowIn(content,card.link.key))?.getBoundingClientRect().top;
-  const top=currentTop===undefined || card.rowTop===undefined ? card.scrollTop : scrollY+currentTop-card.rowTop;
-  scrollTo({top,behavior:'instant'});
-  restoreReviewLink(card.link,true);
- }
+ finishDialogCard(card);
 }
 function reopenReturnedReview(){
- if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
+ if(!activeDialogCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
 function listEditorOpen(scope=document){
- return Boolean(scope.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])'));
+ return Boolean(scope===document && activeDialogCard?.returnEditor ||
+  scope.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])'));
 }
 function closeReviewCard(){
- const card=activeReview;
+ const card=activeReview();
  if(!card || card.frame.hasAttribute('data-saving')) return;
  reviewMotion.finish();
- hideReviewCard(card);
- card.frame.reviewDraft?.release();
- card.frame.remove();
+ if(activeDialogCard!==card) return;
+ removeReviewFrame(card);
+ finishDialogCard(card);
  reviewClose.disabled=false;
  reopenReturnedReview();
+}
+function removeReviewFrame(card){
+ card.frame.reviewDraft?.hide(reviewRefreshError);
+ card.frame.reviewDraft?.release();
+ card.frame.remove();
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -9338,7 +9434,7 @@ async function refreshSavedReview(){
  refreshingReview=true;
  const version=listSaveVersion;
  await pageRefresh.refresh(true);
- if(cards.some(card=>rowIn(content,card.link.key)?.hasAttribute('data-list-review-version'))) await listCounts;
+ if(cards.some(card=>rowIn(content,card.returnFocus.key)?.hasAttribute('data-list-review-version'))) await listCounts;
  refreshingReview=false;
  if(version!==listSaveVersion){
   void refreshSavedReview();
@@ -9346,47 +9442,96 @@ async function refreshSavedReview(){
  }
  for(const card of cards){
   savedReviews.delete(card);
-  if(activeReview===card) void reviewMotion.switchCard(card.frame,null,()=>{if(activeReview===card) closeReviewCard();});
+  if(activeDialogCard===card)
+   void reviewMotion.switchCard(card.frame,null,()=>{if(activeDialogCard===card) closeActiveDialogCard();});
   else card.frame.remove();
  }
  void refreshSavedReview();
 }
 if(listHost) new MutationObserver(()=>{
  if(!listHost.hidden) return;
- if(!activeReview?.frame.reviewDraft?.hasDraft()) closeReviewCard();
+ if(!activeReview()?.frame.reviewDraft?.hasDraft()) closeReviewCard();
 }).observe(listHost,{attributes:true,attributeFilter:['hidden']});
-bindConsoleDialog(reviewDialog,()=>{
- if(activeListCard) closeListCard();
+function closeActiveDialogCard(options){
+ if(activeDialogCard?.kind==='list') closeListCard(options);
  else closeReviewCard();
-});
+}
+bindConsoleDialog(reviewDialog,closeActiveDialogCard);
 reviewDialog.addEventListener('keydown',event=>{
- if(activeListCard && event.key==='Escape' && !event.target.closest('[data-title-editor],[data-description-editor]')){
+ if(activeListCard() && event.key==='Escape' && !event.target.closest('[data-title-editor],[data-description-editor]')){
   event.preventDefault();
-  closeListCard();
+  closeActiveDialogCard();
  }
 },true);
 
-function closeListCard({resume=true}={}){
- const card=activeListCard;
- if(!card) return;
- activeListCard=null;
- closeListReviewDialog();
- card.restoreHost();
+function clearListOverlay(){
  listOverlay.hidden=true;
  listOverlay.replaceChildren();
- placeUndoNotices();
- scrollTo({top:card.scrollTop,behavior:'instant'});
- restoreReviewLink(card.link);
- if(resume){
+}
+
+function closeListCard({resume=true}={}){
+ const card=activeListCard();
+ if(!card) return;
+ clearListOverlay();
+ finishDialogCard(card);
+ if(resume && !activeDialogCard){
   reopenReturnedReview();
   refreshAfterListSave(false);
  }
 }
 
+function finishDialogCard(card){
+ const editor=card.returnEditor;
+ if(editor){
+  card.returnEditor=null;
+  restoreDialogEditor(editor);
+  return;
+ }
+ activeDialogCard=null;
+ closeListReviewDialog();
+ placeUndoNotices();
+ if(card.kind==='list'){
+  scrollTo({top:card.scrollTop,behavior:'instant'});
+  card.returnFocus.restore();
+ }else if(!listHost?.hidden && document.visibilityState==='visible'){
+  const currentTop=visibleRecordRow(rowIn(content,card.returnFocus.key))?.getBoundingClientRect().top;
+  const top=currentTop===undefined || card.rowTop===undefined ? card.scrollTop : scrollY+currentTop-card.rowTop;
+  scrollTo({top,behavior:'instant'});
+  card.returnFocus.restore(true);
+ }
+}
+
+function descriptionEditor(item){
+ return recordDetails(item)?.querySelector('[data-description-editor]:not([hidden])');
+}
+function descriptionFocus(editor){
+ return {key:recordFromDetail(editor).dataset.key,restore:()=>editor.elements.description.focus({preventScroll:true})};
+}
+function dialogEditorToRestore(card){
+ if(card?.returnEditor) return card.returnEditor;
+ const editor=descriptionEditor(card?.item);
+ return editor ? {card,editor,nodes:[...listOverlay.childNodes],scrollTop:listOverlay.scrollTop,
+  title:reviewTitle.textContent} : null;
+}
+function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
+ activeDialogCard=card;
+ listOverlay.hidden=false;
+ listOverlay.replaceChildren(...nodes);
+ listOverlay.scrollTop=scrollTop;
+ reviewTitle.textContent=title;
+ reviewClose.disabled=false;
+ const focus=descriptionFocus(editor).restore;
+ if(listHost?.hidden){
+  // Console selects the tab after it applies the link.
+  queueMicrotask(()=>{if(activeDialogCard===card && !listHost.hidden) focus();});
+ }else focus();
+ placeUndoNotices();
+}
+
 const linkedListDetails=new WeakMap();
 function listOverlayView(item,source){
  let request,actionMessage='';
- const current=()=>activeListCard?.item===item;
+ const current=()=>activeListCard()?.item===item;
  const notice=message=>{
   actionMessage=message;
   const detail=recordDetails(item);
@@ -9395,6 +9540,7 @@ function listOverlayView(item,source){
  };
  const update=change=>{
   change(item,recordDetails(item));
+  showDescriptionAvailability(item);
   nameOverlayFields(item);
  };
  return {
@@ -9441,23 +9587,56 @@ function nameOverlayFields(item){
  }
 }
 
-function showListCard(link,key){
- const source=rowIn(content,key);
- if(!activeListCard){
-  if(activeReview) return;
-  pageRefresh.abandon();
-  activeListCard={link:reviewLinkPlace(link),scrollTop:scrollY,restoreHost:fitReviewDialog()};
+async function readListRow(key,signal=listRequestSignal()){
+ const query=new URLSearchParams({item:key,reveal:'1'});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
+ if(response.status===404) return null;
+ if(!response.ok) throw new Error('The List item is unavailable.');
+ const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const list=page.querySelector('[data-list]');
+ if(!list) throw new Error('The page has no list.');
+ decodeListKeys(list);
+ return rowIn(list,key);
+}
+
+async function showListCard(key,label,returnFocus,{readMissing=false}={}){
+ const previous=activeDialogCard,previousReview=activeReview();
+ if(previousReview?.frame.hasAttribute('data-saving')) return;
+ const removePreviousReview=()=>{
+  if(!previousReview) return;
+  reviewMotion.finish();
+  removeReviewFrame(previousReview);
+ };
+ const returnEditor=dialogEditorToRestore(previous);
+ if(returnEditor?.card.item.dataset.key===resolveListKey(content,key)){
+  if(previous!==returnEditor.card){
+   restoreDialogEditor(returnEditor);
+   removePreviousReview();
+  }
+  return;
  }
- const card=activeListCard;
+ let source=rowIn(content,key),unavailable=false;
+ if(!previous) pageRefresh.abandon();
+ const card={kind:'list',returnFocus:previous?.returnFocus ?? returnFocus,returnEditor,
+  scrollTop:previous?.scrollTop ?? scrollY,item:null,view:null};
+ activeDialogCard=card;
+ removePreviousReview();
  listOverlay.hidden=false;
  listOverlay.replaceChildren();
  listOverlay.scrollTop=0;
- card.item=null;
- card.view=null;
- reviewTitle.textContent=link.textContent;
+ reviewTitle.textContent=label;
  reviewClose.disabled=false;
- if(!reviewDialog.open) showListReviewDialog();
+ showListReviewDialog();
  reviewClose.focus({preventScroll:true});
+ if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
+  const status=document.createElement('p');
+  status.role='status';
+  status.textContent='Loading the item…';
+  listOverlay.append(status);
+  try{source=await readListRow(key);}catch(_){unavailable=true;}
+  if(activeDialogCard!==card || !status.isConnected) return;
+  status.remove();
+ }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
   const openDetails=source.openDetails;
@@ -9478,7 +9657,7 @@ function showListCard(link,key){
   setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
   toggle.addEventListener('click',()=>closeListCard());
   const table=document.createElement('table');
-  table.setAttribute('aria-label',link.textContent);
+  table.setAttribute('aria-label',label);
   table.append(source.closest('table').querySelector('colgroup').cloneNode(true),item);
   for(const name of ['--list-owner-width','--list-log-max-height'])
    listOverlay.style.setProperty(name,content.style.getPropertyValue(name));
@@ -9487,13 +9666,14 @@ function showListCard(link,key){
   card.view=listOverlayView(item,source);
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
+  showDescriptionAvailability(item);
   const question=fallback?.querySelector('[data-review-form]');
   if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
  }else{
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  notice.textContent=number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
+  notice.textContent=number && !unavailable ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
  placeUndoNotices();
@@ -9585,7 +9765,7 @@ function showTitleEditor(button){
  input.setSelectionRange(input.value.length,input.value.length);
 }
 function showListTitle(key,title,titleSort){
- const row=rowIn(content,key),overlay=activeListCard?.item;
+ const row=rowIn(content,key),overlay=activeListCard()?.item;
  keepRowBelowHeader(()=>{
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
@@ -9599,7 +9779,7 @@ function showListTitle(key,title,titleSort){
 }
 async function saveListTitle(key,signed,before,title){
  if(titleSaves.has(key)) return null;
- const {item,view}=activeListCard ?? {};
+ const {item,view}=activeListCard() ?? {};
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
   action:'edit-title',words:JSON.stringify([before,title]),until:''});
@@ -9685,7 +9865,17 @@ document.addEventListener('keydown',event=>{
 });
 
 const descriptionSaves=new Set();
+function showDescriptionAvailability(item){
+ const editor=activeListCard()?.returnEditor;
+ const notice=recordDetails(item)?.querySelector('[data-description-held]');
+ if(!notice || !editor) return;
+ const number=editor.card.item.dataset.number;
+ notice.textContent='Item #'+number+' has an open Description editor. Close this card to return to it.';
+ notice.hidden=false;
+ notice.closest('[data-description]').querySelector('[data-edit-description]').disabled=true;
+}
 function showDescriptionEditor(button){
+ if(activeDialogCard?.returnEditor) return;
  const section=button.closest('[data-description]'),form=section.querySelector('[data-description-editor]');
  form.elements.description.value=section.dataset.description;
  section.querySelector('[data-description-text]').hidden=true;
@@ -9787,7 +9977,7 @@ async function postListEdit(body,failure,refused){
 }
 async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  if(linkedItemSaves.has(key)) return false;
- const view=activeListCard?.item?.dataset.key===key ? activeListCard.view : tableView;
+ const view=activeListCard()?.item?.dataset.key===key ? activeListCard().view : tableView;
  const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
@@ -9932,9 +10122,12 @@ function projectSequenceRemoval(group,number,hidden){
  for(const section of document.querySelectorAll('[data-sequence][data-linked-items]'))
   if(sequenceKey(section)===group) showSequenceRemoval(section,number,hidden);
 }
-function showSequenceHoldFailure(group,message,restoreFailed){
- for(const section of document.querySelectorAll('[data-sequence][data-linked-items]')){
-  if(sequenceKey(section)!==group) continue;
+function sequenceHoldSections(group,hold){
+ return [...document.querySelectorAll('[data-sequence][data-linked-items]')].filter(section=>
+  sequenceKey(section)===group || (hold && sequenceHolds(section).some(([id])=>id===hold)));
+}
+function showSequenceHoldFailure(group,hold,message,restoreFailed){
+ for(const section of sequenceHoldSections(group,hold)){
   if(restoreFailed) section.querySelector('.sequence-line').hidden=true;
   sequenceError(section,message);
  }
@@ -9947,17 +10140,19 @@ async function readSequenceHold(response){
 }
 function sequenceUndoLabel(number){return 'Undo unlink of #'+number;}
 function sequenceUndoText(number,seconds){return 'Unlinked #'+number+'. '+Math.ceil(seconds)+' seconds left.';}
-function clearSequenceHold(group,hold){
- for(const section of document.querySelectorAll('[data-sequence][data-linked-items]')){
-  if(sequenceKey(section)===group)
-   section.dataset.sequenceHolds=JSON.stringify(sequenceHolds(section).filter(([id])=>id!==hold));
+function clearSequenceHold(group,hold,number,restore){
+ for(const section of sequenceHoldSections(group,hold)){
+  const remaining=sequenceHolds(section).filter(([id])=>id!==hold);
+  section.dataset.sequenceHolds=JSON.stringify(remaining);
+  if(restore && !remaining.some(([,target])=>String(target)===String(number)))
+   showSequenceRemoval(section,number,false);
  }
 }
 function installSequenceHolds(section){
  const group=sequenceKey(section),own=pendingSequenceRemovals.get(group);
  if(own) showSequenceRemoval(section,own.number,true);
  for(const [hold,number,until] of sequenceHolds(section)){
-  if(hold===own?.id || observedSequenceHolds.has(hold)) continue;
+  if(observedSequenceHolds.has(hold) || [...pendingSequenceRemovals.values()].some(({id})=>id===hold)) continue;
   observedSequenceHolds.add(hold);
   void followSequenceHold(group,hold,number,until);
  }
@@ -9972,11 +10167,10 @@ async function followSequenceHold(group,hold,number,until){
   saved=true;
  }catch(error){
   restoreFailed=error.sequenceRestoreFailed;
-  if(!(error instanceof SendUndone)) showSequenceHoldFailure(group,error.message,restoreFailed);
+  if(!(error instanceof SendUndone)) showSequenceHoldFailure(group,hold,error.message,restoreFailed);
  }finally{
   undo?.close?.();
-  clearSequenceHold(group,hold);
-  if(!saved && !restoreFailed) projectSequenceRemoval(group,number,false);
+  clearSequenceHold(group,hold,number,!saved && !restoreFailed);
   if(saved) void pageRefresh.refresh(true);
  }
 }
@@ -9992,7 +10186,7 @@ async function unlinkListItem(button){
  let restoreFailed=false;
  const saved=await saveLinkedItem(key,signed,'sequence-unlink',words,request,(message,failed)=>{
   restoreFailed=failed;
-  showSequenceHoldFailure(group,message,failed);
+  showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
   const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
    joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
@@ -10001,8 +10195,7 @@ async function unlinkListItem(button){
  });
  const hold=pendingSequenceRemovals.get(group)?.id ?? id;
  pendingSequenceRemovals.delete(group);
- clearSequenceHold(group,hold);
- if(!saved && !restoreFailed) projectSequenceRemoval(group,number,false);
+ clearSequenceHold(group,hold,number,!saved && !restoreFailed);
 }
 function toggleSequencePicker(button){
  const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
@@ -10147,33 +10340,37 @@ document.addEventListener('click',event=>{
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
-  if(key){event.preventDefault();showListCard(link,key);}
+  if(key){
+   event.preventDefault();
+   void showListCard(key,link.textContent,reviewLinkFocus(link));
+  }
   return;
  }
  const href=studioReviewCard(link,row);
  if(!href) return;
  event.preventDefault();
- if(activeReview || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
- const listCard=activeListCard;
- if(listCard) closeListCard({resume:false});
+ if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
+ const listCard=activeListCard();
+ const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
+ const returnEditor=dialogEditorToRestore(listCard);
+ if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
- const card={frame,link:listCard?.link ?? reviewLinkPlace(link),
+ const card={kind:'review',frame,returnFocus,returnEditor,
   title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
  if(!listCard && !recordIsOpen(row)){
   const top=row.getBoundingClientRect().top;
   tableView.openCard(row.dataset.key);tableView.apply();
   scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
  }
- activeReview=card;
  frame.addEventListener('load',()=>{
   const doc=frame.contentDocument;
   doc?.addEventListener('keydown',event=>{
-   if(event.key==='Escape' && !event.defaultPrevented && activeReview===card){
-    event.preventDefault();closeReviewCard();
+   if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
+    event.preventDefault();closeActiveDialogCard();
    }
   });
  });
@@ -10183,14 +10380,14 @@ document.addEventListener('click',event=>{
  });
  frame.addEventListener('review-card-busy',()=>{
   const busy=frame.hasAttribute('data-saving');
-  if(activeReview===card) reviewClose.disabled=busy;
+  if(activeDialogCard===card) reviewClose.disabled=busy;
   else if(!busy){
    returnedReviews.push(card);
    reopenReturnedReview();
   }
  });
  frame.addEventListener('review-card-saved',event=>{
-  if(activeReview===card) reviewClose.disabled=false;
+  if(activeDialogCard===card) reviewClose.disabled=false;
   if(event.detail){
    reviewRefreshError.textContent=event.detail;
    reviewRefreshError.hidden=false;
@@ -10205,6 +10402,10 @@ document.addEventListener('click',event=>{
  });
  reviewDialog.append(frame);
  showReviewCard(card);
+ if(listCard){
+  placeUndoNotices();
+  reviewClose.focus({preventScroll:true});
+ }
 });
 tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
@@ -10221,6 +10422,31 @@ content.addEventListener('keydown',event=>{
 });
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
+window.consoleNavigate=place=>{
+ const target=new URL(place,location.href);
+ const params=recordPlaceParams({},target);
+ const key=params.get('item');
+ const review=activeReview();
+ const dialogEditor=descriptionEditor(activeListCard()?.item) ?? activeDialogCard?.returnEditor?.editor;
+ const editor=dialogEditor ?? descriptionEditor(tableView.openItem);
+ if(key && (editor || review)){
+  const returnFocus=editor ? descriptionFocus(editor) : review.returnFocus;
+  if(editor && !dialogEditor && returnFocus.key===resolveListKey(content,key)){
+   closeActiveDialogCard({resume:false});
+   return;
+  }
+  const label='Item #'+key.split('/').at(-1).replace(/^L/,'');
+  void showListCard(key,label,returnFocus,{readMissing:true});
+  return;
+ }
+ closeActiveDialogCard({resume:false});
+ const address=target.pathname+'#'+params;
+ if(address!==location.pathname+location.search+location.hash){
+  tableView.saveDeparturePlace();
+  history.pushState(null,'',address);
+ }
+ if(!key || !tableView.followItemLink({inheritFilters:true,revealInView:true})) tableView.restorePlace();
+};
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 restorePictureDeletes();

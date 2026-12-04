@@ -63,6 +63,7 @@ from scripts.production import affected_modules
 from scripts.production import change_review, gate, nightly_run
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
+from scripts.production.gate_test_support import nightly_child_checkout
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import atomic_file, conf, limit_stops, process_stop
@@ -5760,7 +5761,7 @@ print('200', end='')
         book = ledger.CostLedger(self.state)
         common = ['--repo', str(repo), '--merge-branch', 'fixture', '--unit', 'fixture']
         merge = [*common, '--unit-branch', 'unit', '--phase', '1', '--checkpoint', tip, '--previous-checkpoint', base]
-        nightly = [*common, '--nightly']
+        nightly = [*common, '--nightly', '--nightly-copy-commit', base]
         for command in (merge, nightly):
             for status in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                 with (self.subTest(nightly=command is nightly, status=status),
@@ -5797,9 +5798,9 @@ print('200', end='')
                                       mock.patch.object(gate, 'change_review_list', return_value=(repo, None)),
                                       mock.patch.object(change_review, 'missing', return_value=[]),
                                       mock.patch.object(change_review, 'unit_producer', return_value=None),
-                                      mock.patch.object(gate, 'nightly_git'),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                                       mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
+                                      nightly_child_checkout(repo),
                                       mock.patch.object(gate, '_sweep_nightly_build_folders')):
                             _ = isolated.enter_context(patch)
                         nightly_red = isolated.enter_context(mock.patch.object(gate, 'nightly_red_lock',
@@ -7567,6 +7568,15 @@ print('200', end='')
             self.assertEqual(row.identity.job, aws_trial.PAIRED_TRIAL_JOB)
             self.assertEqual(row.place, wire.CloudPlace('aws', group))
             self.assertEqual(row.wait, wire.CloudSlotWait(1, reading.cloud_slots, ReservedCloudSlot()))
+
+    def test_cloud_reservation_keeps_the_planned_callers_run(self) -> None:
+        with self.admission.loop_turn():
+            run = self.admission.run_owner()
+        plan = admission_records.StepPlan(2, 3)
+        with (mock.patch.dict(os.environ, {'BUILDLOG_RUN': f'{run.pid}:{run.start_time}', 'BUILDLOG_STEP_PLAN': '2/3'}),
+              cloud_gate.cloud_reservation(self.repo, self.root / 'planned.sidecar', gate.SuiteMode.GATE)):
+            record, = self.admission.caller_reservations().values()
+            self.assertEqual((record.run, record.plan), (run, plan))
 
     def test_service_command_preserves_credential_override(self) -> None:
         stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())

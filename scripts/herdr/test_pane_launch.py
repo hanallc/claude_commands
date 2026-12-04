@@ -174,7 +174,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     member = replace(owner, id=staff.StaffId("unit"), kind="unit", current_session=staff.StaffId("unit-native"))
                     record = staff.StaffSnapshot((owner, other, member))
                     model = "opus" if kind == "claude" else "gpt-test"
-                    registry = write_registry(root / "models.conf", {"producers": {owner.name: f"{kind}:{model}:high"}})
+                    registry = write_registry(root / "models.conf", {"producer_defaults": {"model": f"{kind}:{model}:high"}})
                     source = root / "source.json"
                     destination = root / "destination.json" if case in ("different records", "interrupted records", "interrupted then unit write") else source
                     observation = pane_launch.launch("old", owner.id, str(root), {}, [kind], kind=kind)

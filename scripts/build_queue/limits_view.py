@@ -39,9 +39,11 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "repository": "Repository",
     "local": "natedev",
     "mac": "mac",
-    "aws": "AWS",
+    "aws": records.AWS_LABEL,
+    "cloud_gate_repository": records.CLOUD_GATE_REPOSITORY,
+    "off": records.OFF_LABEL,
     "not_available": "Not available",
-    "count": "{used} of {limit}",
+    "count": records.USAGE_COUNT_FORMAT,
     "limit": "Limit {limit}",
     "limit_set": "Limit set",
     "no_limit": "No limit",
@@ -134,7 +136,7 @@ WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitW
 
 LANE_SETTINGS_DOCUMENT = "build_targets"
 HANA_GPU_TESTS = "hana GPU tests"
-CLOUD_GATE_REPOSITORY = "claude_commands"
+CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
 
 
 @dataclass(frozen=True)
@@ -940,7 +942,7 @@ def mac_state(snapshots: target_availability.Snapshots, zone: tzinfo) -> str:
 
 
 def mac_row_name(scope: str) -> str:
-    return "claude_commands" if scope == ".claude" else clean_label(scope)
+    return CLOUD_GATE_REPOSITORY if scope == ".claude" else clean_label(scope)
 
 
 def kept_count(claims: Sequence[MacClaim]) -> int:
@@ -1406,7 +1408,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                    cloud_slots if isinstance(cloud_slots, int) else None,
                    qualifier=PAGE_WORDS["no_limit"] if cloud_slots is None else "", waits=metric_waits.get("cloud", {}),
                    unreadable=cloud_slots is ReadingState.UNAVAILABLE, reserved_waiting=cloud_waiting)
-    first_rows = {"claude_commands": 0, "hana": 1}
+    first_rows = {CLOUD_GATE_REPOSITORY: 0, "hana": 1}
 
     local_facts, local_battery = machine_facts_display(facts, "natedev", explanation.now, zone)
     mac_facts, mac_battery = machine_facts_display(facts, "mac", explanation.now, zone)

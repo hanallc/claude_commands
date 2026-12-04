@@ -1157,15 +1157,6 @@ class ListItem:
             entered = moment
         return entered
 
-    @property
-    def last_delivery_time(self) -> Timestamp:
-        """Read the last transition into Delivered."""
-        delivered: Timestamp = NoTimestamp.UNSET
-        for state, entered in self._state_transitions():
-            if state is ItemState.DELIVERED:
-                delivered = entered
-        return delivered
-
     def _state_transitions(self) -> Iterator[tuple[ItemState | LegacyWaitState, datetime]]:
         state: ItemState | LegacyWaitState = ItemState.NEW
         for entry in self.log:
@@ -1328,6 +1319,7 @@ class LogFields(ItemFieldChanges, total=False):
     state: ItemState | LegacyWaitState
     parked_until: Parking
     closing_words: str
+    closer_name: str
 
 
 @dataclass(frozen=True)
@@ -2590,6 +2582,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                         _validate_unit(text)
                     elif field == "closing_words":
                         _validate_closing_words(text)
+                    elif field == "closer_name":
+                        _line(text, field)
                     values[field] = text
     return cast(LogFields, cast(object, values))
 
@@ -2816,6 +2810,7 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
             valid = keys in ({"parked_until"}, {"parked_until", "schedule", "state"})
         case "Closed":
             # Works on a Delivered report also writes the fixed Done status.
+            keys -= {"closer_name"}
             valid = keys in ({"closing_words"}, {"closing_words", "schedule"},
                              {"closing_words", "latest_status", "next_step"})
     if not valid:
@@ -3719,15 +3714,18 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     return found
 
 
-def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None
-                      ) -> tuple[ScannedListRow, ...]:
-    """Read List rows. Raise an error for unreadable rows unless the caller can skip them."""
+def scan_list_records(*, require_root: bool = False,
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None) -> tuple[ScannedListRow, ...]:
+    """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    A missing root is an incomplete scan when the caller requires the root.
+    """
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
     location = str(path)
     try:
-        if not record_store.saved_path_exists(path):
+        if not require_root and not record_store.saved_path_exists(path):
             return ()
         for owner in sorted(path.iterdir()):
             location = str(owner)
@@ -4289,7 +4287,8 @@ class QuestionMove(Enum):
     REPLY = "receive a reply"
     FOLLOW_UP = "ask a follow-up"
     READ = "mark read"
-    ASKER_CLOSE = "asker closes"
+    CLOSE = "close"
+    CLOSE_WITHOUT_ANSWER = "close without Nate's answer"
     MAKE_WORK_ITEM = "make it a work item"
     OTHER = "ordinary item action"
 
@@ -4300,8 +4299,9 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.NATE_ANSWER, ItemState.WORKING),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.WITHDRAW, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.WITHDRAW, ItemState.CLOSED),
-    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
-    (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.CLOSE, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.CLOSE, ItemState.CLOSED),
+    *((QuestionItemKind.TO_NATE, state, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED) for state in ItemState),
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED),
@@ -4326,9 +4326,10 @@ def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState)
         raise ListError("Only a question can be Answered.")
     if (isinstance(kind := item.question_kind, QuestionItemKind) and state is not item.state
             and (kind, item.state, move, state) not in _QUESTION_TRANSITIONS):
-        raise ListError("Close a question only from New or Working state." if move is QuestionMove.ASKER_CLOSE
+        raise ListError("Close a question only from New or Working state." if move is QuestionMove.CLOSE
                         else "You cannot set a question's state directly.")
-    if (move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
+    if (move in (QuestionMove.CLOSE, QuestionMove.CLOSE_WITHOUT_ANSWER)
+            and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
             and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
         raise ListError("Clear the Needs me mark before you close this question.")
 
@@ -4397,12 +4398,18 @@ def _acknowledged_replies(item: ListItem) -> frozenset[UnreadAnswerId]:
     return frozenset(replies - unread_answer_ids(item))
 
 
+def _bind_question_origin(item: ListItem, origin: NativeQuestionItem,
+                          acknowledged: frozenset[UnreadAnswerId]) -> ListItem:
+    return replace(item, native_question=origin, legacy_read_replies=acknowledged,
+                   keyless_question_kind=NoQuestionItem.ORDINARY)
+
+
 def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling,
                         origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
     if not isinstance(origin, NativeQuestionItem) or work_type(item):
         return item
     marks = _acknowledged_replies(before)
-    item = replace(item, native_question=origin, legacy_read_replies=marks, keyless_question_kind=NoQuestionItem.ORDINARY)
+    item = _bind_question_origin(item, origin, marks)
     exchanges = question_item_exchanges(item)
     before_exchanges = question_item_exchanges(replace(before, native_question=origin))
     historical = filing is QuestionFiling.HISTORY or bool(
@@ -4752,6 +4759,15 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     ))
 
 
+class ReservedNewExchangeRow(Enum):
+    CREATE = "create a List row at the reserved number"
+
+
+@dataclass(frozen=True)
+class ExistingExchangeRow:
+    item: ListItem
+
+
 def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.Exchange, ...], title: str, *,
                    linked: investigation.ListDestination | NextNumber,
                    owner: staff.StaffId, members: staff.StaffSnapshot,
@@ -4821,21 +4837,24 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     with store.locked():
         identity = f"L{destination.number}"
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
-        item = None if new_row else load(destination.keeper, identity)
-        if (item is not None and reserved.reserved_new_item
-                and not any(exchange.source_key == key for exchange in item.filed_exchanges)):
+        filing_row = ReservedNewExchangeRow.CREATE if new_row else ExistingExchangeRow(load(destination.keeper, identity))
+        if (isinstance(filing_row, ExistingExchangeRow) and reserved.reserved_new_item
+                and not any(exchange.source_key == key for exchange in filing_row.item.filed_exchanges)):
             raise ListError(f"{identity} holds a different source.")
         withdrawal = _filed_question_withdrawal(key, filed, members)
-        item = _file_locked_exchange_row(source, store, destination, item, filed, title, owner, members,
+        item = _file_locked_exchange_row(source, store, destination, filing_row, filed, title, owner, members,
                                          question_filing=question_filing, unresolved_reply_ids=unresolved_reply_ids,
                                          submission_question=submission_question, withdrawal=withdrawal)
     if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
         _start_followers(destination.keeper, item)
+        initial = _closed_initial_question(item)
+        if initial and confirmed_exchanges(key, destination, initial):
+            _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
     return destination
 
 
 def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.NumberedRecords,
-                              destination: investigation.ListDestination, item: ListItem | None,
+                              destination: investigation.ListDestination, row: ReservedNewExchangeRow | ExistingExchangeRow,
                               filed: tuple[list_exchange.FiledExchange, ...], title: str, owner: staff.StaffId,
                               members: staff.StaffSnapshot, *, question_filing: QuestionFiling,
                               unresolved_reply_ids: frozenset[str],
@@ -4844,7 +4863,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
                               ) -> ListItem:
     """Save the exchange and close under the already held keeper lock."""
     key, reservation = source.key, source.reservation
-    history = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key) if item else ()
+    history = (tuple(exchange for exchange in row.item.filed_exchanges if exchange.source_key == key)
+               if isinstance(row, ExistingExchangeRow) else ())
     pending_path = reservation.with_suffix(".pending")
     pending = _read_pending_exchanges(reservation)
     candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
@@ -4853,27 +4873,39 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     if not candidate:
         raise ConflictingExchangeReplies("The exchanges claim the same reply.")
     if isinstance(submission_question, NativeQuestionItem):
-        if ((item is not None and item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
+        if ((isinstance(row, ExistingExchangeRow) and row.item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
                 or submission_question not in native_question_origins(candidate)):
             raise ListError(f"L{destination.number}: the filed question does not match the submission source.")
     disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
     staged = (*candidate, *disputed_pending)
     safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
-    if isinstance(withdrawal, (update_registration.ListQuestionWithdrawal, LegacyWithdrawnQuestionClose)):
-        if item is None:
-            raise ListError("The List withdrawal has no matching row.")
-        closed = _apply_withdrawn_question_close(store.owner, item, candidate, withdrawal)
+    changed = row
+    if isinstance(row, ExistingExchangeRow):
+        before_filing = row.item
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal) and not work_type(before_filing):
+            if before_filing.native_question is NoQuestionItem.ORDINARY:
+                origin = NativeQuestionItem(QuestionItemKind.TO_NATE, key)
+                if (submission_question != origin
+                        or before_filing.keyless_question_kind not in (NoQuestionItem.ORDINARY, origin.kind)):
+                    raise ListError("The List withdrawal does not match the filed question.")
+                before_filing = _bind_question_origin(before_filing, origin, _acknowledged_replies(before_filing))
+            before_filing = _apply_withdrawn_question_close(store.owner, before_filing, candidate, withdrawal)
+        changed = ExistingExchangeRow(_with_filed_exchanges(before_filing, candidate, question_filing, submission_question))
+    elif isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        raise ListError("The List withdrawal has no matching row.")
+    if staged != pending:
+        closing = (isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow)
+                   and row.item.state is not ItemState.CLOSED and changed.item.state is ItemState.CLOSED)
+        closed_prompts = tuple(exchange for exchange in candidate if _is_closed_initial_question(exchange))
+        if (candidate != safe_history or closing
+                or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
+            write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
+            pending = staged
+    if isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow):
+        item = _save_linked_exchanges(store, row.item, changed.item)
     else:
-        closed = item
-    if candidate != safe_history and staged != pending:
-        write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
-        pending = staged
-    if item is None or closed is None:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
                                    candidate, question_filing)
-    else:
-        changed = _with_filed_exchanges(closed, candidate, question_filing, submission_question)
-        item = _save_linked_exchanges(store, item, changed)
     saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
     confirmed = confirmed_exchanges(key, destination, saved)
     receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
@@ -4884,17 +4916,29 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         sync_folder(reservation.parent)
     if disputed_pending:
         if disputed_pending != pending:
-            write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
+            write_bytes_atomic(pending_path, list_exchange.encode(disputed_pending).encode(), mode=0o600)
     else:
-        pending_path.unlink(missing_ok=True)
+        _clear_exchange_journal(pending_path)
     return item
+
+
+def _clear_exchange_journal(path: Path) -> None:
+    try:
+        journal = path.read_bytes()
+        path.unlink()
+    except FileNotFoundError:
+        return
+    try:
+        sync_folder(path.parent)
+    except OSError:
+        write_bytes_atomic(path, journal, mode=0o600)
+        raise
 
 
 def _filed_question_withdrawal(key: str, exchanges: tuple[list_exchange.FiledExchange, ...],
                                members: staff.StaffSnapshot
                                ) -> update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal:
-    if any(exchange.source is list_exchange.Source.STAFF_QUESTION and exchange.exchange_id == "initial"
-           and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED for exchange in exchanges):
+    if any(_is_closed_initial_question(exchange) for exchange in exchanges):
         if (parts := key.split("/", 2))[0] == "question" and len(parts) == 3:
             _, owner, filename = parts
             record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
@@ -6986,29 +7030,9 @@ def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[t
     A step holds the items that run in parallel. An item sits in the latest step it can,
     so the items just before one item share its step before.
     """
-    followers: dict[int, list[int]] = {}
-    for follower, numbers in befores.items():
-        for before in numbers:
-            followers.setdefault(before, []).append(follower)
-    part, waiting = {number}, [number]
-    while waiting:
-        current = waiting.pop()
-        for neighbour in (*befores.get(current, ()), *followers.get(current, ())):
-            if neighbour not in part:
-                part.add(neighbour)
-                waiting.append(neighbour)
-    if len(part) == 1:
-        return ()
-    heights: dict[int, int] = {}
-
-    def height(current: int, path: frozenset[int]) -> int:
-        if current not in heights:
-            later = [after for after in followers.get(current, ()) if after not in path]
-            heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-        return heights[current]
-
-    top = max(height(member, frozenset()) for member in part)
-    return tuple(tuple(sorted(member for member in part if heights[member] == level)) for level in range(top, -1, -1))
+    index = SequenceLinkIndex(SequenceLink(item, before, LinkOrder.AFTER)
+                              for item, numbers in befores.items() for before in numbers)
+    return index.after_steps(number)
 
 
 class LinkOrder(StrEnum):
@@ -7045,79 +7069,116 @@ class SequenceLink:
 
 
 class SequenceLinkIndex:
-    """Index the saved links by member and read each connected group once."""
+    """Index direct links and share each After group among its members."""
 
     def __init__(self, links: Iterable[SequenceLink]) -> None:
         self._by_member: dict[int, set[SequenceLink]] = {}
-        self._groups: dict[int, tuple[SequenceLink, ...]] = {}
+        self._after_groups: dict[int, tuple[SequenceLink, ...]] = {}
         self._steps: dict[int, tuple[tuple[int, ...], ...]] = {}
         for link in links:
             self._by_member.setdefault(link.item, set()).add(link)
             self._by_member.setdefault(link.target, set()).add(link)
 
-    def group(self, number: int) -> tuple[SequenceLink, ...]:
-        if number in self._groups:
-            return self._groups[number]
+    def _after_group(self, number: int) -> tuple[SequenceLink, ...]:
+        if number in self._after_groups:
+            return self._after_groups[number]
         members, links, pending = {number}, set[SequenceLink](), [number]
         while pending:
             for link in self._by_member.get(pending.pop(), ()):
+                if link.order is not LinkOrder.AFTER:
+                    continue
                 links.add(link)
                 for member in (link.item, link.target):
                     if member not in members:
                         members.add(member)
                         pending.append(member)
         group = tuple(sorted(links))
-        self._groups.update(dict.fromkeys(members, group))
+        self._after_groups.update(dict.fromkeys(members, group))
         return group
+
+    def group(self, number: int) -> tuple[SequenceLink, ...]:
+        """Follow the full After chain and include the Related links on this item."""
+        after = self._after_group(number)
+        related = tuple(link for link in self._by_member.get(number, ())
+                        if link.order is LinkOrder.RELATED and link.item == number)
+        return tuple(sorted((*after, *related))) if related else after
 
     def members(self, number: int) -> set[int]:
         return {number, *(member for link in self.group(number) for member in (link.item, link.target))}
+
+    def after_steps(self, number: int) -> tuple[tuple[int, ...], ...]:
+        group = self._after_group(number)
+        if not group:
+            return ()
+        followers: dict[int, list[int]] = {}
+        for link in group:
+            followers.setdefault(link.target, []).append(link.item)
+        members = {member for link in group for member in (link.item, link.target)}
+        heights: dict[int, int] = {}
+
+        def height(current: int, path: frozenset[int]) -> int:
+            if current not in heights:
+                later = [after for after in followers.get(current, ()) if after not in path]
+                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
+            return heights[current]
+
+        top = max(height(member, frozenset()) for member in sorted(members))
+        return tuple(tuple(sorted(member for member in members if heights[member] == level))
+                     for level in range(top, -1, -1))
 
     def steps(self, number: int) -> tuple[tuple[int, ...], ...]:
         if number in self._steps:
             return self._steps[number]
         group = self.group(number)
-        if not group:
-            return ((number,),)
-        members = {member for link in group for member in (link.item, link.target)}
-        befores: dict[int, list[int]] = {}
-        related: dict[int, set[int]] = {}
-        followed: set[int] = set()
-        for link in group:
-            if link.order is LinkOrder.AFTER:
-                befores.setdefault(link.item, []).append(link.target)
-                followed.add(link.target)
-            else:
-                related.setdefault(link.item, set()).add(link.target)
-                related.setdefault(link.target, set()).add(link.item)
-        levels: dict[int, int] = {}
-        # Keep the order of After links. Put an item with no followers in its first available step.
-        for member in sorted(followed):
-            if member not in levels:
-                for level, step in enumerate(sequence_steps(befores, member)):
-                    levels.update(dict.fromkeys(step, level))
-        for member, prior in befores.items():
-            if member not in followed:
-                levels[member] = 1 + max(levels.get(before, 0) for before in prior)
-        # A Related-only item takes the step of its nearest ordered item.
-        pending = sorted(levels)
-        if not pending:
-            pending = [min(members)]
-            levels[pending[0]] = 0
-        for member in pending:
-            for neighbour in sorted(related.get(member, ())):
-                if neighbour not in levels:
-                    levels[neighbour] = levels[member]
-                    pending.append(neighbour)
-        columns: dict[int, list[int]] = {}
-        for member in sorted(members):
-            columns.setdefault(levels[member], []).append(member)
-        steps = tuple(tuple(columns[level]) for level in sorted(columns))
-        self._steps.update(dict.fromkeys(members, steps))
+        steps = _sequence_layout(group, number, self.after_steps)
+        self._steps[number] = steps
         return steps
 
     def touching(self, members: Iterable[int]) -> set[SequenceLink]:
         return {link for member in members for link in self._by_member.get(member, ())}
+
+    def with_links(self, links: Iterable[SequenceLink]) -> SequenceLinkIndex:
+        return SequenceLinkIndex(self.touching(self._by_member).union(links))
+
+
+def _sequence_layout(group: Sequence[SequenceLink], number: int,
+                     after_steps: Callable[[int], tuple[tuple[int, ...], ...]]) -> tuple[tuple[int, ...], ...]:
+    if not group:
+        return ((number,),)
+    members = {member for link in group for member in (link.item, link.target)}
+    befores: dict[int, list[int]] = {}
+    related: dict[int, set[int]] = {}
+    followed: set[int] = set()
+    for link in group:
+        if link.order is LinkOrder.AFTER:
+            befores.setdefault(link.item, []).append(link.target)
+            followed.add(link.target)
+        else:
+            related.setdefault(link.item, set()).add(link.target)
+            related.setdefault(link.target, set()).add(link.item)
+    levels: dict[int, int] = {}
+    # Put an item with no followers in its first available step.
+    for member in sorted(followed):
+        if member not in levels:
+            for level, step in enumerate(after_steps(member)):
+                levels.update(dict.fromkeys(step, level))
+    for member, prior in befores.items():
+        if member not in followed:
+            levels[member] = 1 + max(levels.get(before, 0) for before in prior)
+    # A Related item with no After links takes its neighbour's step.
+    pending = sorted(levels)
+    if not pending:
+        pending = [min(members)]
+        levels[pending[0]] = 0
+    for member in pending:
+        for neighbour in sorted(related.get(member, ())):
+            if neighbour not in levels:
+                levels[neighbour] = levels[member]
+                pending.append(neighbour)
+    columns: dict[int, list[int]] = {}
+    for member in sorted(members):
+        columns.setdefault(levels[member], []).append(member)
+    return tuple(tuple(columns[level]) for level in sorted(columns))
 
 
 def _shown_link(words: str) -> tuple[int, list[object]]:
@@ -7306,14 +7367,12 @@ def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageR
                        follow=None, review_keys=(), locked_store=store)
 
 
-def _readable_sequence_member(keeper: staff.StaffId, numbers: Iterable[int]) -> int | None:
+def _readable_sequence_members(keeper: staff.StaffId, numbers: Iterable[int]) -> Iterator[ListItem]:
     for number in numbers:
         try:
-            _ = load(keeper, f"L{number}")
+            yield load(keeper, f"L{number}")
         except (ListError, OSError, UnicodeError):
             continue
-        return number
-    return None
 
 
 def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
@@ -7330,6 +7389,12 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             raise ListError(f"Item {number} does not exist.") from None
         if _previous_page_request(added, request) is not NoPageRequest.ABSENT:
             return item
+        anchor = None
+        if order is LinkOrder.RELATED:
+            readable = tuple(_readable_sequence_members(keeper, sorted(column, key=lambda member: member != item.number)))
+            if any(_previous_page_request(member, request) is not NoPageRequest.ABSENT for member in readable):
+                return item
+            anchor = next(iter(readable), None)
         links, _ = folder_sequence_links(keeper)
         steps = links.steps(item.number)
         if column not in steps:
@@ -7341,35 +7406,33 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             for before in column:
                 changed = _wait_after(keeper, changed, before)
         else:
-            anchor = _readable_sequence_member(keeper, column)
             if anchor is None:
                 raise ListError("This step has no readable item to link to.")
-            changed = replace(added, related_to=(*added.related_to, anchor))
-            combined = SequenceLinkIndex((*links.group(item.number), *links.group(number), *SequenceLink.of(changed)))
-            proposed = combined.steps(number)
+            if number in anchor.related_to:
+                raise ListError(f"Item {number} is already linked.")
+            link = SequenceLink(anchor.number, number, LinkOrder.RELATED)
+            proposed = SequenceLinkIndex((*links.group(anchor.number), link)).steps(anchor.number)
             step = steps.index(column)
             if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
                 raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
+            changed = replace(anchor, related_to=(*anchor.related_to, number))
         _save_sequence_links(store, changed, request)
-        return item
+        return load(keeper, identity) if changed.number == item.number else item
 
 
-def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
-                            number: int) -> set[SequenceLink]:
-    """Drop the member's links and keep the remaining members in one group."""
+def sequence_links_after_unlink(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
+                                source: int, number: int) -> set[SequenceLink]:
+    """Drop the shown links to the member and reconnect the remaining members."""
     kept = {link for link in group if not link.involves(number)}
     remaining = {member for link in group for member in (link.item, link.target)} - {number}
     if len(remaining) < 2:
         return kept
-    anchor = _readable_sequence_member(keeper, sorted(remaining))
+    anchor = next(_readable_sequence_members(keeper, sorted(remaining, key=lambda member: (member != source, member))), None)
     if anchor is None:
         return kept
     index = SequenceLinkIndex(kept)
-    remaining.difference_update(index.members(anchor))
-    while remaining:
-        member = min(remaining)
-        kept.add(SequenceLink(anchor, member, LinkOrder.RELATED))
-        remaining.difference_update(index.members(member))
+    kept.update(SequenceLink(anchor.number, member, LinkOrder.RELATED)
+                for member in remaining - index.members(anchor.number))
     return kept
 
 
@@ -7396,13 +7459,20 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
     source = int(identity.removeprefix("L"))
     with _LockedListStore.hold(keeper) as store:
         current, _ = folder_sequence_links(keeper)
-        kept = _detach_sequence_member(keeper, group, number)
-        owners = {link.item for link in kept.symmetric_difference(group)}
+        kept = sequence_links_after_unlink(keeper, group, source, number)
+        changed_links = kept.symmetric_difference(group)
+        owners = {link.item for link in changed_links}
         items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}
         saved = {owner for owner, item in items.items()
                  if _previous_page_request(item, request) is not NoPageRequest.ABSENT}
-        expected = {link for link in group if link.item not in saved} | {link for link in kept if link.item in saved}
-        if current.touching(before.members(source)) != expected:
+        if saved:
+            # Check saved changes, then restore the previous view for the stale request check.
+            saved_links = {link for link in changed_links if link.item in saved}
+            actual = current.touching(before.members(source))
+            if actual & saved_links != kept & saved_links:
+                raise ListError("The Sequence changed. Open the item again.")
+            current = SequenceLinkIndex((actual - saved_links) | (set(group) & saved_links))
+        if current.group(source) != group:
             raise ListError("The Sequence changed. Open the item again.")
         new_links = kept.difference(group)
         edits: list[ListItem] = []
@@ -7416,7 +7486,8 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
             for link in dropped:
                 if link.order is LinkOrder.AFTER:
                     changed = _drop_after(keeper, changed, link.target)
-            added = tuple(sorted(link.target for link in new_links if link.item == owner))
+            added = tuple(sorted(link.target for link in new_links
+                                 if link.item == owner and link.target not in changed.related_to))
             changed = replace(changed, related_to=(*changed.related_to, *added))
             _require_question_move(item, QuestionMove.OTHER, changed.state)
             _validate(changed)
@@ -7691,7 +7762,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         return (ItemChange(moment, notice, source),)
 
     with (_lock_question_for_conversion(keeper, identity) if sets_work_type
-          else nullcontext(NoQuestionItem.ORDINARY)) as question_source:
+          else nullcontext(ConversionSourceLock.NOT_REQUIRED)) as question_source:
         return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit,
                                         follow=unpause_notice, action_words=unpause_words))
 
@@ -8317,12 +8388,17 @@ def work_item_title(title: str, kind: WorkItemKind) -> str:
     return f"{kind.value}: {words}" if kind in WORK_ITEM_TITLE_KINDS else words
 
 
+class ConversionSourceLock(Enum):
+    NOT_REQUIRED = "no source lock required for the type edit"
+
+
 @contextmanager
-def _lock_question_for_conversion(keeper: staff.StaffId, identity: str) -> Generator[LockedExchangeSource | NoQuestionItem]:
+def _lock_question_for_conversion(keeper: staff.StaffId, identity: str
+                                  ) -> Generator[LockedExchangeSource | ConversionSourceLock]:
     item = load(keeper, identity)
     origin = item.native_question
     if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
-        yield NoQuestionItem.ORDINARY
+        yield ConversionSourceLock.NOT_REQUIRED
         return
     _, owner, _ = origin.source_key.split("/", 2)
     path = update_registration.outstanding_path_for_owner(staff_id(owner, "question owner"))
@@ -8331,23 +8407,34 @@ def _lock_question_for_conversion(keeper: staff.StaffId, identity: str) -> Gener
 
 
 def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem,
-                                           source: LockedExchangeSource | NoQuestionItem) -> None:
+                                           source: LockedExchangeSource | ConversionSourceLock) -> None:
     origin = item.native_question
     if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
         return
     if not isinstance(source, LockedExchangeSource) or source.key != origin.source_key:
         raise ListError("The source question changed. Try the edit again.")
+    destination = investigation.ListDestination(keeper, item.number)
+    closed_initial = _closed_initial_question(item)
+    refusal = "Finish the saved question close before you change the question type."
+    if closed_initial and not confirmed_exchanges(source.key, destination, closed_initial):
+        raise ListError(refusal)
     _, owner, filename = source.key.split("/", 2)
-    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, staff.snapshot())
-    if not isinstance(record, update_registration.QuestionRecord):
-        return
-    withdrawal = update_registration.list_question_withdrawal(record)
-    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-        destination = investigation.ListDestination(keeper, item.number)
-        if (not same_destination(withdrawal.destination, destination)
-                or not _confirmed_withdrawn_question_close(item, source.key, destination, withdrawal.words)):
-            raise ListError("Finish the saved question close before you change the question type.")
+    members = staff.snapshot()
+    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+    if isinstance(record, update_registration.QuestionRecord):
+        withdrawal = update_registration.list_question_withdrawal(record)
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+            if (not closed_initial or item.closing_words != withdrawal.words
+                    or not same_destination(withdrawal.destination, destination)):
+                raise ListError(refusal)
+            if _question_close_notice_pending(item, source.reservation, withdrawal, record.asker, members):
+                raise ListError(refusal)
+    if closed_initial:
         sync_folder(source.reservation.parent)
+        pending = frozenset(_read_pending_exchanges(source.reservation))
+        if (pending and pending.issubset(item.filed_exchanges)
+                and confirmed_exchanges(source.key, destination, pending) == pending):
+            _clear_exchange_journal(source.reservation.with_suffix(".pending"))
 
 
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
@@ -8449,13 +8536,26 @@ class ListCloseCaller:
 
 
 def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, caller: ListCloseCaller,
-                             words: str, *, new_unanswered: bool = False) -> None:
+                             members: staff.StaffSnapshot,
+                             *, producer_may_close: bool = False) -> None:
     member = caller.member
-    saved_close = item.state is ItemState.CLOSED and item.closing_words == words
-    if prompt.asker == member.id or member.kind == "producer" and item.producer == member.id and (new_unanswered or saved_close):
+    if prompt.asker == member.id:
         return
-    raise ListError("Only the asker or the item's producer can close this New question."
-                    if new_unanswered else _QUESTION_CLOSE_REFUSAL)
+    roles = ["the asker"]
+    if producer_may_close:
+        if member.kind == "producer" and item.producer == member.id:
+            return
+        roles.append("the item's producer")
+    asker = None if isinstance(prompt.asker, list_exchange.Nate) else members.by_id(prompt.asker)
+    if asker is not None and asker.kind == "unit" and isinstance(asker.parent, staff.ReportsTo):
+        parent = members.by_id(asker.parent.id)
+        if parent is not None and parent.kind == "showrunner":
+            if parent.id == member.id:
+                return
+            roles.append("the asker's parent showrunner")
+    closers = ", ".join(roles[:-1]) + " or " + roles[-1] if len(roles) > 1 else roles[0]
+    question = "New question" if producer_may_close and item.state is ItemState.NEW else "question"
+    raise ListError(f"Only {closers} can close this {question}.")
 
 
 def _closed_item(item: ListItem, moment: datetime, words: str, source: str, schedule: Schedule) -> ListItem:
@@ -8473,23 +8573,12 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
                    schedule=schedule)
 
 
-@dataclass(frozen=True)
-class LegacyWithdrawnQuestionClose:
-    """Close a List row whose source closed without a List withdrawal."""
-
-    destination: investigation.ListDestination
-    source: str
-    words: str
-    closed_at: datetime
-
-
-type QuestionCloseOnFiling = (update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
-                              | update_registration.NoListQuestionWithdrawal)
+type QuestionCloseOnFiling = update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
 
 
 def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
                                     exchanges: tuple[list_exchange.FiledExchange, ...],
-                                    withdrawal: update_registration.ListQuestionWithdrawal | LegacyWithdrawnQuestionClose
+                                    withdrawal: update_registration.ListQuestionWithdrawal
                                     ) -> ListItem:
     prompt = _native_prompt(exchanges)
     if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
@@ -8499,11 +8588,13 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
         raise ListError("The List withdrawal does not match the filed question.")
     if item.state is ItemState.CLOSED and item.closing_words == withdrawal.words:
         return item
-    _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+    _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
     moment = withdrawal.closed_at
     changed = _closed_item(item, moment, withdrawal.words, withdrawal.source, NoSchedule.UNSET)
     changed = _settle_run_confirmations(changed, moment)
     fields: LogFields = {"closing_words": withdrawal.words, **_mark_log_fields(item, changed)}
+    if isinstance(withdrawal.closer_name, str):
+        fields["closer_name"] = withdrawal.closer_name
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = changed.schedule
     event = ItemChange(moment, FieldChange("Closed", fields), withdrawal.source)
@@ -8511,13 +8602,50 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
                    unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
 
 
-def _confirmed_withdrawn_question_close(item: ListItem, key: str, destination: investigation.ListDestination,
-                                        words: str) -> bool:
-    filed = question_item_exchanges(item)
-    return (item.state is ItemState.CLOSED and item.closing_words == words and bool(filed)
-            and (prompt := _native_prompt(filed)).source_key == key
-            and prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
-            and prompt in confirmed_exchanges(key, destination, (prompt,)))
+def _is_closed_initial_question(exchange: list_exchange.FiledExchange) -> bool:
+    return (exchange.exchange_id == "initial" and native_question_kind(exchange) is QuestionItemKind.TO_NATE
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
+
+
+def _closed_initial_question(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+    if item.state is not ItemState.CLOSED:
+        return ()
+    return tuple(exchange for exchange in question_item_exchanges(item)
+                 if _is_closed_initial_question(exchange))
+
+
+def _withdrawal_allows_producer_retry(item: ListItem, withdrawal: update_registration.ListQuestionWithdrawal,
+                                     producer: staff.StaffId) -> bool:
+    """Check the saved close before the producer retries it."""
+    if item.closed != withdrawal.closed_at or item.closing_words != withdrawal.words:
+        return False
+    history = reversed(item.log)
+    for entry in history:
+        event = entry.what
+        if isinstance(event, FieldChange) and event.action == "Closed":
+            if (entry.time != withdrawal.closed_at or entry.source != withdrawal.source
+                    or event.fields.get("closing_words") != withdrawal.words):
+                return False
+            break
+    else:
+        return False
+    if withdrawal.caller == producer:
+        return True
+    if withdrawal.from_legacy_withdrawal:
+        return False
+    if withdrawal.list_state is not update_registration.WithdrawalListState.CHECK_LOG:
+        return withdrawal.list_state is update_registration.WithdrawalListState.NEW
+    for entry in history:
+        event = entry.what
+        if isinstance(event, Reopened) or event == "Reopened":
+            return True
+        if isinstance(event, FieldChange):
+            if event.action == "Closed":
+                return False
+            if "state" in event.fields:
+                return event.fields["state"] is ItemState.NEW
+    return False
 
 
 class CloseWithoutRunSkip(Enum):
@@ -8545,15 +8673,20 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                           caller: ListCloseCaller, schedule_scope: ScheduleScope,
                           expected_schedule: ScheduleExpectation | UseCurrentSchedule,
                           save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem]) -> ListItem:
+    requested_words = words
     verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
                              tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
                     import_module("scripts.review_links.answer_sources").ExchangeVerifier)
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
-    members = staff.snapshot()
     store = _store(keeper)
     with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
         with store.locked():
+            members = staff.snapshot()
+            member = members.by_current_session(caller.member.current_session)
+            if member is None or member.id != caller.member.id:
+                raise ListError("The current session no longer has the same staff row.")
+            caller = replace(caller, member=member)
             item = load(keeper, identity)
             native = question_item_exchanges(item)
             if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
@@ -8573,50 +8706,73 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             initial = next((exchange for exchange in accepted.exchanges
                             if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
-            if initial is None or initial.exchange_id != cached.exchange_id or initial.asker != cached.asker:
-                raise ListError("Cannot confirm the source question's current state. Try the close again.")
+            if initial is None:
+                if "initial" in accepted.conflicting_ids:
+                    raise ListError("The initial answer conflicts with another saved reply. "
+                                    + "Ask the List keeper to resolve which question the reply answers.")
+                raise ListError("The source has no question to Nate. Ask the List keeper to check the source link.")
+            if initial.exchange_id != cached.exchange_id:
+                raise ListError("The source exchange ID differs from the List exchange ID. "
+                                + "Ask the List keeper to check the linked exchange.")
+            if initial.asker != cached.asker:
+                raise ListError("The source asker differs from the List asker. "
+                                + "Ask the List keeper to verify the asker on both records.")
             withdrawal = update_registration.list_question_withdrawal(record)
-            answer = cached.updated(initial).answer
+            answer = (initial.answer if isinstance(initial.answer, list_exchange.ExchangeAnswer)
+                      else cached.updated(initial).answer)
             if history and (saved := _native_prompt(history)).exchange_id == cached.exchange_id:
                 if isinstance(saved.answer, list_exchange.ExchangeAnswer):
                     answer = saved.answer
             unanswered = answer is list_exchange.QuestionWithoutAnswer.OPEN
-            withdrawn_to_list = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                                 and isinstance(withdrawal, update_registration.ListQuestionWithdrawal))
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
             legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
                                 and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
-            new_with_closed_source = (item.state is ItemState.NEW and legacy_withdrawn
-                                      and cached.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
-            new_unanswered = (new_with_closed_source or (
-                item.state is ItemState.NEW and cached.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                and (unanswered or withdrawn_to_list)))
-            _require_question_closer(item, initial, caller, words, new_unanswered=new_unanswered)
+            closed_initial = _closed_initial_question(item)
+            close_filed = bool(closed_initial and confirmed_exchanges(key, destination, closed_initial))
+            receipt_complete = close_filed and not any(
+                _is_closed_initial_question(exchange) for exchange in _read_pending_exchanges(locked.reservation))
+            ordinary_close = (bool(closed_initial) and answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                              and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
+            producer_may_close = isinstance(answer, list_exchange.QuestionWithoutAnswer) and (
+                item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
+                or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                    and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
+                    and _withdrawal_allows_producer_retry(item, withdrawal, item.producer)))
+            _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
             if isinstance(answer, list_exchange.ExchangeAnswer):
                 if item.state is ItemState.CLOSED:
                     raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
                 projected = _with_filed_exchanges(item, tuple(list_exchange.FiledExchange.from_exchange(exchange)
                                                              for exchange in accepted.exchanges), QuestionFiling.LIVE)
-                _require_question_move(projected, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+                _require_question_move(projected, QuestionMove.CLOSE, ItemState.CLOSED)
             else:
-                _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
-            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-            skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
+                _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
+            if ordinary_close:
+                words = item.closing_words
+            elif legacy_withdrawn and item.state is ItemState.CLOSED:
+                raise ListError("The source question was already withdrawn.")
             filing_close: QuestionCloseOnFiling
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-                if words != withdrawal.words:
-                    raise ListError("The source question is already withdrawn with different closing words.")
+                words = withdrawal.words
+            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
+            if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 filing_close = withdrawal
-            elif unanswered and not skip_run:
+                if item.state is not ItemState.CLOSED and caller.member.id != withdrawal.caller:
+                    filing_close = replace(withdrawal, closer_name=caller.member.name)
+            elif (unanswered or legacy_withdrawn and not ordinary_close) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
-                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source, words, moment)
+                list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
+                              else update_registration.WithdrawalListState.OTHER)
+                closer_name = (update_registration.NoCloserName.ABSENT if caller.member.kind == "producer"
+                               else caller.member.name)
+                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
+                    words, moment, list_state, closer_name=closer_name,
+                    from_legacy_withdrawal=legacy_withdrawn and caller.member.id == initial.asker)
                 record = update_registration.save_list_question_withdrawal(record, filing_close)
-                accepted = verifier(record, user_zone(), members, history).resolve(key, ())
-            elif legacy_withdrawn:
-                if not new_with_closed_source and item.state is not ItemState.WORKING:
-                    raise ListError("The source question was already withdrawn.")
-                filing_close = LegacyWithdrawnQuestionClose(destination, source, words, now())
+                if unanswered:
+                    accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             else:
                 filing_close = withdrawal
             if skip_run:
@@ -8625,7 +8781,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 if isinstance(reserved, NextNumber):
                     _save_exchange_reservation(locked.reservation, destination, "linked")
                 filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in accepted.exchanges)
-                _ = _file_locked_exchange_row(locked, store, destination, item, filed, item.title, owner, members,
+                _ = _file_locked_exchange_row(locked, store, destination, ExistingExchangeRow(item), filed,
+                                              item.title, owner, members,
                                               question_filing=QuestionFiling.LIVE,
                                               unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
                 changed = load(keeper, identity)
@@ -8633,10 +8790,20 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
             return save_close(CloseWithoutRunSkip.ORDINARY)
-        if not _confirmed_withdrawn_question_close(changed, key, destination, words):
-            raise ListError("Cannot confirm the source question withdrawal. Repeat the close with the same words.")
+        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_initial_question(changed)):
+            raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
         _start_followers(keeper, changed)
-        return changed
+        reservation = locked.reservation
+        notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
+            _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))
+    if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
+        _notify_question_asker(changed, reservation, filing_close, record.asker, members)
+    if requested_words != words and receipt_complete and not notice_pending:
+        if ordinary_close or (isinstance(filing_close, update_registration.ListQuestionWithdrawal)
+                              and filing_close.from_legacy_withdrawal):
+            raise ListError("The source question was already withdrawn.")
+        raise ListError("The source question is already withdrawn with different closing words.")
+    return changed
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
@@ -8664,9 +8831,11 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                 if not native or not isinstance(assigned_to, ListCloseCaller):
                     raise ListError(_QUESTION_CLOSE_REFUSAL)
                 prompt = _native_prompt(native)
-                _require_question_closer(item, prompt, assigned_to, words,
-                                         new_unanswered=item.state is ItemState.NEW and skips_run)
-                _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
+                _require_question_closer(item, prompt, assigned_to, staff.snapshot(),
+                                         producer_may_close=skips_run and isinstance(
+                                             prompt.answer, list_exchange.QuestionWithoutAnswer))
+                move = QuestionMove.CLOSE_WITHOUT_ANSWER if skips_run else QuestionMove.CLOSE
+                _require_question_move(item, move, ItemState.CLOSED)
                 if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN and not skips_run:
                     raise ListError("The source question changed. Try the close again.")
                 if (isinstance(prompt.answer, list_exchange.ExchangeAnswer) and item.state is ItemState.CLOSED
@@ -8687,11 +8856,14 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         def close_event(changed: ListItem) -> FieldChange:
             if changed.state is not ItemState.CLOSED:
                 return FieldChange("Updated", {})
-            return FieldChange("Closed", {"closing_words": words})
+            fields: LogFields = {"closing_words": words}
+            if isinstance(assigned_to, ListCloseCaller) and assigned_to.member.kind != "producer":
+                fields["closer_name"] = assigned_to.member.name
+            return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
         result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
-                         assigned_to=access, question_move=QuestionMove.ASKER_CLOSE)
+                         assigned_to=access, question_move=QuestionMove.CLOSE)
         return _record_decision(result).item
 
     if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
@@ -10689,10 +10861,11 @@ def _cli_item_id(text: str) -> str:
 
 
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
-                            accept_deferred: bool = False) -> None:
+                            accept_deferred: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
+                                     "--from", "morty", "--text", text, *delivery, *(("--urgent",) if urgent else ()))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
@@ -10700,6 +10873,70 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
                  or accept_deferred and outcome.header.outcome in ("queued", "held", "pending"))):
         return
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
+
+
+def _question_close_notice_due(item: ListItem,
+                               close: update_registration.ListQuestionWithdrawal,
+                               asker: staff.StaffId) -> bool:
+    return asker != close.caller and item.closed == close.closed_at
+
+
+def _question_close_notice_receipt(reservation: Path, closed_at: datetime) -> tuple[Path, str]:
+    return reservation.with_suffix(".close-notice"), f"list-question-close:{reservation.name}:{closed_at.isoformat()}"
+
+
+def _saved_question_close_notice(receipt: Path, once_key: str) -> bool:
+    with suppress(FileNotFoundError):
+        return receipt.read_text(encoding="utf-8").strip() == once_key
+    return False
+
+
+def _question_close_notice_pending(item: ListItem, reservation: Path, close: update_registration.ListQuestionWithdrawal,
+                                   asker: staff.StaffId, members: staff.StaffSnapshot) -> bool:
+    if not _question_close_notice_due(item, close, asker) or members.by_id(asker) is None:
+        return False
+    receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    with suppress(FileNotFoundError):
+        _ = receipt.with_suffix(".close-notice-pending").stat()
+        return True
+    return not _saved_question_close_notice(receipt, once_key)
+
+
+def _notify_question_asker(item: ListItem, reservation: Path,
+                           close: update_registration.ListQuestionWithdrawal,
+                           asker: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot) -> None:
+    if isinstance(asker, list_exchange.Nate) or not _question_close_notice_due(item, close, asker):
+        return
+    recipient = members.by_id(asker)
+    if recipient is None:
+        return
+    asker_name = recipient.name
+    caller = members.by_id(close.caller)
+    caller_name = caller.name if caller is not None else close.caller
+    receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    pending = receipt.with_suffix(".close-notice-pending")
+    with ExitStack() as locks:
+        try:
+            _ = locks.enter_context(exclusive(receipt.with_suffix(".close-notice.lock")))
+            sent = _saved_question_close_notice(receipt, once_key)
+            if not sent:
+                # Keep the journal until the notice receipt directory is durable.
+                write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
+                message = (f"{caller_name} withdrew the question on List item {item.number}: {item.title}\n"
+                           f"{close.source}'s closing words:\n{item.closing_words}")
+                _send_assignment_notice(recipient, message, once_key=once_key)
+        except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
+            details = " ".join(str(error).splitlines())
+            raise ListError(f"{item.id} close is saved. Repeat the close to send only the notice to {asker_name}. "
+                            + details) from error
+        try:
+            if sent:
+                sync_folder(receipt.parent)
+            else:
+                write_text_atomic(receipt, once_key + "\n", new_file_mode=0o600)
+            _clear_exchange_journal(pending)
+        except OSError as error:
+            raise ListError(f"{item.id} was closed. Could not save the notice receipt for {asker_name}. {error}") from error
 
 
 def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
@@ -11433,8 +11670,10 @@ def main(argv: list[str] | None = None) -> int:
             words = cast(str, args.words)
             console_text.require(words, "list field", refusal=ListError)
             close_access = ListCloseCaller(caller, all_items=assigned_to is AllItems.INCLUDED)
-            _ = close(keeper, cast(str, args.id), words, source=source,
-                      assigned_to=close_access, schedule_scope=schedule_scope)
+            closed = close(keeper, cast(str, args.id), words, source=source,
+                           assigned_to=close_access, schedule_scope=schedule_scope)
+            if closed.state is ItemState.CLOSED and closed.closing_words != words:
+                print(f"{closed.id} closed with saved words:\n{closed.closing_words}")
         elif name == "reopen":
             _ = reopen(keeper, cast(str, args.id), source=source, assigned_to=assigned_to)
         else:

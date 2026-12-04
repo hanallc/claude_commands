@@ -169,6 +169,7 @@ sys.path.insert(0, os.environ['COPY_ORDER_CHECKOUT'])
 from scripts.build_queue.queue_place import queue_place
 
 for phase in range(2):
+    os.environ["BUILDLOG_STEP_PLAN"] = f"{phase + 1}/2"
     with queue_place('gate', Path.cwd()):
         print(json.dumps({'phase': phase, 'cwd': str(Path.cwd()), 'run': os.environ.get('BUILDLOG_RUN', ''), 'at': time.monotonic()}), flush=True)
         if not sys.stdin.buffer.read(1):
@@ -715,7 +716,8 @@ placement_once
             + "fi\n"
             + f'exec {shlex.quote(binary)} "$@"\n')
         wrapper.chmod(0o755)
-        with mock.patch.dict(os.environ, {"PATH": str(scripts) + os.pathsep + os.environ["PATH"]}):
+        with mock.patch.dict(os.environ, {"PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+                                          "BUILDLOG_STEP_PLAN": "1/2"}):
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
                 "--apply-uncommitted", str(self.source))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))

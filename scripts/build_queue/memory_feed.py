@@ -51,9 +51,11 @@ from scripts.build_queue import admission_code
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
 from scripts.aws_target import gate_dispatch, gpu_size_trial, hana_box, ledger, remote, run_cost
+from scripts.aws_target.aws_target import gpu_price_sizes
 from scripts.aws_target.config import account_settings_path, default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
+from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command, hana_cpu_spot_caps
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
@@ -657,8 +659,24 @@ class RunningLaunch(TypedDict):
     elapsed_seconds: NotRequired[float]
 
 
+type AwsMachineKind = Literal["cpu", "gpu"]
+type AwsMachineKindReading = AwsMachineKind | Literal["unavailable"]
+
+
+def hana_command_machine_kind(constraints: placement.PlacementConstraints) -> AwsMachineKindReading:
+    """Use the Spot class that Hana placement selects for the submitted command."""
+    kind = constraints.command_kind
+    if not isinstance(kind, str):
+        return "unavailable"
+    cargo = gpu_cargo_command(kind, constraints.command)
+    if not isinstance(cargo, GpuCargoCommand):
+        return "unavailable"
+    return "cpu" if cargo.standard_spot else "gpu"
+
+
 class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
+    machine_kind: NotRequired[AwsMachineKind]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
 
@@ -791,9 +809,33 @@ class RunningAwsPrices:
                    provider: Literal["scaler", "ssh"]
                    ) -> tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest] | None:
         run = step.owner_run
-        if not isinstance(run, LiveBuildRun) or not isinstance(state := self.state, admission_service.ServiceState):
+        if not isinstance(state := self.state, admission_service.ServiceState):
             return None
-        owner = wire.RunIdentity(run.pid, run.start_time)
+        if key := step.assignment_key:
+            saved = state.assignments.get(key)
+            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
+                return None
+            assignment = saved.assignment
+            if (state.current_assignments.get(assignment.episode) != key
+                    or assignment.destination.target != target or assignment.destination.provider != provider):
+                return None
+            request = state.placement_requests.get(assignment.episode)
+            return (saved, request) if request is not None else None
+        claim = step.remote_claim
+        if target == "hana-gpu" and isinstance(claim, placement.ProviderClaimReference):
+            key = state.current_assignments.get(claim.episode, "")
+            saved = state.assignments.get(key)
+            request = state.placement_requests.get(claim.episode)
+            if (saved is not None and request is not None and saved.provider == claim
+                    and saved.assignment.destination.target == target):
+                return saved, request
+            return None
+        if isinstance(run, LiveBuildRun):
+            owner = wire.RunIdentity(run.pid, run.start_time)
+        elif target == "hana-gpu":
+            owner = wire.NO_RUN
+        else:
+            return None
         matches: list[tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest]] = []
         for episode, key in state.current_assignments.items():
             saved = state.assignments[key]
@@ -805,15 +847,63 @@ class RunningAwsPrices:
                     and (request.identity.session_id or claim_state.session_id(request.constraints.session)) == step.session_id
                     and (request.identity.step or request.profile.step) == step.step
                     and (request.identity.folder or request.profile.worktree) == step.folder
-                    and isinstance(saved.permission, placement.PermissionConsumed)
-                    and saved.permission.consumed_at == step.started_at):
+                    and (isinstance(owner, wire.RunIdentity) or request.identity.verify == step.verify)
+                    and (isinstance(saved.permission, placement.PermissionConsumed)
+                         and saved.permission.consumed_at == step.started_at
+                         or target == "hana-gpu" and isinstance(saved.permission, placement.PermissionAvailable)
+                         and step.started_at == 0)):
                 matches.append((saved, request))
         return matches[0] if len(matches) == 1 else None
 
     @cached_property
+    def cloud_configuration(self) -> conf.ConfigRead:
+        return conf.read_or_repository("cloud_gate")
+
+    @cached_property
+    def hana_machine_kinds(self) -> dict[str, AwsMachineKind]:
+        settings = self.cloud_configuration
+        kinds: dict[str, AwsMachineKind] = {}
+        try:
+            for size in hana_cpu_spot_caps(settings):
+                kinds[size] = "cpu"
+        except ValueError:
+            pass
+        try:
+            for size in gpu_price_sizes(settings):
+                kinds[size] = "gpu"
+        except conf.Unusable:
+            pass
+        return kinds
+
+    @cached_property
+    def placement_by_move_id(self) -> dict[str, admission_service.WaiterPlace]:
+        if not isinstance(state := self.state, admission_service.ServiceState):
+            return {}
+        return {place.move_id: place for place in state.places.values() if place.move_id}
+
+    def waiting_hana_kind(self, waiter: admission_records.WaitingStep, move_id: str) -> AwsMachineKindReading:
+        state = self.state
+        place = self.placement_by_move_id.get(move_id)
+        if (not isinstance(state, admission_service.ServiceState) or place is None
+                or (place.owner.pid, place.since) != (waiter.pid, waiter.since)):
+            return "unavailable"
+        request = state.placement_requests.get(place.episode)
+        if request is None or request.identity.verify != waiter.verify:
+            return "unavailable"
+        return hana_command_machine_kind(request.constraints)
+
+    def hana_kind_fields(self, reported_type: str, command_kind: AwsMachineKindReading = "unavailable"
+                         ) -> RunningMachineFields:
+        """Use the command kind until the provider reports an instance type."""
+        kind = self.hana_machine_kinds.get(reported_type) if reported_type else command_kind
+        if kind is None or kind == "unavailable":
+            return {}
+        return {"machine_kind": kind}
+
+    @cached_property
     def default_gate_types(self) -> tuple[str, ...]:
         try:
-            return tuple(dict.fromkeys(default_gate_types(conf.read_or_repository("cloud_gate"))))
+            return tuple(dict.fromkeys(default_gate_types(self.cloud_configuration)))
         except conf.Unusable:
             return ()
 
@@ -853,38 +943,41 @@ class RunningAwsPrices:
         return self.requested_gate(request.constraints.command)
 
     def gpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
+        kind_fields: RunningMachineFields = {}
         match = self.assignment(step, "hana-gpu", "ssh")
         if match is not None:
-            saved, _request = match
+            saved, request = match
+            command_kind = hana_command_machine_kind(request.constraints)
             claim = placement.assigned_claim_reference(saved.assignment)
             trial = gpu_size_trial.trial_root() / claim.claim_id
-            if fields := self.gpu_box_fields(trial, claim.claim_id):
+            if fields := self.gpu_box_fields(trial, claim.claim_id, command_kind):
                 return fields
+            kind_fields = self.hana_kind_fields("", command_kind)
             try:
                 request = gpu_size_trial.read_json(trial / "request.json")
                 sizes = gpu_size_trial.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
                 size, = sizes
                 if EC2_INSTANCE_TYPE.fullmatch(size):
-                    return {"machine_name": size}
+                    return {**kind_fields, "machine_name": size}
             except (OSError, ValueError, RecursionError):
                 pass
             if isinstance(saved.holder, placement.ClaimHolderIdentity) and (size := gpu_runner_type(saved.holder)):
-                return {"machine_name": size}
+                return {**kind_fields, "machine_name": size}
 
         if isinstance(step.verify, admission_records.VerifyCall):
             try:
                 call = command_parts(shlex.split(step.verify.call))
             except ValueError:
-                return {}
+                return kind_fields
             for option in call["lists"]:
                 if option["flag"] == BOX_TYPE_FLAG:
-                    return {"machine_name": option["values"][-1]}
+                    return {**kind_fields, "machine_name": option["values"][-1]}
             for flag, size in call["options"]:
                 if flag == BOX_TYPE_FLAG:
-                    return {"machine_name": size}
-        return {}
+                    return {**kind_fields, "machine_name": size}
+        return kind_fields
 
-    def gpu_box_fields(self, trial: Path, claim_id: str) -> RunningMachineFields:
+    def gpu_box_fields(self, trial: Path, claim_id: str, command_kind: AwsMachineKindReading) -> RunningMachineFields:
         """Read the box named by the online selection or its running booking."""
         fallback: ledger.GateReservation | None = None
         try:
@@ -906,16 +999,17 @@ class RunningAwsPrices:
             return {}
 
         fields: RunningMachineFields = {"machine_name": size}
+        reported_type = size if fallback is not None else ""
         try:
             launch = gpu_size_trial.read_json(box / "launch.json")
             region = ledger.text(launch, "region")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            return fields
+            return {**fields, **self.hana_kind_fields(reported_type, command_kind)}
         instance = launch.get("instance")
         if fallback is not None:
             if (not isinstance(fallback.state, ledger.GateRunning) or region != fallback.region
                     or instance and instance != fallback.state.instance_id):
-                return fields
+                return {**fields, **self.hana_kind_fields(reported_type, command_kind)}
             instance = fallback.state.instance_id
         if not isinstance(instance, str) or not instance:
             instance = next((row.state.instance_id for row in self.bookings
@@ -926,6 +1020,8 @@ class RunningAwsPrices:
             fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
             if isinstance(launched_size := launch.get("instance_type"), str) and EC2_INSTANCE_TYPE.fullmatch(launched_size):
                 fields["machine_name"] = launched_size
+            reported_type = fields["machine_name"]
+        fields.update(self.hana_kind_fields(reported_type, command_kind))
         try:
             price = ledger.mapping(launch.get("spot_price"))
             rate = money(str(price.get("usd_per_hour")))
@@ -986,16 +1082,22 @@ class RunningAwsPrices:
         evidence = step.execution
         if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(
                 observed := evidence.identity, execution_identity.CloudExecution):
-            return {"machine_name": size} if observed.instance == instance else {}
-        match = self.assignment(step, "hana-aws", "ssh")
-        if match is not None and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence):
+            same_instance = observed.instance == instance
+        elif ((match := self.assignment(step, "hana-aws", "ssh")) is not None
+              and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence)):
             saved, _request = match
             claim = placement.assigned_claim_reference(saved.assignment)
-            if (lifecycle.deployment.instance == instance
-                    and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
-                    and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims)):
-                return {"machine_name": size}
-        return {}
+            same_instance = (lifecycle.deployment.instance == instance
+                and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
+                and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims))
+        else:
+            same_instance = False
+        if not same_instance:
+            return {}
+        fields: RunningMachineFields = {"machine_name": size}
+        if EC2_INSTANCE_TYPE.fullmatch(size):
+            fields.update(self.hana_kind_fields(size))
+        return fields
 
     def gate_box(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
         try:
@@ -1458,6 +1560,8 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields)
     tokens: NotRequired[int]
     age: NotRequired[str]
     between_steps: NotRequired[bool]
+    next_step: NotRequired[int]
+    step_count: NotRequired[int]
     showrunner: str
     unit: str
     progress: RowProgress | TokenWaitProgress | NoProgress
@@ -1544,11 +1648,14 @@ def job_notes(job: StepJobReading, names: StepNames, *, step: str = "",
     return notes
 
 
-def step_key(row: RunRow | WaitRow | MacBuildRow | MacReadingUnavailableRow | CloudWorkRow) -> str:
-    """Keep a process identity across changes to memory, labels, and queue order."""
+def step_key(row: RunRow | WaitRow | MacBuildRow | MacReadingUnavailableRow | CloudWorkRow,
+             *, assignment_key: str = "") -> str:
+    """Keep a row identity across changes to memory, labels, and queue order."""
     identity = [row.get("machine") or "natedev", row.get("kind", "local"), row["pid"],
                 row.get("started_at", row.get("since", 0)), row.get("group", ""), ""]
-    if row.get("guest_run") or row.get("guest_unconfirmed"):
+    if assignment_key:
+        identity = ["hana-assignment", assignment_key]
+    elif row.get("guest_run") or row.get("guest_unconfirmed"):
         # The consume time names the guest run. The pid and attempt come with the confirmation,
         # so they stay out of the key, and an open hover stays when the queue confirms the run.
         identity = [MAC_LINUX_TARGET, row.get("started_at", 0)]
@@ -1669,16 +1776,22 @@ def leftover_program(pid: int | admission_records.PidNotRecorded, recorded: str)
     return ProcessName(Path(recorded).name)
 
 
+@dataclass(frozen=True)
+class OutsideMemoryLine:
+    """A GPU claim holder waits for the memory safety floor outside the line."""
+
+
 class MachineWait(TypedDict):
-    """The place and current wait for one target in the admission queue."""
+    """The place and current wait for one target."""
 
     machine: str
-    place: int | ReservedCloudSlot
+    place: int | ReservedCloudSlot | OutsideMemoryLine
     reason: str
 
 
 class WaitingMachineFields(TypedDict):
     machine_waits: list[MachineWait]
+    target_machine_kinds: NotRequired[dict[str, AwsMachineKind]]
 
 
 class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
@@ -1695,7 +1808,7 @@ class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
 
 
 class MemoryWaitRow(WaitRow):
-    """A step that holds a place in the memory queue."""
+    """A step waits for local admission. Place zero means it waits outside the line."""
 
     place: int
     order_since: float
@@ -2576,13 +2689,14 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
+    aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
     for candidate in step.placement_candidates:
         state = candidate.eligibility
-        if isinstance(state, placement.FixedExclusion):
-            continue
         destination = candidate.destination
+        if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
+            continue
         if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
                                                                        admission_records.BuildSpaceHold)):
             reason = reason_phrase(local_cause, ())
@@ -2595,8 +2709,11 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
         _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
-    if len(reasons) > 1 or mac_assignment_wait:
-        return " · ".join(f"{target}: {reason}" for target, reason in reasons.items())
+    if len(reasons) > 1 or mac_assignment_wait or aws:
+        parts = [f"{target}: {reason}" for target, reason in reasons.items()]
+        if aws:
+            parts.append(aws)
+        return " · ".join(parts)
     return ""
 
 
@@ -4451,6 +4568,7 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
+@target_config.command_configuration()
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
             *, program_memory: program_memory_feed.ProgramMemoryFeed | None = None,
@@ -4469,6 +4587,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
     aws_prices = RunningAwsPrices(admission, time.time(), published.written_at)
+
     parsed = published.reading
     admission_records.warn_configuration_diagnostics(parsed.diagnostics)
     explanation = parsed.explanation
@@ -4614,7 +4733,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
-                                     key=lambda slot: (slot.expires_at, slot.reservation))}
+                                     key=lambda slot: (slot.order_time, slot.reservation))}
     held_run_rows: dict[str, RunRow] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
@@ -4622,6 +4741,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
         preparation_target = ""
+        plan: admission_records.StepPlan | admission_records.NoStepPlan = admission_records.NoStepPlan()
         running = by_owner.get(hold.memory.owner)
         if running is None:
             step = None
@@ -4631,6 +4751,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if slot is None or isinstance(slot.identity, admission_records.HoldPredatesStepFacts):
                 # Older holds contribute to the RAM totals without a separate row.
                 continue
+            if isinstance(lifetime := slot.lifetime, admission_records.PlannedHold):
+                plan = lifetime.plan
             if isinstance(slot.identity.job, StepJob):
                 job = slot.identity.job
             labels_for_slot = members.ended_step_labels(slot.identity)
@@ -4683,6 +4805,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if isinstance(plan, admission_records.StepPlan):
+            walk[-1]["next_step"] = min(plan.number + 1, plan.count)
+            walk[-1]["step_count"] = plan.count
         if preparation_target:
             walk[-1]["preparation_target"] = preparation_target
         if (cpu_records is not None and step is not None and step_host == machine
@@ -4786,6 +4911,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             row_labels = queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller)
             if remote_job_title and not row_labels["title"]["unit"]:
                 row_labels["title"]["step"] = named.title
+            call = call_notes(step.verify, step.step)
             remote_row: RunRow = {**row_labels,
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
@@ -4798,9 +4924,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
                 "vcpus": row_vcpus,
-                **call_notes(step.verify, step.step),
+                **call,
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
+            if step.assignment_key:
+                remote_row["key"] = step_key(remote_row, assignment_key=step.assignment_key)
             if step.step != HAND_MADE.step or step.assignment_target != MAC_LINUX_TARGET:
                 remote_row["run_folder"] = folder
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
@@ -4847,7 +4975,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
-            elif not step.mac_placement and (step.started_at > 0
+            elif not step.mac_placement and (hana_gpu or step.started_at > 0
                     or isinstance(step.execution, execution_identity.ObservedExecution)):
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
@@ -4940,7 +5068,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-    waiting = parsed.view.waiting
+    numbered_view = admission_service.numbered_waiting_view(parsed)
+    numbered_waiters = numbered_view.view.waiting
+    numbered_places = {(step.pid, step.since): place for place, step in enumerate(numbered_waiters, 1)}
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
@@ -4948,8 +5078,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     wait_reason_places: set[int] = set()
-    blocker_places = parsed.blocker_places()
+    blocker_places = numbered_view.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
+        numbered_place = numbered_places.get((waiter.pid, waiter.since), 0)
+        floor_wait = numbered_place == 0
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
         ci_label = recorded_ci_label(waiter, ci_runners)
@@ -4958,34 +5090,38 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         targets = waiter.placement_targets
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         target_text = " or ".join(targets)
-        if isinstance(cause, admission_records.HomeHeld):
-            reason = reason_phrase(waiter.reason, waiting)
+        if floor_wait and isinstance(cause, admission_records.NeedsMemory):
+            reason = admission_client.memory_safety_floor_text(cause.reserve)
+        elif isinstance(cause, admission_records.HomeHeld):
+            reason = reason_phrase(waiter.reason, numbered_waiters)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
-            wait_reason_places.add(place)
-            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+            wait_reason_places.add(numbered_place)
+            blocker = admission_records.behind_place(cause, numbered_waiters, follower_place=numbered_place,
                                                      blocker_places=blocker_places)
             if isinstance(blocker, admission_records.BlockerAtPlace):
                 wait_reason_places.add(blocker.place)
-            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+            reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
         else:
-            reason = reason_phrase(waiter.reason, waiting)
+            reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
         shown_waiter = replace(waiter, step=job_step(job, waiter.step), unit=identity.unit)
         named = local_step_name(shown_waiter, owner, names, labels, ci_label, job)
         member = None
-        if place <= len(parsed.ordered):
+        row_id = ""
+        if not floor_wait and place <= len(parsed.ordered):
             _, ordered_waiter = parsed.ordered[place - 1]
             if (ordered_waiter["pid"], ordered_waiter["since"]) == (waiter.pid, waiter.since):
                 row_id = ordered_waiter.get("move_id", "")
                 member = move_members.get(row_id)
         if member is not None:
             matched_move_ids.add(member.row_id)
-        waiting_position += 1
-        while waiting_position in kept_positions:
+        if not floor_wait:
             waiting_position += 1
+            while waiting_position in kept_positions:
+                waiting_position += 1
         if isinstance(named, NoNamedStep):
             if ci_label and not targets:
                 unnamed_targets[place] = (machine,)
@@ -5000,6 +5136,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
             "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, note_routes))
         wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
+        call = local_call_notes(waiter)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
@@ -5007,17 +5144,20 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
                         # The walk's own room check decides "fits", so the page agrees with admission (List 1027).
-                        "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
+                        "fits": not floor_wait and not targets and not isinstance(cause, admission_records.HomeHeld)
                                 and (check.passes if check is not None else need <= captured.signed_room),
-                        "place": waiting_position,
+                        "place": 0 if floor_wait else waiting_position,
                         "machine_waits": [],
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
+                        "why": reason if floor_wait else
+                                "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
-                        **local_call_notes(waiter),
+                        **call,
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
+        if "hana-gpu" in notes["targets"] and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
+            waiters[place]["target_machine_kinds"] = {"hana-gpu": kind}
         if candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
@@ -5028,8 +5168,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
-    for place in wait_reason_places & waiters.keys():
-        waiters[place]["show_reason"] = True
+    for place, wait_row in waiters.items():
+        step = parsed.view.waiting[place - 1]
+        if numbered_places.get((step.pid, step.since), 0) in wait_reason_places:
+            wait_row["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
@@ -5183,13 +5325,20 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 cloud_wait["machine_waits"].append(aws_wait)
                 waiting_rows.append(cloud_wait)
             continue
+        step = entry.step
+        floor_wait = (step.pid, step.since) not in numbered_places
         if entry.position in unnamed_targets:
-            target_places.update(unnamed_targets[entry.position])
+            target_places.update(target for target in unnamed_targets[entry.position]
+                                 if not (floor_wait and target == LOCAL_TARGET))
             continue
         named_wait = waiters[entry.position]
         for target, wait_reason in wait_reasons[entry.position].items():
-            target_places[target] += 1
-            named_wait["machine_waits"].append(MachineWait(machine=target, place=target_places[target], reason=wait_reason))
+            if floor_wait and target == LOCAL_TARGET:
+                machine_wait = MachineWait(machine=target, place=OutsideMemoryLine(), reason=named_wait["reason"])
+            else:
+                target_places[target] += 1
+                machine_wait = MachineWait(machine=target, place=target_places[target], reason=wait_reason)
+            named_wait["machine_waits"].append(machine_wait)
         waiting_rows.append(named_wait)
     unmatched_priority_entries: list[admission_records.PriorityEntry] = []
     unmatched_priority_lines: list[str] = []
@@ -5210,21 +5359,24 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         unmatched_priority_lines = [head_facts.priority_entry_text(entry) for entry in unmatched_priority_entries]
         unmatched_priority_text = head_facts.priority_text(
             admission_records.QueuePriority(tuple(unmatched_priority_entries)))
-    if waiting_rows:
-        head_pid = waiting_rows[0]["pid"]
-        if isinstance(explanation.head, admission_records.HeadExplanation):
-            head = explanation.head.waiter
-            head_pid = head.run.pid if isinstance(head.run, LiveBuildRun) else head.pid
-        for waiting_row in waiting_rows:
-            if waiting_row["pid"] == head_pid:
-                waiting_row["first_in_line"] = True
-                if isinstance(explanation.head, admission_records.HeadExplanation) and explanation.head.decision.state == "hold":
-                    waiting_row["head_room"] = head_room(explanation.head.room, explanation.room, ram)
-                break
+    head = explanation.head
+    for waiting_row in waiting_rows:
+        if not waiting_row.get("place"):
+            continue
+        if isinstance(head, admission_records.HeadExplanation):
+            step = head.waiter
+            head_pid = step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid
+            if (waiting_row["pid"], waiting_row["since"]) != (head_pid, step.since):
+                continue
+            if head.decision.state == "hold":
+                waiting_row["head_room"] = head_room(head.room, explanation.room, ram)
+        waiting_row["first_in_line"] = True
+        break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
     for running_row in work_rows:
-        running_row["key"] = step_key(running_row)
+        if "key" not in running_row:
+            running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")

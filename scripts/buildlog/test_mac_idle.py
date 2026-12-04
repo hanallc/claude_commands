@@ -398,6 +398,46 @@ done
     def unreachable(self) -> None:
         _ = (self.paths.mac_state / "unreachable_until").write_text("10000000")
 
+    def begin_outage(self, since: float = 1000) -> None:
+        self.unreachable()
+        mac_idle.watch_once(self.paths, since)
+
+    def test_outage_starts_at_the_first_failed_reading_and_ends_on_a_good_reading(self) -> None:
+        mac_idle.watch_once(self.paths, 1120)
+        backoff = self.paths.mac_state / "unreachable_until"
+        alert = self.paths.state / "alert.json"
+        readings: list[tuple[object, object]] = []
+        for now, content in ((1180, "1300"), (1240, "unreadable"), (1300, "1500"),
+                             (1360, ""), (1420, "1600")):
+            if content:
+                _ = backoff.write_text(content)
+            else:
+                backoff.unlink()
+            mac_idle.watch_once(self.paths, now)
+            saved = mac_idle.read_record(alert)
+            readings.append((saved["state"], saved["since"]))
+        self.assertEqual([state for state, _ in readings],
+                         ["unreachable", "unreadable", "unreachable", "idle", "unreachable"])
+        self.assertEqual([since for _, since in readings[:3]], [1180, 1180, 1180])
+        self.assertEqual(readings[-1][1], 1420)
+
+    def test_legacy_outage_clock_starts_again_at_the_next_failed_reading(self) -> None:
+        alert = self.paths.state / "alert.json"
+        mac_idle.write_record(alert, {"version": 1, "written": 1180, "state": "unreachable",
+            "since": 1000, "changed": 1000, "waiting": 1, "cause": "", "holder": "",
+            "detail": "", "until": 1500, "messaged": True})
+        self.unreachable()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
+            mac_idle.watch_once(self.paths, 1240)
+            migrated = mac_idle_alert.read_alert(alert)
+            assert isinstance(migrated, dict)
+            self.assertIs(migrated.get("since_first_failure"), True)
+            self.assertEqual((migrated["since"], migrated["changed"], migrated["messaged"]),
+                             (1240, 1240, False))
+            mac_idle.watch_once(self.paths, 1300)
+            self.assertEqual(mac_idle.read_record(alert)["since"], 1240)
+            notify.assert_not_called()
+
     def test_failed_probe_keeps_the_mac_unreachable_after_backoff(self) -> None:
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")
@@ -416,6 +456,55 @@ done
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")
 
         self.assertEqual(mac_idle.mac_work(self.paths, 1240), mac_idle.FreeMac(0))
+
+    def test_active_mirror_busy_backoff_suppresses_the_idle_alert(self) -> None:
+        mac_idle.watch_once(self.paths, 1240)
+        zone = ZoneInfo("UTC")
+        self.assertIn("MAC IDLE", mac_idle.view_alert_line(1240, zone) or "")
+        _ = eligibility.mirror_busy_path("fixture/hana").write_text("1500")
+        self.assertIsNone(mac_idle.view_alert_line(1240, zone))
+
+        with mock.patch.object(mac_idle, "notify_outage") as notify:
+            mac_idle.watch_once(self.paths, 1240)
+            notify.assert_not_called()
+        line = mac_idle.view_alert_line(1240, zone)
+        self.assertEqual(line, "MAC IDLE WATCH: busy for fixture/hana until 00:25.")
+        self.assertFalse((self.paths.state / "idle.json").exists())
+        self.assertIsNone(mac_idle.view_alert_line(1500, zone))
+        self.assertEqual(mac_idle.mac_work(self.paths, 1500), mac_idle.FreeMac())
+
+    def test_mirror_busy_backoff_also_shows_with_fresh_work_and_an_outage(self) -> None:
+        claim = self.claim(working=True)
+        row = mac_idle.read_record(claim)
+        row.update(proc_start="ended-owner", cleanup_pending=True)
+        mac_idle.write_record(claim, row)
+        paths = mac_test.StatePaths(self.paths.mac_state)
+        with (mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacActive(1, 1)),
+              mock.patch.object(mac_test, "utc_now", return_value=datetime.fromtimestamp(1180, timezone.utc))):
+            self.assertTrue(mac_test.claim_watch_pass(paths, mac_test.read_config()))
+        backoff = eligibility.mirror_busy_path("fixture/hana")
+        _ = backoff.write_text("1500")
+        zone = ZoneInfo("UTC")
+        alert = "busy for fixture/hana until 00:25"
+
+        mac_idle.watch_once(self.paths, 1240)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual(saved["state"], "busy")
+        with self.subTest(state="busy"):
+            self.assertEqual(mac_idle.view_alert_line(1240, zone), f"MAC IDLE WATCH: {alert}.")
+
+        marker = self.paths.mac_state / "unreachable_until"
+        _ = marker.write_text("1300")
+        os.utime(marker, (1200, 1200))
+        mac_idle.watch_once(self.paths, 1240)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["state"], saved["until"]), ("unreachable", 1300))
+        with self.subTest(state="unreachable"):
+            self.assertEqual(mac_idle.view_alert_line(1240, zone),
+                             f"MAC UNREACHABLE until 00:21: 1 step waits for the Mac · {alert}.")
+        backoff.unlink()
+        self.assertEqual(mac_idle.view_alert_line(1240, zone),
+                         "MAC UNREACHABLE until 00:21: 1 step waits for the Mac.")
 
     def test_running_mac_ci_takes_precedence_over_a_failed_probe_after_backoff(self) -> None:
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
@@ -448,10 +537,10 @@ done
         notify.assert_called_once()
 
     def test_every_idle_pass_blocks_real_phone_and_showrunner_transports(self) -> None:
-        self.unreachable()
         for stage in ("notify_outage", "push_outage"):
             with self.subTest(stage=stage):
                 self.forget_outage()
+                self.begin_outage()
                 other = "push_outage" if stage == "notify_outage" else "notify_outage"
                 # This inner tripwire makes the regression safe even if the setUp guard is removed.
                 transport = REAL_NOTIFY_OUTAGE if stage == "notify_outage" else REAL_PUSH_OUTAGE
@@ -487,12 +576,12 @@ done
         def stop(*_args: object, **_kwargs: object) -> None:
             raise Stopped()
 
-        self.unreachable()
         settings = mac_idle_alert.read_idle_config()
         push_at = self.push_at()
         for stage, mark in (("notify_outage", "messaged"), ("push_outage", "pushed")):
             with self.subTest(stage=stage, after_sender_record=after_sender_record):
                 self.forget_outage()
+                self.begin_outage()
                 other = "push_outage" if stage == "notify_outage" else "notify_outage"
                 with private_sender_acceptance(self.root / stage) as fixture, \
                      mock.patch.object(mac_idle, other, return_value=True), \
@@ -517,10 +606,10 @@ done
         self.check_interrupted_delivery(after_sender_record=False)
 
     def test_contended_sender_never_marks_the_outage_done(self) -> None:
-        self.unreachable()
         for stage, mark, channel in (("notify_outage", "messaged", "message"), ("push_outage", "pushed", "push")):
             with self.subTest(stage=stage):
                 self.forget_outage()
+                self.begin_outage()
                 other = "push_outage" if stage == "notify_outage" else "notify_outage"
                 def while_held() -> None:
                     self.watch(1600)
@@ -667,7 +756,7 @@ done
         self.assertNotIn("3 minutes", message)
 
     def test_config_changes_apply_to_live_outage_views_push_and_clear_check(self) -> None:
-        self.unreachable()
+        self.begin_outage()
         config = self.root / "mac_test.conf"
         _ = write_config_fixture(self.root / "build_targets.conf", "excluded_notice_seconds.mac=300\n")
         _ = write_config_fixture(config, "alert_seconds=240\n"
@@ -694,7 +783,7 @@ done
             self.assertEqual(mac_idle.main(["cleared", "--since", "999"]), 1)
 
     def test_ten_minutes_pushes_once_and_next_outage_uses_new_key(self) -> None:
-        self.unreachable()
+        self.begin_outage()
         first_push = self.push_at()
         next_idle = first_push + 160
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
@@ -738,13 +827,12 @@ done
         def unblock() -> None:
             (self.paths.mac_state / "block.json").unlink()
 
-        self.unreachable()
         push_at = self.push_at()
         for signal_name, turn_off, turn_on in (("block", self.block, unblock), ("offload", offload_off, offload_on),
                                                ("enabled", mac_disabled, mac_enabled)):
             self.forget_outage()
-            mac_idle.write_record(self.paths.state / "idle.json", {"since": 1000})
             turn_off()
+            self.begin_outage()
             with self.subTest(signal=signal_name), \
                  mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
                  mock.patch.object(subprocess, "run",
@@ -765,7 +853,7 @@ done
                 self.assertTrue(self.pushed())
 
     def test_a_push_ended_by_turning_the_mac_off_goes_again_when_the_mac_is_in_use(self) -> None:
-        self.unreachable()
+        self.begin_outage()
         push_at = self.push_at()
 
         def pushed() -> bool:
@@ -789,7 +877,7 @@ done
             self.assertTrue(pushed())
 
     def test_a_push_retired_while_no_step_waits_on_a_mac_off_goes_again_in_use(self) -> None:
-        self.unreachable()
+        self.begin_outage()
         push_at = self.push_at()
         with (mock.patch.object(mac_idle, "notify_outage", return_value=True),
               mock.patch.object(subprocess, "run",
@@ -807,12 +895,15 @@ done
                 self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
             _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.step()
-            self.unreachable()
-            self.watch(push_at + 120)
+            next_outage = push_at + 120
+            self.begin_outage(next_outage)
+            self.watch(self.push_at(next_outage) - 1)
+            run.assert_called_once()
+            self.watch(self.push_at(next_outage))
             self.assertEqual(run.call_count, 2)
             command = cast(list[str], run.call_args.args[0])
             self.assertEqual(command[command.index("--text-id") + 1], "mac_idle.unreachable")
-            self.assertEqual(command[command.index("--key") + 1], "mac-idle-1000")
+            self.assertEqual(command[command.index("--key") + 1], f"mac-idle-{next_outage:g}")
 
     def test_one_push_goes_across_no_waiting_steps_and_a_free_mac_reading_starts_a_new_outage(self) -> None:
         """A free Mac with waiting steps is a message outage, so a later unreachable reading pushes again."""
@@ -820,7 +911,7 @@ done
             alert = mac_idle.read_record(self.paths.state / "alert.json")
             return (str(alert["state"]), str(alert["cause"]), cast(int, alert["waiting"]), self.pushed())
 
-        self.unreachable()
+        self.begin_outage()
         push_at = self.push_at()
         with (mock.patch.object(mac_idle, "notify_showrunner", return_value=True),
               mock.patch.object(mac_idle, "push_outage", return_value=True) as push):
@@ -835,8 +926,11 @@ done
             push.assert_called_once()
             self.watch(push_at + 120)
             self.assertEqual(saved(), ("idle", "free", 1, False))
-            self.unreachable()
-            self.watch(push_at + 180)
+            next_outage = push_at + 180
+            self.begin_outage(next_outage)
+            self.watch(self.push_at(next_outage) - 1)
+            self.assertEqual(saved(), ("unreachable", "", 1, False))
+            self.watch(self.push_at(next_outage))
             self.assertEqual(saved(), ("unreachable", "", 1, True))
         self.assertEqual(push.call_count, 2)
 
@@ -845,6 +939,7 @@ done
         backoff = self.paths.mac_state / "unreachable_until"
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
         _ = backoff.write_text(str(push_at + 30))
+        mac_idle.watch_once(self.paths, 1000)
 
         with (mock.patch.object(mac_idle, "notify_showrunner", return_value=True) as repair,
               mock.patch.object(mac_idle, "push_outage", return_value=True) as push):
@@ -883,12 +978,12 @@ done
         self.assertEqual(len(self.rows()), 1)
 
     def test_push_failures_retry_same_key_until_accepted(self) -> None:
-        self.unreachable()
         for code in (4, 3, 2):
             with self.subTest(code=code), mock.patch.object(subprocess, "run", side_effect=[
                 subprocess.CompletedProcess[str]([], code, "not delivered", ""),
                 subprocess.CompletedProcess[str]([], 0, "SENT", "")]) as run, redirect_stderr(io.StringIO()) as errors:
-                mac_idle.write_record(self.paths.state / "idle.json", {"since": 1000 + code})
+                self.forget_outage()
+                self.begin_outage(1000 + code)
                 self.watch(1700)
                 self.assertIs(self.pushed(), False)
                 self.watch(1760)
@@ -1108,6 +1203,7 @@ done
             path.parent.mkdir(exist_ok=True)
             _ = path.write_text(content)
             self.forget_outage()
+            mac_idle.watch_once(self.paths, 1000)
             with self.subTest(name=name, waiting=total), mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
                  mock.patch.object(mac_idle, "notify_showrunner") as repair, \
                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
@@ -1306,6 +1402,7 @@ done
         self.unreachable()
         with mock.patch.object(time, "time", return_value=1180):
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
+            mac_idle.watch_once(self.paths, 1000)
             mac_idle.watch_once(self.paths, 1180)
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
             self.assertEqual(mac_idle.main(["cleared", "--since", "999"]), 0)
@@ -1316,7 +1413,7 @@ done
             self.assertEqual(mac_idle.main(["cleared", "--since", "999"]), 1)
 
     def test_cleared_stops_a_sent_push_when_the_user_turns_the_mac_off(self) -> None:
-        self.unreachable()
+        self.begin_outage()
         with mock.patch.object(time, "time", return_value=1180):
             mac_idle.watch_once(self.paths, 1180)
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)

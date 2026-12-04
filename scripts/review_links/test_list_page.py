@@ -91,10 +91,41 @@ class ListPageTests(ListPageFixture):
         close.assert_called_once_with()
 
     def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
-        item = self.studio_team_question()
+        file_question = answer_sources.file_saved_question
+
+        def file_question_with_reference(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+            assert 'parts' in record.item
+            parts = record.item['parts']
+            parts['context'] += ' Compare item 2262.'
+            record.item['question'] = update_registration.question_text(parts)
+            update_registration.write_question_record(record)
+            file_question(record, members)
+
+        with patch.object(answer_sources, 'file_saved_question', new=file_question_with_reference):
+            item = self.studio_team_question()
         source, = item.filed_exchanges
         query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
         root = self.root / 'reviews'
+        with patch.object(record_store, 'list_keeper', return_value=DWIGHT):
+            target = the_list.add(DWIGHT.id, 'Original layout result', owner=DWIGHT.id, number=2262,
+                                  source='test', changes={})
+        studio_key = f'{MORTY.id}/{item.id}'
+        row_revision = re.compile(rb'<tbody data-list-item[^>]* data-key="' + re.escape(studio_key.encode())
+                                  + rb'"[^>]* data-list-card-version="([^"]+)"')
+        versions: list[bytes] = []
+        for title in ('Original layout result', 'Renamed layout result'):
+            with self.subTest(filed_question_target=title):
+                if title != target.title:
+                    _ = the_list.update(DWIGHT.id, target.id, {'title': title}, source='test')
+                snapshot = review_page.build_snapshot(root)
+                body = snapshot.body(source.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                     studio_item=studio_key)
+                self.assertIn(f'title="{title}">2262</a>'.encode(), body)
+                page = list_page.render(root, include_counts=False, review_records=snapshot.records)
+                revision = row_revision.search(page)
+                assert revision is not None
+                versions.append(revision[1])
+        self.assertEqual(len(set(versions)), 2)
         published = threading.Event()
 
         def report(line: str) -> None:
@@ -1004,10 +1035,29 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             list_page.item_link(MORTY.id, number) + ("&reveal=1" if number == 210 else "") for number in numbers])
         self.assertTrue(all(anchor.attrib.get("aria-haspopup") == "dialog" for anchor in anchors[:-1]))
 
+    def test_sequence_card_shows_only_its_own_link_into_a_related_web(self) -> None:
+        hub = self.add("Connect the related items", number=1)
+        source = self.add("Open this item", number=2)
+        source = the_list.update(MORTY.id, source.id, {"related_to": (hub.number,)}, source="morty")
+        for number in range(3, 35):
+            item = self.add(f"Related item {number}", number=number)
+            _ = the_list.update(MORTY.id, item.id, {"related_to": (hub.number,)}, source="morty")
+        snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = snapshot.split(f'data-number="{source.number}"', 1)[1].split('</tbody>', 1)[0]
+        sequence = sequence_section(markup)
+        self.assertEqual(sequence_numbers(sequence), [[hub.number, source.number]])
+        self.assertEqual(json.loads(sequence.attrib["data-sequence-links"]),
+                         [[source.number, hub.number, "related"]])
+        hub_markup = snapshot.split(f'data-number="{hub.number}"', 1)[1].split('</tbody>', 1)[0]
+        hub_sequence = sequence_section(hub_markup)
+        self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
+        self.assertNotIn("data-linked-items", hub_sequence.attrib)
+
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
         linked = self.add("Check the second item")
-        linked = the_list.update(MORTY.id, linked.id, {"related_to": (base.number,)}, source="morty")
+        self.add_after(linked, base.number)
+        linked = the_list.load(MORTY.id, linked.id)
         path = the_list.list_folder_identity(MORTY.id)
         links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
         with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
@@ -1054,7 +1104,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.add_after(waiting, before.number)
         _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         paused = self.add("Check the third item", next_check=overdue, marks=frozenset({the_list.ItemMark.PAUSED}))
-        _ = the_list.update(MORTY.id, paused.id, {"related_to": (waiting.number,)}, source="morty")
+        before = the_list.update(MORTY.id, before.id, {"related_to": (paused.number,)}, source="morty")
         new = self.add("Check the fourth item", the_list.ItemState.NEW, next_check=overdue)
         self.add_after(new, before.number)
         self.assertIs(the_list.load(MORTY.id, new.id).state, the_list.ItemState.NEW)
@@ -1327,6 +1377,69 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             with self.subTest(width=width):
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                              open_number=494, window_size=(width, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
+        target = self.add("The title of the linked item", number=2262)
+        source = self.add("Compare the results", number=2268)
+        _ = the_list.update(MORTY.id, source.id, {
+            "description": "After 3 runs at 12:55, compare item 2262 with #2262, List 2262 and L2262.",
+            "related_to": (target.number,),
+        }, source="morty")
+        self.browser_action_sequence(r'''
+ const detail=recordDetails(row);
+ const description=detail.querySelector('[data-description-text]');
+ const links=[...description.querySelectorAll('a')];
+ check(links.map(link=>link.textContent).join(',')==='2262,#2262,2262,L2262',
+  'Only the four item references are links.');
+ check(links.every(link=>link.title==='The title of the linked item'),'Each link has the item title.');
+ const inlineStyle=getComputedStyle(links[0]);
+ const linkedStyle=getComputedStyle(detail.querySelector('[data-linked-items] a'));
+ check(inlineStyle.color===linkedStyle.color && inlineStyle.fontWeight===linkedStyle.fontWeight &&
+  inlineStyle.textDecorationLine===linkedStyle.textDecorationLine,'The inline number uses the Linked items style.');
+ links[0].click();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ check(dialog.open && dialog.querySelector('[data-list-item]').dataset.number==='2262',
+  'The reference opens the item dialog.');
+ check(recordIsOpen(row),'The source item remains open.');
+''', reduced_motion=True, add_item=False, open_number=source.number)
+
+        prose_source = self.add("Compare numbers in prose", number=2269)
+        _ = the_list.update(MORTY.id, prose_source.id, {
+            "description": "Compare item 2262 with item 2270.",
+        }, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const description=(await openRow(row(2269))).querySelector('[data-description-text]');
+ const links=description.querySelectorAll('a');
+ check(links.length===1 && links[0].title==='The title of the linked item',
+  'The card links only the existing item.');
+ window.proseVersion=row(2269).dataset.listCardVersion;
+""")
+            edits = ("rename the target", "add the target")
+            for edit in edits:
+                with self.subTest(edit=edit):
+                    if edit == "rename the target":
+                        _ = the_list.update(MORTY.id, target.id, {"title": "Renamed target"}, source="morty")
+                        expected = ["Renamed target"]
+                        changed = 2262
+                    else:
+                        _ = self.add("New target", number=2270)
+                        expected = ["Renamed target", "New target"]
+                        changed = 2270
+                    self.studio_review_check(r"""
+ const expected=EXPECTED;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(CHANGED)?.querySelector('[data-label="Item"] strong')?.textContent===expected.at(-1));
+ const source=row(2269);
+ const links=recordDetails(source).querySelectorAll('[data-description-text] a');
+ check(recordIsOpen(source) && source.dataset.listCardVersion!==window.proseVersion,
+  'The source stays open with a new card version.');
+ check(JSON.stringify([...links].map(link=>link.title))===JSON.stringify(expected),
+  'The open card has the current links and hover titles.');
+ window.proseVersion=source.dataset.listCardVersion;
+""".replace("EXPECTED", json.dumps(expected)).replace("CHANGED", str(changed)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
@@ -1630,7 +1743,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         for entry, current in ((first, 1), (middle, 2)):
             with self.subTest(current=entry.number):
                 sequence = sequence_section(self.render_sequence_detail(entry))
-                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4, 5]])
+                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4] if current == 1 else [3, 4, 5]])
                 heading = sequence.find("h3")
                 assert heading is not None
                 self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
@@ -1837,8 +1950,12 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
     def test_browser_switch_off_hides_closed_items_and_a_link_still_opens_one(self) -> None:
         middle = self.add("Check the middle result", number=1)
         source = self.add("Check the first result", number=2)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
+        prose_target = self.add("Check the prose result", number=3)
+        _ = the_list.update(MORTY.id, source.id, {
+            "related_to": (middle.number,), "description": "Compare item 3.",
+        }, source="morty")
         _ = the_list.close(MORTY.id, middle.id, "The middle log is complete.", source="morty")
+        _ = the_list.close(MORTY.id, prose_target.id, "The prose log is complete.", source="morty")
         # Item 1009: the Settings switch is off by default.
         with (patch.object(settings_page, "studio_shows_closed", return_value=False),
               self.studio_review_server() as origin):
@@ -1856,6 +1973,18 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The middle log is complete.'),
   'A link in an open item still opens the closed item.');
+ close();
+ check(!row(3),'The page has not loaded the closed item named only in prose.');
+ recordDetails(row(2)).querySelector('[data-description-text] a').click();
+ const overlay=dialog.querySelector('[data-list-linked-overlay]');
+ await until(()=>opened()?.dataset.number==='3' || overlay.querySelector('[role=status]')?.textContent!=='Loading the item…');
+ check(opened()?.dataset.number==='3','The prose link opens the closed item in the dialog.');
+ if(opened()){
+  const detail=await readyDetail(opened());
+  check(detail.textContent.includes('The prose log is complete.'),'The dialog shows the closed item details.');
+ }
+ check(recordIsOpen(row(2)) && !document.querySelector('[data-list] [data-number="3"]'),
+  'The source stays open and the closed row stays hidden.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -5651,6 +5780,8 @@ window.fetch=()=>new Promise(resolve=>{
             item = self.add("Check the evidence", number=1, evidence="\n".join(
                 (origin + linked, origin + wrapped, origin + unrelated, foreign)))
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            source = self.add("Open the item with evidence", number=2)
+            _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
@@ -5670,6 +5801,15 @@ window.fetch=()=>new Promise(resolve=>{
   },{once:true});
   link.click();
  }
+ const source=await openRow(row(2));
+ const studioLink=source.querySelector('[data-list-linked-card]');
+ studioLink.focus();studioLink.click();
+ const detailInDialog=await readyDetail(dialog.querySelector('[data-list-item]'));
+ const reviewLink=detailInDialog.querySelector('.item-links a');
+ const card=await open(reviewLink);
+ check(card.querySelector('.review-box')?.dataset.key===KEY,'The item dialog opens its linked Review card.');
+ close();
+ check(!dialog.open && document.activeElement===studioLink,'Close returns focus to the original Studio link.');
 """.replace("KEY", json.dumps(key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6671,9 +6811,21 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["parked_until"], "Nov 17 21:00 EST")
 
     def test_old_closed_log_uses_the_closing_words_renderer(self) -> None:
-        log = self.legacy_log("- 2026-11-16 18:10:00+00:00 Closed: The **check** passed. — nate")
-        self.assertIn("Closing words</dt><dd>", log)
-        self.assertIn("The <strong>check</strong> passed.", log)
+        asker_close = {"time": NOW.isoformat(), "source": "nate", "action": "Closed",
+                       "fields": {"closing_words": "The **check** passed.", "closer_name": OWNER.name}}
+        for line in ("- 2026-11-16 18:10:00+00:00 Closed: The **check** passed. — nate",
+                     "- " + json.dumps(asker_close)):
+            with self.subTest(line=line):
+                item = self.add("Keep the original log")
+                path = the_list.folder(MORTY.id) / f"{item.id}.md"
+                body, marker, _ = path.read_text().partition("## Log\n\n")
+                _ = path.write_text(body + marker + line + "\n")
+                page = self.render_card_fixture(self.root / "reviews").decode()
+                row = page.split(f'<tbody data-list-item data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tbody>", 1)[0]
+                log = row.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+                self.assertIn("Closing words</dt><dd>", log)
+                self.assertIn("The <strong>check</strong> passed.", log)
+                self.assertNotIn(OWNER.name, log)
 
     def test_old_log_keeps_unparseable_notes_as_text(self) -> None:
         log = self.legacy_log(

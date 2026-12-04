@@ -40,7 +40,7 @@ from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHA
 
 from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker,
                                mac_test, nextest_log, offload)
-from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_hold import override_guard
@@ -60,7 +60,7 @@ from scripts.lib import build_folders, conf, conf_reads, free_space, process_gro
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
-from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lib.helper_tree_test_support import FIXTURE_OWNER, verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
@@ -2422,8 +2422,16 @@ class OffloadCommandTests(OffloadCommandFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
+
+    @override
+    def start_admission(self) -> None:
+        # Let the private queue fixture name its caller.
+        for name in (*admission_records.OWNER_VARIABLES, "CLAUDE_SESSION_FOLDER", "BUILDLOG_RUN", "BUILDLOG_STEP_PLAN"):
+            _ = self.environment.pop(name, None)
+        super().start_admission()
 
     def install_real_fixed_folder_transport(self, *, hold_receiver: bool = False, delay_cleanup: bool = False) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
@@ -2432,6 +2440,9 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.use_build_root(self.root / "build_folders.conf", home / "build")
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
+        template = Path("config/build_folders.conf")
+        (installed / template.parent).mkdir(exist_ok=True)
+        _ = shutil.copy2(Path(__file__).resolve().parents[2] / template, installed / template)
         source = self.repository / "source.txt"
         _ = source.write_text("fixture source\n")
         fixture = self.stub_directory
@@ -3479,6 +3490,7 @@ select.select([], [], [], 2)
 
         def submit(request: wire.PlacementRequest
                    ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus:
+            self.assertEqual(request.plan, admission_records.StepPlan(1, 1))
             self.assertEqual([candidate.settings for candidate in request.constraints.candidates
                               if candidate.destination.target == "mac"],
                              [placement.ExplicitProviderSettings(alternate.resolve())])

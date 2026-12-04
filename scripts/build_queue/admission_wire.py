@@ -254,6 +254,7 @@ class AdmitRequest(CallerCode):
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
     # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
     memory_kill_retry: bool = field(default=False, kw_only=True)
+    plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -432,6 +433,12 @@ class RunWithdrawRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class EndStepPlanRequest(CallerCode):
+    """End the caller's plan before its last step."""
+    run: RunIdentity
+
+
+@dataclass(frozen=True)
 class QueueMoved:
     row_id: str
     line: records.QueueMoveLine
@@ -607,6 +614,7 @@ class PlacementRequest(CallerCode):
     purpose: placement.PlacementPurpose = field(default_factory=lambda: placement.NormalStep())
     # Where the caller lets the step run. The queue stores it on the waiter for the Builds page.
     route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET
+    plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -759,6 +767,7 @@ class PlacementResourceWait:
     resource: str
     reason: str
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
+    aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
 
 
 MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
@@ -818,7 +827,7 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | TokenWaitRequest
+           | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -836,6 +845,7 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
+    "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
@@ -894,7 +904,7 @@ def _placement_wire_defaults(record: dict[str, object]) -> dict[str, object]:
 
 
 # Only these record kinds have a field that the wire form leaves out or renames.
-_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
+_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "PlacementRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
                                 "ConsumePermission", "CloudPlace", "CloudSlotWait", "ShapeRankedPeak"})
 
 
@@ -911,6 +921,8 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
+    if record.get("plan") == {"kind": "NoStepPlan"}:
+        del record["plan"]
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]

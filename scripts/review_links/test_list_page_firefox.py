@@ -434,7 +434,10 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         first = self.add("Check the first item", number=1)
         second = self.add("Check the second item", number=2)
         last = self.add("Check the last item", number=3)
-        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number, last.number)}, source="morty")
+        peer = self.add("Check the second item's related link", number=4)
+        self.add_after(second, first.number)
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (last.number,)}, source="morty")
+        _ = the_list.update(MORTY.id, second.id, {"related_to": (peer.number,)}, source="morty")
         reason = "The Sequence changed. Open the item again."
         with patch.object(the_list, "save_sequence_unlink", side_effect=the_list.ListError(reason)):
             self.check_list_browser_actions(r'''
@@ -442,20 +445,32 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  source.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
  const overlay=()=>document.querySelector('[data-list-linked-overlay] [data-sequence]');
  await wait(overlay);
- const hidden=()=>overlay()?.querySelector('[data-sequence-number="3"]')?.hidden;
+ const hidden=()=>overlay()?.querySelector('[data-sequence-number="1"]')?.hidden;
+ check(overlay().querySelector('[data-sequence-number="4"]') && !overlay().querySelector('[data-sequence-number="3"]'),
+  'The overlay shows its own Related links.');
  const [keeper,id]=row().dataset.key.split('/');
  const body=new URLSearchParams({keeper,id,action:'sequence-unlink',until:'',
   request:source.dataset.unlinkRequest,token:source.dataset.unlinkToken,
-  words:JSON.stringify([3,JSON.parse(source.dataset.sequenceLinks)])});
+  words:JSON.stringify([1,JSON.parse(source.dataset.sequenceLinks)])});
  const path=document.querySelector('[data-list]').dataset.listPath;
  const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- const response=await fetch(path,{method:'POST',body,headers:{'X-Undo-Hold':'1','X-Undo-Request':heldFetch.newId()}});
- const {hold}=await response.json();
- check(response.status===202 && Boolean(hold),'The server accepts the unlink.');
+ const startHold=async()=>{
+  const response=await fetch(path,{method:'POST',body,headers:{'X-Undo-Hold':'1','X-Undo-Request':heldFetch.newId()}});
+  const {hold}=await response.json();
+  check(response.status===202 && Boolean(hold),'The server accepts the unlink.');
+  return hold;
+ };
+ const undone=await startHold();
  refresh();
  await wait(hidden);
  check(overlay().querySelector('[aria-current=true]').dataset.sequenceNumber==='2',
   'A Sequence-only refresh keeps the linked item open and applies the hold.');
+ const undo=await fetch('/send-hold/'+undone+'/undo',{method:'POST'});
+ check(undo.ok,'The server cancels the hold.');
+ await wait(()=>hidden()===false);
+ const hold=await startHold();
+ refresh();
+ await wait(hidden);
  const release=await fetch('/send-hold/'+hold+'/send',{method:'POST'});
  check(release.ok,'The server releases the hold.');
  const error=()=>overlay()?.querySelector('[data-unlink-error]');
@@ -662,13 +677,19 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  step(1).querySelector('[data-sequence-add="related"]').click();
  type('retry');
  input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
- await wait(()=>step(1)?.querySelector('[data-sequence-number="4"]'));
- check(heading(1)==='STEP 2 · IN PARALLEL','Add in parallel changes the step header.');
+ await wait(()=>!input().disabled && !input().value);
+ check(!step(1).querySelector('[data-sequence-number="4"]'),'The card keeps its own Related links.');
+ step(1).querySelector('[data-list-linked-card]').click();
+ const linked=()=>document.querySelector('[data-list-linked-overlay] [data-sequence-number="4"]');
+ await wait(linked);
+ check(linked().closest('.sequence-step').querySelector('.sequence-parallel').innerText==='STEP 2 · IN PARALLEL',
+  'The linked item shows the new parallel box.');
  check([...detail().querySelectorAll('.sequence-step')].every(column=>getComputedStyle(column).borderLeftWidth==='2px'),
   'Each column has the same line.');
 ''', open_number=2)
         self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, "L3")), (1, 2))
-        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, (3,))
+        self.assertEqual(the_list.load(MORTY.id, "L3").related_to, (4,))
+        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_picture_delete_waits_for_undo_and_restores_a_refusal(self) -> None:

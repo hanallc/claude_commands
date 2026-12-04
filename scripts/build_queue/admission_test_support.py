@@ -480,6 +480,7 @@ class AdmissionFixture(ExitStack):
                 "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
                 "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
                 "BUILDLOG_DIR": str(logs),
+                "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                 "BUILDLOG_PROC": str(self.proc.path),
                 "BUILDLOG_RUN": "",
                 "NOTIFY_SOCKET": "", "LISTEN_FDS": "",

@@ -1305,6 +1305,7 @@ class BuildsPageTests(unittest.TestCase):
                         self.assertNotIn(placement.FixedExclusion("command"),
                                          [item.eligibility for item in constraints.candidates])
                         self.assertEqual((line.request.episode, line.folder), ("fixture-episode", folder))
+                        self.assertEqual(line.request.plan, admission_records.StepPlan(1, 1))
                         profile = line.request.profile
                         assert isinstance(profile, admission_records.ProgramProfile)
                         self.assertEqual(profile.step, "hand-made")
