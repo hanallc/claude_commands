@@ -3888,7 +3888,8 @@ renderWalk = reading => { painted = reading; };
         reason = "memory safety floor (3.0 GiB)"
         data = {"read_at": 200, "waiters": [
             {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": reason, "reason": reason,
-             "targets": ["natedev"], "machine_waits": [{"machine": "natedev", "place": 0, "reason": reason}]},
+             "targets": ["natedev"], "machine_waits": [
+                 {"machine": "natedev", "place": {"kind": "OutsideMemoryLine"}, "reason": reason}]},
             {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "first_in_line": True}]}
         html, hover, machine_hover = cast(list[str], self.page_expression(
             """(renderWalk(data), [$('walk').innerHTML, tooltipHtml('wait:fixture-wait-0', data),

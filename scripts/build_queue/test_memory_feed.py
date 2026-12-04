@@ -6668,8 +6668,10 @@ const refresh = createPageRefresh(tick);
                 self.assertNotIn("head_room", waiters[0])
             with self.subTest(rows=len(rows), check="reason"):
                 self.assertEqual(waiters[0]["reason"], "memory safety floor (3.0 GiB)")
-                self.assertIn(memory_feed.MachineWait(machine="natedev", place=0, reason=waiters[0]["reason"]),
-                              waiters[0]["machine_waits"])
+                local_waits = [wait for wait in waiters[0]["machine_waits"] if wait["machine"] == "natedev"]
+                self.assertEqual(codec.snapshot_value(local_waits),
+                                 [{"machine": "natedev", "place": {"kind": "OutsideMemoryLine"},
+                                   "reason": "memory safety floor (3.0 GiB)"}])
                 if len(rows) > 1:
                     self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory"),
                                   waiters[1]["machine_waits"])

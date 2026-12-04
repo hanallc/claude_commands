@@ -1669,11 +1669,16 @@ def leftover_program(pid: int | admission_records.PidNotRecorded, recorded: str)
     return ProcessName(Path(recorded).name)
 
 
+@dataclass(frozen=True)
+class OutsideMemoryLine:
+    """A GPU claim holder waits for the memory safety floor outside the line."""
+
+
 class MachineWait(TypedDict):
-    """The place and current wait for one target in the admission queue."""
+    """The place and current wait for one target."""
 
     machine: str
-    place: int | ReservedCloudSlot
+    place: int | ReservedCloudSlot | OutsideMemoryLine
     reason: str
 
 
@@ -5202,7 +5207,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         named_wait = waiters[entry.position]
         for target, wait_reason in wait_reasons[entry.position].items():
             if floor_wait and target == LOCAL_TARGET:
-                machine_wait = MachineWait(machine=target, place=0, reason=named_wait["reason"])
+                machine_wait = MachineWait(machine=target, place=OutsideMemoryLine(), reason=named_wait["reason"])
             else:
                 target_places[target] += 1
                 machine_wait = MachineWait(machine=target, place=target_places[target], reason=wait_reason)
