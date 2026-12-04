@@ -180,6 +180,8 @@ buildlog_wait_for_memory() {
         return 0
     fi
     local grant status=0 action=admit owner=$BASHPID
+    local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
+    if [[ -z "${BUILDLOG_RUN:-}" && -z "$BUILDLOG_STEP_PLAN" ]]; then BUILDLOG_STEP_PLAN=1/1; fi
     grant=$(mktemp) || {
         buildlog_memory_refuse 'cannot record admission client output'
         return 2

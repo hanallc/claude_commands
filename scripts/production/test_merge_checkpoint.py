@@ -36,7 +36,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, main_publish, scratch
+from scripts.lib import build_folders, finished_output, main_publish, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -158,6 +158,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env.update({key: value for key, value in fixture_git_environment(root.parent).items()
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
+
+    def test_legacy_git_push_to_main_submits_one_sweep(self) -> None:
+        _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
+                     "-m", "Change-Review: none — fixture publication", cwd=self.promote)
+        tip = self.git("rev-parse", "HEAD", cwd=self.promote)
+        production = production_doc.ProductionDocument(
+            self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+            self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        submit.assert_called_once_with(self.promote)
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (
@@ -1881,8 +1893,21 @@ class MacPromotionPathTests(unittest.TestCase):
         remote = self.remote_command("/home/natepiano/.claude, mac /Users/someone/my repo")
         self.assertTrue(remote.startswith(f"cd '/Users/someone/my repo' && {MAC_RECOVERY} && tip=$(git ls-remote"), remote)
 
+    def test_queued_mac_pull_requires_a_complete_receipt(self) -> None:
+        for output, expected in (("rc=0junk\n", main_publish.MacPullFailed),
+                                 ("rc=0", main_publish.MacPullFailed),
+                                 ("rc=0\nmore output\n", main_publish.MacPullFailed),
+                                 ("rc=0\n", main_publish.MacPulled)):
+            with self.subTest(output=output), mock.patch.object(
+                    main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
+                self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
+
     def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
         cases = (("offline", 255, "", "", main_publish.MacPullPending),
+                 ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
+                 ("receipt before output", 0, "rc=0\nunexpected output\n", "", checkpoint_gate.Stop),
+                 ("bare carriage return", 0, "diagnostic\rrc=0\n", "", checkpoint_gate.Stop),
+                 ("transport failed after success", 255, "rc=0\n", "", checkpoint_gate.Stop),
                  ("remote failure", 0, "rc=1\n", "", checkpoint_gate.Stop),
                  ("remote exit 255", 255, "rc=1\n", "", checkpoint_gate.Stop),
                  ("pulled", 0, "rc=0\n", "", main_publish.MacPulled),

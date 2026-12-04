@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
@@ -15,7 +15,6 @@ import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from threading import local
@@ -28,18 +27,19 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, machines, user_zone
+from scripts.lib import conf, machines, process_start, user_zone
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.alerts import active, switch
-from scripts.aws_target import hana_result, paid_calls, remote
+from scripts.aws_target import hana_result, machines as aws_machines, paid_calls, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings,
-    aws_switch, default_gate_types, money, read_settings,
+    AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable,
+    SpendingSettings, aws_switch, gate_spot_policy, money, read_settings,
 )
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
-ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
+ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfer"]
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
@@ -211,6 +211,95 @@ class GateTrialBudget:
 
 
 @dataclass(frozen=True)
+class NoGpuBundleTransfer:
+    """The booking has no recorded cross-region bundle transfer."""
+
+
+@dataclass(frozen=True)
+class GpuBundleTransfer:
+    """The bytes and estimated cost of one GPU bundle download."""
+    size_bytes: int
+    usd: Decimal
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyPending:
+    bytes_at_risk: int = 0
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyCompleted:
+    at: int
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyPartTransfer:
+    """The part bytes and their UTC time, estimated until the reply arrives."""
+    at: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyIdentity:
+    copy_id: str
+    trial_id: str
+    bucket: str
+    key: str
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyRoute:
+    origin: str
+    destination: str
+
+
+@dataclass(frozen=True)
+class GpuClosureCopyRouteUnknown:
+    pass
+
+
+@dataclass(frozen=True)
+class GpuClosureCopy:
+    copy_id: str
+    trial: GateTrialBudget
+    bucket: str
+    key: str
+    transfer: GpuBundleTransfer
+    reserved_at: int
+    daily_limit: DailyLimitScope
+    state: GpuClosureCopyPending | GpuClosureCopyCompleted = GpuClosureCopyPending()
+    route: GpuClosureCopyRoute | GpuClosureCopyRouteUnknown = GpuClosureCopyRouteUnknown()
+    part_transfers: tuple[GpuClosureCopyPartTransfer, ...] = ()
+
+    @property
+    def identity(self) -> GpuClosureCopyIdentity:
+        return GpuClosureCopyIdentity(self.copy_id, self.trial.trial_id, self.bucket, self.key)
+
+    def charge(self, now: int, *, reserve: bool) -> Iterator[ChargedInterval]:
+        if isinstance(self.state, GpuClosureCopyPending):
+            if reserve and self.reserved_at <= now:
+                yield ChargedInterval(now, now, self.transfer.usd, self.source, 'transfer')
+            return
+        if not self.part_transfers:
+            if self.state.at < now or reserve and self.state.at == now:
+                yield ChargedInterval(self.state.at, self.state.at, self.transfer.usd, self.source, 'transfer')
+            return
+        accounted_bytes = 0
+        accounted_usd = Decimal(0)
+        for part in self.part_transfers:
+            accounted_bytes += part.size_bytes
+            total = (self.transfer.usd if accounted_bytes == self.transfer.size_bytes else
+                     self.transfer.usd * accounted_bytes / self.transfer.size_bytes)
+            if part.at < now or reserve and part.at == now:
+                yield ChargedInterval(part.at, part.at, total - accounted_usd, self.source, 'transfer')
+            accounted_usd = total
+
+    @property
+    def source(self) -> str:
+        return 'GPU closure copy:' + self.copy_id
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -230,12 +319,17 @@ class GateReservation:
     placement_claim: str = ''
     cleanup: GateCleanupNotStarted | GateCleanupPending = GATE_CLEANUP_NOT_STARTED
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
+    gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
 
 
-def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
+def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
+                 policy: SpotPolicy | None = None) -> GateReservation:
     """Use the same booking terms for placement and the worker."""
-    return GateReservation(attempt, now, expires, money(str(values.number('spot_max_usd_per_hour'))),
-        money(str(values.number('attempt_allowance_usd'))), instance_type=default_gate_types(values)[0])
+    policy = gate_spot_policy(values) if policy is None else policy
+    if not policy.types:
+        raise conf.Unusable('No machine type matches the cloud gate lane')
+    return GateReservation(attempt, now, expires, policy.cap,
+        money(str(values.number('attempt_allowance_usd'))), instance_type=policy.types[0])
 
 
 def gate_charge_source(attempt: str) -> str:
@@ -482,21 +576,15 @@ class SpotQuotaClass(str, Enum):
     P = 'p'
 
 
-def spot_quota_class(instance_type: str) -> SpotQuotaClass:
-    family = instance_type.partition('.')[0]
-    if family.startswith(('g', 'vt')):
-        return SpotQuotaClass.G_AND_VT
-    if family.startswith('p'):
-        return SpotQuotaClass.P
-    return SpotQuotaClass.STANDARD
+def spot_quota_class(instance_type: str, configuration: conf.ConfigRead | None = None) -> SpotQuotaClass:
+    machine = aws_machines.spec(instance_type, configuration)
+    return SpotQuotaClass.G_AND_VT if machine is not None and machine.kind == 'gpu' else SpotQuotaClass.STANDARD
 
 
-def gate_vcpus(instance_type: str) -> int:
-    """Return the vCPU count that the type's size names, or zero for an unknown size."""
-    size = re.fullmatch(r'[^.]+\.(large|([1-9][0-9]*)?xlarge)', instance_type)
-    if not size:
-        return 0
-    return 2 if size[1] == 'large' else 4 * int(size[2] or '1')
+def gate_vcpus(instance_type: str, configuration: conf.ConfigRead | None = None) -> int:
+    """Return the configured vCPU count, or zero for an unknown type."""
+    machine = aws_machines.spec(instance_type, configuration)
+    return machine.vcpus if machine is not None else 0
 
 
 @dataclass(frozen=True)
@@ -1027,6 +1115,7 @@ class LedgerEvidence:
     charge_read_limit_notices: dict[int, ChargeReadLimitPending | ChargeReadNoticeDelivered] = field(default_factory=dict)
     # The reservation time of each Cost Explorer request in the current UTC day.
     cost_explorer_reads: list[int] = field(default_factory=list)
+    gpu_closure_copies: list[GpuClosureCopy] = field(default_factory=list)
 
     def last_cost_read_at(self) -> int:
         """Return the latest successful or failed read time. Zero means no read."""
@@ -1081,10 +1170,14 @@ class LedgerEvidence:
 
     def live_gate_vcpus(self, now: float) -> dict[SpotQuotaPool, int]:
         counts: dict[SpotQuotaPool, int] = {}
-        for row in self.gate_reservations:
-            if isinstance(row.state, GateRunning) and row.region and row.expires > now:
-                pool = SpotQuotaPool(row.region, spot_quota_class(row.instance_type))
-                counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type)
+        running = (row for row in self.gate_reservations
+                   if isinstance(row.state, GateRunning) and row.region and row.expires > now)
+        values = None
+        for row in running:
+            if values is None:
+                values = conf.read_or_repository('cloud_gate')
+            pool = SpotQuotaPool(row.region, spot_quota_class(row.instance_type, values))
+            counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type, values)
         return counts
 
     def clear_expired_quota_refusals(self, now: float, cooldown: float) -> None:
@@ -1192,11 +1285,15 @@ def text(row: dict[str, object], key: str) -> str:
     return value
 
 
-def instant(row: dict[str, object], key: str) -> int:
+def nonnegative_integer(row: dict[str, object], key: str, *, unit: str = '') -> int:
     value = row.get(key)
     if type(value) is not int or value < 0:
-        raise LedgerUnavailable(f"{key}: expected nonnegative integer seconds")
+        raise LedgerUnavailable(f"{key}: expected nonnegative integer{unit}")
     return value
+
+
+def instant(row: dict[str, object], key: str) -> int:
+    return nonnegative_integer(row, key, unit=' seconds')
 
 
 def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
@@ -1371,6 +1468,10 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                 raise LedgerUnavailable('Invalid gate cleanup state')
             result_seen_at = instant(saved, 'result_seen_at') if 'result_seen_at' in saved else GATE_RESULT_NOT_RECEIVED
             cleanup = GateCleanupPending(GateCleanupTargets(text(saved, 'region'), instances), result_seen_at)
+        transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
+        if 'gpu_bundle_transfer' in item:
+            saved = mapping(item['gpu_bundle_transfer'])
+            transfer = GpuBundleTransfer(nonnegative_integer(saved, 'size_bytes'), money(text(saved, 'usd')))
         reservation = GateReservation(
             attempt, instant(item, 'at'), instant(item, 'expires'),
             money(text(item, 'usd_per_hour')), money(text(item, 'allowance_usd')), gate_state,
@@ -1388,7 +1489,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateTrialBudget(text(mapping(item['trial']), 'trial_id'), money(text(mapping(item['trial']), 'limit_usd')))
             if item.get('trial') else NoGateTrial(), int(str(item.get('root_gib', 0))),
             text(item, 'placement_claim') if 'placement_claim' in item else '', cleanup,
-            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT)
+            daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
+            transfer)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1399,6 +1501,34 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateQuotaRefusal(SpotQuotaPool(text(item, 'region'), SpotQuotaClass(text(item, 'quota_class'))),
                             instant(item, 'live_vcpus_at_refusal'), instant(item, 'at'))
             for item in rows(row, 'gate_quota_refusals') if 'at' in item]
+    if 'gpu_closure_copies' in row:
+        for item in rows(row, 'gpu_closure_copies'):
+            reserved_at = instant(item, 'reserved_at')
+            size = nonnegative_integer(item, 'size_bytes')
+            copy_state = (GpuClosureCopyCompleted(instant(item, 'completed_at')) if 'completed_at' in item else
+                          GpuClosureCopyPending(nonnegative_integer(item, 'bytes_at_risk') if 'bytes_at_risk' in item else size))
+            route = (GpuClosureCopyRoute(text(item, 'origin_region'), text(item, 'destination_region'))
+                     if 'origin_region' in item else GpuClosureCopyRouteUnknown())
+            parts = tuple(GpuClosureCopyPartTransfer(instant(part, 'at'), nonnegative_integer(part, 'size_bytes'))
+                          for part in rows(item, 'part_transfers')) if 'part_transfers' in item else ()
+            copy = GpuClosureCopy(text(item, 'copy_id'),
+                GateTrialBudget(text(item, 'trial_id'), money(text(item, 'limit_usd'))),
+                text(item, 'bucket'), text(item, 'key'),
+                GpuBundleTransfer(size, money(text(item, 'usd'))), reserved_at,
+                daily_limit_scope(text(item, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in item else COUNTED_IN_DAILY_LIMIT,
+                copy_state, route, parts)
+            if isinstance(copy_state, GpuClosureCopyPending) and copy_state.bytes_at_risk > size:
+                raise LedgerUnavailable('The GPU closure copy exceeds its reserved size')
+            if isinstance(copy_state, GpuClosureCopyCompleted) and copy_state.at < reserved_at:
+                raise LedgerUnavailable('The GPU closure copy completed before its reservation')
+            expected_bytes = copy_state.bytes_at_risk if isinstance(copy_state, GpuClosureCopyPending) else size
+            if parts and (sum(part.size_bytes for part in parts) != expected_bytes
+                          or any(part.at < reserved_at or part.size_bytes <= 0 for part in parts)):
+                raise LedgerUnavailable('The GPU closure copy has invalid part transfers')
+            evidence.gpu_closure_copies.append(copy)
+        copies = evidence.gpu_closure_copies
+        if len({r.copy_id for r in copies}) != len(copies):
+            raise LedgerUnavailable('duplicate GPU closure copy')
     if 'charge_read_failures' in row:
         evidence.charge_read_failures = [
             ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')),
@@ -1517,6 +1647,17 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
                     "owner": r.owner.token if isinstance(r.owner, DeliveryOwner) else ""} for r in state.events],
         "price_refresh_at": state.price_refresh_at, "decision": state.decision,
         "charge_refresh_at": state.charge_refresh_at,
+        **({'gpu_closure_copies': [
+            {'copy_id': r.copy_id, 'trial_id': r.trial.trial_id, 'limit_usd': str(r.trial.limit_usd),
+             'bucket': r.bucket, 'key': r.key, 'size_bytes': r.transfer.size_bytes, 'usd': str(r.transfer.usd),
+             'reserved_at': r.reserved_at,
+             **({'completed_at': r.state.at} if isinstance(r.state, GpuClosureCopyCompleted)
+                else {'bytes_at_risk': r.state.bytes_at_risk}),
+             **({'origin_region': r.route.origin, 'destination_region': r.route.destination}
+                if isinstance(r.route, GpuClosureCopyRoute) else {}),
+             **({'part_transfers': [asdict(part) for part in r.part_transfers]} if r.part_transfers else {}),
+             **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {})}
+            for r in state.gpu_closure_copies]} if state.gpu_closure_copies else {}),
         **({'gate_quota_refusals': [
             {'region': row.pool.region, 'quota_class': row.pool.quota_class.value,
              'live_vcpus_at_refusal': row.live_vcpus_at_refusal, 'at': row.at} for row in state.gate_quota_refusals]}
@@ -1542,6 +1683,8 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'attempt': r.attempt, 'at': r.at, 'expires': r.expires, 'usd_per_hour': str(r.usd_per_hour),
              'allowance_usd': str(r.allowance_usd), 'instance_type': r.instance_type, 'region': r.region,
              'mode': r.mode, 'root_gib': r.root_gib,
+             **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
+                if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
              **({OUTSIDE_DAILY_LIMIT: r.daily_limit.words} if isinstance(r.daily_limit, OutsideDailyLimit) else {}),
              **({'cleanup': {
@@ -1739,6 +1882,8 @@ def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
         else:
             for left, right in _days(max(charge.start, window_start), charge.end, settings.accounting_zone):
                 intervals.append(replace(charge, start=left, end=right, usd=_overlap(charge, left, right)))
+    intervals.extend(charge for row in state.gpu_closure_copies for charge in row.charge(pricing_end, reserve=False)
+                     if charge.start >= window_start)
     intervals.extend(_explorer_charges(state, window_start, pricing_end, relevant_readings))
     established_reconciliations: list[CostReconciliation] = []
     for reading in relevant_readings:
@@ -1784,6 +1929,7 @@ def costs_from_evidence(state: LedgerEvidence, settings: SpendingSettings, now: 
         hana_compute=[r for r in state.hana_compute if r.at <= pricing_end],
         hana_storage=[r for r in state.hana_storage if r.at <= pricing_end],
         unstarted_hana_generations=state.unstarted_hana_generations,
+        gpu_closure_copies=state.gpu_closure_copies,
         charge_read_failures=[r for r in state.charge_read_failures if r.at <= pricing_end],
         cost_explorer_probe_fees=[r for r in state.cost_explorer_probe_fees if r.at <= pricing_end],
         cost_explorer_request_fees=state.cost_explorer_request_fees)
@@ -2224,15 +2370,26 @@ def _run_related_usage(usage_type: str) -> bool:
     ))
 
 
-def _carried_bill_groups(bill: ChargeRead, *, idle: bool) -> tuple[SpendGroupCost, ...]:
+def _carried_bill_groups(bill: ChargeRead, *, idle: bool,
+                         closure_copy_costs: Sequence[tuple[GpuClosureCopyRoute, Decimal]] = ()
+                         ) -> tuple[SpendGroupCost, ...]:
     """Carry saved usage amounts and retain unknown usage."""
     groups: dict[str, Decimal] = dict.fromkeys(SPEND_GROUPS, Decimal(0))
+    copy_costs = dict(closure_copy_costs)
+    copy_usage = {f'{origin}-{destination}-AWS-Out-Bytes': route for route in copy_costs
+                  for origin in REGION_USAGE_PREFIXES.get(route.origin, ()) if origin
+                  for destination in REGION_USAGE_PREFIXES.get(route.destination, ()) if destination}
     for row in bill.usage_types:
         usage_type = row.usage_type
         if 'SpotUsage:' in usage_type or _cost_explorer_request_usage(usage_type):
             continue
         if not idle or not _run_related_usage(usage_type):
-            groups[spend_group(usage_type)] += row.usd
+            carry = row.usd
+            if (route := copy_usage.get(usage_type)) is not None:
+                matched = min(max(Decimal(0), row.usd), copy_costs[route])
+                copy_costs[route] -= matched
+                carry -= matched
+            groups[spend_group(usage_type)] += carry
     groups['other'] += bill.actual_usd - sum((row.usd for row in bill.usage_types), Decimal(0))
     return tuple(SpendGroupCost(group, usd) for group, usd in groups.items())
 
@@ -2289,7 +2446,8 @@ REGION_USAGE_PREFIXES: dict[str, tuple[str, ...]] = {
     'us-east-1': ('', 'USE1'), 'us-east-2': ('USE2',), 'us-west-1': ('USW1',), 'us-west-2': ('USW2',),
     'eu-north-1': ('EUN1',), 'eu-south-1': ('EUS1',), 'eu-south-2': ('EUS2',),
     'ca-central-1': ('CAN1',), 'sa-east-1': ('SAE1',), 'eu-west-1': ('EU',), 'eu-west-2': ('EUW2',),
-    'eu-west-3': ('EUW3',), 'eu-central-1': ('EUC1',), 'ap-south-1': ('APS3',), 'ap-northeast-1': ('APN1',),
+    'eu-west-3': ('EUW3',), 'eu-central-1': ('EUC1',), 'eu-central-2': ('EUC2',),
+    'ap-south-1': ('APS3',), 'ap-northeast-1': ('APN1',),
     'ap-northeast-2': ('APN2',), 'ap-northeast-3': ('APN3',), 'ap-southeast-1': ('APS1',), 'ap-southeast-2': ('APS2',)}
 
 
@@ -2450,6 +2608,15 @@ def trial_gate_cost(reservation: GateReservation, minimum_seconds: int) -> Decim
             / Decimal(3600) + reservation.allowance_usd)
 
 
+def _gpu_trial_budget(state: LedgerEvidence, trial: GateTrialBudget, minimum_seconds: int) -> tuple[Decimal, Decimal]:
+    gates = [(row, row.trial) for row in state.gate_reservations
+             if isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == trial.trial_id]
+    copies = [row for row in state.gpu_closure_copies if row.trial.trial_id == trial.trial_id]
+    limit = min([trial.limit_usd, *(budget.limit_usd for _, budget in gates), *(row.trial.limit_usd for row in copies)])
+    total = sum((trial_gate_cost(row, minimum_seconds) for row, _ in gates), Decimal(0))
+    return limit, total + sum((row.transfer.usd for row in copies), Decimal(0))
+
+
 def gate_compute_intervals(state: LedgerEvidence, now: int, minimum_seconds: int, *,
                            reserve: bool = False) -> tuple[ChargedInterval, ...]:
     intervals: list[ChargedInterval] = []
@@ -2606,7 +2773,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         base_costs: tuple[ChargedInterval, ...] = ()
         estimate_older = older
     else:
-        base = _charges(replace(state, gate_reservations=[], hana_compute=[], hana_storage=[]),
+        base = _charges(replace(state, gate_reservations=[], hana_compute=[], hana_storage=[], gpu_closure_copies=[]),
                         utc_settings, now, require_fresh=False)
         base_older = tuple(row for row in base.intervals if row.kind == 'instance')
         older = base_older if latest is None else older_compute_intervals(base_older, readings, settings, now)
@@ -2632,6 +2799,15 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
     estimate_older_days: dict[int, list[ChargedInterval]] = {}
     for charge in estimate_older:
         estimate_older_days.setdefault(charge.start // 86400, []).append(charge)
+    copy_days: dict[int, list[ChargedInterval]] = {}
+    completed_copy_costs: dict[int, dict[GpuClosureCopyRoute, Decimal]] = {}
+    for copy in state.gpu_closure_copies:
+        for charge in copy.charge(now, reserve=reserve):
+            day_index = charge.start // 86400
+            copy_days.setdefault(day_index, []).append(charge)
+            if isinstance(copy.state, GpuClosureCopyCompleted) and isinstance(copy.route, GpuClosureCopyRoute):
+                costs = completed_copy_costs.setdefault(day_index, {})
+                costs[copy.route] = costs.get(copy.route, Decimal(0)) + charge.usd
     hana_readings = () if reserve else readings
     # Older storage is already in the newest bill's account-wide storage estimate.
     hana_storage = [r for r in state.hana_storage if latest is None or reserve or r.at >= latest.period_end]
@@ -2698,7 +2874,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     if exposures is None:
                         exposures = tuple(state.run_exposures(settings.observation_max_age_seconds))
                     idle = _uses_idle_bill_carry(key, start, end, newest, saved_days, exposures)
-                for group in _carried_bill_groups(newest, idle=idle):
+                for group in _carried_bill_groups(newest, idle=idle,
+                        closure_copy_costs=tuple(completed_copy_costs.get(newest.period_start // 86400, {}).items())):
                     groups[group.group] += group.usd
                 include(ChargedInterval(start, end, sum(groups.values(), Decimal(0)), 'newest bill non-compute', 'fixed'))
             else:
@@ -2716,6 +2893,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         if bill is None:
             for charge in hana:
                 groups['storage' if charge.kind == 'fixed' else 'kept-machine compute'] += _overlap(charge, start, end)
+                include(charge)
+            for charge in copy_days.get(day_index, ()):
+                groups['data transfer'] += charge.usd
                 include(charge)
         for reservation in reservations:
             if isinstance(reservation.state, GateAbsent):
@@ -2864,10 +3044,18 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
     # The daily count leaves out the runs outside the daily limit; the monthly count keeps them.
     day_bounds = period_bounds(day, zone)
     outside = outside_daily_limit_sources(state.gate_reservations)
+    outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
     outside_usage = sum((_overlap(charge, *day_bounds) for charge in costs.intervals if charge.source in outside),
                         Decimal(0))
     outside_future, _month = gate_future_costs(replace(state, gate_reservations=[
         row for row in state.gate_reservations if isinstance(row.daily_limit, OutsideDailyLimit)]), settings, now)
+    for row in state.gpu_closure_copies:
+        for charge in row.charge(now, reserve=True):
+            if charge.start != now:
+                continue
+            monthly_fixed += charge.usd
+            if isinstance(row.daily_limit, CountedInDailyLimit):
+                daily_fixed += charge.usd
     return (for_window(costs.daily.usd - outside_usage, daily_fixed - outside_future, day_bounds),
             for_window(costs.monthly.usd, monthly_fixed, _month_bounds(day, zone)))
 
@@ -3039,6 +3227,88 @@ def _read_hana_exclusions(state: LedgerEvidence, directory: Path) -> None:
         state.unstarted_hana_generations = journal.unstarted_exposures([row.generation for row in state.hana_compute])
 
 
+def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
+    try:
+        row = mapping(cast(object, json.loads(record.read_text())))
+        if row.get('region') == region and row.get('key') == key:
+            pid = nonnegative_integer(row, 'pid')
+            start = text(row, 'start')
+            if pid > 0 and process_start.process_start(pid) == process_start.Started(start):
+                since = datetime.fromtimestamp(instant(row, 'since'), UTC)
+                return f'trial {text(row, "trial")} ({text(row, "action")} since {since:%Y-%m-%d %H:%M:%S UTC})'
+    except (OSError, ValueError, OverflowError):
+        pass
+    return 'an unknown holder'
+
+
+@dataclass(frozen=True)
+class NoGpuInputWaitRecord:
+    pass
+
+
+NO_GPU_INPUT_WAIT_RECORD = NoGpuInputWaitRecord()
+
+
+@dataclass(frozen=True)
+class _GpuInputWaitRecord:
+    path: Path
+    action: Literal['copy', 'upload', 'setup']
+    region: str
+    key: str
+
+
+@contextmanager
+def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
+                       holder: Callable[[], str], *,
+                       wait_record: _GpuInputWaitRecord | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD
+                       ) -> Generator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as lock:
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            started = time.monotonic()
+            try:
+                now = clock()
+                if isinstance(wait_record, _GpuInputWaitRecord):
+                    row = {'action': wait_record.action, 'region': wait_record.region, 'key': wait_record.key,
+                           'since': int(now), **_gpu_process_identity()}
+                    write_text_atomic(wait_record.path, json.dumps(row) + '\n')
+                at = datetime.fromtimestamp(now, UTC)
+                print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}', file=sys.stderr, flush=True)
+                fcntl.flock(lock, mode)
+            finally:
+                if isinstance(wait_record, _GpuInputWaitRecord):
+                    wait_record.path.unlink(missing_ok=True)
+            elapsed = time.monotonic() - started
+            at = datetime.fromtimestamp(clock(), UTC)
+            print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s', file=sys.stderr, flush=True)
+        yield
+
+
+def _gpu_process_identity() -> dict[str, int | str | None]:
+    pid = os.getpid()
+    identity = process_start.process_start(pid)
+    return {'pid': pid, 'start': identity.start if isinstance(identity, process_start.Started) else None}
+
+
+@contextmanager
+def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial: str,
+                       action: Literal['copy', 'upload', 'setup'], region: str, key: str, *,
+                       wait_file: Path | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD) -> Generator[None]:
+    record = path.with_suffix('.holder')
+    wait_record = _GpuInputWaitRecord(wait_file, action, region, key) if isinstance(wait_file, Path) else wait_file
+    with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key),
+                            wait_record=wait_record):
+        try:
+            row = {'trial': trial, 'action': action, 'region': region, 'key': key, 'since': int(clock()),
+                   **_gpu_process_identity()}
+            write_text_atomic(record, json.dumps(row) + '\n')
+            yield
+        finally:
+            record.unlink(missing_ok=True)
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3090,8 +3360,7 @@ class CostLedger:
         from scripts.aws_target import key_refusal
 
         hana_settings = conf.read_or_repository('hana_aws')
-        gate_settings = conf.read_or_repository('cloud_gate')
-        if not isinstance(aws_switch(gate_settings, hana_settings), AwsOn):
+        if not isinstance(aws_switch('claude-aws', 'hana-aws', 'hana-gpu'), AwsOn):
             return False
         if isinstance(key_refusal.read(self.directory), key_refusal.KeyRefused):
             return False
@@ -3308,14 +3577,19 @@ class CostLedger:
         state.gate_reservations = priced
         _correct_allowance_estimates(state, readings, now)
 
-    def priced_snapshot(self, now: int) -> LedgerEvidence:
-        """Read current bill prices without publishing ledger changes."""
+    def _reconciled_snapshot(self, now: int) -> LedgerEvidence:
         state = self.read_snapshot()
+        _ = self.reconcile_gpu_closure_copies(state, now)
+        return state
+
+    def priced_snapshot(self, now: int) -> LedgerEvidence:
+        """Reconcile and price the saved evidence without publishing changes."""
+        state = self._reconciled_snapshot(now)
         self.price_gates(state, self.read_bills(), now)
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
-        state = self.read_snapshot()
+        state = self._reconciled_snapshot(now)
         readings = self.read_bills()
         journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
@@ -3333,7 +3607,7 @@ class CostLedger:
     def accrued_cost(self, settings_path: Path, now: int, *,
                      window: Literal['day', 'month']) -> AccruedCost:
         """Return the admission guard's limit_count, equal to cost plus reserves."""
-        state = self.read_snapshot()
+        state = self._reconciled_snapshot(now)
         settings = read_settings(settings_path)
         pricing_reads: list[ChargeRead] = []
         strict_reads: list[tuple[str, _ChargeReadHistory]] = []
@@ -3399,9 +3673,171 @@ class CostLedger:
             self.deliver_limit_notices(settings_path, request.at, notify)
         return result
 
+    def reserve_gpu_closure_copy(self, settings_path: Path, request: GpuClosureCopy) -> GpuClosureCopy | GateCapReached:
+        """Reserve the transfer before S3 receives the copy request."""
+        result = self._reserve_gpu_closure_copy_locked(settings_path, request)
+        if isinstance(result, GateCapReached) and result.reason in LIMIT_REASONS:
+            self.deliver_limit_notices(settings_path, request.reserved_at)
+        return result
+
+    def _reserve_gpu_closure_copy_locked(self, settings_path: Path, request: GpuClosureCopy
+                                         ) -> GpuClosureCopy | GateCapReached:
+        if not isinstance(request.state, GpuClosureCopyPending) or request.trial.limit_usd <= 0:
+            raise LedgerUnavailable('The GPU closure copy reservation is invalid')
+        now = request.reserved_at
+        with self._locked() as state:
+            settings = read_settings(settings_path)
+            self.price_gates(state, self.read_bills(), now)
+            if self.reconcile_gpu_closure_copies(state, now):
+                self._save(state)
+            limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
+            if total + request.transfer.usd > limit:
+                return GateCapReached('gpu_size_trial_limit_usd')
+            costs = _charges(state, settings, now, current_window=True, require_fresh=False)
+            request = replace(request, reserved_at=now, trial=GateTrialBudget(request.trial.trial_id, limit))
+            state.gpu_closure_copies.append(request)
+            breach = self.reservation_breach(state, settings, now, costs, daily_limit=request.daily_limit)
+            if isinstance(breach, LimitBreach):
+                _ = state.gpu_closure_copies.pop()
+                record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, now)
+                self._save(state)
+                return GateCapReached(breach.reason)
+            self._save(state)
+            return request
+
+    @property
+    def _gpu_upload_directory(self) -> Path:
+        return self.directory / 'gpu-size-trial' / 'uploads'
+
+    def _gpu_input_lock_path(self, region: str, key: str) -> Path:
+        name = sha256(f'{region}\0{key}'.encode()).hexdigest()
+        return self._gpu_upload_directory.with_name('input-locks') / (name + '.lock')
+
+    @contextmanager
+    def gpu_bucket_writes(self, label: str, clock: Callable[[], float]) -> Generator[None]:
+        """Keep teardown exclusive while workers write to buckets."""
+        with _gpu_transfer_lock(self._gpu_upload_directory / 'controller.lock', fcntl.LOCK_SH, label, clock,
+                                lambda: 'an older worker'):
+            yield
+
+    @contextmanager
+    def gpu_bucket_setup(self, region: str, bucket: str, *, trial: str,
+                         clock: Callable[[], float]) -> Generator[None]:
+        path = self._gpu_upload_directory.with_name('buckets') / region / 'controller.lock'
+        label = f'GPU input bucket {bucket} in {region}'
+        with (_gpu_recorded_lock(path, label, clock, trial, 'setup', region, bucket),
+              self.gpu_bucket_writes(label + ' controller', clock)):
+            yield
+
+    @contextmanager
+    def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
+                          clock: Callable[[], float],
+                          wait_file: Path | NoGpuInputWaitRecord = NO_GPU_INPUT_WAIT_RECORD) -> Generator[None]:
+        """Hold one input lock before the account lock."""
+        path = self._gpu_input_lock_path(region, key)
+        label = f'GPU input {key} in {region}'
+        with (_gpu_recorded_lock(path, label, clock, trial, action, region, key, wait_file=wait_file),
+              self.gpu_bucket_writes(label + ' controller', clock)):
+            if action == 'copy':
+                with self._locked() as state:
+                    if self._settle_abandoned_gpu_closure_copies(state, int(clock()), held=(region, key)):
+                        self._save(state)
+            yield
+
+    def reconcile_gpu_closure_copies(self, state: LedgerEvidence, now: int) -> bool:
+        """Settle abandoned copy reservations in the supplied evidence."""
+        return self._settle_abandoned_gpu_closure_copies(state, now)
+
+    def _settle_abandoned_gpu_closure_copies(self, state: LedgerEvidence, now: int, *,
+                                           held: tuple[str, str] | Literal['probe all'] = 'probe all') -> bool:
+        pending = [(index, row) for index, row in enumerate(state.gpu_closure_copies)
+                   if isinstance(row.state, GpuClosureCopyPending) and row.reserved_at <= now]
+        if not pending:
+            return False
+        # An older worker uses the controller lock in exclusive mode for every copy.
+        with suppress(FileNotFoundError):
+            with (self._gpu_upload_directory / 'controller.lock').open('r') as controller:
+                try:
+                    fcntl.flock(controller, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+        changed = False
+        for index, row in reversed(pending):
+            if isinstance(row.route, GpuClosureCopyRoute):
+                target = (row.route.destination, row.key)
+                # Under the account lock, probe other inputs without waiting.
+                if target != held and probe_existing_exclusive(self._gpu_input_lock_path(*target)) is LockAvailability.HELD:
+                    continue
+            self._settle_interrupted_copy(state, index, row, now)
+            changed = True
+        return changed
+
+    @staticmethod
+    def _gpu_closure_copy_index(state: LedgerEvidence, identity: GpuClosureCopyIdentity) -> int:
+        for index, row in enumerate(state.gpu_closure_copies):
+            if row.identity == identity:
+                return index
+        raise LedgerUnavailable('The GPU closure copy has no matching reservation')
+
+    @staticmethod
+    def _settle_interrupted_copy(state: LedgerEvidence, index: int, row: GpuClosureCopy, at: int) -> None:
+        if isinstance(row.state, GpuClosureCopyCompleted):
+            return
+        size = row.state.bytes_at_risk
+        if size == 0:
+            _ = state.gpu_closure_copies.pop(index)
+        else:
+            transfer = (row.transfer if size == row.transfer.size_bytes else
+                        GpuBundleTransfer(size, row.transfer.usd * size / row.transfer.size_bytes))
+            parts = row.part_transfers or (GpuClosureCopyPartTransfer(row.reserved_at, size),)
+            state.gpu_closure_copies[index] = replace(row, state=GpuClosureCopyCompleted(at),
+                                                      transfer=transfer, part_transfers=parts)
+
+    def start_gpu_closure_copy_part(self, identity: GpuClosureCopyIdentity, end_byte: int, at: int) -> None:
+        """Save the bytes and request time before S3 can transfer the part."""
+        with self._locked() as state:
+            index = self._gpu_closure_copy_index(state, identity)
+            row = state.gpu_closure_copies[index]
+            if not isinstance(row.state, GpuClosureCopyPending) or not row.state.bytes_at_risk < end_byte <= row.transfer.size_bytes:
+                raise LedgerUnavailable('The GPU closure copy part differs from its reservation')
+            part = GpuClosureCopyPartTransfer(max(at, row.reserved_at), end_byte - row.state.bytes_at_risk)
+            state.gpu_closure_copies[index] = replace(row, state=GpuClosureCopyPending(end_byte),
+                                                      part_transfers=(*row.part_transfers, part))
+            self._save(state)
+
+    def finish_gpu_closure_copy_part(self, identity: GpuClosureCopyIdentity, end_byte: int, at: int) -> None:
+        """Save the transfer time from the part reply."""
+        with self._locked() as state:
+            index = self._gpu_closure_copy_index(state, identity)
+            row = state.gpu_closure_copies[index]
+            if (not isinstance(row.state, GpuClosureCopyPending) or row.state.bytes_at_risk != end_byte
+                    or not row.part_transfers):
+                raise LedgerUnavailable('The GPU closure copy reply differs from the part request')
+            part = replace(row.part_transfers[-1], at=max(at, row.reserved_at))
+            state.gpu_closure_copies[index] = replace(row, part_transfers=(*row.part_transfers[:-1], part))
+            self._save(state)
+
+    def interrupt_gpu_closure_copy(self, identity: GpuClosureCopyIdentity, at: int) -> None:
+        with self._locked() as state:
+            index = self._gpu_closure_copy_index(state, identity)
+            self._settle_interrupted_copy(state, index, state.gpu_closure_copies[index], at)
+            self._save(state)
+
+    def complete_gpu_closure_copy(self, identity: GpuClosureCopyIdentity, at: int) -> GpuClosureCopy:
+        with self._locked() as state:
+            index = self._gpu_closure_copy_index(state, identity)
+            row = state.gpu_closure_copies[index]
+            if isinstance(row.state, GpuClosureCopyPending):
+                row = replace(row, state=GpuClosureCopyCompleted(at))
+                state.gpu_closure_copies[index] = row
+                self._save(state)
+            return row
+
     def _reserve_gate_locked(self, settings_path: Path, request: GateReservation
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:
         with self._locked() as state:
+            if self.reconcile_gpu_closure_copies(state, request.at):
+                self._save(state)
             for previous in state.gate_reservations:
                 if previous.attempt == request.attempt:
                     if isinstance(previous.state, (GateAbsent, GateTerminated)):
@@ -3411,16 +3847,9 @@ class CostLedger:
             if isinstance(request.trial, GateTrialBudget):
                 if request.mode != 'gpu-size-trial' or not request.trial.trial_id or request.trial.limit_usd <= 0:
                     raise LedgerUnavailable('The GPU trial budget is invalid')
-                previous_trials = [row for row in state.gate_reservations
-                    if isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == request.trial.trial_id]
-                limit = min([request.trial.limit_usd, *(row.trial.limit_usd for row in previous_trials
-                                                       if isinstance(row.trial, GateTrialBudget))])
-                trial_id = request.trial.trial_id
-                request = replace(request, trial=GateTrialBudget(trial_id, limit))
                 self.price_gates(state, self.read_bills(), request.at)
-                scoped = [row for row in state.gate_reservations
-                    if isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == trial_id]
-                total = sum((trial_gate_cost(row, settings.box_minimum_seconds) for row in scoped), Decimal(0))
+                limit, total = _gpu_trial_budget(state, request.trial, settings.box_minimum_seconds)
+                request = replace(request, trial=GateTrialBudget(request.trial.trial_id, limit))
                 if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                     return GateCapReached('gpu_size_trial_limit_usd')
             breach = self._book_gate(state, settings, request)
@@ -3433,6 +3862,7 @@ class CostLedger:
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
+        _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
         return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
 
     def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
@@ -3447,6 +3877,8 @@ class CostLedger:
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
         """Check the pending booking against the current account bill."""
         with self._locked() as state:
+            if self.reconcile_gpu_closure_copies(state, now):
+                self._save(state)
             booking = self._launchable_gate(state, attempt)
             if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
                 raise LedgerUnavailable('The gate booking cannot launch a box')
@@ -3536,6 +3968,7 @@ class CostLedger:
         zone = settings.accounting_zone
         daily, monthly = spending_periods(intervals, zone)
         outside = outside_daily_limit_sources(state.gate_reservations)
+        outside |= frozenset(row.source for row in state.gpu_closure_copies if isinstance(row.daily_limit, OutsideDailyLimit))
         counted, _months = spending_periods(tuple(charge for charge in intervals if charge.source not in outside), zone)
         for day in daily if isinstance(daily_limit, CountedInDailyLimit) else ():
             amount = counted.get(day, Decimal(0))
@@ -4134,6 +4567,7 @@ class CostLedger:
                 purpose: SpendingPurpose, now: int, *, placement_preview: bool = False) -> SpendingDecision:
         evidence = GuardEvidence(purpose, (), CostEvidenceUnavailable("costs have not been validated"))
         try:
+            _ = self.reconcile_gpu_closure_copies(state, now)
             settings = read_settings(settings_path)
             evidence = GuardEvidence(purpose, settings.limits, evidence.costs, settings)
             readings = self.read_bills()
@@ -4535,7 +4969,8 @@ class GateSpendingReader:
                             events=source.events.copy(), decision=deepcopy(source.decision),
                             compute_requests=source.compute_requests.copy(), gate_reservations=source.gate_reservations.copy(),
                             hana_compute=source.hana_compute.copy(), hana_storage=source.hana_storage.copy(),
-                            hana_attempts=source.hana_attempts.copy(), gate_quota_refusals=source.gate_quota_refusals.copy())
+                            hana_attempts=source.hana_attempts.copy(), gate_quota_refusals=source.gate_quota_refusals.copy(),
+                            gpu_closure_copies=source.gpu_closure_copies.copy())
             _read_hana_exclusions(state, self._book.directory)
             return GateSpendingSnapshot(state, saved.version, self._read_launch_history())
         except SpendingInputsChanged:
@@ -4639,6 +5074,7 @@ class GateSpendingReader:
         state = snapshot.evidence
         settings = read_settings(settings_path)
         now = request.at
+        _ = self._book.reconcile_gpu_closure_copies(state, now)
         readings, histories = self._read_bills()
         if any(is_billed_day(row) and row.period_end <= now for row in readings):
             fixed = (Decimal(0), Decimal(0))

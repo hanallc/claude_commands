@@ -20,18 +20,20 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stdout, redirect_stderr
 from pathlib import Path
 from threading import Event, current_thread
-from typing import cast, override
+from types import SimpleNamespace
+from typing import Literal, Protocol, cast, override
 from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
-from scripts.lib import build_folders, build_copies, cargo_output, copy_record, git_files, process_group, scratch, session_folder, time_limit
+from scripts.lib import build_folders, build_copies, cargo_output, copy_record, git_files, process_group, scratch, session_folder
 from scripts.lint import sweep
 
 from scripts.lib import conf
@@ -48,6 +50,12 @@ MAKER_ID = fixture_runtime_id("scratch-Claude-session")
 
 RUN = "run:2a858b68-0f9a-4af2-b3cf-a776e6b180cb"
 ROW = "row:cargo-liner-C54"
+
+
+class _CheckedRecoveryScan(Protocol):
+    def __call__(self, tree: build_folders.AuthorizedRemovalParent, checkouts: tuple[git_files.Checkout, ...],
+                 previous: git_files.RecordedRemovalFiles | git_files.LegacyRemovalFiles, *,
+                 metadata_only: bool) -> dict[Path, git_files.RemovalEntry]: ...
 
 
 def setUpModule() -> None:
@@ -211,16 +219,16 @@ class ScratchTests(unittest.TestCase):
     def test_copy_removal_rechecks_child_leases_after_writing_its_intent(self) -> None:
         path = self.copy()
         child = path / "late"
-        write_record = scratch.atomic_record
+        write_record = build_folders.write_checked_removal_text
 
-        def allocate_late(destination: Path, fields: object) -> None:
-            write_record(destination, fields)
-            if destination == scratch.removal_mark(path):
+        def allocate_late(parent: build_folders.AuthorizedRemovalParent, name: str, text: str) -> None:
+            write_record(parent, name, text)
+            if parent.path == path.parent and name == scratch.removal_mark(path).name:
                 child.mkdir()
                 lock = self.enterContext((path / "late.lock").open("wb"))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        with mock.patch.object(scratch, "atomic_record", side_effect=allocate_late):
+        with mock.patch.object(build_folders, "write_checked_removal_text", side_effect=allocate_late):
             result = self.removal_attempt(path, "gate:copy")
         self.assertEqual(result, scratch.KeptFolder(path, scratch.BUSY_REASON))
         self.assertTrue(child.is_dir())
@@ -343,6 +351,10 @@ class ScratchTests(unittest.TestCase):
         transport.chmod(0o700)
         self.git(clone, "config", "remote.origin.uploadpack", shlex.quote(str(transport)))
 
+    @property
+    def checked_remote_capture(self) -> Callable[..., subprocess.CompletedProcess[str]]:
+        return cast(Callable[..., subprocess.CompletedProcess[str]], getattr(scratch, "_capture_checked_git"))
+
     def test_removal_accepts_a_detached_head_equal_to_an_advertised_tip(self) -> None:
         task = "gate:stale-remote"
         path, origin = self.copy_with_published_head("stale-remote", task)
@@ -395,15 +407,23 @@ class ScratchTests(unittest.TestCase):
                 self.git(folder, "merge-base", "--is-ancestor", "refs/remotes/origin/main", "HEAD")
             remove(folder)
 
+        read_remote = self.checked_remote_capture
+        queries: list[str] = []
+
+        def capture(held: git_files.HeldGitCheckout, arguments: tuple[str, ...], *,
+                    deadline: float, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+            self.assertTrue(os.path.samestat(os.fstat(held.worktree), path.stat()))
+            self.assertEqual(arguments[:-1], ("ls-remote", "--"))
+            queries.append(arguments[-1])
+            return read_remote(held, arguments, deadline=deadline, env=env)
+
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_GLOBAL": str(global_git),
                                            "GIT_TRACE": str(trace), "GIT_TRACE_PACKET": str(packet_trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query,
+              mock.patch.object(scratch, "_capture_checked_git", side_effect=capture),
               mock.patch.object(scratch, "remove", side_effect=check_then_remove)):
             self.assertIsInstance(self.removal_attempt(path, task), scratch.RemovedCopy)
         self.assertFalse(path.exists())
-        self.assertEqual(query.call_count, 2)
-        for remote in ("backup", "origin"):
-            query.assert_any_call(["git", "-C", str(path), "ls-remote", "--", remote], deadline=mock.ANY, env=mock.ANY)
+        self.assertCountEqual(queries, ("backup", "origin"))
         self.assertIn("refs/tags/published^{}", subprocess.check_output(
             ["git", "ls-remote", str(backup)], text=True))
 
@@ -454,7 +474,7 @@ class ScratchTests(unittest.TestCase):
                                       source_commit=base, copy_commit=tip, target_mode="none",
                                       seed_source="", borrows_from="", crate_run=str(manifest))
                 with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}),
-                      mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query,
+                      mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query,
                       mock.patch.object(copies, "rescue_workspace", wraps=copies.rescue_workspace) as rescue):
                     self.assertIsInstance(self.removal_attempt(path, task), scratch.RemovedCopy)
                 query.assert_called_once()
@@ -496,7 +516,7 @@ class ScratchTests(unittest.TestCase):
                     self.git(path, "remote", "set-url", "origin", url)
 
                 with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}),
-                      mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+                      mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
                     result = self.removal_attempt(root, task)
                 self.assertIsInstance(result, scratch.KeptFolder)
                 assert isinstance(result, scratch.KeptFolder)
@@ -550,7 +570,7 @@ class ScratchTests(unittest.TestCase):
                         _ = alternate.write_text(f"{target}\n")
                 previous = self.git_object_files(path)
                 with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}),
-                      mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+                      mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
                     outcome = scratch.remove_folder(path)
                 if dependency == "independent alternate":
                     self.assertEqual(outcome, scratch.RemovedCopy())
@@ -610,7 +630,7 @@ class ScratchTests(unittest.TestCase):
         trace.touch()
 
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+              mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
             result = self.removal_attempt(path, task)
         self.assertEqual(result, scratch.RemoteKeptFolder(path, f"{path}: it has commits that are on no remote"))
         query.assert_called_once()
@@ -701,7 +721,7 @@ class ScratchTests(unittest.TestCase):
                         self.git(repo, "checkout", "-q", "-")
 
                 with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-                      mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query,
+                      mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query,
                       mock.patch.object(scratch, "save_cargo_outputs", return_value=(saved,)),
                       mock.patch.object(scratch, "clean_cargo_outputs", side_effect=change_refs)):
                     result = scratch.remove_folder(path)
@@ -777,7 +797,7 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         trace = self.base / "git.trace"
         trace.touch()
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+              mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
             outcome = scratch.remove_folder(path, dry_run=True)
         self.assertIsInstance(outcome, scratch.KeptFolder)
         assert isinstance(outcome, scratch.KeptFolder)
@@ -796,7 +816,7 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         trace.touch()
         self.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main")
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+              mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
             self.assertIsInstance(self.removal_attempt(path, task), scratch.RemovedCopy)
         self.assertNotIn("built-in: git fetch ", trace.read_text())
         self.assertNotIn("built-in: git ls-remote ", trace.read_text())
@@ -811,7 +831,7 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         trace = self.base / "git.trace"
         trace.touch()
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+              mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
             result = scratch.remove_folder(path)
         self.assertEqual(result, scratch.KeptFolder(path, f"{path}: it has commits that are on no remote"))
         self.assertNotIn("built-in: git fetch ", trace.read_text())
@@ -825,23 +845,70 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         self.git(source, "worktree", "add", "--detach", "-q", str(path))
         lock = path.with_suffix(".lock")
         checks: list[Path] = []
+        registration = source / ".git/worktrees" / path.name
+        remove = build_folders.remove_build_folder
 
-        def check_registration_removal(*args: object, **kwargs: object) -> object:
-            if (args and args[0] == ["git", "--git-dir", str(source / ".git"), "worktree", "remove",
-                                    "--force", "--force", str(path)] and kwargs.get("check") is False):
+        def check_registration_removal(target: Path, **_kwargs: object) -> object:
+            if target == registration:
                 with build_folders.folder_removal_lease(path, wait=False) as lease:
                     self.assertIsInstance(lease, build_folders.RemovalLockHeld)
                 checks.append(path)
             return cast(object, mock.DEFAULT)
 
         self.assertFalse(lock.exists())
-        with mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=check_registration_removal):
+        with mock.patch.object(build_folders, "remove_build_folder", wraps=remove, side_effect=check_registration_removal):
             self.assertEqual(scratch.remove_folder(path), scratch.RemovedCopy())
 
         self.assertEqual(checks, [path])
         self.assertFalse(path.exists())
         self.assertFalse(lock.exists())
         self.assertFalse((source / ".git/worktrees" / path.name).exists())
+
+    def test_registration_move_after_final_review_keeps_the_intent(self) -> None:
+        source, _ = self.copy_with_published_head("linked-source")
+        path = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(path))
+        registration = git_files.at(path).git_dir
+        moved = source.with_name("moved-source")
+        rename = cast(Callable[[int, str, str], None], getattr(build_folders, "_rename_without_replacing"))
+        swaps: list[Path] = []
+
+        def move_common(directory: int, old: str, new: str) -> None:
+            rename(directory, old, new)
+            if old == path.name and not swaps:
+                swaps.append(source.rename(moved))
+
+        with mock.patch.object(build_folders, "_rename_without_replacing", side_effect=move_common):
+            result = scratch.remove_folder(path)
+        self.assertEqual(swaps, [moved])
+        self.assertIsInstance(result, scratch.KeptFolder)
+        self.assertTrue(path.is_dir())
+        self.assertTrue(scratch.removal_mark(path).is_file())
+        self.assertTrue((moved / registration.relative_to(source) / "HEAD").is_file())
+
+    def test_retry_keeps_the_intent_if_the_common_parent_moves_after_source_deletion(self) -> None:
+        source, _ = self.copy_with_published_head("linked-source")
+        path = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(path))
+        registration = git_files.at(path).git_dir
+        moved = source.with_name("moved-source")
+        remove = build_folders.CheckedRemovalTree.remove
+
+        def move_common(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False,
+                        metadata_last: Collection[str] = ()) -> None:
+            remove(tree, repair_access=repair_access, metadata_last=metadata_last)
+            if tree.authority.path == path.parent:
+                _ = source.rename(moved)
+
+        with mock.patch.object(build_folders.CheckedRemovalTree, "remove", move_common):
+            self.assertIsInstance(scratch.remove_folder(path), scratch.KeptFolder)
+        self.assertFalse(path.exists())
+        intent = scratch.removal_mark(path)
+        self.assertTrue(intent.is_file())
+        with self.assertRaisesRegex(scratch.ScratchError, "cannot prove"):
+            scratch.remove_marked(path)
+        self.assertTrue(intent.is_file())
+        self.assertTrue((moved / registration.relative_to(source) / "HEAD").is_file())
 
     def test_retry_clears_the_git_registration_left_by_sigkill_after_staging(self) -> None:
         source, _ = self.copy_with_published_head("linked-source")
@@ -878,16 +945,16 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         [staged] = [entry for entry in path.parent.glob(".removing-*") if entry.is_dir()]
         checks: list[Path] = []
 
-        def check_removal(*args: object, **_kwargs: object) -> object:
-            if args and args[0] == ["git", "--git-dir", str(source / ".git"), "worktree", "remove",
-                                    "--force", "--force", str(path)]:
+        def check_removal(target: Path, **_kwargs: object) -> object:
+            if target == registration:
                 with build_folders.folder_removal_lease(path, wait=False) as lease:
                     self.assertIsInstance(lease, build_folders.RemovalLockHeld)
                 self.assertTrue(mark.is_file())
                 checks.append(path)
             return cast(object, mock.DEFAULT)
 
-        with mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=check_removal):
+        with mock.patch.object(build_folders, "remove_build_folder", wraps=build_folders.remove_build_folder,
+                               side_effect=check_removal):
             self.assertEqual(scratch.remove_folder(path), scratch.RemovedCopy())
         self.assertEqual(checks, [path])
         self.assertFalse(staged.exists())
@@ -968,6 +1035,23 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertFalse(scratch.removal_mark(second).exists())
         self.assertFalse(scratch.cargo_removal_mark(second).exists())
 
+    def test_absent_source_recovery_requires_a_checked_parent(self) -> None:
+        actual = self.base / "actual"
+        actual.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        source = alias / "absent"
+        task = scratch.removal_mark(source)
+        cargo = scratch.cargo_removal_mark(source)
+        scratch.atomic_record(task, {"task": "gate:absent"})
+        scratch.atomic_record(cargo, [])
+
+        with self.assertRaises(OSError):
+            scratch.finish_removal(source)
+
+        self.assertTrue(task.is_file())
+        self.assertTrue(cargo.is_file())
+
     def test_absent_sources_finish_cargo_recovery_before_task_evidence(self) -> None:
         for entry in ("task", "selected", "scan"):
             with self.subTest(entry=entry):
@@ -992,19 +1076,19 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                 self.assertTrue(cargo_mark.is_file())
                 self.assertTrue(task_mark.is_file())
                 events: list[str] = []
-                unlink = Path.unlink
+                unlink = os.unlink
 
-                def observe_unlink(mark: Path, *, missing_ok: bool = False) -> None:
-                    if mark in (cargo_mark, task_mark):
-                        events.append("cargo" if mark == cargo_mark else "task")
-                        if mark == cargo_mark:
+                def observe_unlink(mark: str | Path, *, dir_fd: int | None = None) -> None:
+                    if dir_fd is not None and mark in (cargo_mark.name, task_mark.name):
+                        events.append("cargo" if mark == cargo_mark.name else "task")
+                        if mark == cargo_mark.name:
                             self.assertTrue(task_mark.is_file())
-                    unlink(mark, missing_ok=missing_ok)
+                    unlink(mark, dir_fd=dir_fd)
 
                 pending = scratch.pending_removal(path)
                 assert isinstance(pending, copy_record.Registered)
                 with (mock.patch.object(scratch, "clean_cargo_outputs"),
-                      mock.patch.object(Path, "unlink", observe_unlink)):
+                      mock.patch.object(os, "unlink", observe_unlink)):
                     if entry == "task":
                         self.assertIsInstance(self.removal_attempt(path, task), scratch.RemovedCopy)
                     elif entry == "selected":
@@ -1014,6 +1098,139 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                 self.assertEqual(events, ["cargo", "task"])
                 self.assertFalse(cargo_mark.exists())
                 self.assertFalse(task_mark.exists())
+
+    def test_removal_finishes_marks_in_the_checked_parent_after_a_link_swap(self) -> None:
+        parent = self.base / "scratch-parent"
+        path = parent / "checkout"
+        path.mkdir(parents=True)
+        task_mark = scratch.removal_mark(path)
+        cargo_mark = scratch.cargo_removal_mark(path)
+        scratch.atomic_record(cargo_mark, [])
+        moved = self.base / "moved-scratch-parent"
+        replacement = self.base / "replacement-scratch-parent"
+        replacement.mkdir()
+        scratch.atomic_record(replacement / task_mark.name, {"task": "gate:keep"})
+        scratch.atomic_record(replacement / cargo_mark.name, [])
+        finish = scratch.finish_removal
+
+        def swap_before_completion(source: Path, *, cargo_cleaned: bool = False) -> None:
+            _ = parent.rename(moved)
+            parent.symlink_to(replacement, target_is_directory=True)
+            finish(source, cargo_cleaned=cargo_cleaned)
+
+        with mock.patch.object(scratch, "finish_removal", side_effect=swap_before_completion):
+            self.assertEqual(scratch.remove_folder(path), scratch.RemovedCopy())
+        self.assertFalse((moved / task_mark.name).exists())
+        self.assertFalse((moved / cargo_mark.name).exists())
+        self.assertTrue((replacement / task_mark.name).is_file())
+        self.assertTrue((replacement / cargo_mark.name).is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "Uses Linux descriptor paths for Git.")
+    def test_removal_reviews_unsaved_work_in_the_original_after_a_parent_swap(self) -> None:
+        parent = self.base / "parent"
+        replacement = self.base / "replacement"
+        path = parent / "checkout"
+        other = replacement / path.name
+        path.mkdir(parents=True)
+        other.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(path)], check=True)
+        _ = (path / "unsaved").write_text("original work")
+        moved = self.base / "moved"
+        review = scratch.check_removal_work
+
+        def swap(source: Path, request: scratch.TaskRemoval | scratch.SelectedCopyRemoval | scratch.FolderRemoval
+                 | scratch.ExpiredFolderRemoval, scratch_settings: conf.ConfigRead, *,
+                 publication: scratch.PublicationCheck,
+                 check: scratch.RemovalWorkCheck) -> scratch.RemovalWorkSaved | scratch.KeptFolder:
+            _ = parent.rename(moved)
+            parent.symlink_to(replacement, target_is_directory=True)
+            return review(source, request, scratch_settings, publication=publication, check=check)
+
+        with mock.patch.object(scratch, "check_removal_work", side_effect=swap):
+            result = scratch.remove_folder(path)
+        self.assertIsInstance(result, scratch.KeptFolder)
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn("uncommitted changes", result.reason)
+        self.assertEqual((moved / path.name / "unsaved").read_text(), "original work")
+        self.assertTrue(other.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "The F_GETPATH fixture uses Linux descriptor links.")
+    def test_checked_darwin_review_keeps_a_checkout_after_a_git_directory_moves(self) -> None:
+        repo, _ = self.copy_with_published_head("darwin-review-source")
+        checkout = self.base / "darwin-review"
+        self.git(repo, "worktree", "add", "--detach", str(checkout), "HEAD")
+        common = git_files.at(checkout).common_dir
+        moved = common.with_name("old-git")
+        run = subprocess.run
+        children: list[str] = []
+
+        def get_path(descriptor: int, command: int, _buffer: bytes) -> bytes:
+            self.assertEqual(command, 50)
+            return os.fsencode(os.readlink(f"/proc/self/fd/{descriptor}")) + b"\0"
+
+        def move_after_git(command: list[str], *, env: dict[str, str], pass_fds: tuple[int, ...],
+                           capture_output: bool, text: Literal[True], check: bool,
+                           timeout: float | None, input: str | None = None,
+                           errors: str | None = None) -> subprocess.CompletedProcess[str]:
+            result = run(command, env=env, pass_fds=pass_fds, capture_output=capture_output,
+                         text=text, check=check, timeout=timeout, input=input, errors=errors)
+            if command[:2] == ["git", "-C"] and command[2] == str(checkout) and not children:
+                children.append(command[2])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _ = common.rename(moved)
+                common.mkdir()
+            return result
+
+        with (build_folders.authorized_removal_parent(checkout) as parent,
+              parent.open_child(checkout.name, parent.check_entry(checkout.name)) as tree,
+              mock.patch.object(git_files, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(git_files, "fcntl", SimpleNamespace(fcntl=get_path)),
+              mock.patch.object(subprocess, "run", side_effect=move_after_git)):
+            with self.assertRaisesRegex(OSError, "checked pathname"):
+                _ = scratch.checked_repository_problem(tree)
+        self.assertEqual(children, [str(checkout)])
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue((moved / "worktrees" / checkout.name / "HEAD").is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "The F_GETPATH fixture uses Linux descriptor links.")
+    def test_checked_darwin_cargo_rejects_metadata_after_the_git_directory_moves(self) -> None:
+        repo, _ = self.copy_with_published_head("darwin-cargo-source")
+        checkout = self.base / "darwin-cargo"
+        self.git(repo, "worktree", "add", "--detach", str(checkout), "HEAD")
+        _ = (checkout / "Cargo.toml").write_text("[workspace]\n")
+        common = git_files.at(checkout).common_dir
+        moved = common.with_name("old-git")
+        calls: list[Path] = []
+
+        def get_path(descriptor: int, command: int, _buffer: bytes) -> bytes:
+            self.assertEqual(command, 50)
+            return os.fsencode(os.readlink(f"/proc/self/fd/{descriptor}")) + b"\0"
+
+        def move_after_metadata(location: Path, *, options: tuple[str, ...]) -> cargo_output.CargoOutputRoots:
+            self.assertEqual(options, ("--locked",))
+            calls.append(location)
+            _ = common.rename(moved)
+            common.mkdir()
+            return cargo_output.CargoOutputRoots(checkout, checkout / "target", checkout / "target")
+
+        platform = SimpleNamespace(platform="darwin")
+        registration = git_files.at(checkout).git_dir
+        with (build_folders.authorized_removal_parent(checkout) as parent,
+              parent.open_child(checkout.name, parent.check_entry(checkout.name)) as tree,
+              build_folders.authorized_removal_parent(registration, root=common) as worktrees,
+              worktrees.open_child(registration.name, worktrees.check_entry(registration.name)) as entry,
+              build_folders.authorized_removal_parent(common, root=common.parent) as metadata,
+              metadata.open_child(common.name, metadata.check_entry(common.name)) as shared,
+              scratch.review_checked_checkout(scratch.CheckedCheckoutReview(tree, entry, shared)),
+              mock.patch.object(git_files, "sys", platform),
+              mock.patch.object(scratch, "sys", platform),
+              mock.patch.object(git_files, "fcntl", SimpleNamespace(fcntl=get_path)),
+              mock.patch.object(cargo_output, "read_cargo_output_roots", side_effect=move_after_metadata),
+              self.assertRaisesRegex(OSError, "checked pathname")):
+            _ = tuple(scratch.cargo_workspace_outputs(checkout))
+        self.assertEqual(calls, [checkout])
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue((moved / "worktrees" / checkout.name / "HEAD").is_file())
 
     def test_refusals_before_source_deletion_leave_no_removal_mark(self) -> None:
         for stage in ("trust", "cargo-save", "cargo-clean"):
@@ -1256,11 +1473,17 @@ open_path = os.open
 descriptors = []
 
 def track(path, flags, *args, **kwargs):
-    if path == record:
+    parent_fd = kwargs.get("dir_fd")
+    record_open = path == record or (
+        path == record.name and parent_fd is not None
+        and os.path.samestat(os.fstat(parent_fd), record.parent.stat())
+    )
+    if record_open:
         assert flags & os.O_NOFOLLOW
-        assert flags & os.O_NONBLOCK
+        if not flags & getattr(os, "O_PATH", 0):
+            assert flags & os.O_NONBLOCK
     descriptor = open_path(path, flags, *args, **kwargs)
-    if path == record:
+    if record_open:
         descriptors.append(descriptor)
     return descriptor
 
@@ -1391,18 +1614,19 @@ for descriptor in descriptors:
                 self.assertTrue(index.is_dir())
 
     def patch_metadata_scan(self, *patches: AbstractContextManager[object]) -> None:
-        inspect = git_files.check_internal_removal_entries
+        inspect = cast(_CheckedRecoveryScan, getattr(scratch, "_scan_checked_recovery"))
 
-        def inspect_with_patches(checkouts: tuple[git_files.Checkout, ...],
+        def inspect_with_patches(tree: build_folders.AuthorizedRemovalParent, checkouts: tuple[git_files.Checkout, ...],
                                  previous: git_files.RecordedRemovalFiles | git_files.LegacyRemovalFiles, *,
-                                 removal_root: Path) -> None:
+                                 metadata_only: bool) -> dict[Path, git_files.RemovalEntry]:
+            if not metadata_only:
+                return inspect(tree, checkouts, previous, metadata_only=False)
             with ExitStack() as stack:
                 for patch in patches:
                     _ = stack.enter_context(patch)
-                inspect(checkouts, previous, removal_root=removal_root)
+                return inspect(tree, checkouts, previous, metadata_only=True)
 
-        _ = self.enterContext(mock.patch.object(git_files, "check_internal_removal_entries",
-                                                side_effect=inspect_with_patches))
+        _ = self.enterContext(mock.patch.object(scratch, "_scan_checked_recovery", side_effect=inspect_with_patches))
 
     def test_retry_keeps_a_ref_directory_replaced_by_a_symlink_during_scan(self) -> None:
         path = self.checkout_with_removal_intent("current", "ref-directory-swap")
@@ -1541,6 +1765,7 @@ for descriptor in descriptors:
 
     def test_final_removal_scan_checks_metadata_added_after_the_first_scan(self) -> None:
         scan_metadata = git_files.check_internal_removal_entries
+        scan_checked = cast(_CheckedRecoveryScan, getattr(scratch, "_scan_checked_recovery"))
         for version in ("current", "legacy"):
             for change in ("index directory", "regular ref", "symbolic ref"):
                 with self.subTest(version=version, change=change):
@@ -1557,10 +1782,7 @@ for descriptor in descriptors:
                     ref = path / ".git/refs/heads/added"
                     oid = (ref.parent / "loose").read_text()
 
-                    def mutate(checkouts: tuple[git_files.Checkout, ...],
-                               previous: git_files.RecordedRemovalFiles | git_files.LegacyRemovalFiles, *,
-                               removal_root: Path) -> None:
-                        scan_metadata(checkouts, previous, removal_root=removal_root)
+                    def mutate() -> None:
                         if change == "index directory":
                             index.unlink()
                             index.mkdir()
@@ -1571,7 +1793,23 @@ for descriptor in descriptors:
                         if change != "index directory":
                             self.assertGreater(ref.lstat().st_ctime_ns, intent)
 
-                    with mock.patch.object(git_files, "check_internal_removal_entries", side_effect=mutate):
+                    def mutate_after_review(checkouts: tuple[git_files.Checkout, ...],
+                                            previous: git_files.RecordedRemovalFiles | git_files.LegacyRemovalFiles, *,
+                                            removal_root: Path) -> None:
+                        scan_metadata(checkouts, previous, removal_root=removal_root)
+                        mutate()
+
+                    def mutate_after_checked_review(
+                        tree: build_folders.AuthorizedRemovalParent, checkouts: tuple[git_files.Checkout, ...],
+                        previous: git_files.RecordedRemovalFiles | git_files.LegacyRemovalFiles, *, metadata_only: bool,
+                    ) -> dict[Path, git_files.RemovalEntry]:
+                        entries = scan_checked(tree, checkouts, previous, metadata_only=metadata_only)
+                        if metadata_only:
+                            mutate()
+                        return entries
+
+                    with (mock.patch.object(git_files, "check_internal_removal_entries", mutate_after_review),
+                          mock.patch.object(scratch, "_scan_checked_recovery", mutate_after_checked_review)):
                         if change == "index directory":
                             self.assert_retry_keeps_metadata(path, index)
                             self.assertTrue(index.is_dir())
@@ -1918,11 +2156,12 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         lease = clone.with_name(clone.name + ".lease.json")
         lock = clone.with_name(clone.name + ".lock")
         unlink = os.unlink
+        original_parent = parent.stat()
 
         def replace_parent(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
                            dir_fd: int | None = None) -> None:
             unlink(name, dir_fd=dir_fd)
-            if name == mark and dir_fd is None:
+            if name == mark.name and dir_fd is not None and os.path.samestat(original_parent, os.fstat(dir_fd)):
                 _ = parent.rename(old_parent)
                 parent.mkdir()
                 for path in (mark, lease, lock):
@@ -2278,7 +2517,7 @@ print(scratch.target('gate:proof', 'tree'))
         trace = self.base / "git.trace"
         trace.touch()
         with (mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file", "GIT_TRACE": str(trace)}),
-              mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
+              mock.patch.object(scratch, "_capture_checked_git", wraps=self.checked_remote_capture) as query):
             outcome = scratch.remove_folder(path, scratch.TaskRemoval(task, time.time()), dry_run=True)
             self.assertIsInstance(outcome, scratch.KeptFolder)
             assert isinstance(outcome, scratch.KeptFolder)
@@ -2694,14 +2933,17 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         objects = borrower / ".git/objects"
         _ = (objects / "info/alternates").write_text(f"{source / '.git/objects'}\n")
         saved_store = objects.rename(self.base / "saved-objects")
-        busy = scratch.busy_path(borrower)
+        open_file = os.open
+        git_status = objects.parent.stat()
 
-        def restore_store(mark: Path, *, create: bool, exclusive: bool = False) -> int:
-            if mark == busy and saved_store.exists():
+        def restore_store(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int,
+                          mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if (name == scratch.BUSY and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), git_status)
+                    and saved_store.exists()):
                 _ = saved_store.rename(objects)
-            return build_folders.open_busy_mark(mark, create=create, exclusive=exclusive)
+            return open_file(name, flags, mode, dir_fd=dir_fd)
 
-        with mock.patch.object(scratch, "open_busy_mark", side_effect=restore_store):
+        with mock.patch.object(os, "open", side_effect=restore_store):
             result = scratch.remove_task_copy(source, "gate:copy", time.time())
 
         self.assertTrue(objects.is_dir())
@@ -2999,8 +3241,10 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                     self.assertFalse(idle)
         residue = self.base / "ended-run.lease.json"
         residue.touch()
-        with scratch.removal_lock(residue) as idle:
+        with scratch.judgment_lock(residue) as idle:
             self.assertTrue(idle)
+        with scratch.removal_lock(residue) as authorized:
+            self.assertFalse(authorized)
 
     def test_removal_finds_a_held_lease_below_the_folder_but_judgment_does_not_walk(self) -> None:
         parent = self.base / "runs"

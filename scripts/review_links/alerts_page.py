@@ -11,7 +11,7 @@ from datetime import datetime
 from scripts.alerts import active, registry, switch
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.review_links import change_page, console_tune, page_frame, page_version
+from scripts.review_links import change_page, console_tune, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
@@ -30,7 +30,7 @@ LEGEND = ((State.ACTIVE, "Active"), (State.DEGRADED, "Degraded"), (State.WORKING
 # Heads in column order: the sort key name, the label, and whether the column sorts.
 HEADS = (("dot", "", False), ("num", "#", True), ("name", "Alert", True), ("start", "Starts when", True),
          ("value", "Threshold", True), ("to", "Goes to", True), ("rep", "Repeats", True), ("clear", "Clears when", True),
-         ("prog", "Program", True), ("switch", "On", False))
+         ("prog", "Program", True), ("on", "On", False))
 
 
 @dataclass(frozen=True)
@@ -142,8 +142,8 @@ def _switch(row: Row) -> str:
         return f"<span{tip}>{html.escape(alert.switch.value)}</span>"
     if row.on is None:
         return "—"
-    return (f'<button type="button" class="alert-switch" role="switch" aria-checked="{str(row.on).lower()}" '
-            f'aria-label="{html.escape(alert.name)} on" data-alert-switch="{alert.number}"></button>')
+    return setting_controls.switch(f"{alert.name} on", on=row.on,
+                                   binding=setting_controls.SwitchData(setting_controls.SwitchHook.ALERT, str(alert.number)))
 
 
 def _value(row: Row) -> str:
@@ -306,15 +306,9 @@ dl.alert-detail{display:grid;grid-template-columns:150px 1fr;gap:6px 18px;margin
 dl.alert-detail dt{color:var(--ink-3)}dl.alert-detail dd{margin:0;color:var(--ink)}
 dl.alert-detail dd.quote{font-family:ui-monospace,monospace;font-size:12px;background:var(--card);border:1px solid var(--line);
  border-radius:6px;padding:6px 10px}
-.alert-switch{position:relative;display:inline-block;width:34px;height:20px;min-height:0;padding:0;margin:0;border:0;border-radius:10px;
- background:#5a5a5e;vertical-align:middle;cursor:pointer}
-.alert-switch::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;
- box-shadow:0 1px 3px rgba(0,0,0,.4)}
-.alert-switch[aria-checked=true]{background:#30d158}.alert-switch[aria-checked=true]::before{left:16px}
-.alert-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.alert-switch:disabled{cursor:wait}
 col.c-dot{width:3%}col.c-num{width:5%}col.c-name{width:11%}col.c-start{width:15%}col.c-value{width:11%}col.c-to{width:8%}
-col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:20%}col.c-switch{width:7%}
-</style>'''
+col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:20%}col.c-on{width:7%}
+''' + setting_controls.SWITCH_STYLE + '</style>'
 
 SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';

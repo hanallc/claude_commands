@@ -1,11 +1,7 @@
-"""Run an argv on the Mac over SSH with MAC_PLACEMENT, and stop it when the SSH input closes.
-
-mac_queue_run.py and the hand made Mac route use these functions. The caller takes and returns the
-placement. It sets no signal handler.
-"""
+"""Run Mac commands over SSH and read the status that the Mac prints."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass
 from enum import Enum
@@ -14,7 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
-from typing import TextIO, cast
+from typing import BinaryIO, cast
 
 from scripts.lib import conf
 from scripts.mac_test import eligibility
@@ -22,6 +18,109 @@ from scripts.mac_test import eligibility
 # SSH asks no question: a run with no key fails at once.
 # The gate passes a local descriptor for the parsed exit status.
 MAC_GATE_EXIT_STATUS_FD = "MAC_GATE_EXIT_STATUS_FD"
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    """The local process exit status and output."""
+
+    status: int
+    stdout: str
+    stderr: str
+
+
+class MacStatusMarker(Enum):
+    RC = "rc="
+    FAST_FORWARD = "ff_rc="
+    APPEND_RC = "append rc"
+
+
+class MacReceiptEvidence(Enum):
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    TRANSPORT_FAILED_AFTER_SUCCESS = "transport failed after success"
+
+
+@dataclass(frozen=True)
+class MacCommandExited:
+    """The Mac reported the command status."""
+
+    status: int
+    stdout: str
+    stderr: str
+    output: str
+
+
+@dataclass(frozen=True)
+class MacCommandUnconfirmed:
+    """The SSH call could not confirm a command status."""
+
+    ssh_status: int
+    receipt: MacReceiptEvidence
+    stdout: str
+    stderr: str
+
+
+def run_mac_command[CaptureFailure](
+    ssh: Sequence[str], work: str,
+    capture: Callable[[list[str]], subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes] | CommandOutput | CaptureFailure],
+    *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC, final_marker: bool = False,
+) -> MacCommandExited | MacCommandUnconfirmed | CaptureFailure:
+    """Get the command status from one complete marker in the SSH output."""
+    if marker is MacStatusMarker.APPEND_RC:
+        work = f"(\n{work}\n)\nprintf '\\nrc=%s\\n' \"$?\""
+        marker = MacStatusMarker.RC
+    reply = capture([*ssh, work])
+    if isinstance(reply, subprocess.CompletedProcess):
+        completed = cast(subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes], reply)
+        ssh_status = completed.returncode
+        stdout = completed.stdout.decode(errors="replace") if isinstance(completed.stdout, bytes) else completed.stdout
+        stderr = completed.stderr.decode(errors="replace") if isinstance(completed.stderr, bytes) else completed.stderr
+    elif isinstance(reply, CommandOutput):
+        ssh_status, stdout, stderr = reply.status, reply.stdout, reply.stderr
+    else:
+        return reply
+    return read_mac_status(ssh_status, stdout, stderr, marker=marker, final_marker=final_marker)
+
+
+def read_mac_status(ssh_status: int, stdout: str, stderr: str, *,
+                    marker: MacStatusMarker = MacStatusMarker.RC, final_marker: bool = False
+                    ) -> MacCommandExited | MacCommandUnconfirmed:
+    """Read a complete receipt on an LF or CRLF boundary."""
+    lines = stdout.split("\n")
+    markers = [index for index, line in enumerate(lines) if line.startswith(marker.value)]
+    receipt = MacReceiptEvidence.MALFORMED if markers else MacReceiptEvidence.MISSING
+    if len(markers) == 1:
+        index = markers[0]
+        status = lines[index].removeprefix(marker.value).removesuffix("\r")
+        if (index < len(lines) - 1 and (not final_marker or index == len(lines) - 2 and not lines[-1])
+                and 1 <= len(status) <= 3 and status.isascii() and status.isdecimal()
+                and int(status) <= 255 and str(int(status)) == status):
+            code = int(status)
+            if code or ssh_status == 0:
+                del lines[index]
+                return MacCommandExited(code, stdout, stderr, "\n".join(lines))
+            receipt = MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS
+    return MacCommandUnconfirmed(ssh_status, receipt, stdout, stderr)
+
+
+def recover_smoke_over_ssh(host: str, episode: str) -> int:
+    """Recover one smoke run and report the status to mac_run.sh."""
+    work = ('exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/mac_test/mac_queue_run.py"'
+            f" smoke-recover {shlex.quote(episode)}")
+    try:
+        result = run_mac_command(["ssh", *eligibility.mac_ssh_options(), host], work,
+                                 lambda argv: subprocess.run(argv, capture_output=True, check=False))
+    except (OSError, UnicodeError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 4
+    print(result.stderr, end="", file=sys.stderr)
+    if isinstance(result, MacCommandUnconfirmed):
+        print(result.stdout, end="", flush=True)
+        print("mac_run: the Mac did not confirm smoke recovery", file=sys.stderr)
+        return 4
+    print(result.output.removesuffix("\n"), end="", flush=True)
+    return result.status
 
 
 @dataclass(frozen=True)
@@ -122,11 +221,12 @@ printf 'mac_stopped=%s\\n' "$group"
     settings = eligibility.probe_settings(conf.read("mac_test"))
     try:
         result = subprocess.run(["ssh", *eligibility.ssh_options(settings), placement.host,
-                                 "/bin/zsh -c " + shlex.quote(script)], capture_output=True, text=True,
+                                 "/bin/zsh -c " + shlex.quote(script)], capture_output=True,
                                 timeout=grace + settings.probe_timeout_s)
     except subprocess.TimeoutExpired:
         return False
-    return result.returncode == 0 and result.stdout.strip() == f"mac_stopped={remote.group}"
+    receipt = f"mac_stopped={remote.group}".encode("ascii")
+    return result.returncode == 0 and result.stdout in (receipt + b"\n", receipt + b"\r\n")
 
 
 def stop_command(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
@@ -149,21 +249,23 @@ def stream_remote(command: list[str], remote: RemoteRun, ssh: contextlib.ExitSta
 
     remote.state is EXITED only when the Mac reported the exit status of the work.
     """
-    process = ssh.enter_context(subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"))
+    process = ssh.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
     _ = ssh.callback(stop_command, process)
     remote.state = RemoteState.LIVE
     assert process.stdout is not None
     last = ""
-    for line in cast(TextIO, process.stdout):
-        if line.startswith("mac_group=") and line.removeprefix("mac_group=").strip().isdigit():
-            remote.group = int(line.removeprefix("mac_group="))
+    for raw in cast(BinaryIO, process.stdout):
+        line = raw.decode(errors="replace").replace("\r\n", "\n")
+        group = line.removeprefix("mac_group=").removesuffix("\n")
+        if line.startswith("mac_group=") and line.endswith("\n") and group.isdigit():
+            remote.group = int(group)
             continue
         write(line)
-        last = line.rstrip("\n")
+        last = line
     ssh_status = process.wait()
-    if last.startswith("mac_exit=") and last.removeprefix("mac_exit=").isdigit():
-        status = int(last.removeprefix("mac_exit="))
+    code = last.removeprefix("mac_exit=").removesuffix("\n")
+    if last.startswith("mac_exit=") and last.endswith("\n") and code.isdigit():
+        status = int(code)
         remote.state = RemoteState.EXITED
         if descriptor := os.environ.get(MAC_GATE_EXIT_STATUS_FD):
             _ = os.write(int(descriptor), f"{status}\n".encode("ascii"))

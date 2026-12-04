@@ -7,13 +7,12 @@ except FileNotFoundError:
     pass
 
 import argparse
-import base64
 from collections import Counter
 from configparser import ConfigParser
 import csv
 from io import StringIO
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
@@ -36,12 +35,12 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, allowed_gate_types,
+from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, gate_spot_policy, trial_spot_policy,
     aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
@@ -591,8 +590,8 @@ def _hana_setup_ownership(saved: dict[str, object]) -> HanaBoxOwnership:
     return HanaBoxOwnership.DIRECT
 
 
-def _print_hana_placement(workload: conf.ConfigRead) -> None:
-    state = 'enabled' if isinstance(aws_switch(workload), AwsOn) else 'disabled'
+def _print_hana_placement() -> None:
+    state = 'enabled' if isinstance(aws_switch("hana-aws"), AwsOn) else 'disabled'
     print(f'Hana placement is {state}. This command does not change it.')
 
 
@@ -826,18 +825,18 @@ class Deployment:
             return prepared
 
     @staticmethod
-    def _print_hana_setup(workload: conf.ConfigRead, limits: hana_spend.PermitSettings) -> None:
+    def _print_hana_setup(limits: hana_spend.PermitSettings) -> None:
         print(f'Hana plan: separate stack; {limits.instance_type}; persistent Spot; interruption stop')
         print(f'Hana plan: root {limits.root_gib} GiB; data {limits.data_gib} GiB; compute ceiling ${limits.spot_max_usd_per_hour}/hour')
         print('Hana resources: instance, retained data disk, launch template, security group, private control bucket, scaler policy')
-        _print_hana_placement(workload)
+        _print_hana_placement()
 
     def hana_setup(self, *, approve_resources: bool = False) -> bool:
         """Deploy one retained Spot box and confirm its stopped state before registration."""
         workload = conf.read_or_repository('hana_aws')
         limits = hana_spend.read_settings(workload)
         if not approve_resources and isinstance(self.mode, plan_run.ApprovedSetup):
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             return False
         if isinstance(self.mode, plan_run.PlanRun):
             return self._plan_hana_replacement(workload, limits)
@@ -848,7 +847,7 @@ class Deployment:
             if self._hana_root_replacement(workload, limits):
                 return True
             self._refuse_hana_replacement()
-            self._print_hana_setup(workload, limits)
+            self._print_hana_setup(limits)
             child = self._hana_output()
             path = self.directory / 'hana' / 'setup.json'
             saved = remote.read_record(path) if path.exists() else {}
@@ -1045,7 +1044,7 @@ class Deployment:
             hana_box.HanaController(self.directory, self.settings_path, conf.path('hana_aws'), provider,
                 clock=self.clock).register(identity)
             print('Hana setup complete. The box is stopped.')
-            _print_hana_placement(workload)
+            _print_hana_placement()
             return self._probe_hana_scaler(provider, identity)
 
     @contextmanager
@@ -1610,7 +1609,7 @@ class Deployment:
         workload = conf.read_or_repository('hana_aws')
         print(f'Hana image plan: {built.name}; {built.logical_bytes / 2**30:.1f} GiB; boot {built.boot_mode}')
         print('Hana image resources: one EBS snapshot and one registered image; no instance')
-        _print_hana_placement(workload)
+        _print_hana_placement()
         if not approve_resources:
             return False
         self._authorize(True)
@@ -2767,10 +2766,10 @@ class Deployment:
         api = self._api(settings)
         from scripts.aws_target import cloud_gate
         values = cloud_gate.settings()
-        configured_types = allowed_gate_types(values)
+        configured_types = machines.listed('cpu', values)
         largest = largest_gate_vcpus(configured_types)
-        sizes = tuple(dict.fromkeys([*configured_types,
-                                    'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge', *values.words('gpu_instance_types')]))
+        sizes = tuple(dict.fromkeys((*configured_types, 'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge',
+                                      *machines.listed('gpu', values))))
         regions = tuple(dict.fromkeys([*gate_regions(settings.region), *values.words('spot_candidate_regions')]))
         _ = self.admin.get()
         print('region type zone price')
@@ -2963,8 +2962,7 @@ class Deployment:
             template = ledger.mapping(cast(object, json.loads(source)))
             definitions = ledger.mapping(template['Parameters'])
             spending = read_settings(self.settings_path)
-            gpu_types = sorted(gpu_size_trial.settings().spot_max_usd_per_hour.keys()
-                               | set(values.words('hana_gpu_instance_types')))
+            gpu_types = list(machines.listed('gpu', values, list_name='test_machines'))
             wait_s = conf.read(self.settings_path).whole('stack_wait_timeout_s')
             print('plan guard: home gate stack and scaler credentials passed', flush=True)
             images = ledger.rows(api.call('describe-images', '--image-ids', settings.ami_id), 'Images')
@@ -2987,7 +2985,7 @@ class Deployment:
                 failures[region] = plan_run.safe_reason(error)
 
         try:
-            parameters = gate_parameters(settings, values, owner.partition, owner.account,
+            parameters = gate_parameters(settings, values, owner.partition, owner.account, deployment,
                                          [networks[region] for region in regions[1:] if region in networks], gpu_types)
             proposed = live_parameters | parameters
             regional_template = region_gate_template()
@@ -3087,7 +3085,7 @@ class Deployment:
 
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate, gpu_size_trial
+        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
             gate_probe.invalidate_record(self.directory)
@@ -3104,7 +3102,6 @@ class Deployment:
             account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
             partition = stack_id.split(':')[1]
             values = cloud_gate.settings()
-            tools = gate_source.prepare_tools(revision, values.words('packages'))
             # The home scaler policies cover every gate region, so the scaler user's policy count stays fixed.
             timings = GateRegionTimings.read(self.directory)
             additional = regions[1:]
@@ -3113,10 +3110,13 @@ class Deployment:
             for position, region in enumerate(additional, 1):
                 with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
                     networks.append(self.regional_network(api, settings, region))
-            comparison_caps = gpu_size_trial.settings().spot_max_usd_per_hour
-            gpu_types = sorted(comparison_caps.keys() | set(values.words('hana_gpu_instance_types')))
-            gpu_caps = comparison_caps | gpu_size_trial.price_caps(values.text('hana_gpu_spot_max_usd_per_hour'))
-            parameters = gate_parameters(settings, values, partition, account, networks, gpu_types)
+            trial_policy = trial_spot_policy(values)
+            gpu_types = list(trial_policy.types)
+            hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
+                                     default={}, recover_invalid=False)
+            gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
+            deployment_id = ledger.text(saved, 'deployment_id')
+            parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
             book = ledger.CostLedger(self.directory)
             inventory = book.read_snapshot().inventories
             resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
@@ -3132,13 +3132,12 @@ class Deployment:
                 with step('up', 'updating the stack', self.settings_path, hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
             outputs = self._stack(settings)
-            deployment_id = ledger.text(saved, 'deployment_id')
             home: dict[str, object] = {'region': settings.region, 'image': settings.ami_id, 'subnets': subnets,
                 'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
-                'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
-                'instance_types': allowed_gate_types(values),
+                'deployment_id': deployment_id, 'revision': revision,
+                'instance_types': machines.listed('cpu', values),
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3229,7 +3228,7 @@ class Deployment:
                 return ScalerProbeUnverified(gate_probe.ProbeReason.NO_OFFERED_SUBNET)
             launch = gpu_size_trial.GpuSpotLaunch(deployment_id, nonce, f'{nonce}-{size}', size, caps[size],
                 now + 60 * values.whole('hana_gpu_lifetime_minutes'), values.whole('gpu_size_trial_root_gib'),
-                base64.b64encode(b'#!/bin/sh\nexit 0\n').decode())
+                '#!/bin/sh\nexit 0\n')
             arguments = json.dumps(launch.arguments(home, subnet, settings.root_device_name, spending))
             remaining = deadline - time.monotonic()
             timeout = min(api.timeout_s, remaining) if remaining > 0 else api.timeout_s
@@ -3371,29 +3370,105 @@ class Deployment:
         print('cloud-gate: deployed, but the Spot price read failed for the regions above. '
               + 'The hourly refresh tries again.', flush=True)
 
+    def retire_gate_regions(self, *, approve_destroy: bool = False) -> None:
+        lock = self._require_account_stack('retire-gate-regions') if approve_destroy else nullcontext()
+        with lock:
+            config = conf.read(self.settings_path)
+            retirement = gate_retirement.GateRetirement.read(self.directory, config.text('region'))
+            print('Retire gate regions: ' + (', '.join(retirement.regions) or 'none'), flush=True)
+            if not retirement.regions:
+                return
+            if not approve_destroy:
+                print('Run deploy.py retire-gate-regions --approve-destroy to delete these regional stacks.')
+                return
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
+            home_stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
+            retirement.run(self._api(settings), settings.stack_name, home_stack_id, region_gate_template(),
+                           config.whole('stack_wait_timeout_s'))
+
     def down(self, *, approve_destroy: bool = False) -> bool:
         if not approve_destroy:
             print(teardown.DRY_RUN)
+            print('down would empty and delete the regional GPU input buckets.')
             return True
         self._check_credentials()
         settings = read_deployment_settings(self.settings_path)
         with (self._require_account_stack('down'), self._require_hana_control('down'),
               step('down', 'removing local and cloud resources', self.settings_path)):
-            return teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
-                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock).run()
+            removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
+                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock)
+            if not removal.run():
+                return False
+            try:
+                with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
+                    remove_gpu_input_buckets(removal.api, removal.identity)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
+                return False
+            return True
+
+
+def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) -> None:
+    from scripts.aws_target.gpu_size_trial import gpu_bucket_prefix, is_gpu_bucket_region
+
+    prefix = gpu_bucket_prefix(identity.deployment_id)
+    reply = api.call('list-buckets', '--prefix', prefix, service='s3api')
+    refused: list[str] = []
+    for row in ledger.rows(reply, 'Buckets'):
+        bucket = ledger.text(row, 'Name')
+        if not bucket.startswith(prefix):
+            continue
+        region = bucket.removeprefix(prefix)
+        if region == identity.region or not is_gpu_bucket_region(region):
+            continue
+        target = api.in_region(region)
+        location = ('--bucket', bucket, '--expected-bucket-owner', identity.account_id)
+        try:
+            if row.get('BucketRegion', region) != region:
+                raise ValueError('The bucket is in a different region')
+            tags = target.call('get-bucket-tagging', *location, service='s3api')
+            ownership = {ledger.text(tag, 'Key'): tag.get('Value') for tag in ledger.rows(tags, 'TagSet')}
+            if ownership.get('GateDeployment') != identity.deployment_id or ownership.get('Workload') != 'cloud-claude-gate':
+                raise ValueError('The bucket has incorrect ownership tags')
+            uploads = target.call('list-multipart-uploads', *location, service='s3api')
+            for upload in ledger.rows({'Uploads': uploads.get('Uploads', [])}, 'Uploads'):
+                _ = target.call('abort-multipart-upload', *location, '--key', ledger.text(upload, 'Key'),
+                                '--upload-id', ledger.text(upload, 'UploadId'), service='s3api')
+            teardown.empty_gate_bucket(target, bucket, deployment=identity.deployment_id, account_id=identity.account_id)
+            _ = target.call('delete-bucket', *location, service='s3api')
+        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+            if not isinstance(error, AwsUnavailable) or aws_error_code(error) != 'NoSuchBucket':
+                refused.append(f'{bucket}: {error}')
+        else:
+            print(f'removed: regional GPU bucket {bucket}')
+    if refused:
+        raise ValueError('\n'.join(refused))
 
 
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
-                    networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
+                    deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
+    from scripts.aws_target.gpu_size_trial import GPU_TRIAL_REQUEST_PREFIX, gpu_bucket_prefix, is_gpu_bucket_region
+
+    bucket_prefix = gpu_bucket_prefix(deployment_id)
+    arn_prefix = f'arn:{partition}:s3:::{bucket_prefix}'
+    candidates = values.value('spot_candidate_regions', str.split, default=[])
+    bucket_arns = [arn_prefix + region for region in dict.fromkeys(candidates)
+                   if is_gpu_bucket_region(region) and len(bucket_prefix + region) <= 63]
+    # S3 cannot create a bucket with a trailing hyphen.
+    bucket_arns = bucket_arns or [arn_prefix]
     return {
         'EnableGates': 'true', 'GateImage': settings.ami_id,
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateInstanceTypes': ','.join(allowed_gate_types(values)),
+        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
+        'GateGpuBucketArns': ','.join(bucket_arns),
+        'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),
+        'GateGpuCreationArn': arn_prefix + '${aws:RequestedRegion}',
         'GateRootGiB': str(values.whole('root_gib')),
-        'GateSpotMaxPrice': str(values.number('spot_max_usd_per_hour')),
+        'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
         'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),
@@ -3566,7 +3641,7 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
@@ -3641,6 +3716,10 @@ def main() -> int:
             if args.workload == 'hana':
                 return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
+        elif args.command == 'retire-gate-regions':
+            if args.workload == 'hana':
+                raise DeploymentRefused('retire-gate-regions requires the gates workload.')
+            deploy.retire_gate_regions(approve_destroy=args.approve_destroy)
         elif args.command == 'remove-images':
             return 0 if deploy.remove_images(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'prices':

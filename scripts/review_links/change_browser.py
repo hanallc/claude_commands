@@ -26,7 +26,7 @@ from scripts.production.production_doc import Production, Refusal as ProductionR
 from scripts.production.issues import frontmatter, source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
-from scripts.review_links import change_page, console, new_item_dialog, page_frame, page_version, question_record, review_events
+from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
 from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
@@ -512,23 +512,30 @@ def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
     return body, choice_list(choices)
 
 
-def question_parts(item: update_registration.OutstandingItem) -> tuple[str, str]:
+def question_parts(item: update_registration.OutstandingItem, *,
+                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
         _, context = question_text(item)
         body, choices = text_sections(context, reviewed="reviewed" in item)
-        return body + followup_sections(item), choices
-    parts = item["parts"]
-    same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
-    body = "" if same else page_frame.render_code_blocks(
-        parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
-    if parts["context"].strip():
-        body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
-    if parts["items"]:
-        body += item_list(parts["items"])
-    if parts["recommend"].strip():
-        body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
-    return body + followup_sections(item), choice_list(parts["choices"])
+    else:
+        parts = item["parts"]
+        same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
+        body = "" if same else page_frame.render_code_blocks(
+            parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
+        if parts["context"].strip():
+            body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
+        if parts["items"]:
+            body += item_list(parts["items"])
+        if parts["recommend"].strip():
+            body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
+        choices = choice_list(parts["choices"])
+    body += followup_sections(item)
+    if targets:
+        body = item_links.link_html(body, targets.get, location)
+        choices = item_links.link_html(choices, targets.get, location)
+    return body, choices
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."

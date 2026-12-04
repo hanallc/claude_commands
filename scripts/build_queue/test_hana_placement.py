@@ -41,6 +41,7 @@ def hana_target(fixture: PlacementFixture) -> target_config.SshTarget:
     settings = fixture.root / 'hana.conf'
     _ = settings.write_text('execution_transport=hana-control\nhost=fixture-hana\n# whole: 1..\n'
         + 'aws_timeout_s=7\n# whole: 1..\nstep_memory_gib=24\n')
+    _ = write_config_fixture(fixture.root / 'build_targets.conf', 'enabled.fixture-hana=on\nlanes.fixture-hana.hana=1\nlanes.fixture-hana.fixture-repository=1\n')
     return target_config.SshTarget('fixture-hana', 'linux', settings)
 
 
@@ -50,7 +51,7 @@ def hana_fallback_request(fixture: PlacementFixture, *, include_mac: bool = Fals
     _ = write_config_fixture(fixture.root / 'build_targets.conf',
         f'targets={target.name},mac,natedev\nkind.{target.name}=ssh\nplatform.{target.name}=linux\n'
         + f'settings.{target.name}={target.settings.name}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n'
-        + 'kind.natedev=local\n')
+        + f'enabled.{target.name}=on\nlanes.{target.name}.hana=1\nkind.natedev=local\n')
     request = placement_request(fixture)
     mac = request.constraints.candidates[0]
     remote = replace(mac, destination=replace(mac.destination, provider='ssh', target=target.name, host='fixture-hana'))
@@ -83,7 +84,7 @@ class HanaQueueTests(unittest.TestCase):
                             ('repository_identity', scope.key), ('kinds', 'check,lint')):
             text_setting(transport.settings, name, value)
         with transport.settings.open('a') as settings_file:
-            _ = settings_file.write('# whole: 1..\nmax_steps=1\n# whole: 1..5\npreview_max_age_s=2\n')
+            _ = settings_file.write('# whole: 1..5\npreview_max_age_s=2\n')
         request = replace(request, prerequisite=placement.TokenNotRequired(),
             profile=replace(request.profile, peak=records.ExpectedPeak(2 * 1024 ** 3, 'fallback', 0)))
         directory = fixture.root / 'hana-state'
@@ -619,8 +620,7 @@ class HanaQueueTests(unittest.TestCase):
             install_hana_spending_settings(target.settings)
             repo_key = 'https://github.com/hanallc/hana'
             with target.settings.open('a') as settings:
-                _ = settings.write(f'execution_transport=hana-control\nrepository_identity={repo_key}\nkinds=check,lint\n'
-                                   + '# whole: 1..\nmax_steps=1\n')
+                _ = settings.write(f'execution_transport=hana-control\nrepository_identity={repo_key}\nkinds=check,lint\n')
             original = placement_request(fixture)
             assert isinstance(original.profile, records.StepProfile)
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana',
@@ -901,16 +901,18 @@ class HanaGpuQueueTests(unittest.TestCase):
         from scripts.copies import copies
         from scripts.direct.runner_result import UsableRunnerResult, read_result
         from scripts.direct.step_selection import Pinned
+        from scripts.lib.shell_test_support import shell_functions
 
         with (mock.patch.object(cloud_gate, 'start_reconcile_service',
                     side_effect=AssertionError('A settled claim does not need reconciliation')),
                 PlacementFixture() as fixture):
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
-            _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
-                + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
-                + 'hana_gpu_selections=hana_mimesis_tools:shader_variants\n# range: 1..60\napi_timeout_s=30\n')
-            _ = (fixture.root / 'build_targets.conf').write_text(
+            _ = settings.write_text('execution_transport=hana-gpu\n'
+                + f'hana_gpu_repository={repository}\ntest_machines=g6.2xlarge gpu 8\n'
+                + 'machines=c7a.4xlarge cpu 16\n'
+                + '# range: 1..60\napi_timeout_s=30\n')
+            _ = write_config_fixture(fixture.root / 'build_targets.conf',
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
                 + 'settings.hana-gpu=cloud_gate.conf\n' + UNREACHABLE_WAIT_FIXTURE)
@@ -1018,10 +1020,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                 self.assertEqual(reply.state, placement.ClosedAssignment(reason))
 
             shell = Path(__file__).resolve().parents[1] / 'direct/verify.sh'
-            script = shell.read_text()
-            start_at = script.index('pinned_target_refuse()')
-            stop_at = script.index('\nmac_only_refuse()', start_at)
-            pinned_refusal = script[start_at:stop_at] + (
+            pinned_refusal = shell_functions(shell, 'finish_hana_gpu_cost', 'pinned_target_refuse') + (
                 'note_event() { :; }\nPINNED_TARGET=hana-gpu\npinned_target_refuse "$1"')
             refused = subprocess.run(['bash', '-c', pinned_refusal, 'verify.sh', result.reason],
                                      capture_output=True, text=True, timeout=5)

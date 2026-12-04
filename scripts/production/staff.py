@@ -24,7 +24,7 @@ from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import cached_property
 from importlib import import_module
@@ -526,6 +526,23 @@ class ResumePending:
 @dataclass(frozen=True)
 class Exited(HoldRecord):
     """The director and workers have an exit request."""
+
+
+@dataclass(frozen=True)
+class SessionProcessGeneration:
+    """The PID and OS start identity of a live native process."""
+
+    pid: int
+    start: str
+
+
+@dataclass(frozen=True)
+class ProvedSessionStart:
+    """A native hook identifies the process and its staff row."""
+
+    staff_id: StaffId
+    native_id: StaffId
+    process_generation: SessionProcessGeneration
 
 
 @dataclass(frozen=True)
@@ -2257,21 +2274,20 @@ def _read_remote_producer_creation(name: str) -> RecordedProducerCreation | Prod
     raise StaffUnreadable("invalid producer creation response")
 
 
-def producer_creation_registry(action: str, name: str, marker: str = "",
-                               profile: str = "") -> RecordedProducerCreation | ProducerCreationRegistryStatus:
+def producer_creation_registry(action: str, name: str,
+                               marker: str = "") -> RecordedProducerCreation | ProducerCreationRegistryStatus:
     """Use the staff owner for shared producer creation marker operations."""
     if not is_owner():
         if action == "read":
             return _read_remote_producer_creation(name)
-        result = _remote(["producer-creation", action, f"--name={name}",
-                          f"--marker={marker}", f"--profile={profile}"])
+        result = _remote(["producer-creation", action, f"--name={name}", f"--marker={marker}"])
         if result != "":
             raise StaffUnreadable("invalid producer creation response")
         return ProducerCreationRegistryStatus.UPDATED
-    edit = cast(Callable[[str, str, str, str], RecordedProducerCreation | ProducerCreationRegistryStatus],
+    edit = cast(Callable[[str, str, str], RecordedProducerCreation | ProducerCreationRegistryStatus],
                 import_module("scripts.agents.producer_creation").owner_registry_action)
     try:
-        return edit(action, name, marker, profile)
+        return edit(action, name, marker)
     except ValueError as error:
         raise StaffRefused(str(error)) from error
     except OSError as error:
@@ -2819,61 +2835,28 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
     return _transaction(edit)
 
 
-class CloneProfile(Protocol):
-    """The launch profile that a producer clone admission writes inside its staff write."""
-
-    def check(self, source: StaffRow) -> None: ...
-    def write(self) -> None: ...
-    def remove(self) -> None: ...
-
-
 def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
-                          home: SessionHome, profile: str) -> StaffRow:
-    """Ask the staff owner to admit a producer clone and write its launch profile."""
+                          home: SessionHome) -> StaffRow:
+    """Ask the staff owner to admit a producer clone."""
     return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                        "--profile", profile])
+                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path)])
 
 
 def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
-                         home: SessionHome, *, profile: CloneProfile) -> StaffRow:
-    """Admit a producer clone and write its profile in one staff write; remove the profile when that write fails."""
-    profile_write_started = False
-
+                         home: SessionHome) -> StaffRow:
+    """Admit a producer clone in one staff write."""
     def edit(rows: list[StaffRow]) -> StaffRow:
-        nonlocal profile_write_started
         source = _row_by_id(rows, clone_of.source)
         if source is None or source.kind != "producer":
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        profile.check(source)
         row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
         clone = replace(row, home=home, clone_of=clone_of)
         rows[rows.index(row)] = clone
-        profile_write_started = True
-        profile.write()
         return clone
 
-    try:
-        return _transaction(edit)
-    except (OSError, StaffRefused, ValueError) as error:
-        if not profile_write_started:
-            if isinstance(error, ValueError):
-                raise StaffRefused(str(error)) from error
-            raise
-        # A write can fail after it makes the row or profile visible.
-        try:
-            admitted = _load(initial=True).by_id(native_id(identity))
-        except StaffUnreadable as read_error:
-            raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
-        if admitted is not None:
-            raise StaffUnreadable(str(error)) from error
-        try:
-            profile.remove()
-        except (OSError, ValueError) as cleanup_error:
-            raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
-        raise StaffRefused(str(error)) from error
+    return _transaction(edit)
 
 
 def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
@@ -3347,6 +3330,45 @@ def pause(reference: str, why: str, *, keep_workers: bool = False) -> StaffRow:
 def exit(reference: str, why: str) -> StaffRow:
     """Record the director's exit request."""
     return _hold(reference, why, Exited)
+
+
+def _session_started_at(start: str) -> datetime:
+    """Convert the OS start identity to the time used by exit records."""
+    if sys.platform == "darwin":
+        return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    since_boot = int(start) / os.sysconf("SC_CLK_TCK")
+    boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    return datetime.fromtimestamp(boot + since_boot, timezone.utc)
+
+
+def _record_session_start(identity: StaffId, session: StaffId, started_at: datetime) -> None:
+    if not is_owner():
+        _ = _remote(["record-start", identity, session, started_at.isoformat()])
+        return
+
+    def edit(rows: list[StaffRow]) -> None:
+        row = _row_by_id(rows, identity)
+        if row is None or row.current_session != session or not isinstance(row.exited, Exited):
+            return
+        try:
+            since = datetime.fromisoformat(row.exited.since)
+        except ValueError:
+            return
+        if since.tzinfo is not None and started_at > since:
+            rows[rows.index(row)] = replace(row, exited=Active())
+
+    _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
+def record_start(proof: ProvedSessionStart) -> None:
+    """Clear an exit only for a proved start of the current conversation after that exit."""
+    from scripts.message import session_records as sessions
+
+    with slot_operation(proof.staff_id, str(proof.staff_id)):
+        process = proof.process_generation
+        if process.start and sessions.process_start(process.pid) == process.start:
+            started_at = _session_started_at(process.start)
+            _record_session_start(proof.staff_id, proof.native_id, started_at)
 
 
 def resume(reference: str) -> StaffRow:
@@ -4340,11 +4362,11 @@ class _Arguments:
     creation_action: str = ""
     design_role: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
     marker: str = ""
-    profile: str = ""
     number: str = ""
     clear: str | None = None
     producer: str = ""
     hold_record: str = ""
+    started_at: str = ""
     hold_write: str = HoldWrite.GUARDED
     resume_key: str = ""
     restore_pause: bool = False
@@ -4414,6 +4436,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--record", dest="hold_record", default="{}")
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
+    start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
+    _ = start.add_argument("target")
+    _ = start.add_argument("runtime_id")
+    _ = start.add_argument("started_at")
+    _ = start.add_argument("--json", action="store_true")
     begin_resume_cmd = verbs.add_parser("begin-resume", help=argparse.SUPPRESS)
     _ = begin_resume_cmd.add_argument("target")
     _ = begin_resume_cmd.add_argument("--record", dest="hold_record", required=True)
@@ -4449,7 +4476,6 @@ def _parser() -> argparse.ArgumentParser:
             _ = create.add_argument(f"--{field_name}", required=True)
         if verb == "create-producer-clone":
             _ = create.add_argument("--clone-of", required=True)
-            _ = create.add_argument("--profile", required=True)
         _ = create.add_argument("--json", action="store_true")
     worker_parser = verbs.add_parser("ensure-worker", help=argparse.SUPPRESS)
     _ = worker_parser.add_argument("target")
@@ -4489,7 +4515,6 @@ def _parser() -> argparse.ArgumentParser:
     _ = creation.add_argument("creation_action", choices=("read", "claim", "finish", "read-named"))
     _ = creation.add_argument("--name", required=True)
     _ = creation.add_argument("--marker", default="")
-    _ = creation.add_argument("--profile", default="")
     _ = creation.add_argument("--json", action="store_true")
     for command in ("promote-unit", "demote-showrunner"):
         director = verbs.add_parser(command, help=argparse.SUPPRESS)
@@ -4586,6 +4611,14 @@ def _expected_document(arguments: _Arguments) -> LiveDoc | WrappedDoc | DocUnfil
 
 
 def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot | RetiredUnitRemoval | tuple[StaffId, ...] | None:
+    if arguments.verb == "record-start":
+        if not is_owner():
+            raise StaffRefused("the staff owner must record the start")
+        started_at = datetime.fromisoformat(arguments.started_at)
+        if started_at.tzinfo is None:
+            raise StaffRefused("the start time must include its time zone")
+        _record_session_start(StaffId(arguments.target), native_id(arguments.runtime_id), started_at)
+        return None
     if arguments.verb == "set-worker-role":
         return set_worker_role(StaffId(arguments.target), KnownWorkerRole(cast(WorkerRole, arguments.value)))
     if arguments.verb in ("set-run", "clear-run"):
@@ -4614,12 +4647,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return create_session(arguments.name, arguments.target,
                               SessionLaunchFolder(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "create-producer-clone":
-        # The clone admission also writes the launch profile, so its code sits above staff.
-        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome, str], StaffRow],
-                           import_module("scripts.agents.producer_creation").cli_admit_clone)
+        # The clone admission reads the creation marker, so its code sits above staff.
+        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome], StaffRow],
+                           import_module("scripts.agents.producer_creation").admit_clone)
         return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
-                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
-                           arguments.profile)
+                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "ensure-worker":
         assert arguments.parent is not None
         return ensure_worker(native_id(arguments.target), arguments.name, StaffId(arguments.parent),
@@ -4792,7 +4824,7 @@ def _main(arguments: _Arguments) -> int:
     if arguments.verb == "producer-creation":
         action = arguments.creation_action
         creation = producer_creation_registry("read" if action == "read-named" else action,
-                                              arguments.name, arguments.marker, arguments.profile)
+                                              arguments.name, arguments.marker)
         payload: str | dict[str, str] = ""
         if not isinstance(creation, Enum):
             payload = creation.marker if action == "read" else creation.to_json()
@@ -4855,7 +4887,7 @@ def _main(arguments: _Arguments) -> int:
     seed_text = sys.stdin.read() if arguments.verb in ("apply-seed", "remove-retired-unit") else ""
     use_operation = is_owner() and not arguments.row_write and arguments.verb not in (
         "set-worker-role", "set-home", "set-run", "clear-run", "transfer-producer", "remove-retired-unit",
-        "set-hold", "begin-resume", "finish-resume")
+        "set-hold", "begin-resume", "finish-resume", "record-start")
     with operation() if use_operation else nullcontext():
         result = _mutate(arguments, seed_text)
     if isinstance(result, (RetiredUnitRemoved, RetiredUnitAlreadyAbsent, RetiredUnitRemovalRefused)):
