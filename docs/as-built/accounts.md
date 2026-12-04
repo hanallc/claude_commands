@@ -980,7 +980,10 @@ The action checks the form origin and authenticates the operator through Tailsca
 It starts `set_model.run` in the console process.
 The console accepts one model change at a time and keeps its latest result in memory.
 It caches the model choices until the registry revision changes.
-The launcher resolves model aliases.
+The editor keeps the current effort selected and lists every alias in the role's model family.
+Each alias offers all efforts in that family, including when the recorded target is absent.
+The page checks a direct model's effort against its catalog row.
+The launcher validates alias pairs when the operator saves.
 If the registry is empty or has no `[assignments]` section, the console keeps the last good choices.
 The console records the revision only after a successful read. A refresh retries a failed read.
 The model change reports each session result when it receives the result.

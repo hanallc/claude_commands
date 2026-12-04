@@ -791,9 +791,20 @@ class AccountsPageTests(unittest.TestCase):
             base = accounts_page.AccountsRender(accounts_page.page(), .1, time.time()).with_recent_times((.1,))
         return registry, settings, base
 
+    def test_role_model_choices_include_an_alias_with_an_absent_target(self) -> None:
+        registry, settings, base = self.role_model_fixture()
+        _ = registry.write_text(settings + "[codex.families]\nfast=missing-model\n")
+        choices = accounts_page.read_role_model_choices(registry)
+        page = accounts_page.with_role_models(base, accounts_page.NoRoleModelChange.YET, choices)
+        self.assertIn(b'<option value="fast" data-efforts="medium high">', page)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_role_model_edit_starts_inline_progress_and_show_opens_the_card(self) -> None:
         registry, settings, base = self.role_model_fixture()
+        settings = settings.replace("production=claude\n", "production=claude\nproduction.showrunner=codex\n")
+        settings += ("gpt-6.2-sol=high\ngpt-6.1-sol=high,ultra\n"
+                     + "[codex.families]\nsol=gpt-6.2-sol\n[production.codex]\nshowrunner=sol:ultra\n")
+        _ = registry.write_text(settings)
         previous = accounts_page.RoleModelChoice("opus", "high", {"opus": ("high",), "fable": ("medium", "high", "max")})
         success = set_model.SessionResult(set_model.SessionState.CONFIRMED)
         failed = set_model.SessionResult(set_model.SessionState.FAILED, "The pane has a draft <fixture>.")
@@ -849,12 +860,17 @@ window.fetch=(path,options)=>{
   const worker=document.getElementById('role-model-workers');
   check(value(worker.elements.namedItem('model')).textContent==='Mixed' &&
    value(worker.elements.namedItem('effort')).textContent==='Mixed','Show Mixed for different worker defaults.');
+  const showrunner=document.getElementById('role-model-showrunners');
+  const aliasEffort=showrunner.elements.namedItem('effort');
   for(const column of ['effort','model']){
    const pencil=document.querySelector('[data-edit-role-model="'+column+'"]');
    pencil.click();
    check(model.getClientRects().length && effort.getClientRects().length && save.getClientRects().length,
     'Each pencil opens the table editor.');
    check(save.disabled,'Disable Save until the selection changes.');
+   check(aliasEffort.value==='ultra' && !aliasEffort.selectedOptions[0].disabled,'Keep the alias effort selected.');
+   check([...aliasEffort.options].some(option=>option.value==='medium' && !option.disabled),
+    'Offer other efforts in the alias family.');
    if(column==='effort') pencil.click();
   }
   model.value='fable';model.dispatchEvent(new Event('change',{bubbles:true}));

@@ -18462,12 +18462,18 @@ addEventListener('DOMContentLoaded', async () => {
         base = (accounts_page.ROLE_MODEL_HEADINGS + "<!--role-model-cells:showrunners-->"
                 + "<!--role-model-cells:units-->" + accounts_page.ROLE_MODEL_CARD).encode()
         rendered = accounts_page.AccountsRender(base, 0.5, 100)
+        workers: list[threading.Thread] = []
         run = ThreadingMock(return_value=0)
+
+        def run_model(role: str, model: str, effort: str, *, progress: set_model.ModelProgress) -> int:
+            workers.append(threading.current_thread())
+            return cast(int, run(role, model, effort, progress=progress))
+
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts_page, "render_with_facts", return_value=rendered),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
-              patch.object(set_model, "run", run)):
+              patch.object(set_model, "run", run_model)):
             reply = self.request(path)
             self.assertEqual(reply.status, 200)
             self.assertIn(b'<option value="sol" selected data-efforts="high">', reply.body)
@@ -18476,6 +18482,16 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, json.loads(body)), (202, {"state": "started"}))
             run.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             run.assert_called_once_with(accounts_page.ModelRole.UNITS, "fable", "max", progress=ANY)
+            workers[0].join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(workers[0].is_alive())
+
+            run.reset_mock()
+            status, body = self.post(path, "role=showrunners&model=sol&effort=ultra", origin=origin)
+            self.assertEqual((status, json.loads(body)), (202, {"state": "started"}))
+            run.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            run.assert_called_once_with(accounts_page.ModelRole.SHOWRUNNERS, "sol", "ultra", progress=ANY)
+            workers[1].join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(workers[1].is_alive())
 
     def test_accounts_refresh_keeps_model_choices_when_the_registry_is_empty_or_lacks_assignments(self) -> None:
         registry, settings = self.role_model_registry_fixture()

@@ -554,6 +554,7 @@ class RoleModelChoice:
     model: str
     effort: str
     options: Mapping[str, tuple[str, ...]]
+    aliases: frozenset[str] = frozenset()
 
 
 class ModelSessionSetting(StrEnum):
@@ -593,11 +594,15 @@ def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
         raise ValueError(f"{path}: the model registry has no [assignments] section")
     assignments = registry["assignments"]
     catalog: dict[str, dict[str, tuple[str, ...]]] = {}
+    family_aliases: dict[str, frozenset[str]] = {}
     for family in ("claude", "codex"):
         model_options = {model: tuple(effort.strip() for effort in efforts.split(",") if effort.strip())
                          for model, efforts in registry.get(f"{family}.agents", {}).items()}
-        catalog[family] = {**model_options, **{name: model_options[target]
-            for name, target in registry.get(f"{family}.families", {}).items() if target in model_options}}
+        aliases = registry.get(f"{family}.families", {})
+        family_aliases[family] = frozenset(aliases)
+        family_efforts = tuple(dict.fromkeys(effort for efforts in model_options.values() for effort in efforts))
+        catalog[family] = {**model_options, **{name: model_options.get(target, family_efforts)
+                                             for name, target in aliases.items()}}
 
     def assigned_pair(section: str, key: str) -> tuple[str, str]:
         family = assignments.get(f"{section}.{key}", assignments.get(section, ""))
@@ -610,7 +615,7 @@ def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
                                (ModelRole.SHOWRUNNERS, *assigned_pair("production", "showrunner")),
                                (ModelRole.UNITS, *assigned_pair("production", "director"))):
         model, _, effort = pair.partition(":")
-        choices[role] = RoleModelChoice(model, effort, catalog.get(family, {}))
+        choices[role] = RoleModelChoice(model, effort, catalog.get(family, {}), family_aliases.get(family, frozenset()))
     worker_pairs = [assigned_pair("design_roles", role.removeprefix("astra-"))[1]
                     if role in set_model.DESIGN_TASKS else assigned_pair("direct", role)[1]
                     for role in staff.WORKER_ROLES]
@@ -618,7 +623,8 @@ def read_role_model_choices(path: Path) -> dict[ModelRole, RoleModelChoice]:
     efforts = {pair.partition(":")[2] for pair in worker_pairs}
     # A single model for all workers must support the held design roles.
     choices[ModelRole.WORKERS] = RoleModelChoice(next(iter(models)) if len(models) == 1 else "Mixed",
-                                               next(iter(efforts)) if len(efforts) == 1 else "Mixed", catalog["codex"])
+                                               next(iter(efforts)) if len(efforts) == 1 else "Mixed", catalog["codex"],
+                                               family_aliases["codex"])
     return choices
 
 
@@ -643,7 +649,7 @@ class RoleModelChanges:
         except (OSError, ValueError) as error:
             print(f"review-links models: {error}", file=sys.stderr)
             return SaveFailed("The model settings could not be read.")
-        if effort not in choice.options.get(model, ()):
+        if model not in choice.aliases and effort not in choice.options.get(model, ()):
             return Refused("Choose a model and effort for this role.")
         with self._lock:
             previous = self._change
@@ -1348,8 +1354,13 @@ def _role_model_cells(role: ModelRole, choice: RoleModelChoice, change: RoleMode
     model += page_frame.action_failure(f"{form_id}-failure")
     if isinstance(change, RoleModelChange) and change.role == role and change.failure:
         model += page_frame.action_failure("role-model-result", change.failure)
-    effort = select("effort", choice.effort, {effort: "" for efforts in choice.options.values() for effort in efforts})
-    effort += (f'<form id="{form_id}" method="post" data-role-model-form data-role-model-input>'
+    efforts = {effort: "" for options in choice.options.values() for effort in options}
+    if choice.effort and choice.effort != "Mixed":
+        _ = efforts.setdefault(choice.effort, "")
+    effort = select("effort", choice.effort, efforts)
+    aliases = html.escape(json.dumps(sorted(choice.aliases)), quote=True)
+    effort += (f'<form id="{form_id}" method="post" data-role-model-form data-role-model-input'
+               + f' data-model-aliases="{aliases}">'
                + f'<input type="hidden" name="role" value="{role}">'
                + '<button type="submit" class="mv-action" disabled>Save</button></form>')
     return _cell(model) + _cell(effort)
@@ -2516,10 +2527,14 @@ const roleModelShortcut='[data-role-model-shortcut]';
 let editingRoleModels=false, savingRoleModel=false, restoreModelFocus=roleModelShortcut;
 function updateRoleModelForm(form){
  const model=form.elements.namedItem('model'), effort=form.elements.namedItem('effort');
- const valid=model.selectedOptions[0]?.dataset.efforts?.split(' ') ?? [];
- for(const option of effort.options) option.disabled=!valid.includes(option.value);
+ const alias=JSON.parse(form.dataset.modelAliases).includes(model.value);
+ const modelEfforts=model.selectedOptions[0]?.dataset.efforts?.split(' ') ?? [];
+ for(const option of effort.options){
+  option.disabled=!option.value || (!option.defaultSelected && !alias && !modelEfforts.includes(option.value));
+ }
  if(effort.selectedOptions[0]?.disabled) effort.value='';
  form.querySelector('button').disabled=savingRoleModel || !model.value || !effort.value ||
+  (!alias && !modelEfforts.includes(effort.value)) ||
   (model.selectedOptions[0].defaultSelected && effort.selectedOptions[0].defaultSelected);
 }
 function editRoleModels(table,edit){
