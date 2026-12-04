@@ -3163,6 +3163,13 @@ let presentReviewSaveOutcome=()=>{};
 const blankReviewWords=/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 function reviewActionData(form,outcome,until){
  const data=new URLSearchParams(new FormData(form));data.set('outcome',outcome);
+ if(outcome==='answer' && blankReviewWords.test(data.get('feedback') ?? '')){
+  const choice=reviewFormScope(form).querySelector('input[name=choice]:checked');
+  if(choice){
+   form.elements.feedback.value=choice.value;
+   data.set('feedback',choice.value);
+  }
+ }
  if(outcome==='later') data.set('later',until);
  if(outcome!=='approve') data.delete('assignee');
  return data;
@@ -3401,7 +3408,7 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,sending,confirmItemWords,confirmedSave,saved,failed,
+ form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
@@ -3436,7 +3443,7 @@ async function saveReviewAction(data,{
   sending?.();
   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
   response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
-   await hold.post(url,{...options,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
+   await hold.post(url,{...options,undoText,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
   void flushReviewSaveReports();
   conflict=response.status===409;
   result=await response.json().catch(()=>null);

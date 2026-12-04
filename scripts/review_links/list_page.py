@@ -289,10 +289,12 @@ class ListReply(NamedTuple):
 def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
                open_question: bool, open_ask: bool, agent_question: bool) -> ListReply:
     """Find the Show chip and the State pill for the row."""
-    question = is_question(item)
+    question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
+    if not parked and the_list.answered_question_to_nate(item):
+        question_state = the_list.NoQuestionItem.ORDINARY
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
         open_question=open_question, parked=parked, open_ask=open_ask, question_to_nate=agent_question,
-        question_state=item.state if question else the_list.NoQuestionItem.ORDINARY,
+        question_state=question_state,
     )
     return ListReply(ListChip.ANSWERED if unread_reply else state_reply, reply_pill(item, state_reply))
 
@@ -3462,7 +3464,6 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
 def _mark_seen_update_read(keeper: staff.StaffId, item: the_list.ListItem,
                            update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> None:
     if (item.question_kind is the_list.NoQuestionItem.ORDINARY
-            and not the_list.unread_answer_ids(item)
             and isinstance(update, the_list.UnreadUpdate) and update == the_list.unread_update(item)):
         try:
             _ = the_list.mark_read(keeper, item.id, source=the_list.PAGE_SOURCE, update=update)
@@ -7146,7 +7147,6 @@ async function loadStudioQuestion(item,card,view){
   card.dataset.loaded='ready';
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
-  showActionFailure(card.querySelector('[data-send-status]'),view.actionNotice(item));
  }catch(error){
   if(current()) showActionFailure(notice,view.actionNotice(item) || error.message);
  }finally{
@@ -7156,6 +7156,7 @@ async function loadStudioQuestion(item,card,view){
 const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
+ showNotice(view.actionNotice(item));
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
@@ -7188,12 +7189,12 @@ function bindStudioQuestion(item,card,form,view){
   showNotice('');
   const refuse=async reason=>{
    const message='Not saved: '+reason;
-   if(view===tableView){showNotice(message);return;}
    view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
-   await refreshRefusedListOverlay(item,view);
+   showNotice(message);
+   if(view!==tableView) await refreshRefusedListOverlay(item,view);
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:true,
+   url:reviewPagePath,form,hold,button,saveOnly:true,undoText:'Saving.',
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;

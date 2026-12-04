@@ -5506,6 +5506,10 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
  check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
+ form.elements.feedback.value='';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ choices[1].click();
+ check(choices[1].checked && form.elements.feedback.value==='','The checked choice leaves Your words blank.');
  show('question').click();await paint();
  form.querySelector('[value="answer"]').click();
  await until(()=>row(1)?.hidden);
@@ -5516,6 +5520,60 @@ window.fetch=()=>new Promise(resolve=>{
         exchange, = saved.filed_exchanges
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refused_held_answer_keeps_the_question_notice_and_draft(self) -> None:
+        item = self.studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        with (patch.object(review_page.ReviewSnapshotCache, "save",
+                           side_effect=ValueError("The fixture refuses Answer.")) as save,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(r"""
+ const item=row(1);
+ await openRow(item);
+ const card=()=>recordDetails(row(1)).querySelector('[data-studio-question-card]');
+ const form=()=>card()?.querySelector('[data-review-form]');
+ const choice=()=>card().querySelectorAll('input[name=choice]')[1];
+ const notice=()=>card()?.querySelector('[data-send-status]');
+ const undo=()=>document.querySelector('[data-send-undo]:has(button)');
+ const words='Use the wide layout for the first page.';
+ const failure='Not saved: The fixture refuses Answer.';
+ await until(form);
+ const original=form();
+ choice().click();
+ original.elements.feedback.value=words;
+ original.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ original.querySelector('[value="answer"]').click();
+ await until(undo);
+ check(undo().querySelector('span').textContent==='Saving.','The hold shows Saving.');
+ await until(()=>row(1)?.hidden);
+ await until(()=>!row(1)?.hidden && notice()?.textContent===failure && !form()?.dataset.sending);
+ check(!notice().hidden,'The returned card shows the refusal.');
+ check(![...document.querySelectorAll('[data-send-undo] span')].some(text=>text.textContent==='Saved.'),
+  'The toast has no Saved message after refusal.');
+ check(form().elements.feedback.value===words && choice().checked,'The returned form keeps the words and choice.');
+ window.returnedQuestionForm=form();
+ document.activeElement.blur();
+""")
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "The layout check is ready."}, source="fixture")
+            self.studio_review_check(r"""
+ const card=()=>recordDetails(row(1)).querySelector('[data-studio-question-card]');
+ const form=()=>card()?.querySelector('[data-review-form]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>form() && form()!==window.returnedQuestionForm);
+ const notice=card().querySelector('[data-send-status]');
+ check(notice.textContent==='Not saved: The fixture refuses Answer.' && !notice.hidden,
+  'The rebound form shows the refusal.');
+ check(form().elements.feedback.value==='Use the wide layout for the first page.' &&
+  card().querySelectorAll('input[name=choice]')[1].checked,'The rebound form keeps the words and choice.');
+""")
+        save.assert_called_once()
+        call = save.call_args
+        assert call is not None
+        self.assertEqual(parse_qs(cast(str, call.args[0]))["feedback"], ["Use the wide layout for the first page."])
+        exchange, = the_list.load(MORTY.id, item.id).filed_exchanges
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
     def test_open_item_shows_the_newest_question_and_each_waiting_question(self) -> None:
         """Item 1087: the log holds each older question that waits for nobody."""
@@ -11186,6 +11244,31 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 _ = list_page.submit(root, urlencode(self.fields(saved, action, words="Which check is next?")))
                 self.assertIs(the_list.load(MORTY.id, item.id).unread_since, the_list.NoTimestamp.UNSET)
 
+    def test_ask_on_a_delivered_item_marks_the_signed_reply_read(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Check the layout", the_list.ItemState.DELIVERED, item_type=the_list.ItemType.ENHANCEMENT)
+        first = self.fields(item, "question", words="Does the wide layout fit?")
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
+            list_page.deliver(list_page.submit(root, urlencode(first), status))
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The wide layout fits."]), 0)
+            answered = the_list.load(MORTY.id, item.id)
+            self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
+            followup = self.fields(answered, "question", words="Does it fit on a phone?")
+            delivery, row = list_page.save_action(root, urlencode(followup), status, include_detail=True)
+            list_page.deliver(delivery)
+
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.DELIVERED)
+        self.assertEqual([question.question_id for question in saved.questions if question.answer is None], ["Q2"])
+        self.assertFalse(the_list.unread_answer_ids(saved))
+        assert row is not None
+        self.assertEqual((row["reply_chip"], row["reply_pill"]), ("answering", "answering"))
+        page = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
+        self.assertRegex(page, r'data-filter-value="answering"[^>]*data-filter-count="1"')
+        self.assertRegex(page, r'data-filter-value="answered"[^>]*data-filter-count="0"')
+
     def test_saved_question_and_answer_appear_on_the_item_and_the_answer_is_unread(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
@@ -12012,6 +12095,45 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                         label = mark.value
                     self.assertEqual(re.findall(r'<span class="list-state [^"]+"[^>]*>([^<]+)</span>', pills),
                                      [label])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_answered_agent_question_shows_working_outside_the_answering_filter(self) -> None:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (replace(prompt, answer=answer),), item.title,
+                                        linked=investigation.ListDestination(MORTY.id, item.number),
+                                        owner=DWIGHT.id, members=members)
+        key = "submission/question/first-reply"
+        waiting = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
+            list_exchange.Direction.ANSWER_TO_NATE, "Does the layout fit?", NOW, list_exchange.Nate.USER,
+            OWNER.id, list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (waiting,), waiting.question, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=OWNER.id, members=members)
+
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=question").decode()
+        controls = markup.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
+        self.assertRegex(controls, r'<button type="button" id="filter-show-answering"[^>]*data-filter-count="1"')
+        self.browser_actions(markup, "", r"""<script>
+const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+const state=item=>item.querySelector('.list-row [data-label="State"] .list-state').textContent;
+document.querySelector('#filter-type-question').click();
+check(!row(1).hidden && state(row(1))==='Working','The answered agent question shows Working.');
+document.querySelector('#filter-show-answering').click();
+check(row(1).hidden && !row(2).hidden && state(row(2))==='Answering','Answering shows the question that waits.');
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>""")
+
+        _ = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source=the_list.PAGE_SOURCE)
+        saved = list_page.saved_action_state(MORTY.id, item.id)
+        self.assertEqual((saved["reply_chip"], saved["reply_pill"]), ("parked", "parked"))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_type_question_shows_only_the_question_chips(self) -> None:

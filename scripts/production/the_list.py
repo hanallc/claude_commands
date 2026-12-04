@@ -9239,7 +9239,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if later or (changed and not shown):
+        if later or (changed and (prepared is None or not shown)):
             return item
         if changed:
             return _with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
@@ -9500,6 +9500,13 @@ def has_open_question_to_nate(item: ListItem) -> bool:
     """Check if an agent's question waits for nate's answer."""
     return any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in item.filed_exchanges)
+
+
+def answered_question_to_nate(item: ListItem) -> bool:
+    """Check if nate answered the item's native question."""
+    return question_item(item) is QuestionItemKind.TO_NATE and any(
+        exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+        and isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in question_item_exchanges(item))
 
 
 def asked_after_park(item: ListItem) -> bool:
