@@ -263,6 +263,105 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_sequence_add_buttons_align_and_have_contrast(self) -> None:
+        first = self.add("Check the first result", number=1)
+        second = self.add("Check the second result", number=2)
+        third = self.add("Check the parallel result", number=3)
+        self.add_after(second, first.number)
+        self.add_after(third, first.number)
+        probe = r'''
+const done=arguments[0];
+void (async()=>{
+ const result=[],check=(ok,message)=>{if(!ok) result.push(message);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const box=element=>element.getBoundingClientRect();
+ const luminance=color=>{
+  const channels=color.match(/[0-9.]+/g).slice(0,3).map(value=>Number(value)/255);
+  const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return 0.2126*red+0.7152*green+0.0722*blue;
+ };
+ const contrast=(first,second)=>{
+  const colors=[luminance(first),luminance(second)];
+  return (Math.max(...colors)+0.05)/(Math.min(...colors)+0.05);
+ };
+ try{
+  const row=document.querySelector('[data-list-item][data-number="2"]');
+  row.querySelector('.list-toggle').click();
+  const section=await new Promise((resolve,reject)=>{
+   const observer=new MutationObserver(read);
+   const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The Sequence did not load.'));},5000);
+   function read(){
+    const sequence=row.querySelector('[data-sequence]');
+    if(sequence){observer.disconnect();clearTimeout(timer);resolve(sequence);}
+   }
+   observer.observe(row,{childList:true,subtree:true});
+   read();
+  });
+  await document.fonts.ready;
+  await paint();
+  const steps=[...section.querySelectorAll('.sequence-step')];
+  const lower=steps.map(step=>step.querySelector('[data-sequence-add="related"]'));
+  if(innerWidth===390){
+   check(box(steps[0]).left===box(steps[1]).left && box(steps[0]).bottom<box(steps[1]).top &&
+    steps.every((step,index)=>box(lower[index]).top>box(step.querySelector('ol')).bottom),
+    'The narrow view keeps each lower button under its step.');
+   lower[1].click();
+   const input=section.querySelector('[data-link-add-input]');
+   check(box(input).top>box(steps[1].querySelector('ol')).bottom && box(input).bottom<box(lower[1]).top,
+    'The narrow view puts the open picker between the items and the lower button.');
+   done(result);
+   return;
+  }
+  const buttons=[...section.querySelectorAll('[data-sequence-add]')];
+  const tops=()=>lower.map(button=>box(button).top);
+  const aligned=()=>tops()[0]===tops()[1];
+  const card=getComputedStyle(section.closest('[data-detail]>td')).backgroundColor;
+  const ratios=buttons.map(button=>{
+   const style=getComputedStyle(button);
+   return [contrast(style.borderTopColor,card),contrast(style.borderTopColor,style.backgroundColor)];
+  });
+  check(steps.map(step=>step.querySelector('ol').children.length).join()==='1,2','The steps have one and two items.');
+  check(box(steps[0]).left<box(steps[1]).left && aligned(),'The lower buttons share the same top in the row.');
+  check(ratios.flat().every(ratio=>ratio>=3),'Each border has at least 3:1 contrast against both backgrounds.');
+  for(const button of buttons){
+   const label=button.getAttribute('aria-label');
+   button.focus({preventScroll:true});
+   check(button.matches(':focus-visible') && getComputedStyle(button,'::after').content===JSON.stringify(label),
+    'The tooltip shows the button label.');
+   button.blur();
+  }
+  lower[1].click();
+  check(!section.querySelector('[data-link-add]').hidden && aligned(),'The lower buttons align when the picker opens.');
+  check(document.activeElement===section.querySelector('[data-link-add-input]'),'The open picker takes focus.');
+ }catch(error){result.push(String(error));}
+ done(result);
+})();
+'''
+        with self.studio_review_server() as origin:
+            browser = self.firefox()
+            destination = origin + studio_page.PAGE_PATH
+            for dark in (False, True):
+                for width in (1440, 390):
+                    with self.subTest(dark=dark, width=width), browser.page(destination, width, 900, dark=dark):
+                        browser.wait_for_load(destination)
+                        self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"script": probe, "args": []}),
+                                         {"value": []})
+                        if width == 390:
+                            continue
+                        for reverse, expected in ((True, "after"), (False, "picker"), (False, "related")):
+                            tab = [("keyDown", "\ue004"), ("keyUp", "\ue004")]
+                            keys = [("keyDown", "\ue008"), *tab, ("keyUp", "\ue008")] if reverse else tab
+                            _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                                "type": "key", "id": "keyboard",
+                                "actions": [{"type": action, "value": key} for action, key in keys],
+                            }]})
+                            self.assertEqual(browser.script(r'''
+const focused=document.activeElement;
+if(!focused.matches('.sequence-step:nth-child(2) *')) return null;
+return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.sequenceAdd;
+''', []), expected)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
         before = self.add("Check the first result", number=325)
         closed = self.add("Close the second result", number=667)

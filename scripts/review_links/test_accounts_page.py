@@ -35,12 +35,13 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -750,7 +751,10 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
+        source_config = Path(__file__).resolve().parents[2] / "config"
+        _ = copy_config_fixture(source_config, configuration)
+        registry = configuration / "models.conf"
+        _ = shutil.copyfile(source_config / registry.name, registry)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
         _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
@@ -761,6 +765,7 @@ class AccountsPageTests(unittest.TestCase):
             encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.review_root),
+            "MODELS_CONFIG_FILE": str(registry),
             "HOME": str(scratch / "fixture-home"), "AGENT_NOTES_DIR": str(scratch / "agents"),
         })))
 
@@ -873,7 +878,7 @@ window.fetch=(path,options)=>path===location.pathname
   await refresh(1);
   check(current() && !earlier(),'remove Earlier moves when its records are gone');
   await refresh(0);
-  check(!card() && document.querySelector('.accounts-table .credit-switch'),'remove the empty card');
+  check(!card() && document.querySelector('.accounts-table [data-credit-account]'),'remove the empty card');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -2343,7 +2348,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 row = re.search(rf'<tr[^>]*data-account-row="{label}">(.+?)</tr>', markup, re.S)
                 assert row is not None
                 self.assertTrue(row[1].endswith(
-                    f'<td class="left"><button type="button" class="credit-switch" role="switch" aria-checked="{state}" '
+                    f'<td class="left"><button type="button" class="setting-switch" role="switch" aria-checked="{state}" '
                     + f'aria-label="Credit use for {label}" data-credit-account="{label}"></button></td>'))
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
@@ -2378,7 +2383,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const table=document.querySelector('.accounts-table'),scroll=table.parentElement;
- const switches=[...table.querySelectorAll('.credit-switch')];
+ const switches=[...table.querySelectorAll('[data-credit-account]')];
  const enabled=table.querySelector('[data-account-sort=enabled]');
  const resize=async width=>{
   frameElement.style.width=width+'px';
@@ -2445,7 +2450,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         reading = sort_reading()
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")})):
-            source = accounts_page.page().decode()
+            page = accounts_page.page()
+        assert_shared_switches(self, page)
+        source = page.decode()
         setup = r"""<script>
 const realFetch=window.fetch.bind(window), requests=[];
 window.fetch=(url,options)=>{
@@ -2508,6 +2515,151 @@ window.fetch=(url,options)=>{
         orders = rendered_sort_orders(markup, "accounts")
         self.assertEqual(orders["role"], [1, 0, 2])
         self.assertEqual(orders["role-reverse"], [0, 1, 2])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=sort_reading())):
+            markup = accounts_page.page()
+        posts: list[bytes] = []
+
+        def post(payload: bytes) -> tuple[int, bytes]:
+            posts.append(payload)
+            if len(posts) == 1:
+                return 503, b'{"reason":"Fixture write failed."}'
+            return 200, b'{"state":"saved","window":284000,"notice":""}'
+
+        probe = b"""<script>
+(async()=>{
+ const errors=[];
+ const check=(ok,label)=>{if(!ok) throw Error(label);};
+ const save=button=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>{if(!button.disabled){observer.disconnect();resolve();}});
+  observer.observe(button,{attributes:true,attributeFilter:['disabled']});
+  button.click();
+  if(!button.disabled){observer.disconnect();reject(Error('Save must wait for the server.'));}
+ });
+ try{
+  const pencil=document.querySelector('[data-context-edit]');
+  const saved=document.querySelector('#context-value-units');
+  const draft=document.querySelector('#context-draft-units');
+  check(pencil?.getAttribute('aria-pressed')==='false','Edit mode starts closed.');
+  check(saved.textContent==='251k','Round the saved value.');
+  check(saved.nextElementSibling.textContent==='Saves 283,800 so the session compacts at 250,800','Keep the exact tooltip.');
+  pencil.click();
+  check(draft.textContent==='251k','Round the draft value.');
+  const editor=draft.closest('[data-context-editor]');
+  const minus=editor.querySelector('[data-context-step="-1"]');
+  const plus=editor.querySelector('[data-context-step="1"]');
+  const button=editor.querySelector('[data-context-save]');
+  for(let step=0;step<40;step++) minus.click();
+  check(draft.textContent==='200k' && minus.disabled,'Stop at 200k.');
+  plus.click();
+  check(draft.textContent==='225k','Increase by 25k.');
+  for(let step=0;step<40;step++) plus.click();
+  check(draft.textContent==='950k' && plus.disabled,'Stop at 950k.');
+  await save(button);
+  check(draft.textContent==='251k' && saved.dataset.contextValue==='283800','Restore the last value after a failure.');
+  check(document.querySelector('[data-color-save-error]').textContent==='Fixture write failed.','Show the write error.');
+  await save(button);
+  check(saved.isConnected && saved.dataset.contextValue==='284000','Update the same page after Save.');
+  check(draft.nextElementSibling.textContent==='Saves 284,000 so the session compacts at 251,000','Show the saved window.');
+ }catch(error){errors.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"), post_page=post), [[]])
+        self.assertEqual(posts, [b"context_role=unit&context_tokens=950000", b"context_role=unit&context_tokens=251000"])
+
+    def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", new=render), redirect_stderr(StringIO())):
+            good = cache.get()
+            self.assertIn(b'data-context-value="283800"', good)
+            registry.unlink()
+            unavailable = cache.get()
+            self.assertIn(b'data-context-value="283800"', unavailable)
+            self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
+            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+            recovered = cache.get()
+            self.assertIn(b'data-context-value="308000"', recovered)
+            self.assertNotIn(b"data-read-error=", recovered)
+
+    def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO()) as errors):
+            self.assertIn(b'data-context-value="283800"', cache.get())
+            _ = registry.write_text("[compact_windows\nunit=308000\n", encoding="utf-8")
+            failed = cache.get()
+        self.assertIn(b'data-read-error="The Accounts render failed."', failed)
+        self.assertIn(b'data-context-value="283800"', failed)
+        self.assertIn("Invalid model registry section header", errors.getvalue())
+
+    def test_accounts_refresh_uses_the_context_snapshot_for_session_model_aliases(self) -> None:
+        home = self.review_root.parent / "home"
+        (home / ".claude").mkdir(parents=True)
+        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        registry = configuration / "models.conf"
+        physical_reads = iter((first, newer))
+        read_paths: list[Path] = []
+        read_file = conf_reads.read_text
+        observed: list[accounts.ObservedSessionModel | accounts.SessionModelUnknown] = []
+
+        def read_text(path: str | os.PathLike[str]) -> str:
+            if Path(path) == registry:
+                read_paths.append(registry)
+                return next(physical_reads)
+            return read_file(path)
+
+        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
+                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
+            self.assertIsInstance(groups, dict)
+            self.assertTrue(include_workers and include_models and include_session_starts)
+            observed.append(model_reader.claude(home, "fixture-session"))
+            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
+
+        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+              patch.object(accounts, "latest_transcript", return_value=home / "turn.jsonl"),
+              patch.object(accounts.SessionModelReader, "_turn", return_value=accounts.SessionModelOptions("opus", "high")),
+              patch.object(accounts.SessionModelReader, "_claude_aliases", return_value={"opus": "claude-opus-5-5"}),
+              patch.object(conf_reads, "read_text", side_effect=read_text)):
+            page = accounts_page.page()
+        self.assertIn(b'data-context-value="283800"', page)
+        self.assertEqual(observed, [accounts.ObservedSessionModel("claude-opus-5-5", "high")])
+        self.assertEqual(read_paths, [registry])
+
+    def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            page = accounts_page.page()
+        self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
+        self.assertIn(b'id="context-draft-units-tip" hidden>Saves 284,000 so the session compacts at 251,000</span>', page)
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
@@ -3746,9 +3898,9 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
  const checkUnits=()=>{
   const units=rows('roles').find(row=>row.cells[0].textContent==='units');
   const other=units?.nextElementSibling;
-  check(units?.cells[3].textContent==='claude1' && units.cells[5].textContent==='2' &&
-   other?.cells[3].textContent==='claude2' && other.cells[5].textContent==='9' &&
-   [...other.cells].slice(0,3).every(cell=>!cell.firstChild),
+  check(units?.cells[4].textContent==='claude1' && units.cells[6].textContent==='2' &&
+   other?.cells[4].textContent==='claude2' && other.cells[6].textContent==='9' &&
+   [...other.cells].slice(0,4).every(cell=>!cell.firstChild),
    'the second units account stays under the selected row');
   check(rows('roles').at(-1).hasAttribute('data-summary'),'the roles summary remains last');
  };
@@ -3941,7 +4093,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
    'claude-fable-5-1::max,claude-opus-5-5::low,::high,gpt-6.2-sol::medium,unknown::-,total::',
    'model IDs and efforts are grouped');
   check(rows().at(-1).cells[7].textContent===document.querySelector('[data-sort-table=roles] tbody')
-   .lastElementChild.cells[7].textContent,'both tables show the same total');
+   .lastElementChild.cells[8].textContent,'both tables show the same total');
   check(rows()[0].cells[4].querySelector('.inactive').textContent==='0','zero has a muted tone');
   check(table().querySelectorAll('[data-color-key="model.claude-opus-5-5"]').length===1,'each model has one swatch');
   check(header('model').getAttribute('aria-sort')==='ascending','model ascending is the default');
@@ -5094,8 +5246,8 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'the swatch column without a heading sits between account and left');
   check(heads.slice(4,12).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets',
    'Accounts keeps the quota, role, and reset columns in order');
-  check(roleHeads.join(',')==='role,,busy, last 24 h,account,next,busy,idle,total',
-   'Roles shows the role, its busy line, account, next and counts');
+  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
+   'Roles shows the role, max context, its busy line, account, next and counts');
   check(getComputedStyle(cell).textAlign==='left' && getComputedStyle(swatch).marginLeft==='0px' &&
    Math.abs(swatch.getBoundingClientRect().left-cell.getBoundingClientRect().left-parseFloat(getComputedStyle(cell).paddingLeft))<1,
    'the swatch aligns with the cell content on the left');
