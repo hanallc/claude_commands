@@ -39,8 +39,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell",
-                        "package-check"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -211,7 +210,7 @@ class NewsItemCache:
             interval = self._interval
             if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
                     or monotonic() - interval.finished_at >= seconds):
-                item_sets = read_items(tuple(page for page in pages if page.identity != "delivered"))
+                item_sets = read_items(pages)
                 interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
@@ -219,7 +218,7 @@ class NewsItemCache:
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
     """Collect the current item sets and record what the open page has seen."""
-    item_sets = read_news_items(root, tuple(page for page in pages if page.identity != "delivered"))
+    item_sets = read_news_items(root, pages)
     return _record_news(root, pages, opened, item_sets)
 
 
@@ -239,41 +238,18 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def delivered_news(root: Path, items: frozenset[str]) -> frozenset[str]:
-    """Read the new rows without changing the seen record."""
-    seen = _read_seen(root / change_page.CONSOLE_FOLDER)
-    return items - seen.get("delivered", frozenset())
-
-
-def mark_delivered_seen(root: Path, shown: frozenset[str], current_items: Callable[[], frozenset[str]]) -> None:
-    """Save the shown keys that the version record still lists."""
-    folder = change_page.console_folder(root)
-    with file_lock.exclusive(folder / SEEN_LOCK):
-        seen = _read_seen(folder)
-        previous = seen.get("delivered", frozenset())
-        items = (previous | shown) & current_items()
-        if items != previous:
-            seen["delivered"] = items
-            _write_seen(folder, seen)
-
-
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
                  item_sets: NewsItemSets) -> tuple[str, ...]:
     """Record the open page's items and report new items on other pages."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         seen = _read_seen(folder)
-        delivered = read_news_items(root, tuple(page for page in pages if page.identity == "delivered"))
         fresh: list[str] = []
         updated = dict(seen)
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
-        for identity, items in {**item_sets, **delivered}.items():
-            if identity == "delivered":
-                if identity != opened and items - seen.get(identity, frozenset()):
-                    fresh.append(identity)
-                continue
+        for identity, items in item_sets.items():
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items

@@ -16,6 +16,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -87,6 +88,8 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
+        if len(row) > 16 and row[16] is True:
+            entry['answering'] = True
         entries.append(entry)
     return entries
 
@@ -576,16 +579,12 @@ class ReviewPageTests(unittest.TestCase):
         fresh = review_page.build_snapshot(self.root)
         self.assertEqual(fresh.records[created.key].type, review_items.ReviewType.RESPONSE)
 
-        source = subprocess.check_output(
-            ['git', 'show', 'eb6e3239d:scripts/review_links/review_page.py'],
-            cwd=Path(__file__).resolve().parents[2], text=True,
-            env=fixture_git_environment(self.fixture.temporary), timeout=TEST_HANG_GUARD_SECS)
+        old_sources = Path(__file__).with_name('fixtures') / 'old_commits' / 'eb6e3239d'
+        source = (old_sources / 'review_page.py.fixture').read_text(encoding='utf-8')
         start = '(reviewPlace => {'
         shared_script = review_page.SCRIPT.split(start, 1)[0]
         old_script = start + source.split("r'''"+start, 1)[1].rsplit("''')", 1)[0]
-        old_table_source = subprocess.check_output(
-            ['git', 'show', 'eb6e3239d:scripts/review_links/record_table.py'],
-            cwd=Path(__file__).resolve().parents[2], text=True)
+        old_table_source = (old_sources / 'record_table.py.fixture').read_text(encoding='utf-8')
         old_table = old_table_source.split("SCRIPT = r'''", 1)[1].split("'''\n", 1)[0]
         # Use the controls and table code that an open tab retains.
         before = re.sub(r'<button [^>]*id="filter-type-response"[^>]*>.*?</button>', '', before, count=1)
@@ -634,10 +633,21 @@ window.fetch=(url,options)=>{
         saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
-        source = browser_markup(self.root)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        initial = cache.get()
+        source = browser_pages(initial, ('open',))['open']
+        key = f'question/{owner.id}/{saved.path.name}'
+        followup = cache.save(self.card_body(initial, key, 'question', 'Can I use it on a phone?'), self.status)
+        assert isinstance(followup.item, review_items.ReviewItem)
+        assert isinstance(followup.detail, review_page.ConfirmedReviewDetail)
+        result = {'answer': followup.answer, 'words_saved': followup.words_saved, 'state': followup.item.state,
+                  'type': followup.item.type, 'later': 0, 'detail_html': followup.detail.body}
+        followup_reply = json.dumps(result).replace('</', '<\\/')
         for action, state in (('read', 'Done'), ('question', 'Waiting')):
             with self.subTest(action=action):
-                self.check_card_motion(source, 'const action='+json.dumps(action)+',state='+json.dumps(state)+r""";
+                save_reply = followup_reply if action == 'question' else json.dumps(
+                    {'answer': 'saved', 'words_saved': False, 'state': state, 'type': 'response', 'later': 0})
+                self.check_card_motion(source, 'const action='+json.dumps(action)+',saveReply='+save_reply+r""";
  const chip=(name,value)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="'+
   (name==='owner' && value ? CSS.escape(staffChipValue(value)) : value || 'all')+'"]');
  const selected=name=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value][aria-pressed="true"]');
@@ -648,17 +658,18 @@ window.fetch=(url,options)=>{
  history.replaceState(null,'','#'+new URLSearchParams({type:'response',show:'Validating',item:row.dataset.key}));
  dispatchEvent(new HashChangeEvent('hashchange'));
  check(selected('type')===responses && !responses.hidden && chip('type','question').hidden &&
-  responses.textContent.trim()==='Responses 1',
-  'The legacy link shows the selected Responses chip with a count of one.');
+  responses.textContent.trim()==='Answers 1',
+  'The legacy link selects Answers and shows a count of one.');
  check(!chip('show','Validating') && chip('show','Done')?.querySelector('b').textContent==='0' &&
   selected('show')===chip('show','open'),
-  'Responses starts in Open with a Done count.');
+  'Answers starts in Open with a Done count.');
  check(selected('show')===chip('show','open') && !chip('show','Waiting') &&
   recordIsOpen(row),
   'The saved Response link opens the card under Open.');
  row.querySelector('.list-toggle').click();
  chip('owner',row.dataset.owner).click();
- chip('show','all').click();
+ const show=action==='question' ? 'open' : 'all';
+ chip('show',show).click();
  const words=document.querySelector('#list-search');
  words.value='which layout';words.dispatchEvent(new Event('input',{bubbles:true}));
  document.querySelector('[data-sort="3"]').click();
@@ -692,12 +703,13 @@ window.fetch=(url,options)=>{
  form.requestSubmit(form.querySelector('[value="'+action+'"]'));
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:action==='question',state,type:action==='read'?'response':'question',later:0})});
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>saveReply});
  motion.finish();await nextFrame(2);
- check(postCount===1 && !rows().some(item=>item.dataset.type==='response'),
-  'The Response leaves the view after one submit.');
+ const current=rows().find(item=>item.dataset.key===id);
+ check(postCount===1 && (action==='question' ? current?.dataset.state==='Waiting' : !current),
+  'A follow-up stays under Answers in Open. Got it removes the row.');
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
-  selected('type')===responses && selected('show')===chip('show','all') && words.value==='which layout',
+  selected('type')===responses && selected('show')===chip('show',show) && words.value==='which layout',
   'The Response submit keeps each filter and the sort. '+JSON.stringify({
    before,after:place(),owner:filterControl.ownerId(selected('owner')),expectedOwner:row.dataset.owner,
    type:selected('type').dataset.filterValue,show:selected('show').dataset.filterValue,words:words.value}));
@@ -2519,6 +2531,7 @@ function installCardTransport(view){
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
         unit = fixture_member("producer", name="ledger-owner")
+        _ = write_config_fixture(self.fixture.temporary / 'config/nightly_review.conf', 'state_folder=nightly-review\n')
         ledger = self.fixture.temporary / 'efficiency.md'
         _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
                               + '- 2026-11-02 tests: An old change — declined\n'
@@ -2571,6 +2584,26 @@ function installCardTransport(view){
                          ['moved to List item 1', 'Decline: List item 1 closed'])
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
+
+        with self.subTest(source='producer command'):
+            producer = fixture_member('producer', name='brain')
+            with ledger.open('a', encoding='utf-8') as stream:
+                _ = stream.write('- 2026-11-04 tests: Shorter checks — proposed\n')
+            with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()):
+                self.assertEqual(decision_items.move('efficiency', write=True), 0)
+            item = the_list.update(keeper.id, 'L4', {'producer': producer.id}, source='morty')
+            words = 'Keep the current checks.'
+            command = [sys.executable, the_list.__file__, 'close', '--source', producer.name, '--id', item.id,
+                       '--words', words]
+            result = subprocess.run(command, env={**os.environ, 'CODEX_THREAD_ID': '',
+                                    'CLAUDE_CODE_SESSION_ID': producer.current_session},
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            saved = the_list.load(keeper.id, item.id)
+            self.assertEqual((saved.state, saved.closing_words), (the_list.ItemState.CLOSED, words))
+            self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
+            self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
+            self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
+                             ['moved to List item 4', 'Decline: List item 4 closed'])
 
     def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
@@ -6772,6 +6805,29 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
             self.assertFalse(read.for_you(now))
             self.assertEqual(review_later.times()[key], until)
 
+    def test_linked_change_renders_feedback_answer_from_the_delivery_slot(self) -> None:
+        page = self.fixture.page
+        key = 'page-owner/C1'
+        words, answer = 'Adjust the spacing.', 'The spacing is adjusted.'
+        with self.status.locked():
+            slots = self.status.slots(page, 'C1')
+            feedback = change_page.CompletedFeedback('saved-feedback', words, answer)
+            self.status.write_slots(page, 'C1', replace(slots, question=feedback),
+                                    answered_at=datetime.now(user_zone()), answered_by=staff.StaffId('page-owner'))
+        self.assertFalse(change_page.answer_row(page, 'C1').get('Review log'))
+        change = next(item for item in review_items.read(self.root) if item.key == key)
+        source = change.source
+        assert isinstance(source, review_items.ChangeSource)
+        snapshot = review_page.build_snapshot(self.root)
+        inputs = review_page.ReviewBodyInputs(snapshot.browser, snapshot.members, snapshot.words_rows,
+                                              {}, snapshot.zone, snapshot.names)
+
+        exchange = review_page.linked_change_exchange(change, source, inputs)
+
+        self.assertIn(words, exchange)
+        self.assertIn(answer, exchange)
+        self.assertNotIn('question-unread', exchange)
+
     def test_legacy_feedback_gets_a_review_log_on_return(self) -> None:
         key = 'page-owner/C1'
         request = self.status.ask(self.fixture.page, 'C1', 'Adjust the spacing.', kind='feedback')
@@ -7366,8 +7422,7 @@ window.fetch=async(url,options)=>{
    const loadedShow=new Promise(resolve=>legacyShow.addEventListener('load',resolve,{once:true}));
    document.body.append(legacyShow);await loadedShow;await flush();await flush();
    const legacyPage=legacyShow.contentDocument;
-   check(selected('open',legacyPage) &&
-    [...legacyPage.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden).every(row=>row.dataset.state==='Open') &&
+   check(selected('open',legacyPage) && exactKeys('open',legacyPage) &&
     new URLSearchParams(legacyShow.contentWindow.location.hash.slice(1)).get('show')==='open',
     'the legacy Show spelling opens Open: '+spelling);
    legacyShow.remove();
@@ -7599,7 +7654,19 @@ window.fetch=async(url,options)=>{
         records = [replace(item, owner=other_owner.id) if item.key == other_question else item
                    for item in review_items.read(self.root)]
         with patch.object(review_items, 'read', return_value=records):
-            markup = browser_markup(self.root)
+            cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+            initial = cache.get()
+            markup = browser_pages(initial, ('open',))['open']
+        saved = cache.save(self.card_body(initial, answered, 'question', 'Can the compact layout show all controls?'),
+                           self.status)
+        assert isinstance(saved.detail, review_page.ConfirmedReviewDetail)
+        index = {entry['key']: entry for entry in unpack_index(review_page.index_json(
+            review_page.build_snapshot(self.root).entries))}
+        self.assertTrue(index[answered].get('answering'))
+        self.assertFalse(index[remaining].get('answering', False))
+        saved_response = json.dumps({'answer': saved.answer, 'words_saved': saved.words_saved,
+                                     'state': 'Waiting', 'type': 'question', 'later': 0,
+                                     'detail_html': saved.detail.body}).replace('</', '<\\/')
         place = '#' + urlencode({'show': 'all', 'type': 'question', 'owner': answered.split('/')[1],
                                   'source-owner': self.fixture.unit.id})
         setup = '<script>history.replaceState(null, "", '+json.dumps(place)+');</script>'
@@ -7624,7 +7691,7 @@ window.fetch=async(url,options)=>{
  const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
  window.fetch=(url,options)=>{
   if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
-   return Promise.resolve(Response.json({answer:'question sent',words_saved:true,state:'Waiting',type:'question',later:0}));
+   return Promise.resolve(Response.json(SAVED_RESPONSE));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body')) return refreshResponse;
   return fetchPage(url,options);
@@ -7666,13 +7733,68 @@ window.fetch=async(url,options)=>{
    'The other Owner count equals the number of Questions after the click.');
   all.click();
   check(rows().length===allCount,'The All count equals the number of Questions after the click.');
+  const answers=chip('type','response');
+  check(!answers.hidden && answers.textContent.trim()==='Answers 1','Answers counts the waiting question under Show All.');
+  chip('show','open').click();
+  check(answers.textContent.trim()==='Answers 0','Open excludes the waiting question from the Answers count.');
+  answers.click();
+  check(content.dataset.show==='open' && rows().length===0,'Answers under Open excludes the waiting question.');
+  chip('show','all').click();
+  check(content.dataset.show==='all' && rows().length===1 &&
+   rows()[0].dataset.key===answered && rows()[0].dataset.state==='Waiting',
+   'Answers under All shows the question that waits for a reply.');
+  const answer=rows()[0];
+  check(answer.querySelector('.list-state').textContent==='Answering','The Answers row displays Answering.');
+  check(JSON.parse(answer.dataset.sortValues)[4]==='Answering','State sort uses Answering.');
+  const input=content.querySelector('#list-search');
+  const search=text=>{input.value=text;input.dispatchEvent(new Event('input'));};
+  search('answering');
+  check(rows().length===1 && rows()[0].dataset.key===answered && answers.querySelector('b').textContent==='1',
+   'Search finds the Answering row and the Answers count matches.');
+  search('waiting');
+  check(rows().length===0 && answers.querySelector('b').textContent==='0','Search uses the displayed state.');
  }catch(error){failures.push(String(error));}
  finally{releaseRefresh(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));}
  await fetchPage('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''.replace('ANSWERED', json.dumps(answered)).replace('REMAINING', json.dumps(remaining)).replace(
-            'OTHER_OWNER', json.dumps(other_owner.id)).replace('OTHER_QUESTION', json.dumps(other_question))
+            'OTHER_OWNER', json.dumps(other_owner.id)).replace('OTHER_QUESTION', json.dumps(other_question)).replace(
+            'SAVED_RESPONSE', saved_response)
         page = markup.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
         self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_pending_followup_counts_and_shows_under_all_and_answers_in_open(self) -> None:
+        waiting_change = 'page-owner/C1'
+        _ = review_page.submit(self.root, self.body(waiting_change, 'question', 'Which setup did you use?'), self.status)
+        key = self.file_response(self.ready_submission_recipient().id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
+        _ = cache.save(body, self.status)
+        records = [item for item in review_items.read(self.root) if item.key in (waiting_change, key)]
+        with patch.object(review_items, 'read', return_value=records):
+            markup = browser_markup(self.root)
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const review=document.querySelector('[data-review]');
+ const type=value=>review.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
+ try{
+  for(const value of ['response','all']){
+   const button=type(value);
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up before selection.');
+   button.click();
+   const rows=[...review.querySelectorAll('[data-list-item]:not([hidden])')];
+   check(button.getAttribute('aria-pressed')==='true' && review.dataset.show==='open',
+    value+' keeps Open selected.');
+   check(button.querySelector('b').textContent==='1',value+' counts the pending follow-up after selection.');
+   check(rows.length===1 && rows[0].dataset.key===FOLLOWUP_KEY && rows[0].dataset.state==='Waiting',
+    value+' shows the pending follow-up.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''.replace('FOLLOWUP_KEY', json.dumps(key))
+        page = markup.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.firefox_probe_results(page, width=1280), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_each_review_chip_counts_the_rows_after_its_click(self) -> None:
@@ -7736,7 +7858,7 @@ window.fetch=async(url,options)=>{
   place('response','Validating');
   clickAndCheck(chip('type','response'));
   check(review.dataset.show==='open' && rows().length===1 && rows()[0].dataset.type==='response',
-   'Responses opens the single response from Validating.');
+   'Answers opens the single response from Validating.');
   place();
   const [row]=rows();
   row.querySelector('.list-toggle').click();
@@ -9139,9 +9261,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 change_page.deliver(delivery,self.status)
                 pending = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(pending.state, review_items.ReviewState.WAITING)
+                snapshot = review_page.build_snapshot(self.root)
+                self.assertTrue(next(entry for entry in snapshot.entries if entry['key'] == key).get('answering'))
                 if item.type == review_items.ReviewType.CHANGE:
                     self.assertEqual(pending.actions, ())
-                    self.assertNotIn('value="question"', review_page.build_snapshot(self.root).body(key).decode())
+                    self.assertNotIn('value="question"', snapshot.body(key).decode())
                 reference = pending.id if item.type in (review_items.ReviewType.QUESTION,
                                                         review_items.ReviewType.INVESTIGATION) else key
                 args = ['answer-question','--item',reference,'--text','The second case passes.']

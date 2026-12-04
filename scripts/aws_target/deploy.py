@@ -12,7 +12,7 @@ from configparser import ConfigParser
 import csv
 from io import StringIO
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
@@ -36,7 +36,7 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
@@ -3356,6 +3356,23 @@ class Deployment:
         print('cloud-gate: deployed, but the Spot price read failed for the regions above. '
               + 'The hourly refresh tries again.', flush=True)
 
+    def retire_gate_regions(self, *, approve_destroy: bool = False) -> None:
+        lock = self._require_account_stack('retire-gate-regions') if approve_destroy else nullcontext()
+        with lock:
+            config = conf.read(self.settings_path)
+            retirement = gate_retirement.GateRetirement.read(self.directory, config.text('region'))
+            print('Retire gate regions: ' + (', '.join(retirement.regions) or 'none'), flush=True)
+            if not retirement.regions:
+                return
+            if not approve_destroy:
+                print('Run deploy.py retire-gate-regions --approve-destroy to delete these regional stacks.')
+                return
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
+            home_stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
+            retirement.run(self._api(settings), settings.stack_name, home_stack_id, region_gate_template(),
+                           config.whole('stack_wait_timeout_s'))
+
     def down(self, *, approve_destroy: bool = False) -> bool:
         if not approve_destroy:
             print(teardown.DRY_RUN)
@@ -3610,7 +3627,7 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
@@ -3685,6 +3702,10 @@ def main() -> int:
             if args.workload == 'hana':
                 return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
+        elif args.command == 'retire-gate-regions':
+            if args.workload == 'hana':
+                raise DeploymentRefused('retire-gate-regions requires the gates workload.')
+            deploy.retire_gate_regions(approve_destroy=args.approve_destroy)
         elif args.command == 'remove-images':
             return 0 if deploy.remove_images(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'prices':

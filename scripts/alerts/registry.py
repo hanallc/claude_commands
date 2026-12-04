@@ -355,9 +355,9 @@ SECTIONS: tuple[Section, ...] = (
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),
               "Phone · showrunners", _fixed("Once per low spell"), "Quota resets", "scripts/whoami/quota_alert.py"),
-        Alert(30, "Claude login ends", "A Claude login end is near",
-              (Setting("showrunners", "claude_expiry.alert_hours", Unit.HOURS),), "Phone", _fixed("Every 2 h"),
-              "New login", "scripts/whoami/quota_alert.py"),
+        Alert(30, "Claude weekly quota", "Weekly quota is low and will run out before reset",
+              (Setting("showrunners", "claude_expiry.alert_percent", Unit.PERCENT),), "Phone",
+              _fixed("Once per account per week"), "Weekly quota resets", "scripts/whoami/quota_alert.py"),
         Alert(31, "Mac token login", "The Mac fallback token needs a login", NONE, "Phone", NONE, "Login done",
               "scripts/whoami/token_expiry.py"),
         Alert(32, "Token end dates", "A GitHub runner token end is near",

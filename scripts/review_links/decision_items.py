@@ -222,7 +222,7 @@ def record_efficiency_decision(item: the_list.ListItem, evidence_key: str, decis
         if index >= len(lines) or candidates.open_candidate(lines[index]) is None or review.mark is ReviewMark.DONE:
             return
         if decision is the_list.ListDecision.DECLINED:
-            _ = candidates.record_outcome(identity, "declined", "", ledger)
+            _ = candidates.record_ledger_outcome(identity, "declined", "", ledger)
             _ = efficiency_reviews.record(ledger, identity, f"Decline: List item {item.number} closed", NoMark())
         elif not isinstance(item.owner, the_list.UnassignedOwner):
             owner = staff.snapshot().page_name(item.owner)

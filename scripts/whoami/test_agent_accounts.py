@@ -20,7 +20,7 @@ from threading import Barrier
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import final, override
+from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.whoami import agent_accounts, usage_store
@@ -242,10 +242,54 @@ class SharedUsageReadTests(unittest.TestCase):
     def test_usage_http_request_reads_the_account_timeout(self) -> None:
         config = self.enterContext(scratch_accounts_config()) / "accounts.conf"
         _ = config.write_text(config.read_text().replace("claude_usage_timeout_seconds=15", "claude_usage_timeout_seconds=23"))
-        with patch.object(urllib.request, "urlopen", return_value=self.response(
-                urllib.request.Request("https://example.invalid"), timeout=15)) as request:
-            self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
-        self.assertEqual(request.call_args.kwargs["timeout"], 23)
+        install = self.home / ".local"
+        command = install / "bin" / "claude"
+        command.parent.mkdir(parents=True)
+        for entry, version in (("share/claude/versions/2.1.999", "2.1.999"),
+                               ("lib/node_modules/@anthropic-ai/claude-code/cli.js", "2.1.998")):
+            with self.subTest(entry=entry):
+                program = install / entry
+                program.parent.mkdir(parents=True)
+                _ = program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\nprintf '%s\\n' '{version} (Claude Code)'\n")
+                program.chmod(0o700)
+                command.unlink(missing_ok=True)
+                command.symlink_to(program)
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=self.response(
+                        urllib.request.Request("https://example.invalid"), timeout=15)) as request:
+                    self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+                self.assertEqual(request.call_args.kwargs["timeout"], 23)
+                outbound = cast(urllib.request.Request, request.call_args.args[0])
+                self.assertEqual(outbound.get_header("User-agent"), f"claude-cli/{version} (external, cli)")
+
+    def test_claude_usage_reads_the_fable_reset_count(self) -> None:
+        cases: tuple[tuple[dict[str, object], int | None], ...] = (
+            ({"cedar_ember": {"grants": [
+                {"gives_back_weekly": True, "resets_left": 2},
+                {"gives_back_weekly": False, "resets_left": 8},
+                {"gives_back_weekly": True, "resets_left": "4"},
+                {"gives_back_weekly": True, "resets_left": True},
+                {"gives_back_weekly": True, "resets_left": 1},
+            ]}}, 3),
+            ({"cedar_ember": {"grants": []}}, 0),
+            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, 0),
+            ({"cedar_ember": {"ineligible_reason": "cli_version", "grants": [
+                {"gives_back_weekly": True, "resets_left": 2},
+                {"gives_back_weekly": True, "resets_left": 3},
+            ]}}, 5),
+            ({"cedar_ember": {"grants": {}}}, None),
+            ({"cedar_ember": False}, None),
+            ({}, None),
+        )
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.now += timedelta(minutes=2)
+                payload = {**fields, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                self.assertEqual(report.limit_reset_count, expected)
+                self.assertEqual(report.weekly_remaining, 75)
 
     def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:
         for case in CLAUDE_CREDIT_CASES:
