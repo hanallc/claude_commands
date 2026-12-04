@@ -407,7 +407,9 @@ def _write_failed_slice_stops(path: Path, pending: list[process_stop.RunSliceIde
     atomic_file.write_locked_atomic(path, json.dumps(pending) + "\n", mode=0o600)
 
 
-def _retry_failed_slice_stops() -> None:
+def _retry_failed_slice_stops(
+    release: Callable[[process_stop.RunSliceIdentity], process_stop.SliceRelease],
+) -> None:
     if sys.platform != "linux":
         return
     path = _failed_slice_stop_index()
@@ -417,7 +419,7 @@ def _retry_failed_slice_stops() -> None:
         ended: list[process_stop.RunSliceIdentity] = []
         for run_slice in saved:
             try:
-                if process_stop.retry_slice_release(run_slice) is process_stop.SliceRelease.COMPLETE:
+                if release(run_slice) is process_stop.SliceRelease.COMPLETE:
                     ended.append(run_slice)
             except OSError as error:
                 print(f"detached_runs: {run_slice['unit']}: the run slice unit did not stop: {error}", file=sys.stderr)
@@ -752,25 +754,33 @@ def _confirm_slice_end(
         record = _read_record(path)
         if record.get("command_slice") != run_slice:
             raise process_stop.SliceStopFailed("the saved run slice changed during the stop")
-        cleanup_pending = record.pop("slice_cleanup_pending", False)
-        pending_requests = record.pop("pending_hold_stop_requests", [])
-        builds_refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
-        if builds_refused:
-            del record["scope_error"]
-            _ = record.pop("stop_pass_requested", None)
-            _ = record.pop("self_stop", None)
-        if pending_requests:
-            record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
-        if (cleanup is ControllerCleanupComplete.CONFIRMED and "exit_code" in record
-                and "completion_cleanup_failure" not in record):
-            try:
-                process_stop.report_missing_gate_cleanup_receipts(run_slice)
-            except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
-                cleanup = _retain_controller_cleanup_failure(run_slice, error)
-        if not isinstance(cleanup, ControllerCleanupComplete):
-            record["completion_cleanup_failure"] = cleanup
-        if cleanup_pending or pending_requests or builds_refused or "completion_cleanup_failure" in record:
-            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+        _confirm_slice_end_locked(path, record, run_slice, cleanup=cleanup)
+
+
+def _confirm_slice_end_locked(
+    path: Path, record: RunRecord, run_slice: process_stop.RunSliceIdentity, *,
+    cleanup: ControllerCleanupFailure | ControllerCleanupComplete = ControllerCleanupComplete.CONFIRMED,
+) -> None:
+    """Update a record after the caller confirms the slice ended and holds the lock."""
+    cleanup_pending = record.pop("slice_cleanup_pending", False)
+    pending_requests = record.pop("pending_hold_stop_requests", [])
+    builds_refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+    if builds_refused:
+        del record["scope_error"]
+        _ = record.pop("stop_pass_requested", None)
+        _ = record.pop("self_stop", None)
+    if pending_requests:
+        record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
+    if (cleanup is ControllerCleanupComplete.CONFIRMED and "exit_code" in record
+            and "completion_cleanup_failure" not in record):
+        try:
+            process_stop.report_missing_gate_cleanup_receipts(run_slice)
+        except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
+            cleanup = _retain_controller_cleanup_failure(run_slice, error)
+    if not isinstance(cleanup, ControllerCleanupComplete):
+        record["completion_cleanup_failure"] = cleanup
+    if cleanup_pending or pending_requests or builds_refused or "completion_cleanup_failure" in record:
+        write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
 def _finish_command_cleanup(path: Path, run_slice: process_stop.RunSliceIdentity, *, ended: bool,
@@ -1315,9 +1325,16 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                 record = _read_record(path)
                 if _has_saved_cgroup(record) and not scope_lock.enter_context(_scope_stop_lock(path, blocking=False)):
                     continue
-                if (record.get("slice_cleanup_pending") or record.get("pending_hold_stop_requests")
-                        or not _orphaned(path, record, now)):
+                if not _orphaned(path, record, now):
                     continue
+                if (run_slice := record.get("command_slice")) and (
+                        record.get("slice_cleanup_pending") or record.get("pending_hold_stop_requests")
+                        or record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL):
+                    try:
+                        _confirm_slice_end_locked(path, record, run_slice)
+                    except (OSError, ValueError) as error:
+                        print(f"detached_runs: {path.stem}: stop recovery failed: {error}", file=sys.stderr)
+                        continue
                 record = _recover_staged_pane_stop(path, record)
                 newer = "exit_code" not in record and any(
                     other.get("worker") == record["worker"] and other.get("command") == record["command"]
@@ -2937,6 +2954,7 @@ def command_start(args: argparse.Namespace) -> int:
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
     runs = _runs_dir(session_dir).resolve()
     runs.mkdir(parents=True, exist_ok=True)
+    _retry_failed_slice_stops(process_stop.release_slice)
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
@@ -4815,7 +4833,7 @@ def command_stop(args: argparse.Namespace) -> int:
 def command_reap(args: argparse.Namespace) -> int:
     for run_id in reap_orphans(str(getattr(args, "session_dir", "")), str(getattr(args, "worker", "") or "")):
         print(f"run {run_id} ended: its supervisor is gone")
-    _retry_failed_slice_stops()
+    _retry_failed_slice_stops(process_stop.retry_slice_release)
     return 0
 
 

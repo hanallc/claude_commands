@@ -462,6 +462,16 @@ class ReleaseSliceTests(unittest.TestCase):
         _ = self.events.write_text("populated 0\n")
         self.release().assert_not_called()
 
+    def test_a_gone_slice_keeps_a_registered_controller_in_the_retry_index(self) -> None:
+        scope = self.events.parent
+        _ = scope.rename(scope.with_name("old.slice"))
+        with (patch.object(process_stop, "CGROUP_ROOT", self.cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.cgroups),
+              patch.object(process_stop, "_gate_controller_records", return_value=[self.cgroups / "gate.controller"]),
+              patch.object(subprocess, "run") as run):
+            self.assertIs(process_stop.release_slice(self.identity), process_stop.SliceRelease.POPULATED)
+        run.assert_not_called()
+
     def test_a_slice_outside_the_system_tree_needs_no_stop(self) -> None:
         self.identity["device"] += 1
         self.release().assert_not_called()

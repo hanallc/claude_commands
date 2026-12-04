@@ -850,8 +850,9 @@ The supervisor saves the exit code and cleanup intent before it releases the wat
 If controller cleanup fails after the local slice ends, the run record saves the cleanup error with the command exit code.
 An ended controller invocation with no cleanup receipt produces a cleanup error.
 The supervisor or reaper delivers the normal result with one `Cleanup error:` line and marks the run finished.
-The controller record stays in place. The `reap` command retries releases in the failed slice stop index.
-Slice recovery runs outside the admission lock so starts can proceed during controller cleanup.
+The controller record stays in place. The `reap` command retries controller cleanup outside the admission lock.
+The next start reaps a pending record if its local slice has ended and no controller cleanup remains.
+Start also retries local releases in the failed slice stop index.
 The run record saves `finished_at` when it records the confirmed end of the slice.
 The caller saves the stop commit before it sends a signal. The stop commit is final.
 Recovery syncs the record directory before it signals a slice for a saved stop commit.

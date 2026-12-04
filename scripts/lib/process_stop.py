@@ -861,7 +861,9 @@ def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
         with _slice_events(run_slice) as (_, events):
             if not _slice_is_empty(run_slice, events):
                 return SliceRelease.POPULATED
-    except (_SliceRemoved, _SliceIdentityChanged):
+    except _SliceRemoved:
+        return SliceRelease.POPULATED if _gate_controller_records(run_slice["unit"]) else SliceRelease.COMPLETE
+    except _SliceIdentityChanged:
         return SliceRelease.COMPLETE
     if _gate_controller_records(run_slice["unit"]):
         # A gate controller still holds the slice. The retry index keeps it.
