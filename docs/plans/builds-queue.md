@@ -3500,6 +3500,18 @@ The supervise path imports only what it needs. Measure resident and swap size be
 3. The Builds page row shows the same text as the wait line.
 4. Tests: replay the ED case (AWS full, then the natedev run limit frees). Check the wait line, the admitted record and the page row.
 
+### Phase trialwait — A running AWS trial names its wait on the Builds page  · status: todo
+**From builds, 2026-12-04 12:56 EST (bob, List 2379 add-on; nate Dec 1 and I343).** After admission, a run inside an AWS GPU trial can wait on the shared input-upload lock or on GPU capacity rounds. The Builds page reads only WaitingStep (memory_feed.py:2692), so these waits show nothing. The aws unit writes records for both waits in List 2391 (branch aws-l2391cpu; record shape agreed with aws 13:16).
+
+1. While a running trial waits on the input-upload lock, its Builds row names the holder and since when, for example "waits for trial <id> (upload since 14:02)". The holder record is `~/.local/state/build-targets/aws/gpu-size-trial/input-locks/<sha256(region NUL key)>.holder`, JSON `{trial, action, region, key, since, pid}` (writer: ledger.py `_gpu_recorded_lock`). The waiter mark is the trial log line "<label> waits for ..." with no later "<label> waited" line.
+2. Trust a holder record only while its pid runs (`process_start`, as ledger.py `_gpu_wait_holder` does). A stale record shows "an unknown holder", the aws text. Never take the flock from the page.
+3. While a running trial waits for GPU capacity, its row names the newest round and its outcome, for example "GPU capacity round 3: no eligible offer". The record is `~/.local/state/gpu-size-trial/<trial>/capacity-round-<N>.json`, JSON `{round, offers, outcome, ended_at}` (writer: gpu_size_trial.py `save_hana_capacity_round`).
+4. No new config key. No new shown name: the row uses the aws record words.
+5. Tests: fixtures for a live holder, a stale holder (dead pid), a finished wait ("waited" line), and capacity rounds 1 to 3. Check the row text and the hover.
+6. Base: origin/main. The page reads files only, so it needs no aws code. The fixtures copy the agreed JSON form. A live check follows the aws-l2391cpu merge.
+
+**Files:** scripts/build_queue/memory_feed.py, scripts/build_queue/memory_live.html, scripts/build_queue/test_memory_feed.py, docs/as-built (Builds page waits).
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
