@@ -292,6 +292,8 @@ A move without a pending takeover starts the paused director on the target accou
 The first prompt gives the move reason, the source and target accounts, and the pause notice.
 The prompt omits the account sentence when the labels match.
 A retry uses the source account from the saved move request and gives the reason `retry account move`.
+When the saved request has no source account, the retry uses the source account that it proved from the live session.
+A retry that times out on a busy row keeps the saved move request, so a later retry can still send the notice.
 Start the move from a different pane. The same-pane rule for a pending takeover still applies.
 If Herdr refuses the Codex pause notice, the move stays pending.
 If the paused director is live on the target account, each retry sends the notice to that session.

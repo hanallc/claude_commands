@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -6514,14 +6514,19 @@ class StopResumeTests(unittest.TestCase):
         for backend, source, target, route in (
                 ("claude", "claude3", "claude4", "move"),
                 ("claude", "claude3", "claude4", "same pane"),
+                ("claude", "claude3", "claude4", "new move with retry reason"),
+                ("claude", "claude3", "claude4", "new group move with retry reason"),
                 ("claude", "claude3", "claude4", "retry"),
                 ("claude", "claude3", "claude4", "retry after exit"),
                 ("claude", "claude3", "claude4", "retry after timeout"),
+                ("claude", "claude3", "claude4", "retry after target refusal"),
                 ("claude", "claude3", "claude4", "retry delivered prompt"),
+                ("claude", "claude3", "claude4", "retry from its own session after timeout"),
                 ("claude", "claude3", "claude3", "move"),
                 ("codex", "codex2", "codex1", "move"),
                 ("codex", "codex2", "codex1", "retry refused prompt"),
                 ("codex", "codex2", "codex1", "retry refused prompt on busy row"),
+                ("codex", "codex2", "codex1", "retry after Accounts timeout"),
                 ("codex", "codex2", "codex1", "retry delivered prompt"),
                 ("codex", "codex2", "codex1", "transcript")):
             with self.subTest(backend=backend, target=target, route=route), ExitStack() as scope:
@@ -6541,7 +6546,9 @@ class StopResumeTests(unittest.TestCase):
 
         home = self.root / f".{source}"
         destination = self.root / f".{target}"
-        if backend == "codex" and route in ("retry refused prompt", "retry refused prompt on busy row", "retry delivered prompt"):
+        refused_prompt_routes = ("retry refused prompt", "retry refused prompt on busy row", "retry after Accounts timeout")
+        delivered_prompt_routes = ("retry delivered prompt", "retry from its own session after timeout")
+        if backend == "codex" and (route in refused_prompt_routes or route in delivered_prompt_routes):
             runner = self._code_mode_move_director()
             _ = staff.set_home(runner.id, staff.SessionHome(home))
             row = staff.pause(runner.id, "review the change")
@@ -6587,9 +6594,11 @@ class StopResumeTests(unittest.TestCase):
             codex_live = True
             return herdr.AgentLaunched(pane, NO_PROMPT_SUBMISSION)
 
-        def observe_codex(identity: str, kind: str) -> herdr.StoppedConversation | herdr.LiveConversation:
+        def observe_conversation(identity: str, kind: str) -> herdr.StoppedConversation | herdr.LiveConversation:
             if codex_live and identity == row.current_session and kind == "codex":
                 return herdr.LiveConversation("codex", (456,))
+            if route == "retry after target refusal" and identity == row.current_session and kind == "claude" and not self.kill.called:
+                return herdr.LiveConversation("claude", (123,))
             return herdr.StoppedConversation()
 
         def exit_during_stay(result: stop_resume.ClaudeUp, _requester: str, _why: str) -> stop_resume.ResumeFailed:
@@ -6597,7 +6606,7 @@ class StopResumeTests(unittest.TestCase):
             self.launched.remove(row.current_session)
             return stop_resume.ResumeFailed(result.session_id, "the fixture director exited during the stay check")
 
-        def retry_busy_row(*, times_out: bool) -> int:
+        def retry_busy_row(*, times_out: bool, arguments: Sequence[str] = ("retry",)) -> int:
             identity = row.current_session
             with ExitStack() as holder:
                 _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), row.name, join=False))
@@ -6611,13 +6620,28 @@ class StopResumeTests(unittest.TestCase):
 
                 with (patch.object(stop_resume, "_await_row_operation", side_effect=wait_for_row) as wait,
                       patch.object(stop_resume, "_hung_row_holder", return_value=None)):
-                    result = stop_resume.main(["retry"])
+                    if route == "retry after Accounts timeout":
+                        batch, = moves.read_move_progress()
+                        with patch.object(accounts, "recorded_move_route", return_value=None):
+                            self.assertIsInstance(stop_resume.start_console_retry(batch.batch_id, str(row.id)),
+                                                  stop_resume.ConsoleRetryStarted)
+                        self.detach.assert_called_once()
+                        command = cast(list[str], self.detach.call_args.args[0])
+                        with patch.dict(os.environ, {"ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value}):
+                            result = stop_resume.main(command)
+                    elif route == "retry from its own session after timeout":
+                        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}):
+                            self.assertEqual(stop_resume.main(["retry"]), 0)
+                        self.detach.assert_called_once()
+                        result = stop_resume.main(cast(list[str], self.detach.call_args.args[0]))
+                    else:
+                        result = stop_resume.main(list(arguments))
                 wait.assert_called_once()
                 return result
 
         with (patch.dict(os.environ, {"HERDR_PANE_ID": pane if route == "same pane" else "", "HERDR_SESSION": "agents",
                                      "CLAUDE_CODE_SESSION_ID": ""}),
-              patch.object(herdr, "read_conversation", side_effect=observe_codex),
+              patch.object(herdr, "read_conversation", side_effect=observe_conversation),
               patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(destination)),
               patch.object(unit_lookup, "checked_unit", return_value=unit_lookup.ProvedAbsentUnit()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch_codex) as launch,
@@ -6640,6 +6664,27 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(self.client.prompts, [])
                 self.assertEqual(staff.by_id(row.id), row)
                 return
+            elif route == "new move with retry reason":
+                command = ("batch", "--target", target, "--user-command", "--why", "retry account move", "--", str(row.id))
+                self.assertEqual(retry_busy_row(times_out=True, arguments=command), 1)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+                self.start.assert_not_called()
+                self.kill.assert_not_called()
+                return
+            elif route == "new group move with retry reason":
+                original = moves.LatestMoveRequest("a" * 32, target, source_account=source)
+                moves.write_latest_request(row.current_session, original, name=row.name)
+                command = ("batch", "--target", target, "--user-command", "--why", "retry account move",
+                           "--explicit-group-scope", "--", str(row.id))
+                self.assertEqual(retry_busy_row(times_out=True, arguments=command), 1)
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved, original)
+                self.assertEqual(saved.source_account, source)
+                self.assertIsNone(saved.owner)
+                self.start.assert_not_called()
+                self.kill.assert_not_called()
+                return
             elif route in ("retry after exit", "retry after timeout"):
                 self.confirm.side_effect = exit_during_stay
                 self.assertIsInstance(stop_resume.move(row.id, target, why="account move"), stop_resume.ResumePending)
@@ -6651,7 +6696,26 @@ class StopResumeTests(unittest.TestCase):
                     self.start.assert_not_called()
                     self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
                 self.assertEqual(stop_resume.main(["retry"]), 0)
-            elif route in ("retry refused prompt", "retry refused prompt on busy row"):
+            elif route == "retry after target refusal":
+                def stop_source(_pid: int, _signal: int) -> None:
+                    self.live.return_value = sessions.SessionNotLive()
+                    self.process.return_value = sessions.SessionNotLive()
+
+                self.live.return_value = sessions.LiveSessionProcess(123)
+                self.kill.side_effect = stop_source
+                reason = "the fixture target is unavailable"
+                with patch.object(accounts, "check_move_target", return_value=accounts.MoveRefused(reason)):
+                    self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                                     stop_resume.StopFailed(row.current_session, reason))
+                self.kill.assert_not_called()
+                self.start.assert_not_called()
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved.source_account, "")
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(stop_resume.main(["retry"]), 0, errors.getvalue())
+                self.kill.assert_called_once_with(123, signal.SIGTERM)
+            elif route in refused_prompt_routes:
                 live_prompt.side_effect = [herdr_types.HerdrFailure("fixture prompt refusal"), None]
                 self.assertEqual(stop_resume.move(row.id, target, why="account move"),
                     stop_resume.ResumePending(row.current_session, target, "fixture prompt refusal"))
@@ -6659,12 +6723,22 @@ class StopResumeTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()) as pending:
                     self.assertEqual(stop_resume.main(["result"]), 0)
                 self.assertEqual(pending.getvalue(), f"{row.name}: {target}\n")
-                if route == "retry refused prompt on busy row":
+                if route == "retry after Accounts timeout":
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    saved = moves.read_latest_request(row.current_session)
+                    assert isinstance(saved, moves.LatestMoveRequest), saved
+                    self.assertEqual((saved.target, saved.source_account), (target, source))
+                    command = shlex.join(["batch", "--target", target, "--user-command", "--why", "retry account move",
+                                          "--", row.current_session])
+                    self.assertIn(f"Run again: {moves.MOVE_COMMAND} {command}", (self.root / "shutdown/move.log").read_text())
+                    live_prompt.assert_called_once()
+                    self.assertEqual(stop_resume.main(["retry"]), 0)
+                elif route == "retry refused prompt on busy row":
                     self.assertEqual(retry_busy_row(times_out=False), 0)
                 else:
                     self.assertEqual(stop_resume.main(["retry"]), 0)
                 self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
-            elif route == "retry delivered prompt":
+            elif route in delivered_prompt_routes:
                 self.confirm.side_effect = None
                 self.confirm.return_value = stop_resume.ResumeFailed(row.current_session, "fixture confirmation failure")
                 self.assertEqual(stop_resume.move(row.id, target, why="account move"),
@@ -6673,6 +6747,17 @@ class StopResumeTests(unittest.TestCase):
                     self.assertEqual(live_prompt.call_count, 1)
                 else:
                     self.assertEqual(len(self.client.prompts), 1)
+                    live_prompt.assert_not_called()
+                if route == "retry from its own session after timeout":
+                    original = moves.read_latest_request(row.current_session)
+                    assert isinstance(original, moves.LatestMoveRequest), original
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    saved = moves.read_latest_request(row.current_session)
+                    assert isinstance(saved, moves.LatestMoveRequest), saved
+                    self.assertEqual(saved, original)
+                    self.assertEqual((saved.target, saved.source_account, saved.explicit_group_scope),
+                                     (target, source, False))
+                    self.assertIsNone(saved.owner)
                     live_prompt.assert_not_called()
                 self.assertEqual(stop_resume.main(["retry"]), 0)
                 self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
@@ -6689,7 +6774,7 @@ class StopResumeTests(unittest.TestCase):
             + "to check for pending messages. Messages held for the pause stay held.")
         if backend == "codex":
             launch.assert_called_once()
-            if route in ("retry refused prompt", "retry refused prompt on busy row", "retry delivered prompt"):
+            if route in refused_prompt_routes or route == "retry delivered prompt":
                 self.assertEqual(live_prompt.call_args_list, [
                     call(pane, expected.replace("because retry account move.", "because account move.", 1),
                          target=row.current_session),
@@ -6698,7 +6783,7 @@ class StopResumeTests(unittest.TestCase):
                 live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
         else:
             self.start.assert_called_once()
-            if route == "retry delivered prompt":
+            if route in delivered_prompt_routes:
                 self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts],
                     [(pane, expected.replace("because retry account move.", "because account move.", 1))])
                 live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
@@ -9473,16 +9558,22 @@ finally:
         self.assertIsNone(pending.owner)
 
     def test_a_retry_by_hand_waits_for_a_busy_row(self) -> None:
-        moves.write_latest_request("alpha", moves.LatestMoveRequest("a" * 32, "claude3"), name="alpha")
+        saved = moves.LatestMoveRequest("a" * 32, "claude3")
+        moves.write_latest_request("alpha", saved, name="alpha")
         holder = self.hold_row()
 
         def operation_ends(_seconds: float) -> None:
-            claim = moves.read_latest_request("alpha")
-            assert isinstance(claim, moves.LatestMoveRequest)
-            self.assertIsNotNone(claim.owner)
+            waiting = moves.read_latest_request("alpha")
+            assert isinstance(waiting, moves.LatestMoveRequest)
+            self.assertEqual(waiting, saved)
+            self.assertIsNone(waiting.owner)
+            self.assertIsNotNone(moves.hand_move_ahead("alpha", ""))
             holder.close()
 
         def stopped(row: stop_resume.LockedMoveRow, *_args: object, **_options: object) -> stop_resume.MoveStopTarget:
+            claim = moves.read_latest_request("alpha")
+            assert isinstance(claim, moves.LatestMoveRequest)
+            self.assertIsNotNone(claim.owner)
             return stop_resume.MoveStopTarget(row.member, row.identity, stop_resume.StoppedMoveSource())
 
         with patch.object(time, "sleep", side_effect=operation_ends) as sleep, redirect_stdout(io.StringIO()), \
