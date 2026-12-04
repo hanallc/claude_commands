@@ -187,6 +187,19 @@ class ClientTests(unittest.TestCase):
                 b"",
             ])
 
+    def test_placement_terminal_closes_before_fileno_returns(self) -> None:
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as terminal,
+              redirect_stderr(terminal), redirect_stdout(terminal),
+              mock.patch.object(terminal, "isatty", return_value=True)):
+            output = client.WaitOutput()
+            with output.placement_wait():
+                output.status("first status")
+                _ = os.write(sys.stderr.fileno(), b"stderr notice\n")
+                output.status("second status")
+                _ = os.write(sys.stdout.buffer.fileno(), b"binary notice\n")
+            _ = terminal.seek(0)
+            self.assertEqual(terminal.read(), "\r\x1b[Kfirst status\nstderr notice\n\r\x1b[Ksecond status\nbinary notice\n")
+
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
         for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):

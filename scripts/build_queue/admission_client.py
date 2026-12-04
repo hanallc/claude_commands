@@ -1873,6 +1873,10 @@ class TerminalOutput[Data: (str, bytes)]:
         for line in lines:
             _ = self.write(line)
 
+    def fileno(self) -> int:
+        self.end_status()
+        return self.stream.fileno()
+
     @property
     def buffer(self) -> TerminalOutput[bytes]:
         return TerminalOutput(cast(IO[bytes], getattr(self.stream, "buffer")), self.end_status)
