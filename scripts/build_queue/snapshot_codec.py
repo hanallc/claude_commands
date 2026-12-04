@@ -140,6 +140,8 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             else:
                 plan = record.get("plan")
                 plan_fields = cast(dict[str, object], plan) if isinstance(plan, dict) else {}
+                if "expires_at" not in record:
+                    raise ValueError("between-steps slot has no expires_at")
                 saved_time = record["expires_at"]
                 if "plan" not in record or plan_fields.get("kind") == "NoStepPlan":
                     lifetime = {"kind": "TimedHold", "expires_at": saved_time}
