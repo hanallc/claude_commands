@@ -387,6 +387,7 @@ elif name == 'cargo':
     if args == ['nextest', '--version']:
         print(os.environ['FIXTURE_NEXTEST_VERSION'])
     else:
+        assert 'CARGO_BUILD_JOBS' not in os.environ
         target = Path(os.environ['CARGO_TARGET_DIR'])
         with (target.parent / 'cargo-invocations').open('a') as log:
             print(json.dumps(args), file=log)
@@ -437,7 +438,6 @@ elif name == 'cargo':
             sys.exit(0)
         assert target.is_dir() and not list(target.iterdir())
         (target / 'fixture-build').write_bytes(b'fixture build output')
-        assert os.environ['CARGO_BUILD_JOBS'] == '8'
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
         if args[:2] == ['nextest', 'archive']:
             if archive_mode == 'build fails':
@@ -520,7 +520,8 @@ while time.monotonic() < deadline:
         test_line = 'Running the fixture test'
         stderr_burst = 'Fixture test output\n' * 250 + test_line + '\n'
         environment = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ.get('PATH', ''),
-                       'GPU_TRIAL_CARGO': str(tools / 'cargo'), 'FIXTURE_COMPILE_LINE': compile_line,
+                       'GPU_TRIAL_CARGO': str(tools / 'cargo'), 'CARGO_BUILD_JOBS': '8',
+                       'FIXTURE_COMPILE_LINE': compile_line,
                        'FIXTURE_PROGRESS_LOG': str(progress), 'FIXTURE_STDERR_BURST': stderr_burst,
                        'FIXTURE_FINISHED': str(finished), 'FIXTURE_CHILD_ACK': str(child_ack),
                        'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED}
@@ -738,7 +739,8 @@ while time.monotonic() < deadline:
         stored = trial.StoredHanaArchive.from_fields(asdict(published))
         run_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
             ('--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))'), ('g6.2xlarge',),
-            step=trial.ArchiveRunStep(stored), test_environment=(('FIXTURE_TEST_SETTING', 'enabled'),)).fields()}
+            step=trial.ArchiveRunStep(stored),
+            test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
         archive_guest = trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
@@ -829,6 +831,26 @@ hashlib.file_digest = slow_archive_checksum
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
                     with exclusive_within(folder / 'archive-child.lock', 1) as status:
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
+
+    def test_hana_nextest_uses_cargo_default_jobs(self) -> None:
+        cargo = self.root / 'cargo'
+        _ = cargo.write_text('#!/bin/sh\nprintf "%s" "${CARGO_BUILD_JOBS+set=$CARGO_BUILD_JOBS}"\n')
+        cargo.chmod(0o700)
+        links: dict[str, object] = {'attempt': 'fixture-attempt', 'progress_seconds': '1'}
+        for name, box, request in (
+            ('box', {'CARGO_BUILD_JOBS': '8'}, {}),
+            ('box-and-request', {'CARGO_BUILD_JOBS': '8'}, {'CARGO_BUILD_JOBS': '3'}),
+        ):
+            with self.subTest(name=name):
+                folder = self.root / name
+                folder.mkdir()
+                manifest: dict[str, object] = {'commit': 'a' * 40, 'tree': 'b' * 40,
+                    'hana_nextest': {'arguments': [], trial.HANA_TEST_ENVIRONMENT: request}}
+                environment = {'GPU_TRIAL_CARGO': str(cargo), **box}
+                result = trial.run_hana_nextest(folder, folder, manifest, links, environment, {},
+                                                require_hardware_vulkan=False)
+                self.assertEqual(result['exit_code'], 0)
+                self.assertEqual(result['stdout'], '')
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:
         cargo = trial.HanaGpuRequest(('--workspace',), ('g6.2xlarge',), step=trial.CargoStep('check'))

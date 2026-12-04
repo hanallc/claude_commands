@@ -2243,7 +2243,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     target = root / 'target'
     if not is_archive_run:
         target.mkdir()
-    environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS='8', NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
+    environment.update(CARGO_TARGET_DIR=str(target), NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
     cargo = environment.get('GPU_TRIAL_CARGO', 'cargo')
     report = root / 'hana-run.xml'
     junit_arguments: list[str] = []
@@ -2279,6 +2279,8 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, 'nextest', 'run', *location, *empty_policy, '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1',
                    *junit_arguments, *arguments]
+    # Let Cargo set the job count from the CPUs available to its process.
+    _ = environment.pop('CARGO_BUILD_JOBS', None)
     progress_seconds = int(str(links['progress_seconds']))
     tail_bytes = 4096
     starting = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
