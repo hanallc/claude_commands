@@ -988,7 +988,10 @@ The Mac uses the SSH startup allowance to receive the ready line. It checks that
 If the Mac stops before it writes the complete line, it closes SSH and reports the order as unsent.
 The owner starts its order timer when it reads the order.
 The owner sends each report as one JSON line, including when the order expires.
-The Mac limits its total wait to the startup allowance plus the owner time and the reply reserve.
+The Mac limits the first wait to the startup allowance plus the owner time and the reply reserve.
+If that wait expires, the Mac stops SSH and uses one reply reserve to collect remaining output.
+The console waits for the Mac's recovery limit before it reports a timeout.
+The Mac stops the SSH process group before it returns.
 The Mac accepts a complete report before SSH returns its exit status.
 After sending the complete order, the Mac reports it as unconfirmed if it receives no complete report in time.
 The owner may have applied an unconfirmed order.

@@ -4220,9 +4220,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Return the result of the confirmed studio order."""
         settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
         budget = accounts_page.studio_order_request_budget(settings)
-        deadline = started + budget.server_seconds
-        reply = budget.order.reply_seconds
-        work_deadline = deadline - 2 * reply
+        work_deadline = started + budget.work_seconds
         if not builds_operator(self.client_address, deadline=work_deadline):
             self.json_response(403, {"reason": "Studio role orders require the operator's Tailscale account."})
             return
@@ -4237,10 +4235,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if staff.is_owner():
                 work_deadline = min(work_deadline, time.monotonic() + budget.order.owner_seconds)
-            self._apply_accounts_role_order(server, action, role, expected, work_deadline, reply)
+                recovery_deadline = work_deadline
+            else:
+                recovery_deadline = work_deadline + budget.order.recovery_seconds
+            self._apply_accounts_role_order(server, action, role, expected, work_deadline, recovery_deadline,
+                                            budget.order.reply_seconds)
 
     def _apply_accounts_role_order(self, server: ReviewLinksServer, action: str, role: str, expected: str,
-                                   work_deadline: float, reply: float) -> None:
+                                   work_deadline: float, recovery_deadline: float, reply: float) -> None:
         key = secrets.token_hex(16)
         report: Future[shutdown.RoleOrderResult] = Future()
 
@@ -4260,13 +4262,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except RuntimeError as error:
                 report.set_exception(error)
                 raise
-            result = report.result(timeout=max(0, work_deadline + reply / 2 - time.monotonic()))
+            result = report.result(timeout=max(0, recovery_deadline + reply / 2 - time.monotonic()))
         except TimeoutError as error:
             detail = (str(error) if isinstance(error, shutdown.StudioOrderUnconfirmed)
                       else "The studio role order could not be confirmed before the time limit.")
             result = shutdown.RoleOrderResult(1, detail)
             with suppress(OSError, ValueError, staff.StaffRefused):
-                order = shutdown.current_role_order(deadline=work_deadline + reply)
+                order = shutdown.current_role_order(deadline=recovery_deadline + reply)
                 if order is not None and order.key == key and not order.applying:
                     delivery = broadcast.SessionDelivery("Studio roster", "not confirmed", "Delivery report timed out.")
                     result = shutdown.RoleOrderResult(1, delivery.line(), order, (delivery,))

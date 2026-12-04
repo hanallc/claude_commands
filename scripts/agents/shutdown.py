@@ -58,9 +58,10 @@ from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
 from io import StringIO
+from math import inf
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
+from typing import Literal, TypedDict, NamedTuple, NotRequired, cast, override
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
@@ -526,6 +527,39 @@ def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
     return True
 
 
+class StudioOrderSSH(subprocess.Popen[bytes]):
+    """Keep the group leader available until SSH group cleanup."""
+
+    def _stop_group(self) -> None:
+        with suppress(ProcessLookupError):
+            process_group.send_process_group(self.pid, signal.SIGKILL)
+
+    @override
+    def kill(self) -> None:
+        # Keep the leader's PID until group cleanup.
+        if self.returncode is None:
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signal.SIGKILL)
+
+    @override
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            with process_group.watch_group_leader_exit(self) as wait_for_exit:
+                wait_for_exit(inf if timeout is None else max(0, timeout))
+            self._stop_group()
+        return super().wait()
+
+    def close(self) -> None:
+        try:
+            if self.returncode is None:
+                self._stop_group()
+                _ = super().wait()
+        finally:
+            for stream in (self.stdin, self.stdout, self.stderr):
+                if stream is not None:
+                    stream.close()
+
+
 def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
                     reply_seconds: float) -> bytes:
     owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
@@ -533,45 +567,43 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
     payload = json.dumps(arguments[1:]).encode()
     startup_deadline = started + startup_seconds
     try:
-        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
+        child = StudioOrderSSH(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
     except OSError as error:
         raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
-    with child:
+    try:
+        assert child.stdin is not None and child.stdout is not None
         try:
-            assert child.stdin is not None and child.stdout is not None
+            ready = _wait_for_role_order_ready(child.stdout.fileno(), startup_deadline)
+        except OSError as error:
+            raise StudioOrderNotSent("The studio role order was not sent. Cannot read the SSH reply.") from error
+        if not ready or time.monotonic() > startup_deadline:
+            raise StudioOrderNotSent(
+                "The studio role order was not sent. The staff owner did not become ready within the SSH startup allowance.")
+        try:
+            sent = _write_role_order(child.stdin.fileno(), payload, startup_deadline)
+        except OSError as error:
+            raise StudioOrderNotSent("The studio role order was not sent. Cannot write to SSH.") from error
+        if not sent:
+            raise StudioOrderNotSent(
+                "The studio role order was not sent. The write exceeded the SSH startup allowance.")
+        try:
             try:
-                ready = _wait_for_role_order_ready(child.stdout.fileno(), startup_deadline)
-            except OSError as error:
-                raise StudioOrderNotSent("The studio role order was not sent. Cannot read the SSH reply.") from error
-            if not ready or time.monotonic() > startup_deadline:
-                raise StudioOrderNotSent(
-                    "The studio role order was not sent. The staff owner did not become ready within the SSH startup allowance.")
-            try:
-                sent = _write_role_order(child.stdin.fileno(), payload, startup_deadline)
-            except OSError as error:
-                raise StudioOrderNotSent("The studio role order was not sent. Cannot write to SSH.") from error
-            if not sent:
-                raise StudioOrderNotSent(
-                    "The studio role order was not sent. The write exceeded the SSH startup allowance.")
-            try:
-                try:
-                    return child.communicate(timeout=started + seconds - time.monotonic())[0]
-                except subprocess.TimeoutExpired:
-                    # The timeout can omit output when both pipes close before SSH exits.
-                    child.kill()
-                    try:
-                        return child.communicate(timeout=reply_seconds)[0]
-                    except subprocess.TimeoutExpired as error:
-                        # A helper can keep a pipe open after SSH stops.
-                        with suppress(ProcessLookupError):
-                            process_group.send_process_group(child.pid, signal.SIGKILL)
-                        return error.stdout or b""
-            except OSError as error:
-                raise StudioOrderUnconfirmed() from error
-        finally:
-            if child.poll() is None:
+                return child.communicate(timeout=started + seconds - time.monotonic())[0]
+            except subprocess.TimeoutExpired:
+                # The timeout can omit output when both pipes close before SSH exits.
                 child.kill()
+                try:
+                    return child.communicate(timeout=reply_seconds)[0]
+                except subprocess.TimeoutExpired as error:
+                    return error.stdout or b""
+        except OSError as error:
+            raise StudioOrderUnconfirmed() from error
+    except StudioOrderNotSent:
+        child.kill()
+        raise
+    finally:
+        child.close()
 
 
 def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,
@@ -587,7 +619,7 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
                  str(owner_seconds), roster.sender_address(caller)]
     try:
         output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds,
-                                 reply_seconds=budget.reply_seconds)
+                                 reply_seconds=budget.recovery_seconds)
     except StudioOrderNotSent as error:
         return RoleOrderResult(1, str(error))
     try:
@@ -719,6 +751,10 @@ class StudioOrderBudget:
     @property
     def ssh_seconds(self) -> float:
         return self.owner_seconds + self.ssh_start_seconds + self.reply_seconds
+
+    @property
+    def recovery_seconds(self) -> float:
+        return self.reply_seconds
 
 
 def studio_order_budget(settings: conf.ConfigRead) -> StudioOrderBudget:

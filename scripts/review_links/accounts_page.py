@@ -1911,8 +1911,12 @@ class StudioOrderRequestBudget:
     request_start_seconds: float
 
     @property
+    def work_seconds(self) -> float:
+        return self.authentication_seconds + self.order.ssh_seconds
+
+    @property
     def server_seconds(self) -> float:
-        return self.authentication_seconds + self.order.ssh_seconds + 2 * self.order.reply_seconds
+        return self.work_seconds + self.order.recovery_seconds + self.order.reply_seconds
 
     @property
     def browser_seconds(self) -> float:

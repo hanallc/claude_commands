@@ -112,8 +112,7 @@ class StudioRoleOrderTests(StaffTestCase):
                       patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
                       patch.object(selectors, "DefaultSelector", side_effect=[ready_selector, MagicMock()]),
-                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
-                                                               TimeoutExpired=subprocess.TimeoutExpired)),
+                      patch.object(shutdown, "StudioOrderSSH", return_value=child),
                       patch.object(shutdown, "run_remote", side_effect=send_before_ready)):
                     result = shutdown.run_role_order("pause", "units", expected="", caller=caller)
                 if startup == 10:
@@ -169,8 +168,7 @@ class StudioRoleOrderTests(StaffTestCase):
                   patch.object(shutdown, "other_machine", return_value="natedev"),
                   patch.object(shutdown, "_wait_for_role_order_ready", side_effect=owner_ready),
                   patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=slow_write))),
-                  patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
-                                                           TimeoutExpired=subprocess.TimeoutExpired))):
+                  patch.object(shutdown, "StudioOrderSSH", return_value=child)):
                 result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
             self.assertEqual(result.code, 1)
             self.assertIn("The write exceeded the SSH startup allowance", result.detail)
@@ -227,8 +225,7 @@ class StudioRoleOrderTests(StaffTestCase):
                   patch.object(shutdown, "other_machine", return_value="natedev"),
                   patch.object(shutdown, "_wait_for_role_order_ready", return_value=True),
                   patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=write))),
-                  patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
-                                                           TimeoutExpired=subprocess.TimeoutExpired))):
+                  patch.object(shutdown, "StudioOrderSSH", return_value=child)):
                 return shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
 
     def _expired_owner_report(self, payload: bytes) -> tuple[int, bytes]:
@@ -269,17 +266,17 @@ class StudioRoleOrderTests(StaffTestCase):
                    + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
                    + f"os.write(1, {report!r})\n"
                    + "os.close(1)\nos.close(2)\nsignal.pause()\n")
+        launch = shutdown.StudioOrderSSH
 
         def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
                       start_new_session: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(command[0], "ssh")
-            return subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
-                                    start_new_session=start_new_session)
+            return launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
+                          start_new_session=start_new_session)
 
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(shutdown, "other_machine", return_value="natedev"),
-              patch.object(shutdown, "subprocess", Mock(wraps=subprocess, PIPE=subprocess.PIPE, Popen=start_ssh,
-                                                       TimeoutExpired=subprocess.TimeoutExpired))):
+              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
             result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
         self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
 
@@ -300,20 +297,20 @@ class StudioRoleOrderTests(StaffTestCase):
                    + f"os.write(1, {report!r})\n"
                    + "signal.pause()\n")
         processes: list[subprocess.Popen[bytes]] = []
+        launch = shutdown.StudioOrderSSH
 
         def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
                       start_new_session: bool = False) -> subprocess.Popen[bytes]:
             self.assertEqual(command[0], "ssh")
-            child = subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
-                                     start_new_session=start_new_session)
+            child = launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
+                           start_new_session=start_new_session)
             processes.append(child)
             return child
 
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(shutdown, "other_machine", return_value="natedev"),
               patch.object(process_group, "send_process_group", wraps=process_group.send_process_group) as stop_group,
-              patch.object(shutdown, "subprocess", Mock(wraps=subprocess, PIPE=subprocess.PIPE, Popen=start_ssh,
-                                                       TimeoutExpired=subprocess.TimeoutExpired))):
+              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
             started = time.monotonic()
             result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
             self.assertLess(time.monotonic() - started, 5)
@@ -324,6 +321,41 @@ class StudioRoleOrderTests(StaffTestCase):
         for stream in (child.stdin, child.stdout, child.stderr):
             assert stream is not None
             self.assertTrue(stream.closed)
+
+    def test_mac_stops_an_ssh_helper_that_closes_its_output_pipes(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
+                                 + "studio_order_reply_seconds=0.2\n")
+        report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
+        program = ("import os, signal, sys\n"
+                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
+                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
+                   + "if os.fork() == 0:\n"
+                   + "    os.close(0)\n    os.close(1)\n    os.close(2)\n"
+                   + "    signal.alarm(8)\n    signal.pause()\n    os._exit(0)\n"
+                   + "os.close(int(sys.argv[1]))\n"
+                   + f"os.write(1, {report!r})\n"
+                   + "signal.pause()\n")
+        launch = shutdown.StudioOrderSSH
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as lifeline, os.fdopen(write_fd, "wb") as helper_end:
+            def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
+                          start_new_session: bool) -> subprocess.Popen[bytes]:
+                self.assertEqual(command[0], "ssh")
+                child = launch([sys.executable, "-c", program, str(write_fd)], stdin=stdin, stdout=stdout,
+                               stderr=stderr, start_new_session=start_new_session, pass_fds=(write_fd,))
+                helper_end.close()
+                return child
+
+            with (patch.object(staff, "is_owner", return_value=False),
+                  patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
+                result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+            self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
+            with selectors.DefaultSelector() as selector:
+                _ = selector.register(lifeline, selectors.EVENT_READ)
+                self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
+                self.assertEqual(lifeline.read(1), b"")
 
     def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
         for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
@@ -377,8 +409,7 @@ class StudioRoleOrderTests(StaffTestCase):
                 child.configure_mock(**{"__enter__.return_value": child})
                 with (patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
-                                                               TimeoutExpired=subprocess.TimeoutExpired))):
+                      patch.object(shutdown, "StudioOrderSSH", return_value=child)):
                     result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
                 self.assertEqual(result.code, 0, result.detail)
                 os.set_blocking(request.fileno(), False)

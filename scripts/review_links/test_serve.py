@@ -17815,8 +17815,7 @@ addEventListener('DOMContentLoaded', async () => {
                       patch.object(shutdown, "other_machine", return_value="natedev"),
                       patch.object(shutdown, "time", mac_clock),
                       patch.object(shutdown, "_wait_for_role_order_ready", return_value=True) as ready,
-                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=popen,
-                                                               TimeoutExpired=subprocess.TimeoutExpired))):
+                      patch.object(shutdown, "StudioOrderSSH", popen)):
                     status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
                 ready.assert_called_once_with(stdout_fd, started + ssh_start_seconds)
                 self.assertEqual(kill.call_count, int(exit_status_delayed))
@@ -17824,6 +17823,55 @@ addEventListener('DOMContentLoaded', async () => {
                 payload = cast(dict[str, object], json.loads(content))
                 self.assertEqual(payload["state"], "saved")
                 self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
+
+    def test_mac_accounts_order_returns_the_complete_report_while_a_helper_holds_stderr(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=2\nstudio_order_ssh_start_seconds=2\n"
+                                 + "studio_order_reply_seconds=1\ntailscale_timeout_seconds=0.01\n")
+        deliveries = (broadcast.SessionDelivery("ready", "sent"),)
+        program = ("import json, os, signal, sys\n"
+                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
+                   + "action, role, _, key, _, _ = json.loads(sys.stdin.readline())\n"
+                   + "if os.fork() == 0:\n"
+                   + "    os.close(1)\n    os.write(2, b'Helper diagnostic.\\n')\n"
+                   + "    signal.alarm(9)\n    signal.pause()\n    os._exit(0)\n"
+                   + "fields = {'action': action, 'role': role, 'key': key, 'since': '2026-12-03T16:00:00+00:00'}\n"
+                   + f"deliveries = {[row._asdict() for row in deliveries]!r}\n"
+                   + "print(json.dumps({'code': 0, 'detail': '', 'order': fields, 'deliveries': deliveries}), flush=True)\n"
+                   + "signal.pause()\n")
+        launch = shutdown.StudioOrderSSH
+        finished = threading.Event()
+        run_order = shutdown.run_role_order
+
+        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
+                      start_new_session: bool) -> subprocess.Popen[bytes]:
+            self.assertEqual(command[0], "ssh")
+            return launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
+                          start_new_session=start_new_session)
+
+        def apply_order(action: str, role: str, *, expected: str, key: str) -> shutdown.RoleOrderResult:
+            try:
+                return run_order(action, role, expected=expected, key=key)
+            finally:
+                finished.set()
+
+        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
+              patch.object(shutdown, "current_role_order", return_value=None),
+              patch.object(shutdown, "other_machine", return_value="natedev"),
+              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh),
+              patch.object(shutdown, "run_role_order", side_effect=apply_order) as apply):
+            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+            apply.assert_called_once()
+            self.assertTrue(finished.wait(6))
+        self.assertEqual(status, 200, content)
+        payload = cast(dict[str, object], json.loads(content))
+        self.assertEqual(payload["state"], "saved")
+        self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
 
     def test_accounts_browser_budget_includes_both_operator_checks_and_the_mac_report(self) -> None:
         from scripts.accounts import accounts
