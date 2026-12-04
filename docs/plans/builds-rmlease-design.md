@@ -344,6 +344,7 @@ The audit found seven gaps. Each is decided here. The showrunner can overrule an
 7. Lock order: the prefix hold comes first, then the staff row lock, then allocation and output locks. A nested writer borrows the outer hold and never takes a second one. The record transaction takes no lease.
 
 ### P3. Mover coverage
+- From P5 (F011, Dec 4): the worktrees.py allocator reopens the build root by path for claim locks and parent creation. Use the verified root descriptor. Test a root replacement after the allocator's last root check: the operation refuses and the replacement root stays empty.
 
 Change `worktrees.py`, `unit_move.py`, `build_folders.py`, `removal_guard.py`, `sweep.py`, and `tmp_sweep.py`.
 Apply the prefix holds to unit rename, migration, Git moves, staged rename, rollback, and cleanup.
