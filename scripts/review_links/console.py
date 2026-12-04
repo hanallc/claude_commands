@@ -252,13 +252,14 @@ def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid:
     return _unseen_items(seen, scope, items)
 
 
-def remember_items_seen(root: Path, scope: str, shown: frozenset[str], *, recover_invalid: bool = False) -> None:
-    """Add the confirmed keys and keep earlier keys."""
+def update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
+                      recover_invalid: bool = False) -> None:
+    """Read, update and save the seen keys under one lock."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         seen = _read_seen(folder, recover_invalid=recover_invalid)
         previous = seen.get(scope, frozenset())
-        items = previous | shown
+        items = update(previous)
         if items != previous:
             seen[scope] = items
             _write_seen(folder, seen)

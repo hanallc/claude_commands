@@ -7483,6 +7483,27 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             list_page.mark_delivered_seen(root, shown)
             self.assertFalse(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, shown))
 
+    def test_mark_delivered_seen_prunes_keys_that_leave_delivered(self) -> None:
+        root = self.root / "reviews"
+        returning = self.add("Delivery that returns", the_list.ItemState.DELIVERED)
+        kept = self.add("Delivery that stays", the_list.ItemState.DELIVERED)
+        added = self.add("Delivery seen at the next save", the_list.ItemState.DELIVERED)
+        returning_key, kept_key, added_key = (list_page.ListRecord(MORTY.id, item).delivery_key
+                                              for item in (returning, kept, added))
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        list_page.mark_delivered_seen(root, frozenset({returning_key, kept_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: sorted([returning_key, kept_key])})
+
+        _ = the_list.update(MORTY.id, returning.id, {"state": the_list.ItemState.WORKING}, source="morty")
+        list_page.mark_delivered_seen(root, frozenset({returning_key, added_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: sorted([kept_key, added_key])})
+
+        redelivered = the_list.update(MORTY.id, returning.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertEqual(list_page.ListRecord(MORTY.id, redelivered).delivery_key, returning_key)
+        mark = html.escape(json.dumps([returning_key]), quote=True)
+        self.assertIn(f'<template data-studio-delivery-news="{mark}">'.encode(), self.render_card_fixture(root))
+
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
         root = self.root / "reviews"

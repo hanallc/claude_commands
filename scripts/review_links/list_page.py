@@ -436,16 +436,22 @@ def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
     return frozenset(key for entry in entries if (key := entry.delivery_key))
 
 
-@record_store.shared_record_folders()
 def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
     """Save the current deliveries from the displayed Studio snapshot."""
-    failures = record_store.RecordReadFailures()
-    read_errors: dict[Path, Exception] = {}
-    scanned = the_list.display_list_records(include_closed=False, sources=failures, on_read_error=read_errors.__setitem__)
-    current = _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
-    if (failures.unavailable or read_errors) and shown - current:
-        raise OSError("Some displayed deliveries could not be read.") from next(iter(read_errors.values()), None)
-    console.remember_items_seen(root, DELIVERED_NEWS_SCOPE, shown & current, recover_invalid=True)
+    @record_store.shared_record_folders()
+    def update(previous: frozenset[str]) -> frozenset[str]:
+        failures = record_store.RecordReadFailures()
+        read_errors: dict[Path, Exception] = {}
+        scanned = the_list.display_list_records(include_closed=False, sources=failures,
+                                                 on_read_error=read_errors.__setitem__)
+        current = _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+        if failures.unavailable or read_errors:
+            if shown - current:
+                raise OSError("Some displayed deliveries could not be read.") from next(iter(read_errors.values()), None)
+            return previous | shown
+        return (previous | shown) & current
+
+    console.update_seen_items(root, DELIVERED_NEWS_SCOPE, update, recover_invalid=True)
 
 
 def _delivered_news_markup(root: Path, entries: Iterable[ListRecord]) -> str:
