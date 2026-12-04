@@ -3122,15 +3122,10 @@ function laneCell(limits, identity, machine, cell) {
   }
   return cell;
 }
-function sharesGpuLimit(limits, machine, identity) {
-  return identity === "hana GPU tests" && (machine === "natedev" || machine === "aws")
-    && limits.aws_hana_gpu?.limit > 0;
-}
 function laneReading(limits, machine, identity) {
   const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
-  const source = sharesGpuLimit(limits, machine, identity) ? "natedev" : machine;
-  const id = source + ":" + scope;
-  const setting = limits.lane_settings?.[source]?.[scope];
+  const id = machine + ":" + scope;
+  const setting = limits.lane_settings?.[machine]?.[scope];
   return {id, setting, saved:laneSaves.get(id)};
 }
 function gpuLimitCell(limits, machine) {
@@ -3229,7 +3224,7 @@ function renderBuildLimits(limits) {
         const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
         const {id, setting, saved} = laneReading(limits, key, row.name);
         const label = `${row.name} on ${name}`;
-        const shared = sharesAwsGate(limits, key, row.name) || sharesGpuLimit(limits, key, row.name);
+        const shared = sharesAwsGate(limits, key, row.name);
         const route = shared ? "Shared" : "";
         return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
@@ -3263,7 +3258,7 @@ function renderBuildLimits(limits) {
 
 async function saveLane(cell, key, value, shownValue) {
   const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
-  if (typeof result.live_value === "string" && /^[+-]?[0-9]+$/.test(result.live_value)
+  if (typeof result.live_value === "string" && /^[0-9]+$/.test(result.live_value)
       && Number.isFinite(result.live_read_at)) {
     laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
   }

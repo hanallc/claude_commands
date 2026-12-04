@@ -6527,14 +6527,15 @@ const refresh = createPageRefresh(tick);
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
-    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False,
+    def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
                          aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
-        settings = conf.path("build_admission")
-        original = settings.read_text()
-        _ = write_config_fixture(settings, "".join(f"# whole: 1..\nmax_runs.natedev.{name}=1\n" for name in names[:3])
-            + f"# whole: 1..\ngpu_test_slots={gpu_slots}\n# whole: 1..\ncloud_gate_slots=8\n"
-            + "# whole: 1..\nmax_runs.natedev.nateroids.mac=5\n")
+        settings = conf.path("build_targets")
+        original = settings.read_bytes() if settings.exists() else None
+        _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
+            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=unlimited\n"
+            + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
+            + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
         try:
             base = captured_reading()
             policy = replace(base.explanation.policy,
@@ -6585,7 +6586,10 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(target_availability, "read_snapshots", return_value=snapshots)):
                 return memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
         finally:
-            _ = settings.write_text(original)
+            if original is None:
+                settings.unlink(missing_ok=True)
+            else:
+                _ = settings.write_bytes(original)
 
     def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
         page = self.lane_limits_page()
@@ -6594,11 +6598,11 @@ const refresh = createPageRefresh(tick);
         self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
                                     for name, setting in rows.items()}
                           for machine, rows in limits.lane_settings.items()}, {
-            "natedev": {"claude_commands": ("max_runs.natedev.claude_commands", "1", "1", None),
-                        "hana": ("max_runs.natedev.hana", "1", "1", None),
-                        "cargo-liner": ("max_runs.natedev.cargo-liner", "1", "1", None),
-                        "hana GPU tests": ("gpu_test_slots", "4", "1", None)},
-            "aws": {"claude_commands": ("cloud_gate_slots", "8", "1", None)},
+            "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
+                        "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
+            "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
+                    "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
         })
         self.assertIsNotNone(limits.aws_hana_gpu)
         self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
@@ -6613,17 +6617,19 @@ const refresh = createPageRefresh(tick);
         self.assertEqual((cpu.used, cpu.limit), (1, 1))
 
     def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
-        path = conf.path(limits_view.ADMISSION_SETTINGS)
-        original = path.read_bytes()
-        self.addCleanup(path.write_bytes, original)
-        _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=4\n")
+        path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
+        if path.exists():
+            self.addCleanup(path.write_bytes, path.read_bytes())
+        else:
+            self.addCleanup(path.unlink, missing_ok=True)
+        _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=4\n")
         with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
             first = memory_feed.read_lane_settings()
             self.assertIs(memory_feed.read_lane_settings(), first)
             make_map.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=3\n")
+            _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=3\n")
             second = memory_feed.read_lane_settings()
             self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
             self.assertEqual(make_map.call_count, 2)
@@ -6631,7 +6637,7 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(memory_feed.read_lane_settings(), {})
 
     def test_build_limits_disables_an_invalid_live_value(self) -> None:
-        limits = self.lane_limits_page(gpu_slots=0).get("build_limits")
+        limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
         assert limits is not None
         self.assertNotIn(limits_view.HANA_GPU_TESTS, limits.lane_settings["natedev"])
         hana = next(row for row in limits.repositories if row.name == "hana")
@@ -9011,7 +9017,7 @@ def write_browser_fixture(folder: Path) -> None:
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
         pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
-            fixture.lane_limits_page(gpu_slots=0, aws_gpu_running=True)))
+            fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))

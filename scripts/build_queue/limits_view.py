@@ -132,7 +132,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
 PAGE_WORDS = {key: text for key, text in WORDS.items() if isinstance(key, str) and isinstance(text, str)}
 WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitWords)}
 
-ADMISSION_SETTINGS = "build_admission"
+LANE_SETTINGS_DOCUMENT = "build_targets"
 HANA_GPU_TESTS = "hana GPU tests"
 CLOUD_GATE_REPOSITORY = "claude_commands"
 
@@ -145,6 +145,13 @@ class LaneSetting:
     maximum: str | None
 
 
+def editable_lane_count(value: str) -> str:
+    """Return the lane count used by the plus and minus buttons."""
+    if len(value) <= 64 and value.isascii() and value.isdecimal():
+        return value
+    raise ValueError("Enter a nonnegative whole number for the lane limit.")
+
+
 def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     """Map each editable cell to one existing setting and its bounds."""
     settings: dict[str, dict[str, LaneSetting]] = {"natedev": {}, "aws": {}}
@@ -152,24 +159,23 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     if not isinstance(entries, dict):
         return settings
     local_keys = [(match[1], key) for key in entries
-                  if (match := re.fullmatch(r"max_runs\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
+                  if (match := re.fullmatch(r"lanes\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
     cells = {
-        "natedev": [*local_keys, (HANA_GPU_TESTS, "gpu_test_slots")],
-        "aws": [(CLOUD_GATE_REPOSITORY, "cloud_gate_slots")],
+        "natedev": [*local_keys, (HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests")],
+        "aws": [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
+                (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")],
     }
     for machine, rows in cells.items():
         for name, key in rows:
             entry = entries.get(key)
             if entry is None or conf.host_override(config.source, entries, key) is not None:
                 continue
-            bounds = re.fullmatch(r"# whole:\s*([+-]?[0-9]+)?\s*\.\.\s*([+-]?[0-9]+)?", entry.limit)
-            if bounds is None or not re.fullmatch(r"[+-]?[0-9]+", entry.value):
-                continue
-            live = config.origin(key, str)
+            live = config.origin(key, editable_lane_count)
             if not isinstance(live, conf.UsableLiveValue):
                 continue
-            low, high = bounds.groups()
-            settings[machine][name] = LaneSetting(key, live.value, low, high)
+            bounds = re.fullmatch(r"# whole:\s*([+-]?[0-9]+)?\s*\.\.\s*([+-]?[0-9]+)?", entry.limit)
+            low, high = bounds.groups() if bounds else (None, None)
+            settings[machine][name] = LaneSetting(key, live.value, str(max(0, int(low or "0"))), high)
     return settings
 
 
@@ -1074,13 +1080,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             return row(name).aws.waits if name else aws_waits
         return unplaced
 
-    for name in settings.get("natedev", {}):
-        if name != HANA_GPU_TESTS:
-            _ = row(name)
-    for name in settings.get("aws", {}):
-        _ = row(name)
-    if HANA_GPU_TESTS in settings.get("natedev", {}):
-        _ = row("hana")
+    for cells in settings.values():
+        for name in cells:
+            _ = row("hana" if name == HANA_GPU_TESTS else name)
     aws_hana_gpu = Cell(limit=0, used=0, policy=CellPolicy.CONFIGURED) if isinstance(saved.hana, tuple) else None
     if isinstance(saved.hana_gpu, HanaGpuCapacity):
         _ = row("hana")

@@ -3320,7 +3320,7 @@ def tool_group_children(path: Path) -> list[Path]:
 
 def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
     """Reuse the cell map until the live file changes."""
-    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.ConfigurationStamp):
         try:

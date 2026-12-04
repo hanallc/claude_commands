@@ -334,6 +334,17 @@ class EligibilityTests(IsolatedTargetTest):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)})))
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
 
+    def test_status_uses_the_command_local_eligibility_rule(self) -> None:
+        local = targets.LocalTarget("natedev", "linux")
+        mac = targets.SshTarget("mac", "macos", self.settings)
+        excluded = targets.ExcludedTarget(local, "off")
+        for configured in ((local,), (mac, local)):
+            with (self.subTest(configured=configured), mock.patch.object(targets, "read_targets", return_value=configured),
+                  mock.patch.object(build_targets, "local_command_eligibility", return_value=excluded) as decide):
+                result = targets.target_eligibility(self.root, "hana", targets.LocalRequired("fixture local route"))
+                self.assertEqual(result[-1], excluded)
+                decide.assert_called_once_with(local, self.root)
+
     def test_eligibility_table_keeps_linux_and_excludes_each_mac_constraint(self) -> None:
         mac = targets.SshTarget("mac", "macos", self.settings)
         local = targets.LocalTarget("natedev", "linux")

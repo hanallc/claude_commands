@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from scripts.build_targets import target_config
 from scripts.lib import conf, live_settings, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -13,6 +14,41 @@ from scripts.review_links import console_tune
 
 
 class BuildLimitSaveTests(unittest.TestCase):
+    def test_saves_each_gpu_limit_to_its_own_lane(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        local_key = "lanes.natedev.hana.gpu_tests"
+        aws_key = "lanes.hana-gpu.hana.gpu_tests"
+        _ = (directory / "build_targets.conf").write_text(f"{local_key}=2\n{aws_key}=4\n", encoding="utf-8")
+        legacy = directory / "build_admission.conf"
+        _ = legacy.write_text("# whole: 1..\ngpu_test_slots=7\n", encoding="utf-8")
+        with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                             "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
+              mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
+              mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit)):
+            refused = console_tune.save("builds", aws_key, "-1", shown_value="4")
+            self.assertIsInstance(refused.result, console_tune.Refused)
+            outcome = console_tune.save("builds", aws_key, "0", shown_value="4")
+            self.assertIsInstance(outcome.result, console_tune.Saved)
+            self.assertEqual(outcome.live, conf.UsableLiveValue("0"))
+            registry = conf.read("build_targets")
+            self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
+                             target_config.ClosedLane())
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
+                             target_config.CappedLane(2))
+            outcome = console_tune.save("builds", local_key, "3", shown_value="2")
+            self.assertIsInstance(outcome.result, console_tune.Saved)
+            registry = conf.read("build_targets")
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
+                             target_config.CappedLane(3))
+            self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
+                             target_config.ClosedLane())
+            self.assertIsInstance(console_tune.save("builds", "gpu_test_slots", "8", shown_value="7").result,
+                                  console_tune.Refused)
+        self.assertIn("gpu_test_slots=7", legacy.read_text(encoding="utf-8"))
+
     def test_save_checks_the_shown_limit_with_the_journal_lock(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = fixture_git_environment(directory)
@@ -25,25 +61,31 @@ class BuildLimitSaveTests(unittest.TestCase):
             with self.subTest(case=case):
                 config_dir = directory / requested
                 config_dir.mkdir()
-                config = config_dir / "build_admission.conf"
-                _ = config.write_text(f"# whole: 1..\ngpu_test_slots={initial}\n", encoding="utf-8")
+                config = config_dir / "build_targets.conf"
+                key = "lanes.natedev.hana.gpu_tests"
+                _ = config.write_text(f"{key}={initial}\n", encoding="utf-8")
                 read = conf.read
 
                 def read_before_other_tune(document: str | Path) -> conf.ConfigRead:
                     reading = read(document)
                     if second_writer:
                         _ = live_settings.stage_save(live_settings.WaitingChange(
-                            "build_admission", "gpu_test_slots", "5", "Another tune writer."))
+                            "build_targets", key, "5", "Another tune writer."))
                     return reading
 
                 with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(config_dir),
                                                      "XDG_STATE_HOME": str(config_dir / "state"), "USER_ZONE": "UTC"}),
                       mock.patch.object(conf, "read", side_effect=read_before_other_tune)):
-                    outcome = console_tune.save("builds", "gpu_test_slots", requested, shown_value="4")
+                    outcome = console_tune.save("builds", key, requested, shown_value="4")
                     with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
                         self.assertEqual([change.value for change in journal.changes], ["5"] if second_writer else [])
 
                 self.assertIsInstance(outcome.result, console_tune.SaveConflict)
                 self.assertEqual(outcome.live, conf.UsableLiveValue("5"))
                 self.assertIsNotNone(outcome.live_read_at)
-                self.assertIn("gpu_test_slots=5", config.read_text(encoding="utf-8"))
+                self.assertIn(f"{key}=5", config.read_text(encoding="utf-8"))
+
+
+def publish_fixture_limit(key: str, value: str, shown_value: str, local_time: str) -> console_tune.Saved:
+    console_tune.stage_build_limit(key, value, shown_value, local_time)
+    return console_tune.Saved()

@@ -710,14 +710,14 @@ The box shows the lane limit beside marks for runs, kept places, and waits.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
 The card omits Money today, Places, and Memory for builds.
 
-`BuildLimits.lane_settings` maps cells to existing settings in `build_admission.conf`.
+`BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
 The editable cells are:
 
-- natedev repository limits with an existing `max_runs.natedev.<repo>` setting.
-- natedev and AWS Hana GPU tests with `gpu_test_slots`.
-- AWS repositories that use the shared `cloud_gate_slots` limit.
+- natedev repository limits with a whole number in `lanes.natedev.<repo>`.
+- Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
+- AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
 
-Cells without a valid live setting have disabled controls.
+The controls require a valid live whole number and a setting without host overrides.
 The box shows — when the feed cannot read the limit.
 The box shows 0 when the lane is off or the target has no rule for it.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
@@ -728,10 +728,11 @@ A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
 The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
 The feed counts runs on `hana-gpu` in the AWS GPU tests cell only.
-AWS also applies `hana_gpu_runs_per_region` to each region.
+The total Hana lane and the GPU test lane each default to four across all regions.
+AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
 The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.
-The minus button stops at the minimum in the setting's bounds.
+The minus button stops at zero or at a higher minimum in the setting's bounds.
 Builds and Settings use the same browser function to send requests to `/console/tune`.
 Each Builds request includes the displayed limit and the requested value.
 The console checks the displayed limit under the settings journal lock before it writes the new value.

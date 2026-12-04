@@ -174,31 +174,20 @@ def target_eligibility(
     repo_root: Path, package: str, routing: Routing
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Keep configured order while excluding Mac targets the test cannot use."""
+    from scripts.build_targets.build_targets import local_command_eligibility
+
     configured = read_targets()
     if all(target.platform == "linux" for target in configured):
-        return tuple(local_lane_eligibility(target, repo_root) if isinstance(target, LocalTarget)
+        return tuple(local_command_eligibility(target, repo_root) if isinstance(target, LocalTarget)
                      else EligibleTarget(target) for target in configured)
     return mac_policy_eligibility(repo_root, package, routing, configured)
-
-
-def local_lane_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    """Report whether the local switch and repository lane permit new work."""
-    from scripts.mac_test import eligibility
-
-    registry = target_config.read_registry()
-    if not target_config.target_enabled(registry, target.name):
-        return ExcludedTarget(target, "off")
-    repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
-            registry, target.name, repository.policy_name), target_config.ClosedLane):
-        return ExcludedTarget(target, "repo")
-    return EligibleTarget(target)
 
 
 def mac_policy_eligibility(
     repo_root: Path, package: str, routing: Routing, configured: tuple[Target, ...]
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Read repository policy when a configured target uses macOS."""
+    from scripts.build_targets.build_targets import local_command_eligibility
     from scripts.mac_test import eligibility
 
     results: list[EligibleTarget | ExcludedTarget] = []
@@ -206,7 +195,7 @@ def mac_policy_eligibility(
     registry = target_config.read_registry()
     for target in configured:
         if isinstance(target, LocalTarget):
-            results.append(local_lane_eligibility(target, repo_root))
+            results.append(local_command_eligibility(target, repo_root))
         elif target.platform == "linux":
             results.append(EligibleTarget(target))
         elif isinstance(routing, LocalRequired):
