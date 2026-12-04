@@ -61,6 +61,11 @@ class ReviewMessage:
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class DirectorReviewMessage(ReviewMessage):
+    sender_staff_id: StaffId
+
+
 def message_state_directory() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
 
@@ -348,20 +353,20 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
             typed_at = float(prompt.read_text(encoding="utf-8"))
         except FileNotFoundError:
             pass
-    messages = _read_messages(cast(list[dict[str, str | float | bool]], value.get("messages", [])))
+    messages = read_review_messages(value.get("messages", []))
     releasing: ReservedMessageBatch | NoReservedMessageBatch = NoReservedMessageBatch.EMPTY
     release = cast(dict[str, object], value.get("releasing") or {})
     if release:
         releasing = ReservedMessageBatch(str(release["id"]),
-                                  _read_messages(cast(list[dict[str, str | float | bool]], release["messages"])),
+                                  read_review_messages(release["messages"]),
                                   str(release.get("urgent_id", "")))
-    legacy = _read_messages(cast(list[dict[str, str | float | bool]], value.get("reserved", [])))
+    legacy = read_review_messages(value.get("reserved", []))
     timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
     timer_record = cast(dict[str, object], value.get("timer") or {})
     if timer_record:
         timer = ScheduledProducerTimer(str(timer_record["unit"]), ProducerReleaseTime(cast(float, timer_record["epoch"])))
     paused = tuple(SavedBatchPauseTransfer(str(item["receipt"]), str(item["resume_key"]),
-                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
+                       read_review_messages(item["messages"]),
                        str(item.get("urgent_id", "")))
                    for item in cast(list[dict[str, object]], value.get("paused", [])))
     saved = (*legacy, *messages)
@@ -382,14 +387,20 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED)
 
 
-def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
-    return tuple(
-        ReviewMessage(str(item["sender"]), float(item["sent"]), str(item["text"]),
-                      str(item.get("native_id", "unavailable")), str(item.get("key", "")),
-                      str(item.get("key_recipient", "")),
-                      item.get("once_per_key", str(item.get("key", "")).startswith("agents-resume:")) is True,
-                      str(item.get("message_id", "")))
-        for item in messages)
+def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
+    from scripts.production.staff import StaffId
+
+    messages: list[ReviewMessage] = []
+    for item in cast(list[dict[str, str | float | bool]], value):
+        key = str(item.get("key", ""))
+        fields = (str(item["sender"]), float(item["sent"]), str(item["text"]),
+                  str(item.get("native_id", "unavailable")), key, str(item.get("key_recipient", "")),
+                  item.get("once_per_key", key.startswith("agents-resume:")) is True,
+                  str(item.get("message_id", "")))
+        sender = item.get("sender_staff_id")
+        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender))
+                        if isinstance(sender, str) and sender else ReviewMessage(*fields))
+    return tuple(messages)
 
 
 def _write_state(path: Path, state: RecipientBatchState) -> None:

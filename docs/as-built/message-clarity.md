@@ -95,13 +95,15 @@ A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
 A retired director can receive the group while the original process still owns the conversation.
-After that process exits, the system saves the undeliverable group and notifies its senders.
+The system archives an undeliverable group and sends one notice to each verified sender's staff ID.
+If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
 If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
 After exit, a receipt can confirm one delivery.
+A final socket write can finish after a clear changes the conversation owner (List 2315).
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
