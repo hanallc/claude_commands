@@ -505,7 +505,15 @@ class MachineWatchTests(NotificationGuardedTestCase):
         path = self.paths.state / "mac-linux.json"
         clear_args = ["cleared", "--machine", "mac-linux", "--since", str(START)]
         after_retry = START + notice + 60
-        guest = mac_linux.read_settings(conf.read("build_targets"))
+        read_settings = mac_linux.read_settings
+        guest = read_settings(conf.read("build_targets"))
+
+        def read_probe_settings(settings: conf.ConfigRead) -> mac_linux.GuestSettings:
+            nonlocal probe_time
+            guest_settings = read_settings(settings)
+            if case == "idle view expires before probe":
+                probe_time += 10
+            return guest_settings
 
         def ssh_answer(command: Sequence[str], timeout: float, environment: Mapping[str, str]
                        ) -> subprocess.CompletedProcess[str]:
@@ -543,7 +551,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         for index, case in enumerate(("expired backoff", "authenticated answer", "slow answer", "deleted backoff",
                                       "answer then failure", "late answer with newer failure",
                                       "late answer after backoff deletion", "unavailable queue view",
-                                      "expired running queue view", "watch probe")):
+                                      "expired running queue view", "idle view expires before probe", "watch probe")):
             with (self.subTest(case=case),
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / f"targets-{index}")}),
                   mock.patch.object(subprocess, "run", side_effect=run),
@@ -588,7 +596,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     if case == "expired running queue view":
                         publish_queue(after_retry - 1, guest_running=True)
                     backoff.unlink()
-                with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)):
+                elif case == "idle view expires before probe":
+                    publish_queue(after_retry + 5)
+                    backoff.unlink()
+                probe_time = after_retry
+                with (mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)),
+                      mock.patch.object(mac_linux, "read_settings", read_probe_settings),
+                      mock.patch.object(time, "time", lambda: probe_time)):
                     self.watch("mac-linux", after_retry)
                 if case == "authenticated answer":
                     self.assertTrue(machine_watch.cleared("mac-linux", START))
@@ -610,7 +624,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 elif case == "watch probe":
                     self.assertEqual(len(probe_calls), 1)
                     self.assertFalse(machine_watch.cleared("mac-linux", START))
-                    self.watch("mac-linux", after_retry + 60)
+                    with mock.patch.object(time, "time", return_value=after_retry + 60):
+                        self.watch("mac-linux", after_retry + 60)
                     self.assertEqual(len(probe_calls), 2)
                     self.assertTrue(machine_watch.cleared("mac-linux", START))
                     self.watch("mac-linux", after_retry + 120)
@@ -619,6 +634,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
                     if case in ("unavailable queue view", "expired running queue view"):
                         self.assertEqual(probe_calls, [])
+                    elif case == "idle view expires before probe":
+                        self.assertEqual(len(probe_calls), 0)
 
     def idle_block(self, reason: str, showrunner: mac_test.Showrunner, start: float = START) -> None:
         since = datetime.fromtimestamp(start, timezone.utc)

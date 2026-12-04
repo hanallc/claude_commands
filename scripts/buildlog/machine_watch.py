@@ -306,16 +306,15 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
         published = queue_snapshot.read_view_snapshot(store.root() / "admission")
     except admission_protocol.AdmissionUnavailable:
         return
-    if published.fresh_until < now:
-        return
     view = published.reading.view
     if (any(step.assignment_target == guest for step in view.running)
             or any(guest in step.placement_targets for step in view.waiting)):
         return
     try:
-        _ = mac_linux.read_guest_main(mac_linux.read_settings(settings),
-                                     wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS, placement_probe=True,
-                                     wait_for_result_lock=False)
+        guest_settings = mac_linux.read_settings(settings)
+        if time.time() <= published.fresh_until:
+            _ = mac_linux.read_guest_main(guest_settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
+                                         placement_probe=True, wait_for_result_lock=False)
     except (mac_linux.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError):
         return
 
