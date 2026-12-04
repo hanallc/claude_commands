@@ -798,16 +798,21 @@ raise SystemExit(1)
 
     def test_a_batch_keeps_an_invalid_record(self) -> None:
         blob = self.git("rev-parse", "HEAD:README.md")
+        alpha = self.checkpoint()
         beta = self.beta_checkpoint("src/beta.txt", "independent beta change\n")
         row = self.batch_line("beta", "2", beta)
+        drop = f"in-flight\t-\ndropped\t{alpha}\n"
         cases = (
-            (f"{blob}\t{self.batch_line('alpha', '2', blob)}\nin-flight\t-\n".encode(), "expected commit type", False),
-            (f"{beta}\t{row}\nbad state\n".encode(), "invalid batch merge state", True),
-            (b"\xff\n", "invalid start byte", True),
+            (f"{blob}\t{self.batch_line('alpha', '2', blob)}\nin-flight\t-\n".encode(), "expected commit type"),
+            (f"{beta}\t{row}\nbad state\n".encode(), "invalid batch merge state"),
+            (b"\xff\n", "invalid start byte"),
+            (f"{alpha}\t{self.batch_line('alpha', '2', alpha)} 'unclosed\n{beta}\t{row}\n{drop}".encode(),
+             "No closing quotation"),
         )
         record = self.batch_record()
         record.parent.mkdir(parents=True, exist_ok=True)
-        for saved, detail, report_clear_step in cases:
+        clear_step = "check that no batch runs, remove this file, then resend the batch"
+        for saved, detail in cases:
             with self.subTest(detail=detail):
                 _ = record.write_bytes(saved)
 
@@ -816,10 +821,8 @@ raise SystemExit(1)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(detail, result.stdout)
                 self.assertEqual(record.read_bytes(), saved)
-                if report_clear_step:
-                    clear_step = "check that no batch runs, remove this file, then resend the batch"
-                    self.assertTrue(any(str(record) in line and detail in line and clear_step in line
-                                        for line in result.stdout.splitlines()), result.stdout)
+                self.assertTrue(any(str(record) in line and detail in line and clear_step in line
+                                    for line in result.stdout.splitlines()), result.stdout)
 
     def test_a_stale_batch_allows_a_moved_checkpoint_ref(self) -> None:
         self.promotions = str(self.promote)

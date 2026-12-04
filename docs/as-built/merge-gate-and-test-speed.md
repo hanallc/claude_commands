@@ -1269,7 +1269,7 @@ A batch can contain one item.
    Changed rows can start a new gate if the refreshed origin merge branch contains none of the saved checkpoints.
    Restore any missing drop result before retiring the old record.
    Keep the record if the batch cannot verify its state or restore the drop result.
-   For an invalid row, an invalid merge state, or invalid UTF-8, the error names the record path and gives the cause.
+   If the batch cannot read the record or its drop owner, the error names the record path and gives the cause.
    It tells the user to check that no batch runs, remove the file, and resend the batch.
    If origin contains a saved checkpoint, require the full saved row list in order.
 4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.

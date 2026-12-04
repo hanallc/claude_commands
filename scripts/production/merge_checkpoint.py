@@ -3394,6 +3394,12 @@ def saved_batch_use(checkout: git_files.Checkout, commit: str) -> SavedBatchUses
         return _batch_use_in_git_directory(checkout.git_dir, directory, commit)
 
 
+def bad_batch_record(path: Path, error: Exception) -> Refusal:
+    cause = " ".join(str(error).splitlines())
+    return Refusal(f"cannot read batch record {path}: {cause}. "
+                   "check that no batch runs, remove this file, then resend the batch")
+
+
 @contextmanager
 def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest, ...],
                         published: str) -> Generator[BatchResumeRecord]:
@@ -3408,17 +3414,23 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
         state = saved_rows.merge_state()
     except FileNotFoundError:
         pass
-    except ValueError as error:
-        raise Refusal(f"cannot read batch record {path}: {error}. "
-                      "check that no batch runs, remove this file, then resend the batch") from error
+    except (OSError, ValueError) as error:
+        raise bad_batch_record(path, error) from error
     else:
         matching_rows = saved_rows.text == rows
         if not matching_rows:
-            if saved_rows.has_published_checkpoint(checkout, published):
+            try:
+                has_published_checkpoint = saved_rows.has_published_checkpoint(checkout, published)
+            except ValueError as error:
+                raise bad_batch_record(path, error) from error
+            if has_published_checkpoint:
                 raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
             if isinstance(state, (PendingGateBatch, GreenGateBatch)) and isinstance(
                     dropped := state.dropped_commit, DroppedBatchCheckpoint):
-                owner = saved_rows.dropped_owner(dropped.commit)
+                try:
+                    owner = saved_rows.dropped_owner(dropped.commit)
+                except (Refusal, ValueError) as error:
+                    raise bad_batch_record(path, error) from error
                 if error := saved_drop_result_error(production.name, owner, dropped):
                     raise Refusal(f"could not record the drop of {owner.unit} phase {owner.phase}: {error}")
             path.unlink()
