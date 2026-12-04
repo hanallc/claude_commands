@@ -6,10 +6,12 @@ import json
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -21,6 +23,7 @@ from scripts.review_links import question_record
 CHANGE_FOLDER = "change-images"
 IMAGES_FOLDER = "images"
 RECORD = ".review-link-image.json"
+REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
@@ -115,14 +118,26 @@ def _answers_path(directory: Path, identity: str) -> Path:
     return directory / f"{_ANSWERS_PREFIX}{identity}.json"
 
 
-def deleted_answer_ids(directory: Path) -> Iterator[str]:
-    """Find saved answers for pictures with no picture record."""
+def is_removed(folder: Path) -> bool:
+    """Check the removal marker for a picture."""
+    try:
+        _ = (folder / REMOVED).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
+    """Find saved answers for missing records and, if requested, removed pictures."""
     for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
         identity = path.stem.removeprefix(_ANSWERS_PREFIX)
         folder = directory / identity
         if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
             continue
         try:
+            if include_removed and is_removed(folder):
+                yield identity
+                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity
@@ -177,6 +192,50 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["words"] = words
         answers["attempts"][key] = saved
     return answers
+
+
+@dataclass(frozen=True)
+class LivePicture:
+    identity: str
+
+
+class PictureUnavailable(Enum):
+    DELETED = "no picture or live replacement"
+
+
+class PictureRecordReadError(OSError):
+    """An existing picture has an unreadable record."""
+
+
+def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
+    """Yield each picture ID before reading its answers for the next ID."""
+    seen: set[str] = set()
+    while identity and identity not in seen:
+        seen.add(identity)
+        yield identity
+        try:
+            identity = read_answers(directory, identity).get("replaced_by", "")
+        except (FileNotFoundError, ValueError):
+            return
+
+
+def picture_link_destination(directory: Path, identity: str) -> LivePicture | PictureUnavailable:
+    """Find the first picture with a readable record in the replacement chain."""
+    for current in picture_replacement_chain(directory, identity):
+        folder = directory / current
+        # Replacement saves the answers before it removes the picture folder.
+        try:
+            mode = folder.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        try:
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Expected a picture folder.")
+            _ = read_record(folder)
+        except (OSError, ValueError, RecursionError) as error:
+            raise PictureRecordReadError(f"Cannot read the picture record in {folder}.") from error
+        return LivePicture(current)
+    return PictureUnavailable.DELETED
 
 
 def approved_at(identity: str) -> datetime | None:
@@ -267,7 +326,7 @@ class ImageQuestionStore:
         if not IDENTITY.fullmatch(item):
             raise question_record.AnswerRefused('not an image id')
         folder = self.root / item
-        if folder.is_symlink() or not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir() or is_removed(folder):
             raise question_record.AnswerRefused(f'no image {item}')
         return folder
 

@@ -36,10 +36,10 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
+from scripts.review_links import change_page, go_ledger, image_store, images, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -177,6 +177,7 @@ class TheListTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": rows}))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "STAFF_FILE": str(staff_file),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CODEX_THREAD_ID": "",
+            "REVIEW_LINKS_ROOT": str(self.root / "reviews"),
             "CLAUDE_CODE_SESSION_ID": MORTY.current_session,
             # Each date this file expects is a New York date; the live zone setting must not move it.
             "USER_ZONE": "America/New_York"}))
@@ -3525,6 +3526,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     (1, "", f"the_list: {item.id}: reopen the Closed item before changing it\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
+    def register_list_picture(self, title: str) -> image_store.ImageRecord:
+        from scripts.review_links.test_images import PNG
+
+        shot = self.root / "list-picture.png"
+        _ = shot.write_bytes(PNG)
+        return image_store.register_file(shot, images.images_root(self.root / "reviews"), title)
+
     def test_change_verdict_report_moves_the_saved_item_to_working(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})
         key = "runner/C11"
@@ -3536,6 +3544,72 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 filed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(filed.report, report)
                 self.assertEqual(filed.state, the_list.ItemState.WORKING)
+
+        with self.subTest(verdict="a new verdict names a different picture"):
+            pictures = tuple(self.register_list_picture(title) for title in ("First", "Second"))
+            other = self.add("Check the pictures")
+            other_key = "runner/C12"
+            verdicts = [f"Check {images.PAGE_PATH}#image={picture['id']}" for picture in pictures]
+            for words in verdicts:
+                _ = the_list.file_change_verdict_report(other.id, other_key, words, title=other.title)
+            saved = the_list.load(MORTY.id, other.id)
+            self.assertEqual([event.words for entry in saved.log
+                              if isinstance(event := entry.what, the_list.ChangeVerdict)], verdicts)
+
+        with self.subTest(retry="picture cleanup and review row move"):
+            words = "Check /console/images.html#image=abcdef123456"
+            _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+            reviews = self.root / "reviews"
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(reviews)}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            moved = "joined/C2"
+            names = change_routing.ListRowRemap(reviews / "change-review - joined.md",
+                                                {reviews / "change-review - runner.md": {"C11": "C2"}}, {})
+            for path, data in the_list.remap_change_item_keys(names, {moved: key}, None).items():
+                _ = path.write_bytes(data)
+            saved = the_list.load(MORTY.id, item.id)
+            _ = the_list.file_change_verdict_report(item.id, moved, words, title=item.title)
+            retried = the_list.load(MORTY.id, item.id)
+            verdicts = [(event.evidence_key, event.words) for entry in retried.log
+                        if isinstance(event := entry.what, the_list.ChangeVerdict)]
+            self.assertEqual(verdicts[-1], (moved, "Check (picture deleted)"))
+            self.assertEqual(retried.log, saved.log)
+
+        with self.subTest(retry="cleanup removes just one of two stale links"):
+            other = self.add("Check two stale pictures")
+            first = self.register_list_picture("First picture")
+            stale = f"{images.PAGE_PATH}#image={first['id']}"
+            second = self.register_list_picture("Second picture")
+            words = f"Check {stale} and {images.PAGE_PATH}#image={second['id']}."
+            directory = images.images_root(self.root / "reviews")
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            shutil.rmtree(directory / second["id"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            shutil.rmtree(directory / first["id"])
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            retried = the_list.load(MORTY.id, other.id)
+            self.assertEqual([entry.what.words for entry in retried.log if isinstance(entry.what, the_list.ChangeVerdict)],
+                             [f"Check {stale} and (picture deleted)."])
+
+        with self.subTest(retry="deleted picture answers are unreadable"):
+            other = self.add("Keep the cleaned verdict")
+            picture = self.register_list_picture("Picture to delete")
+            words = f"Check {images.PAGE_PATH}#image={picture['id']}."
+            directory = images.images_root(self.root / "reviews")
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            image_store.write_answers(directory, image_store.new_answers(picture))
+            shutil.rmtree(directory / picture["id"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            path = the_list.folder(MORTY.id) / f"{other.id}.md"
+            before = path.read_bytes()
+            answer_file, = directory.glob(f"*{picture['id']}.json")
+            answer_file.unlink()
+            answer_file.mkdir()
+            with self.assertRaisesRegex(ValueError, "Cannot check the picture links"):
+                _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_the_handoff_index_names_only_rows_with_a_wanted_key(self) -> None:
         plain, held = self.add("Plain item"), self.add("Report item")
@@ -4122,6 +4196,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(updated.unread_since, datetime)
         self.assertEqual(chip(updated), list_page.ListChip.NEW)
 
+        with self.subTest(update="cleanup before the last Go"):
+            live = self.register_list_picture("Keep this picture")
+            item = self.add("Read /console/images.html#image=abcdef123456",
+                            changes={"evidence": f"See {images.PAGE_PATH}#image={live['id']}"})
+            _ = the_list.mark_read(MORTY.id, item.id, source="morty")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
+                                   why="It needs nate.", config=False, requester=MORTY.id, source="morty")
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root / "reviews")}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
+            self.assertIs(the_list.unread_update(given), the_list.NoUnreadUpdate.ABSENT)
+
     def read_with_go_asks(self, state: the_list.ItemState, *targets: staff.StaffId,
                           marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> tuple[the_list.ListItem, tuple[the_list.Ask, ...]]:
         """Add a read item in this state with one open Go ask for each target."""
@@ -4314,6 +4400,71 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
             changed = the_list.update(MORTY.id, item.id, {"latest_status": "Morty acts."}, source="owner report")
         self.assertIs(the_list.feedback_notice_time(changed), the_list.NoTimestamp.UNSET)
+
+        stale = "/console/images.html#image=abcdef123456"
+        reviews = self.root / "reviews"
+        directory = images.images_root(reviews)
+        kept = self.register_list_picture("Keep this picture")
+        _ = the_list.update(MORTY.id, item.id, {"evidence": f"See {images.PAGE_PATH}#image={kept['id']}"}, source="nate")
+        first = self.register_list_picture("First picture")
+        second = self.register_list_picture("Second picture")
+        first_link = f"{images.PAGE_PATH}#image={first['id']}"
+        for notice_id, words, saved_words in (
+            ("picture-feedback", f"Check {stale}", "Check (picture deleted)"),
+            ("partial-cleanup-feedback", f"Check {first_link} and {images.PAGE_PATH}#image={second['id']}.",
+             f"Check {first_link} and (picture deleted)."),
+        ):
+            with self.subTest(notice=notice_id):
+                feedback = the_list.PageFeedback(notice_id, words)
+                _ = the_list.save_feedback(MORTY.id, item.id, feedback)
+
+                def send(_item: the_list.ListItem, sent_notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                    if notice_id == "partial-cleanup-feedback":
+                        shutil.rmtree(directory / second["id"])
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                    if notice_id == "partial-cleanup-feedback":
+                        shutil.rmtree(directory / first["id"])
+                    pending = the_list.load(MORTY.id, item.id)
+                    with self.subTest(check="pending notice time"):
+                        self.assertEqual(the_list.feedback_notice_time(pending), START)
+                    return replace(sent_notice, state="sent")
+
+                the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send)
+                delivered = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[feedback.request]
+                self.assertEqual((delivered.state, delivered.words), ("sent", saved_words))
+
+        with self.subTest(notice="picture answers become unreadable during feedback delivery"):
+            picture = self.register_list_picture("Delete during delivery")
+            original = f"Check {images.PAGE_PATH}#image={picture['id']}."
+            feedback = the_list.PageFeedback("unreadable-picture-feedback", original)
+            _ = the_list.save_feedback(MORTY.id, item.id, feedback)
+            sends: list[str] = []
+
+            def send_and_delete(_item: the_list.ListItem, notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                sends.append(notice.words)
+                image_store.write_answers(directory, image_store.new_answers(picture))
+                shutil.rmtree(directory / picture["id"])
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                answer_file, = directory.glob(f"*{picture['id']}.json")
+                answer_file.unlink()
+                answer_file.mkdir()
+                return replace(notice, state="sent")
+
+            def send_after_restart(_item: the_list.ListItem, notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                sends.append(notice.words)
+                return replace(notice, state="sent")
+
+            def recover_notice(delivery: list_page.ListFeedbackDelivery) -> None:
+                if delivery.request == feedback.request:
+                    the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send_after_restart)
+
+            the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send_and_delete)
+            list_page.recover_pending(reviews, send_notice=recover_notice)
+            self.assertEqual(sends, [original])
+            delivered = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[feedback.request]
+            self.assertEqual((delivered.state, delivered.words), ("sent", "Check (picture deleted)."))
 
     def test_list_reply_review_runs_before_the_write_lock(self) -> None:
         item = self.add()
@@ -5515,6 +5666,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((read.state, read.marks), (item.state, {the_list.ItemMark.NEEDS_ME}))
         self.assertEqual(read.log[-1].what, the_list.MarkedRead())
         self.assertEqual(the_list.feedback_requests(read), {})
+
+        with self.subTest(update="picture link removed"):
+            link = "/console/images.html#image=abcdef123456"
+            live = self.register_list_picture("Keep this picture")
+            asked = the_list.update(MORTY.id, item.id, {"next_step": link,
+                                   "evidence": f"See {images.PAGE_PATH}#image={live['id']}"}, source="morty")
+            with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(status.root)}), redirect_stdout(io.StringIO())):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            cleaned = the_list.load(MORTY.id, item.id)
+            self.assertEqual(cleaned.questions, asked.questions)
+            self.assertEqual(cleaned.next_step, "(picture deleted)")
+            read = self.page_read(cleaned, request="read-after-cleanup").item
+            self.assertEqual(read.log[-1].what, the_list.MarkedRead())
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_ask(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})

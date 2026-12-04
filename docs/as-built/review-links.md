@@ -2119,6 +2119,7 @@ The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
+Old Delivered links open the Studio with the Delivered filter selected.
 The List includes a Closed question item while it has an unread answer.
 
 The Tags cell of each row shows the item's tags as small filled pills, for example `proposal` (List 1088).
@@ -2371,7 +2372,6 @@ The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item. A Paused mark replaces the Working pill.
-The expanded item and the item on the Delivered page use the same pill.
 State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
@@ -3305,8 +3305,21 @@ Apply reports unresolved keyless rows and continues with other rows.
 Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
-After Nate answers, the item shows **Working** until the asker closes it.
-The asker can use `the_list close` while that question is **Working**.
+After Nate answers, the item shows **Working** until it closes.
+The asker or the item's producer can use `the_list close` on a **New** question to Nate.
+The asker or the item's producer can also close a **New** row with a closed exchange and a closed source with no answer.
+Only the asker can close a **Working** question to Nate.
+Clear the **Needs me** mark before you close a **Working** question.
+The command checks permission under the source and List locks.
+For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
+If that write fails, the List row stays open and Nate can still answer.
+After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
+The **Closed** log entry credits `--source` for the closing words.
+Repeat the close with the same words if filing fails.
+The command returns success after it verifies the saved words and the receipt for the closed exchange.
+On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+Studio and producer edits preserve the question type until filing confirms the saved close.
+The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
@@ -3354,7 +3367,7 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answered**.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or the asker closes it.
+The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
@@ -3369,7 +3382,6 @@ A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
-If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.
@@ -3508,6 +3520,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 - A new registration replaces each older copy with the same owner, List item and title.
   The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
   The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
+  A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -3613,8 +3626,9 @@ The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
-For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
-The question message also includes the title and the look-for points.
+Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
+For a current picture it also gives the image links, the title, the look-for points, and the subject.
+The question message also includes the title, the look-for points and the same change line.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
@@ -3622,8 +3636,10 @@ A private answer record outside the picture folder saves the words, delivery key
 A retry uses the saved delivery key and sends only to recipients that have no confirmation.
 The live picture gets `feedback_at` after all recipients confirm the send.
 The page then hides the card unless a new question answer needs review.
-Delete saves the picture reference, title, and look-for points before it removes the picture folder.
-The server deletes the folder under `images/.review-link-images.lock`.
+Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
+The Mockups page and the waiting count skip records whose folders have this file.
+The server keeps the picture's record and files. Links in items still open the picture, even if the tab has a retry draft.
+Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
 The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
@@ -3665,6 +3681,27 @@ An agent deletes an image with this command:
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id ID
 ```
+
+Delete and replacement leave List items as they are.
+`images.py clean-links` counts links to missing pictures. Add `--write` to update the List fields and existing Log entries.
+Both modes refuse if the Mockups images path is missing or is not a directory.
+If the cleanup finds picture links, both modes require at least one link to a live picture or a live replacement.
+A picture counts as live only if its record is readable. A picture with a saved removal mark keeps its links while its folder exists.
+An unreadable record causes cleanup to keep the item unchanged.
+After each rewrite that changes a link, cleanup checks the images folder's device and inode. A missing or different folder stops the item's update.
+A link update keeps the item's unread state and Log entry count.
+When cleanup changes unread Log content, the open page can report that the item changed.
+A link uses the live replacement when one exists. Otherwise it becomes `(picture deleted)`.
+A retry matches the saved words when each submitted link stays the same or names a recorded replacement.
+The retry matches a deleted marker when cleanup finds no live replacement.
+The other words must match exactly.
+For JSON arrays, the retry compares each quoted string and preserves the text between strings.
+If the check cannot read the picture state it needs, the request stops before it changes the List.
+After a send succeeds, feedback completion keeps the latest words without reading the picture state.
+A fresh Ask joins an open question only when the words and recipient match exactly.
+An interrupted Ask requires the exact words in its saved preparation.
+`clean-links` reports failed items and continues, including when it cannot reread a rewritten Log entry.
+The command exits with status 1 if any item fails.
 
 ### Placement disk POC page
 
@@ -4311,33 +4348,6 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Delivered appears between Builds and Disks. Morty owns the page.
-It reads the List rows named by uncleared changes in the version record.
-It sorts the rows by the last transition into Delivered.
-The rows show the Studio type icon, item number, title and delivery time.
-Each time shows the day and time in the user zone, including today.
-The time column has one width and aligns the text to the right.
-The header shows the total and new counts.
-It shows a count with the Studio icon and color for each type with rows.
-The counts follow the Studio type order.
-The console news record supplies the sparkle marks for the page and its new rows.
-The navigation hides its mark while Delivered is open.
-Delivered records the displayed keys after the focused page shows the rows.
-The navigation reads the current version record for the Delivered mark.
-Click the Studio chevron, item number or row to open or hide the List item.
-The chevron points down when the item is open and right when it is closed.
-Works, Close item, Not fixed, Mark read and Park hide the open item during Undo.
-The chevron shows the held item as collapsed and blocks clicks on its row.
-Undo restores the same open item and its draft.
-After the save, the row can open the item again.
-Delivered keeps a closed Not fixed frame until delivery ends and shows a notice if delivery fails.
-The console frame keeps List and linked Review drafts if Clear lets Delivered reload.
-An open related item reads its own row and answers on refresh.
-Clear and Clear all use the shared card hold and the version record's clear endpoint.
-They hide the selected rows during Undo. Undo restores the rows and the open item.
-The server checks the clear form before it accepts a hold.
-After a restart, the server releases that hold if the revision still matches.
-When the server confirms a Clear, Delivered removes the rows and updates the counts before refresh.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
@@ -4480,7 +4490,7 @@ That interval starts at one hour.
   Each publish resets the folder modification time.
   The sweep deletes expired folders at its next run.
   A stopped server sweeps at its next start.
-- The sweep never deletes the fixed `console/` folder or the `images/` folder, at any age. Only a delete removes an image.
+- The sweep keeps the fixed `console/` folder and the `images/` folder at any age.
 - At the root, the sweep checks `is_symlink()` before `is_dir()`, so it never follows a symlink. It skips symlinks and entries that are not folders, for example `.index.json`, `.index.lock` and temporary files.
 - A root folder is a flat snapshot when its name is six lowercase letters or digits and it holds no subfolder and no symlink. The sweep deletes a flat snapshot as one folder.
 - Any other root folder is a session folder of the older `<session>/<UTC stamp>-<label>-<unique suffix>/` layout. The sweep checks each child folder on its own, skips child symlinks and never deletes the session folder.
