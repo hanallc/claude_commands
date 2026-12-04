@@ -68,7 +68,7 @@ from scripts.review_links.browser_test_support import Chrome, Firefox, browser_s
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, issues, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -82,7 +82,8 @@ from scripts.review_links import (
 )
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
-    placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
+    placement_disk, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
+    settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
 from scripts.lib.process_group import run_process_group
@@ -590,6 +591,20 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = fields.pop("assignment")
         return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
 
+    def assert_no_saved_submission_page(self, path: Path) -> None:
+        note = Issue(path, record_store.read_header(path, strict=True))
+        if note.value("record_type") == "question":
+            registration = cast(dict[str, object], json.loads(note.value("registration")))
+            fields = registration["review_submission"]
+        elif note.value("kind") in ("bug", "investigation"):
+            with path.open(encoding="utf-8", newline="\n") as stream:
+                header = issues.numbered_header_fields(issues.read_numbered_header(stream))
+            fields = cast(object, json.loads(header["review_submission"].text))
+        else:
+            fields = cast(object, json.loads(note.value("review_submission")))
+        assert isinstance(fields, dict)
+        self.assertNotIn("page", cast(dict[str, object], fields))
+
     def test_remote_staff_reads_reuse_the_snapshot_until_it_expires(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -1070,7 +1085,8 @@ addEventListener('DOMContentLoaded', async () => {
         item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
         details = review_items.submission_origin(item)
         assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assertEqual((details.page, details.assignment), ("builds", new_item_dialog.ProducerAssigns()))
+        self.assert_no_saved_submission_page(review_items.source_path(item))
+        self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
         row, = the_list.records(morty.id)
         self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
         self.assertEqual(investigation.records(bob.id), [])
@@ -1479,6 +1495,56 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(len(investigation.records(owner.id)), 2)
         self.assertEqual(len(the_list.records(morty.id)), 2)
 
+        _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n")
+        for page, route, old_receipt in (
+                ("list", new_item_dialog.PageRecipient.SELECTED, False),
+                ("list", new_item_dialog.PageRecipient.SELECTED, True),
+                ("review", new_item_dialog.PageRecipient.SELECTED, False),
+                ("review", new_item_dialog.PageRecipient.PRODUCER, False)):
+            with self.subTest(page=page, route=route, old_receipt=old_receipt):
+                draft = replace(request, page=page, request_id="r6-" + uuid4().hex,
+                                words=f"File from {page} with {route}. Old receipt: {old_receipt}.",
+                                page_recipient=route)
+                body = self.new_item_body(draft)
+                with (patch.object(server, "review_cache", cache),
+                      patch.object(server, "delivery_status", case.status),
+                      capture_sender("send_message") as send):
+                    with patch.object(review_actions, "prepare_submission_deliveries",
+                                      side_effect=OSError("Delivery setup stopped.")):
+                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                    filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
+                    if old_receipt:
+                        folder = self.submission_draft_folder(draft.request_id)
+                        for location in (folder, folder.parent / ".draft-index" / folder.name):
+                            receipt = location / "receipt.json"
+                            fields = cast(dict[str, object], json.loads(receipt.read_bytes()))
+                            del fields["draft_delivery_replay"]
+                            _ = receipt.write_text(json.dumps(fields))
+                    if page == "review":
+                        studio_retry = self.new_item_http(
+                            self.new_item_body(replace(draft, page="studio")), finished=True)
+                        self.assertEqual(studio_retry.status, 409, studio_retry.body)
+                        fields = cast(dict[str, object], json.loads(studio_retry.body))
+                        self.assertEqual((fields["id"], fields["code"]), (filed.id, "already_filed"))
+                        self.assertNotIn("key", fields)
+                        send.assert_not_called()
+                    edited = self.new_item_body(replace(draft, page="studio", words="Edited after the delivery stopped."))
+                    retry = self.new_item_http(edited, finished=True)
+                    self.assertEqual(retry.status, 409, retry.body)
+                    fields = cast(dict[str, object], json.loads(retry.body))
+                    self.assertEqual((fields["id"], fields["code"]), (filed.id, "already_filed"))
+                    if page == "list" and not old_receipt:
+                        self.assertEqual(fields["key"], f"investigation/{owner.id}/{filed.id}")
+                        self.assertEqual(self.new_item_http(edited, finished=True).status, 409)
+                        send.assert_called_once()
+                    else:
+                        self.assertNotIn("key", fields)
+                        send.assert_not_called()
+                        if page == "review":
+                            self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+                            send.assert_called_once()
+
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
@@ -1640,7 +1706,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((item.owner, item.type), (producer.id, review_items.ReviewType.PROPOSAL))
         details = review_items.submission_origin(item)
         assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assertEqual(details.page, "review")
+        self.assert_no_saved_submission_page(review_items.source_path(item))
         self.assertEqual(details.assignment, request.assignment)
 
     def test_page_owner_dialog_files_for_the_selected_recipient(self) -> None:
@@ -4182,7 +4248,8 @@ addEventListener('DOMContentLoaded', async () => {
                         assert isinstance(other_origin, new_item_dialog.ReviewSubmission)
                         index = review_submissions.image_folder(other_origin).parent.with_name(
                             f"r4-{other_origin.request_digest}")
-                        marker = index / f"page-list-{later_owner.id}"
+                        binding = index / f"binding-owner-{later_owner.id}"
+                        marker = binding.rename(index / f"page-list-{later_owner.id}")
                         other_body = self.new_item_body(replace(request, recipient_id=later_owner.id))
 
                         def check_retry() -> None:
@@ -4400,11 +4467,11 @@ addEventListener('DOMContentLoaded', async () => {
         chosen_record, = investigation.records(other.id)
         self.assertEqual(chosen_record.id, chosen["id"])
         assert isinstance(chosen_record.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(chosen_record.submission.page, "")
+        self.assert_no_saved_submission_page(investigation.review_record_path(other.id, chosen_record.id))
         owner_record, = investigation.records(owner.id)
         self.assertEqual(owner_record.id, owner_item["id"])
         assert isinstance(owner_record.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(owner_record.submission.page, "review")
+        self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, owner_record.id))
 
     def test_f019_page_owner_send_reuses_standard_item_for_same_recipient(self) -> None:
         case = self.review_fixture()
@@ -4431,7 +4498,7 @@ addEventListener('DOMContentLoaded', async () => {
         item, = investigation.records(owner.id)
         self.assertEqual(item.id, saved["id"])
         assert isinstance(item.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(item.submission.page, "")
+        self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
@@ -4826,7 +4893,8 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "this_machine", return_value="natedev"),
               patch.object(shutil, "which", side_effect=fake_firefox),
-              patch.object(serve, "page_screenshot", return_value=image) as capture):
+              patch.object(serve, "page_screenshot", return_value=image) as capture,
+              redirect_stderr(StringIO()) as log):
             for checked in (False, True):
                 with self.subTest(checked=checked):
                     viewport = new_item_dialog.PageViewport(1280, 800, True)
@@ -4854,7 +4922,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertIsNotNone(datetime.fromisoformat(str(record["filed_at"])).utcoffset())
                     self.assertEqual(record, {
                         "request_id": origin.request_id, "item_key": item.key, "filed_at": record["filed_at"],
-                        "machine": "natedev", "page": "review", "url": url,
+                        "machine": "natedev", "url": url,
                         **({"viewport": asdict(viewport)} if checked else {}),
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
@@ -4869,6 +4937,9 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(json.loads(again.body)["key"], saved["key"])
                     self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
                     self.assertEqual(json.loads(path.read_text()), record)
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
+                    self.assertEqual(log.getvalue().splitlines().count(
+                        f"review-links New item Send {origin.request_id} from review"), 1)
                     self.assertEqual(self.request("/page-states/" + path.name).status, 404)
                     self.assertEqual(capture.call_count, int(checked))
             capture.assert_called_once_with(
@@ -5211,10 +5282,12 @@ addEventListener('DOMContentLoaded', async () => {
                     reply = self.new_item_http(json.dumps(fields).encode(), finished=True)
                     self.assertEqual(reply.status, 200, reply.body)
                     result = cast(dict[str, str], json.loads(reply.body))
-                    details = review_items.submission_origin(cache.get().records[result["key"]])
+                    item = cache.get().records[result["key"]]
+                    details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
-                    self.assertEqual((details.page, details.page_state, details.evidence, details.images),
-                                     ("builds", attempt.page_state, attempt.evidence, ()))
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
+                    self.assertEqual((details.page_state, details.evidence, details.images),
+                                     (attempt.page_state, attempt.evidence, ()))
                     if choice == "renew":
                         self.assertEqual(details.capture_intent, new_item_dialog.DeferredCaptureIntent(
                             key, attempt.request_id, capture))
@@ -6767,7 +6840,7 @@ addEventListener('DOMContentLoaded', async () => {
                 release.set()
             self.assertTrue(captured.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(cache.get().records, {})
-            origin = new_item_dialog.ReviewSubmission(request.request_id, "", request.evidence, (), "")
+            origin = new_item_dialog.ReviewSubmission(request.request_id, "", request.evidence, ())
             self.assertFalse(review_submissions.image_folder(origin).parent.parent.exists())
             self.assertEqual(self.page_capture_preview(key).status, 404)
 
@@ -6818,7 +6891,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(item.owner, morty.id)
                     details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
-                    self.assertEqual(details.page, page)
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
                     send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
@@ -15882,6 +15955,74 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(b"data-list-review-read-error", response.body)
         self.assertNotIn(b"data-list-review-key=", response.body)
 
+    def test_studio_keeps_good_links_beside_an_unreadable_native_record(self) -> None:
+        case = self.review_fixture(changes=2)
+        owner = fixture_member("producer", name="report-owner")
+        keeper = self.configure_list_keeper()
+        request = case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
+        legacy, bad, current = (
+            review_submissions.submit(replace(request, request_id="r2-" + uuid4().hex, words=words))
+            for words in ("Read a report from a former page.", "Read a damaged report.", "Read a current report.")
+        )
+
+        def with_field(text: str, name: str, value: str) -> str:
+            return re.sub(rf"^{name}: .*", lambda _: f"{name}: {value}", text, count=1, flags=re.MULTILINE)
+
+        def origin_fields(saved: review_submissions.SavedSubmission, **changes: object) -> str:
+            return json.dumps(json.dumps(new_item_dialog.stored_submission(saved.details) | changes))
+
+        keys: list[str] = []
+        for saved in (legacy, bad, current):
+            assert isinstance(saved.record, investigation.Investigation)
+            keys.append(review_items.investigation_record_key(saved.record))
+        row = the_list.add(keeper.id, "Read the linked reports", owner=the_list.UnassignedOwner.NATE,
+                           source="nate", changes={})
+        _ = the_list.link(keeper.id, row.id, (*keys, "page-owner/C1", "page-owner/C2"), source="nate")
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        native = bad.path.read_text()
+        table = case.fixture.review_list
+        note = table.read_text()
+        proof = reply_proofs.path_for(bad.details.proof_identity(bad.id))
+        probes = (
+            (bad.path, native, with_field(native, "review_submission", origin_fields(bad, request_digest=None)),
+             "Request digest must be text"),
+            (bad.path, native, with_field(native, "review_log", json.dumps("null")), "not iterable"),
+            (table, note, re.sub(r"^(\| C1 \|[^\n]+)$", r"\1 Extra |", note, count=1, flags=re.MULTILINE),
+             "wrong number of cells"),
+            (proof, proof.read_text(), "{", "Cannot read a record in the Review reply proof store"),
+        )
+        legacy_text = legacy.path.read_text()
+        with (patch.object(self.server, "root", case.root),
+              patch.object(self.server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK),
+              patch.object(review_save_bug, "file_source_failure", wraps=review_save_bug.file_source_failure) as file_bug,
+              self.assertLogs(review_items.__name__, level="WARNING") as log):
+            for old_page in ("delivered", {"old value": True}):
+                _ = legacy.path.write_text(with_field(legacy_text, "review_submission", origin_fields(legacy, page=old_page)))
+                for source, original, broken, reason in probes:
+                    with self.subTest(page=old_page, reason=reason):
+                        self.assertNotEqual(original, broken)
+                        _ = source.write_text(broken)
+                        try:
+                            with patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read:
+                                response = self.request(path)
+                                read.assert_called_once()
+                            self.assertEqual(response.status, 200)
+                            for saved in (legacy, current):
+                                self.assertIn(f">{owner.name}/{saved.id}</a>".encode(), response.body)
+                            self.assertIn(b">page-owner/C2</a>", response.body)
+                            if source == table:
+                                self.assertNotIn(b">page-owner/C1</a>", response.body)
+                            else:
+                                self.assertNotIn(f">{owner.name}/{bad.id}</a>".encode(), response.body)
+                        finally:
+                            _ = source.write_text(original)
+            file_bug.assert_not_called()
+        self.assertEqual(len(log.output), len(probes))
+        for source, _, _, reason in probes:
+            logged_path = bad.path if source == proof else source
+            message, = (message for message in log.output if reason in message)
+            self.assertIn(str(logged_path), message)
+
     def test_list_serves_linked_items_with_a_producer_directory_document(self) -> None:
         case = self.review_fixture(changes=2)
         _ = conf.path("statusline").write_text(ROLE_COLOR_CONFIG, encoding="utf-8")
@@ -16915,8 +17056,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertFalse(target.related_to)
             status, saved = action(request, "unlink-item", words)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 1 closed", str(saved["linked_items_html"]))
-            self.assertNotIn("not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f'data-sequence-number="{target.number}"', str(saved["sequence_html"]))
+            self.assertNotIn("not found", str(saved["sequence_html"]))
             removed = the_list.load(keeper.id, item.id)
             self.assertEqual(removed.related_to, (target.number,))
             self.assertEqual(the_list.load(keeper.id, target.id), target)
@@ -16928,12 +17070,163 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 2 closed", str(saved["linked_items_html"]))
-            self.assertIn(f"#{missing.number} not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f"#{missing.number} not found", str(saved["sequence_html"]))
             restored = the_list.load(keeper.id, item.id)
             self.assertEqual(restored.related_to, before)
             self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
             self.assertEqual(the_list.load(keeper.id, item.id), restored)
+
+    def post_sequence_hold(self, keeper: staff.StaffId, item: the_list.ListItem, number: int, *,
+                           token_override: str = "", hold_id: str = "") -> tuple[int, str, dict[str, object]]:
+        links, _ = the_list.folder_sequence_links(keeper)
+        hold_id = hold_id or send_hold.new_hold_id()
+        request = hold_id.ljust(32, "0")
+        token = list_page.request_token(self.root, keeper, item.id, request)
+        body = urlencode({"keeper": keeper, "id": item.id, "request": request, "token": token_override or token,
+                          "action": "sequence-unlink", "until": "",
+                          "words": json.dumps([number, [edge.fields() for edge in links.group(item.number)]])}).encode()
+        return self.held_http("POST", studio_page.PAGE_PATH, body, headers={send_hold.HOLD_HEADER: "1",
+            send_hold.REQUEST_HEADER: hold_id, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_sequence_unlink_has_a_five_second_hold_when_general_undo_is_off(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=5\n")
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, reply = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold, reply.get("seconds")), (202, "held", 5), reply)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{reply['hold']}/undo")[0], 200)
+        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+
+    def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
+            after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
+            status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
+            status, state, second = self.post_sequence_hold(keeper.id, target, target.number)
+            self.assertEqual((status, state, second.get("hold")), (202, "held", first.get("hold")), second)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
+            self.assertCountEqual(self.hold_states(), ["joined", "undone"])
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+
+    def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, source.id, {"blocked_by": (after,)}, source="morty")
+        joined_request = send_hold.new_hold_id()
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold), (202, "held"), first)
+            status, hold, joined = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+            self.assertEqual((status, hold, joined.get("hold")), (202, "held", first["hold"]), joined)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{first['hold']}/undo")[0], 200)
+            reopened = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                             send_hold.replay_to(self.server.bound_address, self.port))
+            with patch.object(self.server, "send_holds", reopened):
+                reopened.recover()
+                status, hold, retried = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+                self.assertEqual((status, hold, retried), (202, "held", {"hold": first["hold"], "seconds": 0}))
+                status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
+                self.assertEqual((status, result.get("hold_state")), (404, "undone"))
+                self.assertEqual(reopened.sequence_unlinks(), {})
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+
+    def test_sequence_unlink_joins_when_a_card_shows_an_extra_related_link(self) -> None:
+        keeper, before = self.list_keeper_item("Complete the first item")
+        _, after = self.list_keeper_item("Open the second item")
+        _, related = self.list_keeper_item("Keep the Related item")
+        dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,), "related_to": (related.number,)},
+                            source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, first = self.post_sequence_hold(keeper.id, after, before.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            status, state, joined = self.post_sequence_hold(keeper.id, before, before.number)
+            self.assertEqual((status, state, joined.get("hold")), (202, "held", first.get("hold")), joined)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        saved = the_list.load(keeper.id, after.id)
+        self.assertEqual(the_list.after_numbers(saved), ())
+        self.assertEqual(saved.related_to, (related.number,))
+
+    def test_sequence_unlink_refuses_to_join_when_replacement_links_differ(self) -> None:
+        keeper, first = self.list_keeper_item("Complete the first item")
+        _, middle = self.list_keeper_item("Unlink the middle item")
+        _, last = self.list_keeper_item("Keep the last item")
+        for before, after in ((first, middle), (middle, last)):
+            dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, held = self.post_sequence_hold(keeper.id, first, middle.number)
+            self.assertEqual((status, state), (202, "held"), held)
+            status, state, refused = self.post_sequence_hold(keeper.id, last, middle.number)
+            self.assertEqual((status, state), (400, "refused"), refused)
+            self.assertIn("replacement links", str(refused.get("reason")))
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        self.assertEqual(the_list.load(keeper.id, first.id).related_to, (last.number,))
+        self.assertEqual(the_list.load(keeper.id, last.id).related_to, ())
+
+    def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        started, finish = threading.Event(), threading.Event()
+        unlink = the_list.save_sequence_unlink
+
+        def slow_unlink(owner: staff.StaffId, identity: str, request: the_list.PageRequest) -> the_list.ListItem:
+            saved = unlink(owner, identity, request)
+            started.set()
+            self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            return saved
+
+        def detail(item: the_list.ListItem) -> bytes:
+            query = urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
+            answer = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(answer.status, 200)
+            return answer.body
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(the_list, "save_sequence_unlink", side_effect=slow_unlink)):
+            initial = self.server.studio_inputs()
+            unrelated = self.server.send_holds.hold(images.PAGE_PATH, {}, b"{}", 60)
+            try:
+                self.assertTrue(initial.same(self.server.studio_inputs()))
+                _, _, reply = self.post_sequence_hold(keeper.id, source, target.number)
+                self.assertFalse(initial.same(self.server.studio_inputs()))
+                with studio_cache.recorded_reads() as stamps:
+                    _ = self.server.studio_build("")
+                self.assertFalse([path for path in stamps if send_hold.HOLD_FOLDER in path.parts])
+                endpoint = f"{send_hold.HOLD_PATH}/{reply['hold']}"
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                self.assertIn(f'data-sequence-number="{target.number}" hidden="hidden"'.encode(), detail(source))
+                self.assertNotIn(str(unrelated["hold"]).encode(), detail(source))
+            finally:
+                finish.set()
+                _ = self.server.send_holds.undo(unrelated["hold"])
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertNotIn(f'data-sequence-number="{target.number}"'.encode(), detail(source))
+            self.assertTrue(initial.same(self.server.studio_inputs()))
 
     def test_signed_list_tag_actions_use_the_record_writers(self) -> None:
         morty, item = self.list_keeper_item("Tag this item")

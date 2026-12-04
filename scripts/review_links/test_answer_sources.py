@@ -647,7 +647,7 @@ class AnswerSourceTests(unittest.TestCase):
 
     def test_review_keeps_the_answer_until_a_list_retry_saves_the_receipt(self) -> None:
         words = "Use the compact layout."
-        submission = replace(origin("request-1234567890"), page="list")
+        submission = origin("request-1234567890")
         fields: update_registration.OutstandingItem = {
             "since": FILED, "text": "Choose a layout", "question": "Which layout?", "review_id": "Q1",
             "review_submission": new_item_dialog.stored_submission(submission),
