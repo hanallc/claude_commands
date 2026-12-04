@@ -286,6 +286,13 @@ class DeclinedMacRun:
 
 
 @dataclass(frozen=True)
+class MacFolderStateRefusal(DeclinedMacRun):
+    """The folder holder did not supply a valid receipt."""
+
+    reason: Literal["state"] = field(default="state", init=False)
+
+
+@dataclass(frozen=True)
 class WaitClaimAdoptionDeclined(DeclinedMacRun):
     """The claim child declined adoption and supplied a diagnostic."""
 
@@ -1314,6 +1321,18 @@ class MacReconnectIdentityUnavailable:
 
 
 @dataclass(frozen=True)
+class MacReconnectProbeRefused(MacReconnectIdentityUnavailable):
+    """The boot probe ended without proof of a restart."""
+
+    detail: str = field(kw_only=True)
+
+    @classmethod
+    def from_ssh_exit(cls, reply: subprocess.CompletedProcess[bytes]) -> MacReconnectProbeRefused:
+        """Report the SSH exit status in the diagnostic."""
+        return cls(detail=f"SSH exited {reply.returncode} without restart proof")
+
+
+@dataclass(frozen=True)
 class MirrorBusyRefusal:
     """The launcher refused before starting the mirror command."""
 
@@ -1570,6 +1589,7 @@ class ProcessController:
         self.mac_attempt_boot: claim_state.MacAttemptBoot | claim_state.MacAttemptBootUnavailable = (
             claim_state.MacAttemptBootUnavailable())
         self.mac_restart: MacAttemptRestarted | MacRestartNotConfirmed = MacRestartNotConfirmed()
+        self.mac_verdict_probe_refused: bool = False
         self.native_verdict: NativeMacVerdictChannel | None = None
 
     @contextmanager
@@ -2143,10 +2163,12 @@ def write_result(
         elif isinstance(result, DeclinedMacRun) and result.reason == "disk":
             reason = "disk"
             description = f"disk: {result.detail}" if result.detail else reason
-        elif isinstance(result, DeclinedMacRun) and result.reason in ("source_changed", "runner", "unreachable"):
+        elif isinstance(result, MacFolderStateRefusal) or (
+                isinstance(result, DeclinedMacRun) and result.reason in ("source_changed", "runner", "unreachable")):
             reason = result.reason
         if not decline_already_shown(result.reason, last_decline):
-            print(f"mac_test: not running on the {label} ({description})")
+            print(f"mac_test: not running on the {label} ({description})",
+                  file=sys.stderr if isinstance(result, MacFolderStateRefusal) else sys.stdout)
     fixed = result.fix if isinstance(result, PassedOnMac) else FIX_NOT_RUN
     if isinstance(destination, ResultFile):
         holder_line = ""
@@ -2321,8 +2343,9 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
+        tempfile.TemporaryFile() as holder_errors,
         subprocess.Popen([*ssh_prefix(config), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         text=False) as holder,
+                         stderr=holder_errors, text=False) as holder,
     ):
         assert holder.stdin is not None and holder.stdout is not None
         deadline = time.monotonic() + config.probe_timeout_s
@@ -2331,11 +2354,12 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         reply = b""
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
+                line = b""
                 try:
-                    _, line = next(replies, (RunStream.RUNNER, b""))
-                except TimeoutError as error:
-                    raise MacFolderReceiptUnavailable("the remote build folder receipt timed out") from error
-                try:
+                    try:
+                        _, line = next(replies, (RunStream.RUNNER, b""))
+                    except TimeoutError as error:
+                        raise ValueError("the remote build folder receipt timed out") from error
                     if line.startswith(b"build_folder_held="):
                         if not line.endswith(b"\n"):
                             raise ValueError("the remote host sent an incomplete build folder refusal")
@@ -2354,7 +2378,10 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                         status = holder.wait(timeout=max(0, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
                         raise ValueError(f"{error} (the folder holder did not exit)") from error
-                    if status == 255:
+                    _ = holder_errors.seek(0)
+                    if (not line.endswith(b"\n") and status == 255
+                            and any(eligibility.ssh_transport_failed(diagnostic.decode(errors="replace").rstrip("\r\n"))
+                                    for diagnostic in holder_errors)):
                         raise MacFolderReceiptUnavailable("SSH exited 255 before a valid build folder receipt") from error
                     raise ValueError(f"{error} (SSH exited {status})") from error
                 path = Path(value)
@@ -2398,6 +2425,9 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     _ = holder.wait()
                 else:
                     holder_reported_held = reports_held_build_folder(reply)
+                _ = holder_errors.seek(0)
+                for diagnostic in holder_errors:
+                    print(diagnostic.decode(errors="replace"), end="", file=sys.stderr, flush=True)
             finally:
                 if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED
@@ -4099,13 +4129,14 @@ print("dispatch_reconnect_end=" + base.name, flush=True)
 '''
 
 
-def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, target: str, deadline: float
+def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, target: str, deadline: float, *,
+                          verdict_already_received: bool = False
                           ) -> MacAttemptSameBoot | MacAttemptRestarted | MacReconnectIdentityUnavailable:
     """Observe the original attempt without changing its remote fence."""
     identity = controller.claim_identity
     boot = controller.mac_attempt_boot
     if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(boot, claim_state.MacAttemptBoot):
-        return MacReconnectIdentityUnavailable()
+        return MacReconnectProbeRefused(detail="the original Mac boot is unavailable")
     timeout = min(config.probe_timeout_s, deadline - time.monotonic())
     if timeout <= 0:
         return MacReconnectIdentityUnavailable()
@@ -4116,16 +4147,23 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
     try:
         reply = subprocess.run([*ssh_prefix(config), command], stdin=subprocess.DEVNULL,
                                capture_output=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return MacReconnectIdentityUnavailable()
+    except subprocess.TimeoutExpired as error:
+        if verdict_already_received and not error.stdout and not error.stderr:
+            return MacReconnectIdentityUnavailable(no_reply=True)
+        return MacReconnectProbeRefused(detail="the boot probe timed out")
+    except OSError as error:
+        return MacReconnectProbeRefused(detail=f"the boot probe could not start: {error}")
     errors = reply.stderr
     transport_failed = (reply.returncode == 255
                         and any(map(eligibility.ssh_transport_failed, errors.decode(errors="replace").splitlines())))
 
-    if time.monotonic() >= deadline or any(map(eligibility.ssh_local_error, errors.decode(errors="replace").splitlines())):
-        return MacReconnectIdentityUnavailable()
+    refused = MacReconnectProbeRefused.from_ssh_exit(reply)
+    if any(map(eligibility.ssh_local_error, errors.decode(errors="replace").splitlines())):
+        return refused
+    if time.monotonic() >= deadline and not verdict_already_received:
+        return refused
     if not reply.stdout:
-        return MacReconnectIdentityUnavailable(no_reply=transport_failed)
+        return MacReconnectIdentityUnavailable(no_reply=True) if transport_failed else refused
     machine, _, rest = reply.stdout.decode(errors="replace").partition("\n")
     session, _, rest = rest.partition("\n")
     fence, _, rest = rest.partition("\n")
@@ -4133,18 +4171,25 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
     prefix = f"dispatch_reconnect={relative.name} "
     if not (machine == f"dispatch_mac_id={boot.machine_id}" and session.startswith("dispatch_mac_boot=")
             and fence.startswith(prefix) and end and not tail):
-        return MacReconnectIdentityUnavailable()
+        if verdict_already_received and transport_failed and not end:
+            return MacReconnectIdentityUnavailable(no_reply=True)
+        return refused
     current = claim_state.mac_attempt_boot(boot.machine_id, session.removeprefix("dispatch_mac_boot="))
     if isinstance(current, claim_state.MacAttemptBootUnavailable):
-        return MacReconnectIdentityUnavailable()
+        return refused
     try:
         fence_state = MacFenceState(fence.removeprefix(prefix))
     except ValueError:
-        return MacReconnectIdentityUnavailable()
+        return refused
+    if verdict_already_received:
+        if current == boot:
+            return refused
+        record_reachable(target, probe_started_ns=probe_started_ns)
+        return MacAttemptRestarted(current, MISSING_MAC_STATUS, time.time())
     channel = NativeMacVerdictChannel(relative, pending_start_key(identity))
     verdict = keyed_mac_verdict(status, channel)
     if isinstance(verdict, MalformedMacVerdict):
-        return MacReconnectIdentityUnavailable()
+        return refused
     record_reachable(target, probe_started_ns=probe_started_ns)
     if current != boot:
         return MacAttemptRestarted(current, verdict, time.time())
@@ -4176,15 +4221,21 @@ def wait_for_mac_reconnect(controller: ProcessController, config: OffloadConfig,
 
 
 def reconnect_after_mac_verdict(controller: ProcessController, config: OffloadConfig, target: str
-                                ) -> MacAttemptSameBoot | MacAttemptRestarted:
+                                ) -> MacAttemptSameBoot | MacAttemptRestarted | MacReconnectIdentityUnavailable:
     """Keep the verdict and claim until the Mac confirms its boot."""
-    answer = reconnect_mac_attempt(controller, config, target, time.monotonic() + config.probe_timeout_s)
-    if isinstance(answer, MacReconnectIdentityUnavailable):
+    answer = reconnect_mac_attempt(controller, config, target, time.monotonic() + config.probe_timeout_s,
+                                   verdict_already_received=True)
+    if isinstance(answer, MacReconnectIdentityUnavailable) and answer.no_reply:
         print("mac_test: the Mac stays busy until it confirms its boot after the verdict",
               file=sys.stderr, flush=True)
-        while isinstance(answer, MacReconnectIdentityUnavailable):
+        while isinstance(answer, MacReconnectIdentityUnavailable) and answer.no_reply:
             time.sleep(eligibility.SERVER_ALIVE_INTERVAL_SECONDS)
-            answer = reconnect_mac_attempt(controller, config, target, time.monotonic() + config.probe_timeout_s)
+            answer = reconnect_mac_attempt(controller, config, target, time.monotonic() + config.probe_timeout_s,
+                                           verdict_already_received=True)
+    if isinstance(answer, MacReconnectIdentityUnavailable):
+        controller.mac_verdict_probe_refused = True
+        detail = answer.detail if isinstance(answer, MacReconnectProbeRefused) else "no restart proof"
+        print(f"mac_test: the boot probe could not confirm a restart: {detail}", file=sys.stderr, flush=True)
     return answer
 
 
@@ -4347,6 +4398,7 @@ def claim_for_run(
     controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
     controller.mac_attempt_boot = claim_state.MacAttemptBootUnavailable()
     controller.mac_restart = MacRestartNotConfirmed()
+    controller.mac_verdict_probe_refused = False
     controller.expected_claim = claim_state.NO_CLAIM_IDENTITY
     if isinstance(request.admission, MacClaimFromWait) and not retire_wait:
         controller.expected_claim = request.admission.identity
@@ -4654,6 +4706,7 @@ def claimed_run(
             fetch_fence += INHERIT_DISPATCH_FENCE
         fetched = (fetch_folder(controller, config, request, repository, fence_setup=fetch_fence)
                    if isinstance(controller.mac_restart, MacRestartNotConfirmed) and not setup_failed
+                   and not controller.mac_verdict_probe_refused
                    and isinstance(request.fetch, FetchFolder) else FetchNotRun())
         if (isinstance(fetched, FetchFailed) and fixed_folder
                 and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
@@ -4661,7 +4714,8 @@ def claimed_run(
             if isinstance(answer, MacAttemptRestarted):
                 remember_mac_restart(controller, answer)
                 recovered_pending = True
-        if (not recovered_pending and post_fetch_cleanup and isinstance(remote_status, ReportedMacStatus)
+        if (not recovered_pending and not controller.mac_verdict_probe_refused
+                and post_fetch_cleanup and isinstance(remote_status, ReportedMacStatus)
                 and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             verdict = f"mac_exit={remote_status.status}"
             report = [native_verdict.prefix + verdict, verdict] if native_verdict is not None else [verdict]
@@ -4696,7 +4750,7 @@ def claimed_run(
         report_cleanup(remote_status.cleanup, request.target,
                        path=output if Path(output).is_absolute() else f"~/{output}",
                        free_floor_gib=config.free_floor_gib)
-        if isinstance(controller.mac_restart, MacAttemptRestarted):
+        if isinstance(controller.mac_restart, MacAttemptRestarted) or controller.mac_verdict_probe_refused:
             release_allowed = False
         elif isinstance(remote_status.cleanup, CleanupStreamTimedOut):
             release_allowed = False
@@ -4735,7 +4789,8 @@ def claimed_run(
             return declined("state", started)
         if remote_status.status == 0:
             fixed = (return_fix(controller, config, request, repository, copied.tree_key)
-                     if not recovered_pending and request.verb == "mend-fix" else FIX_NOT_RUN)
+                     if not recovered_pending and not controller.mac_verdict_probe_refused
+                     and request.verb == "mend-fix" else FIX_NOT_RUN)
             return PassedOnMac(seconds, fetched, remote_status.build_target_directory, fixed)
         if remote_status.status == 4 and request.verb == "nextest":
             return NoTestMatchedOnMac(seconds, fetched)
@@ -5458,7 +5513,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                     return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
                 if isinstance(error, MacFolderReceiptUnavailable):
                     return DeclinedMacRun("unreachable", elapsed_seconds(started), str(error))
-                return DeclinedMacRun("state", elapsed_seconds(started), str(error))
+                return MacFolderStateRefusal(elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
     finally:
         release_ready = controller.fixed_clearance in (
@@ -5468,6 +5523,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
     if (not release_ready
             and isinstance(result, (PassedOnMac, FailedOnMac, NoTestMatchedOnMac, MacSetupFailurePendingCleanup))
+            and not controller.mac_verdict_probe_refused
             and isinstance(controller.mac_restart, MacRestartNotConfirmed)
             and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
         # The Mac can restart after the command's cleanup receipt and before folder clearance.
@@ -5489,7 +5545,10 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 release_ready = True
                 break
             time.sleep(eligibility.SERVER_ALIVE_INTERVAL_SECONDS)
-    if not release_ready:
+    if controller.mac_verdict_probe_refused:
+        if not isinstance(result, MacSetupFailurePendingCleanup):
+            return result
+    elif not release_ready:
         # These results already keep the claim with their own cause, such as a saved outage fence.
         if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage, MacRecoveryPending)):
             return result
@@ -5500,7 +5559,8 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     if isinstance(released, ClaimReleaseUnconfirmed):
         return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
     if isinstance(result, MacSetupFailurePendingCleanup):
-        return DeclinedMacRun("state", elapsed_seconds(started), "nextest setup failed")
+        print("mac_test: nextest setup failed", file=sys.stderr, flush=True)
+        return declined("state", started)
     return result
 
 
@@ -5665,7 +5725,8 @@ def persist_attempt(request: OffloadRequest, result: MacOffloadResult,
     if isinstance(result, HanaCommandAdmissionRefused):
         attempt["reason"] = result.reason
     if isinstance(result, (DeclinedMacRun, BusyMacDecline)):
-        attempt["reason"] = result.detail if isinstance(result, DeclinedMacRun) and result.detail else result.reason
+        attempt["reason"] = (result.detail if isinstance(result, DeclinedMacRun) and result.detail
+                             and not isinstance(result, MacFolderStateRefusal) else result.reason)
     record.ssh_attempt(attempt)
 
 

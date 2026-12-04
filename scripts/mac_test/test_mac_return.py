@@ -20,6 +20,7 @@ from unittest import mock
 from scripts.build_queue import admission_protocol as wire, admission_service as service, execution_identity, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
+from scripts.buildlog.mac_outcome import OffloadDeclined, offload_record
 from scripts.direct import runner_result
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 from scripts.lib import build_folders
@@ -384,16 +385,18 @@ fi
         holder = self.stub_directory / "fixed-folder-holder"
         holder_source = holder.read_text()
         marker = "        # The fixed folder holder retires its fence.\n"
-        cases = (("command_cleanup", 1), ("folder_clearance", 1),
-                 ("command_cleanup", 2), ("folder_clearance", 2))
-        for loss, probes in cases:
-            with self.subTest(loss=loss, probes=probes):
+        cases = (("command_cleanup", "restart", 1), ("folder_clearance", "restart", 1),
+                 ("command_cleanup", "delayed", 2), ("folder_clearance", "delayed", 2),
+                 ("command_cleanup", "damaged_verdict", 1),
+                 ("command_cleanup", "refused", 1), ("folder_clearance", "refused", 1))
+        for loss, reply, probes in cases:
+            with self.subTest(loss=loss, reply=reply):
                 self.reset_leftover_case()
                 self.set_fixture_boot(self.first_boot)
                 self.fixture.update(run_status_line="mac_exit=42")
                 source = ssh_source
                 _ = holder.write_text(holder_source)
-                if probes == 2:
+                if reply == "delayed":
                     (self.stub_directory / "first-verdict-probe").unlink(missing_ok=True)
                     source = source.replace('remote=${!#}' + "\n", r'''remote=${!#}
 if [[ $remote == *dispatch_reconnect_end=* && ! -f "$root/first-verdict-probe" ]]; then
@@ -402,10 +405,39 @@ if [[ $remote == *dispatch_reconnect_end=* && ! -f "$root/first-verdict-probe" ]
     exit 255
 fi
 ''', 1)
+                elif reply == "damaged_verdict":
+                    source = source.replace('remote=${!#}' + "\n", r'''remote=${!#}
+if [[ $remote == *dispatch_reconnect_end=* ]]; then
+    exec python3 - "$remote" <<'DAMAGED'
+import os
+from pathlib import Path
+import shlex
+import sys
+
+command = sys.argv[1]
+base = Path.home() / shlex.split(command)[-3]
+verdict = base.with_suffix(".verdict")
+key = (Path(os.environ["MAC_TEST_STUB_DIR"]) / "verdict-key").read_text().strip()
+verdict.write_text(f"dispatch_mac_verdict={key} mac_exit=invalid\n")
+os.execl("/bin/sh", "sh", "-c", command)
+DAMAGED
+fi
+''', 1)
+                elif reply == "refused":
+                    (self.stub_directory / "first-verdict-probe").unlink(missing_ok=True)
+                    source = source.replace('remote=${!#}' + "\n", r'''remote=${!#}
+if [[ $remote == *dispatch_reconnect_end=* && ! -f "$root/first-verdict-probe" ]]; then
+    printf '%s\n' refused > "$root/first-verdict-probe"
+    printf '%s\n' 'sh: python3: command not found' >&2
+    exit 127
+fi
+''', 1)
                 if loss == "command_cleanup":
                     self.fixture.update(run_cleanup_line="", run_ssh_status=255)
-                    _ = ssh.write_text(source.replace(
-                        marker, f'        printf "%s\\n" {self.second_boot} > "$root/boot-uuid"\n', 1))
+                    restart = f'        printf "%s\\n" {self.second_boot} > "$root/boot-uuid"\n'
+                    if reply == "damaged_verdict":
+                        restart += '        printf "%s\\n" "$key" > "$root/verdict-key"\n'
+                    _ = ssh.write_text(source.replace(marker, restart, 1))
                 else:
                     self.fixture.update(run_cleanup_line="mac_cleanup=0 32715571 59", run_ssh_status=0)
                     _ = ssh.write_text(source)
@@ -433,7 +465,18 @@ fi
                 self.assertEqual(sum("dispatch_reconnect_end=" in command for command in ssh_commands), probes)
                 if probes == 2:
                     self.assertIn("the Mac stays busy", result.stderr)
-                self.assert_exact_folder_cleared()
+                if reply == "refused":
+                    self.assertIn("SSH exited 127 without restart proof", result.stderr)
+                    self.assertNotIn("the Mac stays busy", result.stderr)
+                    self.assertNotIn("could not confirm that a lost run's leftovers ended", result.stderr)
+                    self.assertFalse(any("the saved build folder could not be cleared" in command
+                                         for command in ssh_commands))
+                    self.assert_claim_is_kept()
+                    checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+                    keep = build_folders.copy_keep_file(checkout)
+                    self.assertEqual(Path(keep.read_text().strip()).read_text().strip(), str(checkout))
+                else:
+                    self.assert_exact_folder_cleared()
 
     def reboot_fixture_mac(self) -> None:
         # The Mac selector reads processes. The fixture exposes an empty table after reboot.
@@ -680,6 +723,7 @@ fi
             ssh += r'''
 if [[ $remote == *'mac_queue_run.py hold-offload-folder '* && ! -f "$root/transport-resumed" ]]; then
     cat "$root/folder-receipt"
+    cat "$root/folder-stderr" >&2
     exit "$(< "$root/folder-ssh-status")"
 fi
 '''
@@ -702,16 +746,28 @@ sys.exit(offload.main())
         return transport
 
     def test_mac_only_waits_when_ssh_closes_before_the_folder_receipt(self) -> None:
-        for status, receipt in ((255, ""), (255, 'build_folder="/Users/build'), (127, ""), (2, "")):
+        disconnect = "client_loop: send disconnect: Broken pipe\n"
+        cases = (
+            (255, "", disconnect, "unreachable"),
+            (255, 'build_folder="/Users/build', disconnect, "unreachable"),
+            (127, "", "", "state"),
+            (2, "", "", "state"),
+            (255, 'build_folder="relative"\n', disconnect, "state"),
+            (255, "", "", "state"),
+        )
+        for status, receipt, diagnostic, expected in cases:
             with self.subTest(status=status, receipt=receipt):
-                self.check_real_offload_retry(cut_receipt=True, holder_status=status, receipt=receipt)
+                self.check_real_offload_retry(cut_receipt=True, holder_status=status, receipt=receipt,
+                                              diagnostic=diagnostic, expected=expected)
 
     def test_mac_only_waits_through_a_retry_deadline_after_real_offload_recovery(self) -> None:
         self.check_real_offload_retry(cut_receipt=False)
 
-    def check_real_offload_retry(self, *, cut_receipt: bool, holder_status: int = 255, receipt: str = "") -> None:
+    def check_real_offload_retry(self, *, cut_receipt: bool, holder_status: int = 255, receipt: str = "",
+                                 diagnostic: str = "", expected: str = "unreachable") -> None:
         transport = self.install_real_offload(cut_receipt=cut_receipt)
         _ = (self.runner_state / "folder-receipt").write_text(receipt)
+        _ = (self.runner_state / "folder-stderr").write_text(diagnostic)
         _ = (self.runner_state / "folder-ssh-status").write_text(str(holder_status) + "\n")
         resumed = self.runner_state / "transport-resumed"
         resumed.unlink(missing_ok=True)
@@ -740,7 +796,7 @@ sys.exit(offload.main())
             _ = run.callback(self.stop_verify, process)
             self.wait_until(lambda: bool(reports), "the first Mac attempt report", (process,))
             first = reports[0]
-            if cut_receipt and holder_status != 255:
+            if cut_receipt and expected == "state":
                 self.assertEqual(first.outcome, placement.PrelaunchRefused("state"))
                 result = self.finish_verify(process)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -748,6 +804,12 @@ sys.exit(offload.main())
                 self.assertEqual(reports, [first])
                 self.assertEqual(authorizations, [])
                 self.assertEqual(self.local_runs(), [])
+                call = self.last_call()
+                parsed = offload_record(call["mac"], call["mac_reason"], call["local_reason"], call["mac_s"],
+                                       call["outcome"])
+                self.assertIsInstance(parsed, OffloadDeclined)
+                assert isinstance(parsed, OffloadDeclined)
+                self.assertEqual(parsed.reason, "state")
                 return
             if cut_receipt:
                 self.assertEqual(first.outcome, placement.PrelaunchRefused("unreachable"))
@@ -803,11 +865,18 @@ fi
             result = self.verify("test", "sample", "--mac", "needs macOS", "--no-cache")
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("verify.sh: test --mac refused: nextest setup failed;", result.stderr)
+        self.assertIn("mac_test: nextest setup failed\n", result.stderr)
+        self.assertIn("verify.sh: test --mac refused: the Mac claim state cannot be read;", result.stderr)
         self.assertNotIn("the Mac does not answer; stop and submit again", result.stderr)
         report, = reports
         self.assertEqual(report.outcome, placement.PrelaunchRefused("state"))
         self.assertEqual(report.path, placement.DispatchPathSettled())
+        call = self.last_call()
+        parsed = offload_record(call["mac"], call["mac_reason"], call["local_reason"], call["mac_s"],
+                               call["outcome"])
+        self.assertIsInstance(parsed, OffloadDeclined)
+        assert isinstance(parsed, OffloadDeclined)
+        self.assertEqual(parsed.reason, "state")
         self.assertEqual((self.runner_state / "step-launches").read_text().splitlines(), ["setup"])
         self.assertEqual(self.local_runs(), [])
 

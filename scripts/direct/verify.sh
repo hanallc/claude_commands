@@ -3968,7 +3968,7 @@ placement_once() {
                         && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
                     refusal=$last_decline
                 fi
-                if [[ ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-}" == mac )
+                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
                         && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
                             || "$refusal" == 'retry deadline has not passed'
                             || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then

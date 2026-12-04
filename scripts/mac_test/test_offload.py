@@ -2553,7 +2553,13 @@ if not {drop_clearance!r}:
                 _ = ssh.write_text(source)
                 result = self.command()
                 issue = "invalid" if reply.endswith("\n") else "incomplete"
-                self.assert_declined(result, f"the remote host sent an {issue} build folder refusal (SSH exited 0)")
+                self.assertEqual(result.returncode, 75, result.stdout)
+                self.assertTrue(result.stdout.endswith(
+                    f"mac_test: not running on the Mac (the remote host sent an {issue} build folder refusal (SSH exited 0))\n"),
+                    result.stdout)
+                self.assertNotIn("mac_test: running on the Mac", result.stdout)
+                self.assert_wire("declined", "state")
+                self.assertFalse(self.claim_file.exists())
                 self.assertEqual(self.events_for("rsync"), [])
 
     @contextmanager
