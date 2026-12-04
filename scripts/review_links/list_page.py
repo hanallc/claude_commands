@@ -3280,8 +3280,8 @@ class SavedActionState(TypedDict):
     check_html: str
     waiting_for_answer: str
     open_question: str
-    reply_chip: NotRequired[str]
-    reply_pill: NotRequired[str]
+    reply_chip: str
+    reply_pill: str
     unpark_reply_chip: NotRequired[str]
     unpark_reply_pill: NotRequired[str]
     open_followup: NotRequired[str]
@@ -3289,12 +3289,12 @@ class SavedActionState(TypedDict):
     open_ask: str
     agent_question: NotRequired[str]
     unread_delivery: NotRequired[str]
-    unread_answer: NotRequired[str]
+    unread_answer: str
     waiting_details_html: NotRequired[str]
     review_summary_html: NotRequired[str]
     park_request_saved: NotRequired[bool]
     not_fixed_receipt: NotRequired[NotFixedReceipt]
-    change_answer_time: NotRequired[float]
+    change_answer_time: float
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
