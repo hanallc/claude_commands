@@ -13,9 +13,9 @@ The page uses the ordered move log on natedev.
 See `docs/accounts.md` for the CLI, holds, and groups with more than one move.
 
 At 2% weekly or below, an in-use Claude account with an uncovered group sends one phone reminder per episode.
-For example, the title is “claude3 has 2% left with no move”.
+For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
-The action is “In the natedev session, type /agents move <group> <account>.”
+The action is “Move it on the Accounts page.”
 The reminder has no body.
 Only entries that target another account and have readable role history count as coverage.
 Entries that cover every group on the account suppress the reminder.
@@ -43,8 +43,10 @@ The threshold defaults to 10% in `config/showrunners.conf`.
 The quota check sends at most one expiry push per account per weekly period.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
-The push title is `<account> runs out <time>`, with the forecast time in the user's zone.
-Its action is `Type /agents move <role> <account>`, and it has no body.
+The push title is `<account> (<roles>) runs out <time>`.
+The forecast uses the user's time zone.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
 The quota check skips the expiry push during silence or when the Alerts switch is off.
 The check saves no attempt for those skips.
 An expiry check holds the account lock through reservation, delivery, and rollback.

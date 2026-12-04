@@ -84,8 +84,11 @@ An in-use Claude account qualifies when its remaining weekly quota is at or belo
 The quota check sends at most one expiry push per account per weekly period.
 Both pushes use the same scheduled move coverage rule.
 Role history removes consumed entries from coverage.
-The phone push title names the account and the estimated time in the user's zone, such as `claude3 runs out Sun 11-22 07:00 EST`.
-Its action is `Type /agents move <role> <account>`, and it has no body.
+The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
+The roles use the Accounts page names and order.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
+The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
 
 `config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
 The threshold and its host overrides require whole numbers from 1 to 100.
