@@ -508,7 +508,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
 .walk-table .run-cost { min-width: 4ch; }
-.walk-table td.run-cost[data-tip] { cursor: help; }
 .walk-table td.cost-missing { color: var(--ink-2); }
 /* List 1024: the run's mean CPU share shows small under its current share. */
 .walk-table .cpu-average { display: block; font-size: 0.75em; line-height: 1; color: var(--ink-3); }
@@ -2277,7 +2276,7 @@ function progressRows(row, data) {
   return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
-function stepTooltip(key, data, machineWaits = []) {
+function stepTooltip(key, data, {machineWaits = [], spotPrice} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
@@ -2296,9 +2295,10 @@ function stepTooltip(key, data, machineWaits = []) {
   const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
   const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
-  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
+  const spotPriceFields = spotPrice ? [field('Spot price', `$${spotPrice.usd_per_hour} / hr`)] : [];
+  const runningLocation = [machineField('Runs on', machine), ...regionFields, ...spotPriceFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
-  const unavailableLocation = placed ? placedFields : folderFields;
+  const unavailableLocation = placed ? placedFields : [...spotPriceFields, ...folderFields];
   const namesGuest = row.targets?.includes('mac-linux');
   const targetNames = row.runs_on || row.targets?.join(' or ');
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
@@ -2408,10 +2408,6 @@ function tooltipRows(key, rawData) {
   const data = shownReading(rawData);
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
-  if (kind === 'run-cost') {
-    const price = runningRows.displays.get(key.slice('run-cost:'.length))?.price;
-    return price ? [field('Spot price', `$${price.usd_per_hour} / hr`)] : [];
-  }
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);
@@ -2835,9 +2831,14 @@ function machineWaitsTable(waits, placesPending, machineKinds) {
 function waitingMachineTooltip(key, data) {
   const waits = stepRow(key, data)?.machine_waits;
   if (!waits?.length) return "";
-  return tipRowsHtml(stepTooltip(key, shownReading(data), waits));
+  return tipRowsHtml(stepTooltip(key, shownReading(data), {machineWaits:waits}));
 }
 function pageTooltipHtml(key, data) {
+  if (key.startsWith("row:")) {
+    const spotPrice = runningRows.displays.get(key.slice("row:".length))?.price;
+    const rows = stepTooltip(key, shownReading(data), {spotPrice});
+    return rows.length ? tipRowsHtml(rows) : "";
+  }
   if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
   if (key.startsWith("outside:")) {
     const row = (data.outside_queue || []).find(row => outsideQueueKey(row) === key);
@@ -4451,9 +4452,8 @@ function runningCostText(display) {
   return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
 }
 function runCostCell(key, display) {
-  const tip = display?.price ? ` data-tip="run-cost:${esc(key)}"` : "";
   const text = runningCostText(display);
-  return `<td class="run-cost${text === "—" ? " cost-missing" : ""}"${tip} data-cost-row="${esc(key)}">${text}</td>`;
+  return `<td class="run-cost${text === "—" ? " cost-missing" : ""}" data-cost-row="${esc(key)}">${text}</td>`;
 }
 function refreshRunningCosts() {
   if (!runningCostsAreLive()) return;
@@ -4474,11 +4474,6 @@ function showRunningDisplays() {
     const machine = runningMachineHtml(display?.machine);
     if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
     const text = runningCostText(display);
-    const tip = display?.price ? `run-cost:${cell.dataset.costRow}` : undefined;
-    if (tip !== cell.dataset.tip) {
-      if (tip) cell.dataset.tip = tip;
-      else delete cell.dataset.tip;
-    }
     if (cell.textContent !== text) {
       cell.textContent = text;
       cell.classList.toggle("cost-missing", text === "—");
