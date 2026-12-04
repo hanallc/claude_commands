@@ -773,8 +773,7 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
                 self.assertFalse(any(isinstance(reply, wire.Wait) for _, _, replies in local_admissions for reply in replies))
                 self.assertNotIn("waiting for memory", output)
 
-        settings = self.root / "cloud_gate.conf"
-        _ = write_config_fixture(settings, "enabled=off\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.hana-gpu=off\n")
         proof.unlink(missing_ok=True)
         local_admissions.clear()
         with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
