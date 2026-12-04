@@ -1335,18 +1335,6 @@ class BusyHolderTests(unittest.TestCase):
 
 @final
 class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        give_back = f'''
-import runpy
-import sys
-
-if sys.argv[1:2] == ["give-back"]:
-    runpy.run_path({str(mac_test.__file__)!r}, run_name="__main__")
-'''
-        self.write_executable(self.root / "free-now.py", give_back + verify_mac_offload_test_support.FREE_NOW_STUB)
-
     def local_after_kept_claim(self, *, give_back_failure: bool, reserve_before_route: bool
                                ) -> tuple[subprocess.CompletedProcess[str], claim_state.RunRecord, Path]:
         assignment = self.assigned_remote("mac", "nextest")
@@ -1398,7 +1386,7 @@ if [[ "$TEST_RESERVE_FIRST" == 1 ]]; then
     [[ "$status" == 13 ]]
 fi
 route_test
-''', extra={"TEST_ASSIGNMENT": str(assignment), "VERIFY_MAC_TEST_SCRIPT": str(mac_test.__file__),
+''', extra={"TEST_ASSIGNMENT": str(assignment),
             "TEST_CLAIM_PATH": str(path), "TEST_RESERVE_FIRST": str(int(reserve_before_route)),
             "TEST_GIVE_BACK_FAILURE": str(int(give_back_failure)),
             "TEST_REFUSE_GIVE_BACK": str(self.root / "refuse-give-back.py")})
