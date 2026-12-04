@@ -717,23 +717,23 @@ def ssh_could_not_connect(reply: subprocess.CompletedProcess[str]) -> bool:
             and SSH_CONNECT_ERROR.search(reply.stderr) is not None)
 
 
-def record_guest_probe_failure(error: BaseException) -> None:
+def record_guest_probe_failure(error: BaseException, *, wait_for_result_lock: bool = True) -> None:
     from scripts.mac_test import offload
 
     try:
         delay = conf.read('mac_test').number('unreachable_backoff_s')
-        offload.write_backoff(time() + delay, TARGET, strict=True)
+        offload.write_backoff(time() + delay, TARGET, wait=wait_for_result_lock, strict=True)
     except (conf.Unusable, OSError) as backoff_error:
         error.add_note(f'Cannot record the {TARGET} backoff: {backoff_error}')
 
 
 @contextmanager
-def guest_probe() -> Generator[Callable[[], None]]:
-    """Use the same backoff for placement and background recovery."""
+def guest_probe(*, respect_backoff: bool = True, wait_for_result_lock: bool = True) -> Generator[Callable[[], None]]:
+    """Record probe results. A running step can check its cleanup during backoff."""
     from scripts.mac_test import offload
 
     started_ns = time_ns()
-    if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
+    if respect_backoff and isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
 
     def record_answer() -> None:
@@ -743,12 +743,13 @@ def guest_probe() -> Generator[Callable[[], None]]:
     try:
         yield record_answer
     except GuestConnectionFailed as error:
-        record_guest_probe_failure(error)
+        record_guest_probe_failure(error, wait_for_result_lock=wait_for_result_lock)
         raise
 
 
 def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
-                    runner: GuestSshRunner | None = None, placement_probe: bool = False) -> GuestMain | EmptyGuestMain:
+                    runner: GuestSshRunner | None = None, placement_probe: bool = False,
+                    wait_for_result_lock: bool = True) -> GuestMain | EmptyGuestMain:
     answer = 'mac-linux guest shell answered'
     shell = f'printf "%s\\n" {shlex.quote(answer)}\n' + guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
@@ -760,7 +761,7 @@ if [ -f "$checkout/.git/HEAD" ]; then
 fi'''
     command = settings.command(shell)
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
-    with guest_probe() as record_answer:
+    with guest_probe(wait_for_result_lock=wait_for_result_lock) as record_answer:
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
                                                                    runner=runner),
                                     deadline, attempt_limit=settings.connect_attempt_limit, placement_probe=placement_probe)
@@ -1371,17 +1372,23 @@ class GuestNotStartedProven:
     """The guest received no arm command or recorded a refusal before it armed."""
 
 
-def run_guest_end_probe(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
-    with guest_probe() as record_answer:
+def _run_guest_end_probe(command: tuple[str, ...], timeout: float, *,
+                         respect_backoff: bool) -> subprocess.CompletedProcess[str]:
+    with guest_probe(respect_backoff=respect_backoff) as record_answer:
         reply = run_guest_ssh(command, timeout)
-        if ssh_could_not_connect(reply) or inner_connect_failure(reply):
-            raise GuestConnectionFailed(reply.stderr.strip())
-        if reply.returncode == 255:
-            raise GuestUnavailable(reply.stderr.strip() or 'cleanup SSH exited 255')
+        if respect_backoff:
+            if ssh_could_not_connect(reply) or inner_connect_failure(reply):
+                raise GuestConnectionFailed(reply.stderr.strip())
+            if reply.returncode == 255:
+                raise GuestUnavailable(reply.stderr.strip() or 'cleanup SSH exited 255')
         if (reply.returncode == 0 and reply.stdout.strip() in ('ended', 'not started')
                 or reply.returncode == GUEST_END_PENDING_STATUS and reply.stderr.strip() == _GUEST_RUN_LOCK_HELD):
             record_answer()
         return reply
+
+
+def run_guest_end_probe(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+    return _run_guest_end_probe(command, timeout, respect_backoff=True)
 
 
 def recover_guest_launch(settings: GuestSettings, attempt: str) -> GuestEndProven | GuestNotStartedProven | GuestEndPending:
@@ -1399,7 +1406,8 @@ def recover_guest_launch(settings: GuestSettings, attempt: str) -> GuestEndProve
 
 def prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt, *,
                     proof_deadline: float = math.inf) -> GuestEndProven | GuestEndPending:
-    return _prove_guest_end(settings, armed, run_guest_ssh, proof_deadline=proof_deadline)
+    return _prove_guest_end(settings, armed, partial(_run_guest_end_probe, respect_backoff=False),
+                            proof_deadline=proof_deadline)
 
 
 def _prove_guest_end(settings: GuestSettings, armed: ArmedGuestAttempt,

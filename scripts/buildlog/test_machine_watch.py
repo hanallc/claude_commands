@@ -12,6 +12,7 @@ import time
 import unittest
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,14 +21,15 @@ from unittest import mock
 
 from scripts.aws_target import hana_box, hana_placement
 from scripts.build_targets import mac_linux, target_config, targets
-from scripts.build_queue import placement, queue_snapshot
+from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
 from scripts.buildlog import cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
 from scripts.lib import conf
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint import memory_admit
+from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test import eligibility, mac_test, offload
 from scripts.message import send_budget
 
@@ -517,6 +519,19 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
         probe_calls: list[Sequence[str]] = []
 
+        def publish_queue(fresh_until: float, *, guest_running: bool = False) -> None:
+            inputs = admission_records.QueueInputs([], (), (), admission_records.HostMemory(30 << 30, 60 << 30),
+                admission_records.NoPressureHold(), admission_records.ReadyToStart(), after_retry - 60)
+            reading = memory_admit.queue_read_from(inputs, admission_policy_fixture())
+            if guest_running:
+                running = admission_records.RunningStep("", "fixture", "test", str(self.root), 0,
+                    admission_records.MeasuredMemory(0), pid=os.getpid(), assignment_target="mac-linux")
+                reading = replace(reading, view=replace(reading.view, running=(running,)))
+            directory = self.root / "buildlog" / "admission"
+            directory.mkdir(parents=True, exist_ok=True)
+            reply = admission_protocol.encode_reply(admission_protocol.ViewReply(reading)).encode()
+            queue_snapshot.write_view_snapshot(directory, inputs.now, fresh_until, reply)
+
         def run(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if command[0] != "ssh":
                 return self.fake_run(list(command), **options)
@@ -527,7 +542,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
         for index, case in enumerate(("expired backoff", "authenticated answer", "slow answer", "deleted backoff",
                                       "answer then failure", "late answer with newer failure",
-                                      "late answer after backoff deletion", "watch probe")):
+                                      "late answer after backoff deletion", "unavailable queue view",
+                                      "expired running queue view", "watch probe")):
             with (self.subTest(case=case),
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / f"targets-{index}")}),
                   mock.patch.object(subprocess, "run", side_effect=run),
@@ -564,8 +580,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
                         offload.record_reachable("mac-linux", probe_started_ns=int((START - 1) * 1_000_000_000))
                     self.assertFalse(machine_watch.cleared("mac-linux", START))
                 elif case == "watch probe":
+                    publish_queue(after_retry + 120)
                     self.watch("mac-linux", START + notice + 1)
                     self.assertEqual(probe_calls, [])
+                    backoff.unlink()
+                elif case in ("unavailable queue view", "expired running queue view"):
+                    if case == "expired running queue view":
+                        publish_queue(after_retry - 1, guest_running=True)
                     backoff.unlink()
                 with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)):
                     self.watch("mac-linux", after_retry)
@@ -596,6 +617,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertEqual(len(probe_calls), 2)
                 else:
                     self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
+                    if case in ("unavailable queue view", "expired running queue view"):
+                        self.assertEqual(probe_calls, [])
 
     def idle_block(self, reason: str, showrunner: mac_test.Showrunner, start: float = START) -> None:
         since = datetime.fromtimestamp(start, timezone.utc)

@@ -4878,18 +4878,32 @@ with (patch.object(conf, 'read', read_config),
                                             errors='replace', timeout=settings.unreachable_wait_seconds,
                                             check=False, env=environment)
 
-        with (self.subTest(reply='guest confirms the end'),
-              patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(self.root / 'cleanup-state')})):
-            armed = mac_linux.arm_guest(settings, 'cleanup-answer-fixture')
-            watch = self.root / 'machine-watch'
+        for index, case in enumerate(('kept cleanup', 'running cleanup', 'running cleanup with refusal')):
+            watch = self.root / f'machine-watch-{index}'
             watch.mkdir()
-            since = int(time.time()) - 60
-            _ = (watch / 'mac-linux.json').write_text(
-                json.dumps({'since': since, 'sent': True, 'kind': 'push'}), encoding='utf-8')
-            with patch.dict(os.environ, {'MACHINE_WATCH_STATE_DIR': str(watch)}):
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {
+                      'BUILD_TARGETS_STATE_DIR': str(self.root / f'cleanup-state-{index}'),
+                      'MACHINE_WATCH_STATE_DIR': str(watch),
+                  })):
+                armed = mac_linux.arm_guest(settings, f'cleanup-answer-{index}')
+                since = int(time.time()) - 60
+                _ = (watch / 'mac-linux.json').write_text(
+                    json.dumps({'since': since, 'sent': True, 'kind': 'push'}), encoding='utf-8')
                 self.assertFalse(machine_watch.cleared('mac-linux', since))
-                self.assertIsInstance(mac_linux.prove_kept_guest_end(armed), mac_linux.GuestEndProven)
-                self.assertTrue(machine_watch.cleared('mac-linux', since))
+                if case == 'running cleanup with refusal':
+                    with patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'offline'}):
+                        proof = mac_linux.prove_guest_end(settings, armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndTransportPending)
+                    self.assertFalse(machine_watch.cleared('mac-linux', since))
+                else:
+                    if case == 'kept cleanup':
+                        proof = mac_linux.prove_kept_guest_end(armed)
+                    else:
+                        offload.write_backoff(time.time() + 60, mac_linux.TARGET, strict=True)
+                        proof = mac_linux.prove_guest_end(settings, armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndProven)
+                    self.assertTrue(machine_watch.cleared('mac-linux', since))
 
     def test_keyboard_interrupt_proves_the_end_before_release(self) -> None:
         def interrupt_source(process: subprocess.Popen[bytes], bootstrap: bytes, _timeout: int,
