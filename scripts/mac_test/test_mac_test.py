@@ -4185,12 +4185,17 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
 
     def test_stopped_copy_signals_only_the_start_fence_process_groups(self) -> None:
         cases = {
-            "the fence holders stay": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False),
-            "another group member stays": (["2344 SIGTERM", "2344 SIGKILL"], True, False, False),
-            "a PID loses the fence": (["2344 SIGTERM", "2344 SIGKILL"], False, True, False),
-            "new work reuses the group ID": (["2344 SIGTERM"], True, False, True),
+            "the fence holders stay": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False, (), False),
+            "another group member stays": (["2344 SIGTERM", "2344 SIGKILL"], True, False, False, (), False),
+            "a PID loses the fence": (["2344 SIGTERM", "2344 SIGKILL"], False, True, False, (), False),
+            "new work reuses the group ID": (["2344 SIGTERM"], True, False, True, (), False),
+            "a later member confirms the group": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False, (2345,), False),
+            "an unreadable group does not stop another group": (
+                ["2348 SIGTERM", "2348 SIGKILL"], False, False, False, (2345, 2346), True
+            ),
         }
-        for case, (expected, holders_end_on_term, pid_loses_fence, group_reused) in cases.items():
+        for case, (expected, holders_end_on_term, pid_loses_fence, group_reused, unreadable_pids,
+                   separate_holder) in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 root = Path(directory)
                 paths = mac_test.StatePaths(root / "state")
@@ -4198,14 +4203,16 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
                 with mock.patch.object(self, "root", root), mock.patch.object(self, "paths", paths), \
                      mock.patch.dict(os.environ, {"HOME": directory, "MAC_TEST_STATE_DIR": str(paths.directory)}):
                     self.check_stopped_copy_groups(expected=expected, holders_end_on_term=holders_end_on_term,
-                                                   pid_loses_fence=pid_loses_fence, group_reused=group_reused)
+                                                   pid_loses_fence=pid_loses_fence, group_reused=group_reused,
+                                                   unreadable_pids=unreadable_pids, separate_holder=separate_holder)
 
     def test_stopped_copy_refuses_a_different_mac_before_signalling(self) -> None:
         self.check_stopped_copy_groups(expected=[], replacement_mac=True)
 
     def check_stopped_copy_groups(self, *, expected: list[str], holders_end_on_term: bool = False,
                                   pid_loses_fence: bool = False, replacement_mac: bool = False,
-                                  group_reused: bool = False) -> None:
+                                  group_reused: bool = False, unreadable_pids: tuple[int, ...] = (),
+                                  separate_holder: bool = False) -> None:
         from scripts.copies import copies
         from scripts.mac_test import eligibility, offload
         from scripts.mac_test.offload_test_commands import write_shell
@@ -4231,6 +4238,8 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
         member = self.root / "group-member"
         if holders_end_on_term and not group_reused:
             member.touch()
+        if separate_holder:
+            (self.root / "second-group-holder").touch()
         write_shell(self.root / "lsof", r'''
 if [[ ${!#} == "$FENCE_FILE" ]]; then
     case " $* " in
@@ -4238,21 +4247,27 @@ if [[ ${!#} == "$FENCE_FILE" ]]; then
         *) printf 'p3456\0cunrelated reader\0\n' ;;
     esac
     printf 'p%s\0cselector\0\np%s\0clsof\0\n' "$PPID" "$$"
-    [[ ! -e ended ]] || exit 0
-    if [[ ! -e gone ]]; then
-        printf 'p2345\0cworker\0\n'
+    if [[ ! -e ended ]]; then
+        if [[ ! -e gone ]]; then
+            printf 'p2345\0cworker\0\n'
+        fi
+        printf 'p2346\0cchild\0\n'
     fi
-    printf 'p2346\0cchild\0\n'
+    if [[ -e second-group-holder ]]; then
+        printf 'p2350\0csecond worker\0\n'
+    fi
 else
     [[ ${!#} == -Fpn ]] || exit 2
     printf 'p3456\nn/elsewhere\n'
 fi
 ''')
-        write_shell(self.root / "pgrep", 'exit 1\n' if replacement_mac else 'printf "4567\\n"\n')
+        write_shell(self.root / "pgrep", 'exit 1\n' if replacement_mac or separate_holder else 'printf "4567\\n"\n')
         python = f'''import ctypes, errno, os, pathlib, signal, struct, sys, time
 
 def group_of(pid):
-    assert pid in (2345, 2346), pid
+    if pid == 2350:
+        return 2348
+    assert pid in (2345, 2346, 2349), pid
     if {pid_loses_fence!r} and pid == 2345:
         pathlib.Path("gone").touch()
         return 2348
@@ -4261,6 +4276,10 @@ def group_of(pid):
 def signal_group(group, number):
     with open("groups", "a") as log:
         print(group, signal.Signals(number).name, file=log)
+    if group == 2348 and {separate_holder!r}:
+        if number == signal.SIGKILL:
+            pathlib.Path("second-group-holder").unlink()
+        return
     if number == signal.SIGKILL or {holders_end_on_term!r}:
         pathlib.Path("ended").touch()
     if number == signal.SIGKILL and {group_reused!r}:
@@ -4269,11 +4288,18 @@ def signal_group(group, number):
         pathlib.Path("group-member").unlink()
 
 class Libproc:
+    def __init__(self):
+        self.read_pids = set()
+
     def proc_listpids(self, selector, group, buffer, size):
-        assert (selector, group) == (2, 2344), (selector, group)
-        pids = [2346] if {pid_loses_fence!r} else [2345, 2346]
-        if pathlib.Path("group-member").exists():
-            pids.append(2349)
+        assert selector == 2, selector
+        if group == 2348 and {separate_holder!r}:
+            pids = [2350]
+        else:
+            assert group == 2344, group
+            pids = [2346] if {pid_loses_fence!r} else [2345, 2346]
+            if pathlib.Path("group-member").exists():
+                pids.append(2349)
         if buffer is None:
             return len(pids) * ctypes.sizeof(ctypes.c_int)
         buffer[:len(pids)] = pids
@@ -4281,12 +4307,19 @@ class Libproc:
 
     def proc_pidinfo(self, pid, flavor, argument, buffer, size):
         assert (flavor, argument, size) == (3, 1, 136), (flavor, argument, size)
+        if pid in {unreadable_pids!r} and pid in self.read_pids:
+            ctypes.set_errno(errno.EPERM)
+            return 0
+        self.read_pids.add(pid)
+        if pid == 2350 and not pathlib.Path("second-group-holder").exists():
+            ctypes.set_errno(errno.ESRCH)
+            return 0
         ended = pathlib.Path("ended").exists()
         replacement = ended and pid == 2345 and {group_reused!r}
         if ended and not replacement and not (pid == 2349 and pathlib.Path("group-member").exists()):
             ctypes.set_errno(errno.ESRCH)
             return 0
-        group = group_of(pid) if pid in (2345, 2346) else 2344
+        group = group_of(pid)
         info = bytearray(size)
         struct.pack_into("=I", info, 4, 2)
         struct.pack_into("=I", info, 100, group)
@@ -4325,13 +4358,19 @@ exec(program)
             answer = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "",
                                                    remote_work=stopped)
         groups = self.root / "groups"
-        self.assertEqual(groups.read_text().splitlines() if groups.exists() else [], expected)
+        self.assertEqual(groups.read_text().splitlines() if groups.exists() else [], expected, results[0].stderr)
         self.assertFalse((self.root / "replacement-signalled").exists())
         self.assertFalse(member.exists())
         self.assertFalse((self.root / "signals").exists())
         if replacement_mac:
             self.assertEqual(answer, mac_test.ClaimReleaseRefused("the Mac identity changed"))
             self.assertTrue(lock.exists())
+        elif separate_holder:
+            self.assertEqual(results[0].returncode, 1)
+            self.assertIn("start fence process group 2344", results[0].stderr)
+            self.assertIsInstance(answer, mac_test.ClaimReleaseRefused)
+            assert isinstance(answer, mac_test.ClaimReleaseRefused)
+            self.assertIn("start fence process group 2344", answer.reason)
         else:
             self.assertIn("leftovers=1\n", results[0].stdout)
             self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))

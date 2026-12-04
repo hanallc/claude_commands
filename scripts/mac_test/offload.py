@@ -679,7 +679,7 @@ def process_member(library, pid):
         return None
     return info.group_id, info.start_seconds, info.start_microseconds
 
-def group_members(library, group):
+def group_members(library, group, holders):
     ctypes.set_errno(0)
     size = library.proc_listpids(PROC_PGRP_ONLY, group, None, 0)
     if size <= 0:
@@ -693,51 +693,97 @@ def group_members(library, group):
     if error or not 0 <= used < capacity:
         raise OSError(error, "cannot list the complete start fence process group")
     members = {}
+    unreadable = []
     for pid in pids[:used // pid_size]:
-        if pid > 0 and (member := process_member(library, pid)) is not None and member[0] == group:
+        if pid <= 0:
+            continue
+        try:
+            member = process_member(library, pid)
+        except OSError as error:
+            member = holders.get(pid)
+            if member is None:
+                unreadable.append(f"start fence process group {group}, PID {pid}: {error}")
+        if member is not None and member[0] == group:
             members[pid] = member
-    return members
+    return members, unreadable
 
-def signal_if_member(library, group, members, number):
-    if not any(process_member(library, pid) == member for pid, member in members.items()):
-        return False
-    try:
-        os.killpg(group, number)
-    except ProcessLookupError:
-        return False
-    return True
+def signal_if_member(library, group, members, number, errors, *, unreadable=()):
+    unresolved = []
+    for pid, member in members.items():
+        try:
+            current = process_member(library, pid)
+        except OSError as error:
+            unresolved.append(f"start fence process group {group}, PID {pid}, {number.name}: {error}")
+            continue
+        if current != member:
+            continue
+        try:
+            # The group ID stays in use while a recorded member lives.
+            # Reuse here requires the last member to exit and the system to allocate the ID again.
+            os.killpg(group, number)
+        except ProcessLookupError:
+            return False
+        except OSError as error:
+            errors.append(f"start fence process group {group}, {number.name}: {error}")
+            return False
+        return True
+    errors.extend(unreadable)
+    errors.extend(unresolved)
+    return False
 
 def stop_fence_groups():
     holders = fence_holders(path)
     if not holders:
-        return
+        return []
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    candidates = {pid: process_member(library, int(pid)) for pid in holders}
+    candidates = {}
+    unknown_groups = {}
+    for pid in holders:
+        try:
+            candidates[pid] = process_member(library, int(pid))
+        except OSError as error:
+            unknown_groups[pid] = error
+    errors = []
     groups = {}
     for pid in fence_holders(path):
+        if pid in unknown_groups:
+            errors.append(f"start fence holder PID {int(pid)}: {unknown_groups[pid]}")
         if (member := candidates.get(pid)) is not None:
             groups.setdefault(member[0], {})[int(pid)] = member
-    if any(group <= 1 or group == os.getpgrp() for group in groups):
-        raise OSError("the start fence holder has no separate process group")
 
     signalled = {}
     for group, holders in groups.items():
-        members = group_members(library, group)
+        if group <= 1 or group == os.getpgrp():
+            errors.append(f"start fence process group {group}: the holder has no separate process group")
+            continue
+        try:
+            members, unreadable = group_members(library, group, holders)
+        except OSError as error:
+            errors.append(f"start fence process group {group}: {error}")
+            members, unreadable = holders, []
         # The original holder confirms the group after the member scan.
-        original_holders = {pid: member for pid, member in holders.items() if members.get(pid) == member}
-        if signal_if_member(library, group, original_holders, signal.SIGTERM):
-            signalled[group] = members
+        original_holders = {}
+        for pid, member in holders.items():
+            if members.get(pid) == member:
+                original_holders[pid] = member
+        if signal_if_member(library, group, original_holders, signal.SIGTERM, errors):
+            signalled[group] = members, unreadable
     if signalled:
         time.sleep(1)
-        killed = [signal_if_member(library, group, members, signal.SIGKILL)
-                  for group, members in signalled.items()]
-        if any(killed):
+        killed = False
+        for group, (members, unreadable) in signalled.items():
+            if signal_if_member(library, group, members, signal.SIGKILL, errors, unreadable=unreadable):
+                killed = True
+        if killed:
             time.sleep(1)
+    return errors
 
 try:
-    stop_fence_groups()
+    errors = stop_fence_groups()
 except OSError as error:
     sys.exit(str(error))
+if errors:
+    sys.exit("\\n".join(errors))
 '''
 
 
