@@ -20,6 +20,7 @@ ALLOW = {
     ("scripts/mac_test/offload.py", "reconnect_mac_attempt",
      "transport_failed = reply.returncode == 255 and any(map(eligibility.ssh_transport_failed, "
      + "errors.decode(errors='replace').splitlines()))"),
+    ("scripts/mac_test/offload.py", "remote_fixed_folder", "status = holder.wait(timeout=max(0, deadline - time.monotonic()))"),
     ("scripts/mac_test/mac_transport.py", "stop_remote",
      "return result.returncode == 0 and result.stdout in (receipt + b'\\n', receipt + b'\\r\\n')"),
     ("scripts/mac_test/mac_queue_run.py", "read_smoke_result", "result.returncode or not result.stdout"),

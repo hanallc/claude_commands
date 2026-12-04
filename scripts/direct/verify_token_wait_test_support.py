@@ -90,7 +90,8 @@ class VerifyTokenWaitFixture(unittest.TestCase):
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.fixture=unlimited\nlanes.natedev.{self.root.name.lower()}=unlimited\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         home = self.root / "home"
         home.mkdir()
@@ -473,10 +474,12 @@ esac
         original_provider = admission.server.host_probe
         if wait_status == 75:
             _ = (self.root / "build_targets.conf").write_text(
-                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\n" + UNREACHABLE_WAIT_FIXTURE)
+                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\nenabled.mac=on\n"
+                + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=unlimited\n"
+                + "lanes.natedev.fixture=unlimited\n" + UNREACHABLE_WAIT_FIXTURE)
             _ = write_config_fixture(self.root / "mac-settings",
-                f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
+                f"linux_only.{self.root.name}=\n", template="mac_test")
             from scripts.direct.verify_step_routes_test_support import RUNNER
 
             runner = self.root / "held-mac-runner.py"

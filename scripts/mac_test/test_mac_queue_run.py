@@ -27,6 +27,7 @@ from scripts.lib import build_copies, build_folders, conf, removal_guard, scratc
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
@@ -262,6 +263,184 @@ class QueueRunTests(unittest.TestCase):
 
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
+
+    def test_clear_smoke_bundle_keeps_a_directory_with_a_nested_mount(self) -> None:
+        native_platform = sys.platform
+        open_directory_path = build_folders._open_directory_path  # pyright: ignore[reportPrivateUsage]
+        rename = build_folders._rename_without_replacing  # pyright: ignore[reportPrivateUsage]
+
+        def check_nested_mount(platform: str) -> None:
+            with tempfile.TemporaryDirectory() as temporary, ExitStack() as patches:
+                root = Path(temporary).resolve()
+                episode = uuid4().hex
+                directory = root / f"upload.{episode}"
+                mounted = directory / "mounted"
+                mounted.mkdir(parents=True)
+                bundle = directory / "upload"
+                _ = bundle.write_text("bundle")
+                canary = mounted / "keep"
+                _ = canary.write_text("keep")
+                identity = mounted.stat()
+                mount_id = removal_guard.mount_id
+                check_mount = build_folders._check_removal_mount  # pyright: ignore[reportPrivateUsage]
+                refused: list[Path] = []
+
+                def mounted_id(descriptor: int) -> str:
+                    return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+                def rename_fixture(parent: int, source: str, destination: str) -> None:
+                    with mock.patch.object(sys, "platform", native_platform):
+                        rename(parent, source, destination)
+
+                def open_directory_path_fixture(descriptor: int, requested: Path) -> Path:
+                    with mock.patch.object(sys, "platform", native_platform):
+                        return open_directory_path(descriptor, requested)
+
+                def record_refusal(path: Path, descriptor: int, mount: str,
+                                   snapshot: build_folders.RemovalMountSnapshot | None = None) -> None:
+                    try:
+                        check_mount(path, descriptor, mount, snapshot)
+                    except build_folders.RemovalTreeChanged:
+                        if os.path.samestat(identity, os.fstat(descriptor)):
+                            refused.append(mounted)
+                        raise
+
+                _ = cast(object, patches.enter_context(mock.patch.dict(os.environ, private_copy_config(root).environment)))
+                _ = patches.enter_context(mock.patch.object(sys, "platform", platform))
+                _ = patches.enter_context(mock.patch.object(removal_guard, "mount_id", side_effect=mounted_id))
+                _ = patches.enter_context(mock.patch.object(build_folders, "_check_removal_mount", record_refusal))
+                if platform == "darwin":
+                    _ = patches.enter_context(mock.patch.object(build_folders, "_mac_mount_points",
+                                                                return_value=(Path("/"), mounted)))
+                if platform != native_platform:
+                    _ = patches.enter_context(mock.patch.object(build_folders, "_open_directory_path",
+                                                                open_directory_path_fixture))
+                    _ = patches.enter_context(mock.patch.object(build_folders, "_rename_without_replacing", rename_fixture))
+                with self.assertRaisesRegex(OSError, "removal crosses a mount|guarded smoke bundle removal refused"):
+                    mac_queue_worker.clear_smoke_bundle(bundle, episode)
+                self.assertIn(mounted, refused)
+                self.assertEqual(canary.read_text(), "keep")
+                self.assertEqual(bundle.read_text(), "bundle")
+
+        for platform in (("linux", "darwin") if native_platform == "linux" else ("darwin",)):
+            with self.subTest(platform=platform):
+                check_nested_mount(platform)
+
+    def test_clear_smoke_bundle_recovers_an_upload_after_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            uploads = root / "scratch"
+            episode = uuid4().hex
+            directory = uploads / f"upload.{episode}"
+            directory.mkdir(parents=True)
+            bundle = directory / "upload"
+            _ = bundle.write_text("bundle")
+
+            def kill_before_delete(*, repair_access: bool) -> None:
+                self.assertFalse(repair_access)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def interrupted_cleanup() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", side_effect=kill_before_delete):
+                    mac_queue_worker.clear_smoke_bundle(bundle, episode)
+                return 0
+
+            with mock.patch.dict(os.environ, private_copy_config(root).environment):
+                with ForkChildren() as children:
+                    result = children.start(interrupted_cleanup).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                self.assertFalse(directory.exists())
+                lock = directory.with_name(directory.name + ".lock")
+                self.assertTrue(lock.is_file())
+                [staged] = [path for path in uploads.glob(".removing-*") if path.is_dir()]
+                self.assertEqual((staged / bundle.name).read_text(), "bundle")
+                mac_queue_worker.clear_smoke_bundle(bundle, episode)
+            self.assertFalse(staged.exists())
+            self.assertFalse(lock.exists())
+            self.assertFalse(any(uploads.glob(".removing-*")))
+            self.assertFalse(any(uploads.glob("*.smoke-removal.json")))
+
+    def test_smoke_status_recovers_a_result_after_sigkill(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {**private_copy_config(root).environment, "SCRATCH_ROOT": str(root / "scratch")}
+
+        def check_recovery(unlinked_status: bool) -> None:
+            episode = uuid4().hex
+            status = mac_queue_worker.smoke_status_path(episode)
+            status.parent.mkdir(parents=True)
+            _ = status.write_text("4\nretained\n")
+
+            def stop_during_removal(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+                self.assertFalse(repair_access)
+                if unlinked_status:
+                    with tree.authority.open_child(tree.path.name, tree.info) as staged:
+                        staged.unlink(status.name)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def interrupted_status() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", stop_during_removal):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            with ForkChildren() as children:
+                result = children.start(interrupted_status).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                self.assertFalse(status.parent.exists())
+                [staged] = [path for path in status.parent.parent.glob(".removing-*") if path.is_dir()]
+                self.assertEqual((staged / status.name).exists(), not unlinked_status)
+                recovered = children.start(lambda: mac_queue_worker.take_smoke_status(episode)).result()
+                self.assertEqual((recovered.returncode, recovered.stdout), (0, "mac_smoke_status=4\nretained\n"),
+                                 recovered.stderr)
+
+            self.assertEqual(list(status.parent.parent.iterdir()), [])
+            self.assertEqual(mac_queue_worker.take_smoke_status(episode), 1)
+
+        for unlinked_status in (False, True):
+            with self.subTest(unlinked_status=unlinked_status), mock.patch.dict(os.environ, environment):
+                check_recovery(unlinked_status)
+
+    def test_smoke_status_flushes_the_result_before_removing_its_intent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {**private_copy_config(root).environment, "SCRATCH_ROOT": str(root / "scratch")}
+        unlink = build_folders.AuthorizedRemovalParent.unlink
+
+        def check_output(recovery: bool) -> None:
+            episode = uuid4().hex
+            status = mac_queue_worker.smoke_status_path(episode)
+            status.parent.mkdir(parents=True)
+            _ = status.write_text("4\nretained\n")
+            intent = f".{status.parent.name}.smoke-status-removal.json"
+
+            def stop_after_staging(*, repair_access: bool) -> None:
+                self.assertFalse(repair_access)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def stop_after_unlink(parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+                unlink(parent, name)
+                if name == intent:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            def start_recovery() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", side_effect=stop_after_staging):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            def remove_intent() -> int:
+                with mock.patch.object(build_folders.AuthorizedRemovalParent, "unlink", stop_after_unlink):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            with ForkChildren() as children:
+                if recovery:
+                    staged = children.start(start_recovery).result()
+                    self.assertEqual(staged.returncode, -signal.SIGKILL, staged.stderr)
+                    self.assertTrue((status.parent.parent / intent).is_file())
+                stopped = children.start(remove_intent).result()
+
+            self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+            self.assertEqual(list(status.parent.parent.iterdir()), [])
+            self.assertEqual(stopped.stdout, "mac_smoke_status=4\nretained\n")
+
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery), mock.patch.dict(os.environ, environment):
+                check_output(recovery)
 
     def test_smoke_uses_a_fixed_registration_staging_name(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -1102,7 +1281,8 @@ else:
             root = Path(temporary)
             (root / "checkout").mkdir()
             episode = "0" * 31 + "1"
-            environment = {**os.environ, "SCRATCH_ROOT": str(root / "scratch"), "HOME": str(root),
+            environment = {**os.environ, **private_copy_config(root).environment,
+                           "SCRATCH_ROOT": str(root / "scratch"), "HOME": str(root),
                            "MAC_PLACEMENT": f"{episode}/fixture", build_folders.COPY_KEEP_ENV: str(root / "copy.keep"),
                            "COPIES_COMMAND_LEASE_FDS": ""}
             imports: dict[str, str] = {}

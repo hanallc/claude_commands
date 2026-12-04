@@ -65,8 +65,9 @@ if command in ("register-local", "check-local", "wait-local"):
 source = Path(os.environ["TEST_REAL_RECORD"]).resolve().parents[2]
 if command == "constraints" and os.environ.get("TEST_ELIGIBLE_MAC"):
     Path(os.environ["CONF_DIR"], "build_targets.conf").write_text(
-        "targets=mac,natedev\\nkind.natedev=local\\nplatform.natedev=linux\\n"
-        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\n"
+        "targets=mac,natedev\\nkind.natedev=local\\nplatform.natedev=linux\\nenabled.natedev=on\\n"
+        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\nenabled.mac=on\\n"
+        + f"lanes.mac.{Path.cwd().name.lower()}=1\\nlanes.natedev.{Path.cwd().name.lower()}=unlimited\\n"
         + "# whole: 1..86400\\nunreachable_wait_seconds=45\\n")
 runpy.run_path(str(source / "scripts/build_targets/build_targets.py"), run_name="__main__")
 '''
@@ -139,7 +140,8 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         self.admission = caller_admission(self, self.fixture.root, self.fixture.environment)
         _ = (self.fixture.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.{self.fixture.root.name.lower()}=unlimited\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.AllowedHost())

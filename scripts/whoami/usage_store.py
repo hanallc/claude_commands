@@ -60,6 +60,8 @@ class StoredUsage(TypedDict, total=False):
     weekly: StoredWindow
     # Claude only: the scoped weekly window for Fable.
     weekly_fable: StoredWindow
+    # Claude only. Absent when the reset count is unknown.
+    fable_reset_count: int
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
     claude_credits: StoredClaudeCredits
@@ -164,7 +166,7 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
             usage["weekly_fable"] = window
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(balance=report.credit_balance, at=at.isoformat())
-        _ = _merge_claude_credits(usage, report, at)
+        _ = _merge_claude_usage_details(usage, report, at)
         usage["read_outcome"] = report.usage_read_outcome
         directory = (str(report.source.directory) if isinstance(report.source, ClaudeDirectorySource)
                      else str(report.source.home) if isinstance(report.source, CodexHomeSource) else "")
@@ -228,8 +230,12 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
                         report.weekly_fable = Quota(FABLE_WEEKLY_QUOTA_LABEL, 100 - fable["left"], reset)
             credits = _credits(entry["usage"].get("credits"))
             report.credit_balance = credits["balance"] if credits is not None else None
-            if report.tool == "Claude" and (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
-                report.claude_credits = stored_claude_credit_usage(claude_credits)
+            if report.tool == "Claude":
+                if (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
+                    report.claude_credits = stored_claude_credit_usage(claude_credits)
+                count = entry["usage"].get("fable_reset_count")
+                if type(count) is int:
+                    report.limit_reset_count = count
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -371,6 +377,17 @@ def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> b
     return True
 
 
+def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime) -> bool:
+    # Credits and reset grants share the same response and observation time.
+    if not _merge_claude_credits(usage, report, at):
+        return False
+    if report.limit_reset_count is None:
+        _ = usage.pop("fable_reset_count", None)
+    else:
+        usage["fable_reset_count"] = report.limit_reset_count
+    return True
+
+
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
     try:
@@ -395,8 +412,11 @@ def load() -> UsageReadings:
             usage["five_hour"] = five_hour
         if (weekly := _window(held.get("weekly"))) is not None:
             usage["weekly"] = weekly
-        if not login.startswith("codex:") and (fable := _window(held.get("weekly_fable"))) is not None:
-            usage["weekly_fable"] = fable
+        if not login.startswith("codex:"):
+            if (fable := _window(held.get("weekly_fable"))) is not None:
+                usage["weekly_fable"] = fable
+            if type(count := held.get("fable_reset_count")) is int:
+                usage["fable_reset_count"] = count
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
         if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:
@@ -486,7 +506,7 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
             continue
         usage = stored.setdefault(login, StoredUsage())
         changed = _merge_login_end(usage, report) or changed
-        changed = _merge_claude_credits(usage, report, read_at) or changed
+        changed = _merge_claude_usage_details(usage, report, read_at) or changed
         if isinstance(report.weekly_read_skip, StaleTokenSkip):
             usage = stored.setdefault(login, StoredUsage())
             if "weekly_read_skip" not in usage:

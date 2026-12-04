@@ -5,6 +5,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import partial
 import fcntl
 import json
 import math
@@ -15,19 +16,24 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Literal, TypeGuard, cast, overload, override
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
 from urllib.parse import unquote, urlsplit
 
 from scripts.buildlog.repository import build_repository_name, checkout_git_environment
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.cargo_target_config import NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder
+from scripts.lib.cargo_target_config import (
+    NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder, cargo_workspace_manifest,
+)
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
+
+if TYPE_CHECKING:
+    from scripts.lint import tmp_sweep
 
 
 FINISHED_REASON = "finished build folder"
@@ -332,7 +338,7 @@ def process_uses(targets: Sequence[str], proc: str = PROC_DIR, *,
 
 
 def workspace_targets(argv: list[str], cwd: str, environ: str, targets: Sequence[str], *,
-                      verify_runner: bool) -> list[str]:
+                      verify_runner: bool, numbered_copies: bool = False) -> list[str]:
     """Resolve Cargo's artifact and intermediate folders through one busy check."""
     try:
         with open(environ, "rb") as handle:
@@ -349,11 +355,19 @@ def workspace_targets(argv: list[str], cwd: str, environ: str, targets: Sequence
         return [] if verify_runner else list(targets)
     except (OSError, ValueError):
         return list(targets)
+    if numbered_copies and "target-dir" not in settings:
+        try:
+            manifest = cargo_workspace_manifest(argv, cwd, cargo_home)
+            chosen.add(str((manifest.parent / "target").resolve()))
+        except NoCargoManifest:
+            pass
+        except (OSError, ValueError, RuntimeError):
+            return list(targets)
     owners = targets if isinstance(targets, TargetOwnerIndex) else TargetOwnerIndex(targets)
     chosen_owners = {owner.target for path in chosen
                      if isinstance(owner := owners.process_owner(path), TargetOwner)}
     return [owner.target for path, owner in owners.by_path.items() if owner.target in chosen_owners
-            or ("target-dir" not in settings
+            or (not numbered_copies and "target-dir" not in settings
                 and (cwd + os.sep).startswith(os.path.dirname(path) + os.sep))]
 
 
@@ -804,7 +818,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
-        elif not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete):
+        elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
+              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if isinstance(lease, LeasedCargoGroup):
@@ -836,12 +851,14 @@ def whole_folder_build_held(target: str) -> bool:
 
 
 @contextmanager
-def form_folder_locks(path: Path, *, reserve_name: bool = False, root: Path | None = None) -> Generator[str | build_folders.FreeFolderRemovalLease]:
+def form_folder_locks(path: Path, *, reserve_name: bool = False,
+                      parent: build_folders.AuthorizedRemovalParent | None = None,
+                      ) -> Generator[str | build_folders.FreeFolderRemovalLease]:
     """Check leases, busy marks, and Cargo locks."""
     from scripts.lib import scratch
 
     with build_folders.folder_removal_lease(path, children=True, wait=False,
-                                          root=root, transient_lock=reserve_name) as lease:
+                                          parent=parent, transient_lock=reserve_name) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return
@@ -872,13 +889,15 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False, root: Path | No
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     uses: Mapping[str, TargetUse] | None = None, *,
                     platform: str = sys.platform,
+                    process_paths_checked: bool = False,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
                     read_linux_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]] = process_uses,
                     read_mac_use: Callable[[Path], TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse] = mac_build_process_use,
                     ) -> str:
-    """Give the reason that a whole build folder is in use, or an empty text.
+    """Give the reason that a whole build folder stays.
 
-    A caller that checks many folders passes one process scan for all of them in uses.
+    The batch checks process paths and Mac process arguments before this call.
+    On Linux it supplies runner use.
     """
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
@@ -892,9 +911,11 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
             return "a Mac claim protects this folder"
     elif check_hold(target):
         return "a build hold protects this folder"
-    if use := tmp_sweep.live_entry_use(path):
+    if not process_paths_checked and (use := tmp_sweep.live_entry_use(path)):
         return use
     if platform == "darwin":
+        if process_paths_checked:
+            return ""
         mac_use = read_mac_use(path)
         if isinstance(mac_use, BuildProcessScanUnavailable):
             return mac_use.reason
@@ -973,6 +994,7 @@ def record_output_delete(path: str) -> None:
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
+                         parent: build_folders.AuthorizedRemovalParent | None = None,
                          record_delete: Callable[[str], None] = record_output_delete,
                          on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
@@ -980,13 +1002,22 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
     finished = row.reason == FINISHED_REASON
-    with guard.check(row.path) as checked, ExitStack() as locks:
+    with ExitStack() as locks:
+        if parent is None:
+            parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
+        checked = locks.enter_context(guard.check(row.path))
+        if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
+            raise removal_guard.ChangedEntry("the build folder parent changed")
         if finished:
             _ = locks.enter_context(finished_output_removal_lock(row.path, guard.root))
-        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, root=guard.root))
+        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, parent=parent))
         checked.recheck()
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
+        if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
+            return removal_guard.Kept("the folder lease does not permit removal")
+        if reason := staff_home_output_use(row.path, guard.root):
+            return removal_guard.Kept(reason)
         if reason := check_use(row.path, guard):
             return removal_guard.Kept(reason)
         if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
@@ -1021,7 +1052,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Removed(stamp_error)
 
 
-def remove_finished_output(path: Path) -> removal_guard.Removed | removal_guard.Kept:
+def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                           ) -> removal_guard.Removed | removal_guard.Kept:
     """Assess one finished worktree output and apply its removal row."""
     form = build_folders.parse_resolved_form(path, build_folders.build_root().resolve())
     if not isinstance(form, build_folders.WorktreeOutput):
@@ -1034,11 +1066,14 @@ def remove_finished_output(path: Path) -> removal_guard.Removed | removal_guard.
     plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
     try:
         guard = removal_guard.read()
-        assessed = check_whole_folder(guard, path, plan, FINISHED_REASON, check_use=form_folder_use)
+        def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
+            return staff_home_output_use(path, guard.root) or form_folder_use(path, guard)
+
+        assessed = check_whole_folder(guard, path, plan, FINISHED_REASON, check_use=check_finished_use)
         if isinstance(assessed, removal_guard.Kept):
             return assessed
         _ = plan.publish()
-        return remove_listed_output(plan.rows[path], guard, check_use=form_folder_use)
+        return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
 
@@ -1056,6 +1091,198 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+
+
+STAFF_HOME_OUTPUT = "an active staff home uses this output"
+
+
+def staff_home_outputs(root: Path) -> set[Path]:
+    """Return output that belongs to active local staff homes."""
+    from scripts.agents.remote import local_machine
+    from scripts.production import staff
+
+    homes = tuple(row.worktree for row in staff.active(staff.local_snapshot(), "unit")
+                  if isinstance(row.worktree, staff.PresentWorktree))
+    if not homes:
+        return set()
+    workspace = copy_record.worktree_root()
+    machine = staff.worktree_host(local_machine())
+    protected: set[Path] = set()
+    for home in homes:
+        if staff.worktree_host(home.machine) != machine:
+            continue
+        if home.path.is_relative_to(workspace):
+            protected.add(root / home.path.relative_to(workspace))
+        source = home.path.resolve()
+        if source.is_relative_to(workspace):
+            protected.add(root / source.relative_to(workspace))
+        target = source / "target"
+        if target.is_symlink():
+            protected.add(target.resolve())
+        try:
+            assigned = worktree_records.checked_assignment(source)
+        except worktree_records.ConflictingWorktreeOutputs as error:
+            protected.update(path.resolve() for path in error.outputs if path.is_relative_to(root))
+        else:
+            if isinstance(assigned, Path):
+                protected.add(assigned)
+    return protected
+
+
+def staff_home_output_use(path: Path, root: Path) -> str:
+    """Check the current staff homes while the caller holds the removal locks."""
+    from scripts.production import staff
+
+    try:
+        folder = path.resolve()
+        return STAFF_HOME_OUTPUT if any(home.is_relative_to(folder) for home in staff_home_outputs(root.resolve())) else ""
+    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+        return removal_guard.single_line(error)
+
+
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable) -> str:
+    """Keep unreadable processes unless Linux confirms they exited."""
+    from scripts.lint import tmp_sweep
+
+    failure = tmp_sweep.removal_process_scan_failure(uses)
+    if not failure or sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return failure
+    # A PID from proc must name the same process in the caller's namespace.
+    try:
+        status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        return failure
+    if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
+        return failure
+    unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
+    unreadable.update(process.pid for process in uses.kernel_hidden)
+    for pid in unreadable:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        return failure
+    return ""
+
+
+def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
+    """Check staff and process use while holding the copy's Cargo locks."""
+    from scripts.lint import tmp_sweep
+    from scripts.production import staff
+
+    descriptors = set(ignored_fds)
+    for path in paths:
+        target = path / "target"
+        if target.is_symlink():
+            continue
+        doc = target / DOC_DIR
+        if removal_guard.is_real_directory(doc):
+            lock = try_lock(str(doc / DOC_LOCK_NAME), create=False)
+            if lock is None:
+                return f"{doc}: the rustdoc lock is held or missing"
+            _ = held.callback(os.close, lock)
+            descriptors.add(lock)
+        cargo = hold_idle_target(target, held)
+        if isinstance(cargo, str):
+            return cargo
+        descriptors.update(cargo)
+    try:
+        homes = staff_home_outputs(root)
+        for path in paths:
+            if any(home.is_relative_to(path) for home in homes):
+                return f"{path}: {STAFF_HOME_OUTPUT}"
+    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+        return removal_guard.single_line(error)
+
+    owners = TargetOwnerIndex([str(path) for path in paths])
+    runner_uses: dict[str, TargetUse] = {}
+    prefix = str(paths[0]) if len(paths) == 1 else str(paths[0].parent) + os.sep
+    uses = tmp_sweep.removal_process_paths(
+        prefix, ignored_self_fds=frozenset(descriptors),
+        read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
+    )
+    if failure := _build_process_scan_failure(uses):
+        return removal_guard.single_line(failure)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    for name, pid, how in uses.paths:
+        if any(Path(name).is_relative_to(path) for path in paths):
+            return f"pid {pid} {how} {name}"
+    if runner_uses:
+        use = next(iter(runner_uses.values()))
+        return f"pid {use.pid} {use.how}"
+    if sys.platform == "darwin":
+        processes = read_mac_process_table()
+        for path in paths:
+            use = mac_process_table_use(processes, path)
+            if isinstance(use, BuildProcessScanUnavailable):
+                return use.reason
+            if isinstance(use, TargetUse):
+                return f"pid {use.pid} {use.how}"
+    return ""
+
+
+def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], process: str, pid: int, *,
+                       numbered_copies: bool = False) -> None:
+    if len(uses) == len(owners):
+        return
+    try:
+        argv = [arg.decode(errors="replace") for arg in (Path(process) / "cmdline").read_bytes().split(b"\0") if arg]
+        runner = build_runner(argv)
+        if runner is BuildRunner.OTHER:
+            return
+        cwd = os.readlink(Path(process) / "cwd")
+    except OSError:
+        return
+    for target in workspace_targets(
+            argv, cwd, os.path.join(process, "environ"), owners, verify_runner=runner is BuildRunner.VERIFY,
+            numbered_copies=numbered_copies):
+        _ = uses.setdefault(target, TargetUse(pid, f"runs {runner.value} in {cwd}"))
+
+
+def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
+                               report_use: Collection[Path] = (),
+                               read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
+    """Keep staff home outputs and folders that a process uses."""
+    from scripts.lint import tmp_sweep
+    from scripts.production import staff
+
+    if not paths:
+        return ()
+    root = root.resolve()
+    try:
+        protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
+    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+        print(f"kept, not listed: {root} ({removal_guard.single_line(error)})", file=sys.stderr)
+        return ()
+    candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
+    if not candidates:
+        return ()
+
+    uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
+    if failure := _build_process_scan_failure(uses):
+        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
+        return ()
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    for name, pid, how in uses.paths:
+        location = Path(name)
+        for parent in (location, *location.parents):
+            path = candidates.pop(parent, None)
+            if path in report_use:
+                print(f"kept {str(path)!r}: pid {pid} {how} {name}")
+    if sys.platform == "darwin" and candidates:
+        processes = read_mac_process_table()
+        for location in tuple(candidates):
+            use = mac_process_table_use(processes, location)
+            if isinstance(use, BuildProcessScanUnavailable):
+                print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
+                return ()
+            if isinstance(use, TargetUse):
+                path = candidates.pop(location)
+                if path in report_use:
+                    print(f"kept {str(path)!r}: pid {use.pid} {use.how}")
+    return tuple(candidates.values())
 
 
 def ignore_sweep_path(_path: Path) -> None:
@@ -1096,24 +1323,53 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
         forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
-    copy_paths: set[Path] = set()
+    saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            on_assess(path)
+            if record.checkout_stage is None:
+                saved[path] = (path,)
+            elif (stage := record.checkout_stage.path_for(path)) is not None:
+                saved[path] = (path, stage)
+            else:
+                saved[path] = ()
+    saved_locations = {location for paths in saved.values() for location in paths}
+    finished: list[Path] = []
+    expiry_candidates: dict[Path, build_folders.FolderForm] = {}
+    workspace = copy_record.worktree_root()
+    for path, form in forms:
+        if path in saved:
+            continue
+        on_assess(path)
+        if path in saved_locations:
+            continue
+        if (isinstance(form, build_folders.WorktreeOutput)
+                and build_folders.worktree_removed(form, workspace)):
+            finished.append(path)
+            continue
+        if not isinstance(form, build_folders.CiOutput):
+            expiry_candidates[path] = form
+    old = build_folders.folders_with_old_use(expiry_candidates, cutoff=cutoff)
+    owners = TargetOwnerIndex([str(path) for path in finished])
+    runner_uses: dict[str, TargetUse] = {}
+
+    unused = frozenset(unprotected_output_folders(
+        (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
+        read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+    ))
+    copy_paths: set[Path] = set()
+    for path, locations in saved.items():
+        if locations and unused.issuperset(locations):
             copy_paths.add(path)
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    finished: list[Path] = []
-    for path, form in forms:
-        on_assess(path)
-        if (isinstance(form, build_folders.WorktreeOutput)
-                and build_folders.worktree_removed(form, copy_record.worktree_root())):
-            finished.append(path)
+    finished = [path for path in finished if path in unused]
+    for path in old:
+        if path not in unused:
             continue
-        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-            continue
-        if isinstance(form, build_folders.BuildCopy):
+        if isinstance(expiry_candidates[path], build_folders.BuildCopy):
             copy_paths.add(path)
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
@@ -1127,9 +1383,13 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             for path in finished:
                 on_failure(path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
         else:
-            uses = process_uses([str(path) for path in finished])
+            check_use = partial(
+                form_folder_use, platform=sys.platform, process_paths_checked=True, check_hold=whole_folder_build_held,
+            )
             for path in finished:
-                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses, on_failure=on_failure)
+                assess_whole_folder(
+                    guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
+                )
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
 
 

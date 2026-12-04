@@ -10,7 +10,7 @@ from unittest import mock
 
 from scripts.aws_target import aws_target, cloud_gate, key_refusal
 from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderPending, ProviderStartRefused
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, override_fixture_settings
+from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
 from scripts.production import gate
 
@@ -29,10 +29,11 @@ class KeyRefusalTests(CostFixture):
         self.lifecycle_error = None
         self.refresh_error = None
         self.switch(hana='on', gate='on')
+        self.configure_targets('enabled.hana-gpu=off')
 
     def switch(self, *, hana: str, gate: str) -> None:
-        override_fixture_settings(self.root / 'hana_aws.conf', f'enabled={hana}')
-        self.configure_gate(f'enabled={gate}')
+        self.configure_targets(f'enabled.hana-aws={hana}')
+        self.configure_targets(f'enabled.claude-aws={gate}')
 
     def lifecycle(self) -> None:
         self.events.append('lifecycle')
@@ -95,8 +96,8 @@ class KeyRefusalTests(CostFixture):
 
     def test_an_unusable_switch_value_does_not_count_as_off(self) -> None:
         key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
-        override_fixture_settings(self.root / 'hana_aws.conf', 'enabled=maybe')
-        self.configure_gate('enabled=off')
+        self.configure_targets('enabled.hana-aws=maybe')
+        self.configure_targets('enabled.claude-aws=off')
         self.assertEqual(self.tick(), 0)
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
 
@@ -106,7 +107,11 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(self.tick(), 0)
         self.switch(hana='on', gate='on')
         self.assertEqual(self.tick(), 0)
+        self.configure_targets('enabled.hana-gpu=on')
         self.switch(hana='off', gate='off')
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        self.configure_targets('enabled.hana-gpu=off')
         self.assertEqual(self.tick(), 0)
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=True))
         self.assertEqual(self.events, [])

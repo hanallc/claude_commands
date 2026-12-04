@@ -11,6 +11,7 @@ from io import StringIO
 import fcntl
 import json
 import shutil
+import socket
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ import unittest
 from unittest import mock
 
 from scripts.review_links.browser_test_support import assert_status_states
-from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledger, run_cost, spend, spot_table
+from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledger, machines, run_cost, spend, spot_table
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import plan_identity, quota_requests
 from scripts.aws_target.control_test_support import TestClock
@@ -39,6 +40,12 @@ PRICE_REFUSAL_BODY = (
     'AWS refused the us-east-1 price read, because our AWS setup does not allow it yet. '
     + 'The step adds the permission. After 2 hours without the read, test runs on AWS can pick a region that costs more.'
 )
+
+
+def snapshot_for_you_line() -> str:
+    host = review_link.link_host()
+    port = conf.read('review_links').whole('server_port')
+    return f'\nFor you: http://{host}:{port}/console/?page=for-you'
 
 
 def table_texts(tables: spot_table.SpotTables) -> tuple[str, ...]:
@@ -79,17 +86,16 @@ class ControlTests(CostFixture):
         _ = (self.root / 'build_steps.conf').write_text('names.gate=gate\n')
         values_path = self.root / 'cloud_gate.conf'
         self.configure_gate("""spot_candidate_regions=us-east-1 us-west-1 us-east-1
-instance_types.default=c7a.4xlarge m7a.2xlarge
-price_compare_instance_types=m7a.8xlarge c7a.4xlarge
-gpu_instance_types=g6.2xlarge g4dn.xlarge
-hana_gpu_instance_types=g6.2xlarge g4dn.2xlarge
+machines=c7a.4xlarge cpu 16, m7a.2xlarge cpu 8, m7a.8xlarge cpu 32
+test_machines=g6.2xlarge gpu 8, g4dn.xlarge gpu 4, g4dn.2xlarge gpu 8
 gate_wait_usd_per_minute=0
 region_transfer_usd={"us-west-1":0.00015}
 """)
         values = conf.read(values_path)
         self.regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-        self.standard = values.words('instance_types.default')
-        self.compare = tuple(size for size in values.words('price_compare_instance_types') if size not in self.standard)
+        *standard, comparison = machines.listed('cpu', values)
+        self.standard = tuple(standard)
+        self.compare = (comparison,)
         self.gpu = ('g6.2xlarge', 'g4dn.xlarge', 'g4dn.2xlarge')
         self.sizes = (*self.standard, *self.compare, *self.gpu)
         self.quota = deploy.largest_gate_vcpus(self.sizes) * 3 + 1
@@ -98,6 +104,7 @@ region_transfer_usd={"us-west-1":0.00015}
             'AWS_SESSION_TOKEN': 'fixture-token', 'AWS_CONFIG_FILE': '/fixture/admin-config',
             'AWS_PROFILE': 'fixture-admin', 'AWS_DEFAULT_PROFILE': 'fixture-admin',
             'AWS_SHARED_CREDENTIALS_FILE': str(self.root / 'private-scaler'),
+            'REVIEW_LINKS_HOST': socket.gethostname(),
         }))
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
                                                 side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')))
@@ -686,6 +693,8 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual((standard.rows[0][1], f'{standard.values[0][1]:.4f}'), (usd, usd))
 
     def test_a_type_without_runs_borrows_the_times_of_its_vcpu_count(self) -> None:
+        self.configure_gate('machines=c7a.4xlarge cpu 16, m7a.2xlarge cpu 8, m7a.8xlarge cpu 32,'
+                            + ' c7a.8xlarge cpu 32, m7a.4xlarge cpu 16')
         home = self.regions[0]
         events: list[dict[str, object]] = []
         for attempt, size, box_s in (('eight', 'c7a.8xlarge', 240), ('four', 'c7a.4xlarge', 420)):
@@ -807,6 +816,9 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_paid_cells_name_why_no_bill_counts_and_the_cheapest_is_a_placement_type(self) -> None:
         self.assertEqual(self.snapshot(), 0)
         self.deploy_gate_zones()
+        atomic_file.write_text_atomic(self.state / 'gate-deployment.json',
+            json.dumps(ledger.mapping(cast(object, json.loads((self.state / 'gate-deployment.json').read_text())))
+                       | {'instance_types': list(self.standard)}))
         size, = self.compare
         home = self.regions[0]
         events: list[dict[str, object]] = []
@@ -949,7 +961,7 @@ region_transfer_usd={"us-west-1":0.00015}
             self.clock.advance(interval)
         self.assertEqual(len(self.notices), 1)
         key, text, timeout = self.notices[0]
-        self.assertEqual(text.body, PRICE_REFUSAL_BODY)
+        self.assertEqual(text.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
         self.assertEqual(text.action, AWS_READ_FIX_ACTION)
         self.assertEqual(timeout, conf.read(self.settings).number('snapshot_notification_timeout_s'))
         self.failure = ''
@@ -1273,6 +1285,43 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertEqual(self.snapshot(), 1)
         self.assertEqual(len(self.notices), 2)
 
+    def test_notice_sends_once_when_the_for_you_host_lookup_fails(self) -> None:
+        self.failure = 'describe-spot-price-history'
+        since = int(self.clock.now)
+        interval = conf.read(self.settings).whole('price_refresh_seconds')
+        with (mock.patch.object(review_link, 'link_host', side_effect=OSError('Fixture host unavailable.')),
+              redirect_stderr(StringIO())):
+            self.assertEqual(self.snapshot(), 1)
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], True)
+        (key, push, _), = self.notices
+        self.assertEqual(key, f'aws-spot-snapshot:{since}')
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
+
+        self.clock.advance(interval)
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.snapshot(), 1)
+        self.assertEqual(len(self.notices), 1)
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], True)
+
+        self.clock.advance(interval)
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.snapshot(), 1)
+        self.assertEqual(len(self.notices), 1)
+
+    def test_notice_sends_without_a_link_when_the_console_host_is_unavailable(self) -> None:
+        self.failure = 'describe-spot-price-history'
+        with (mock.patch.object(review_link, 'link_host', side_effect=OSError('Fixture host unavailable.')),
+              redirect_stderr(StringIO())):
+            self.assertEqual(self.snapshot(), 1)
+        (key, push, _), = self.notices
+        self.assertEqual(key, f'aws-spot-snapshot:{int(self.clock.now)}')
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
+        self.assertNotIn('for_you_url', push.values)
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], True)
+
     def test_other_failures_preserve_the_streak_without_claiming_a_notice(self) -> None:
         interval = conf.read(self.settings).whole('price_refresh_seconds')
         since = int(self.clock.now)
@@ -1346,19 +1395,23 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertTrue(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
         arguments = cast(list[str], run.call_args.args[0])
         send_script = Path(__file__).resolve().parents[1] / 'message/send.py'
-        self.assertEqual(arguments[:-1], [
+        self.assertEqual(arguments[:-4], [
             sys.executable, str(send_script), '--to', 'user', '--from', 'buildlog', '--need', 'note',
-            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak', '--value',
+            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak',
         ])
-        name, separator, value = arguments[-1].partition('=')
+        url = snapshot_for_you_line().removeprefix('\nFor you: ')
+        self.assertEqual(arguments[-4::2], ['--value', '--value'])
+        self.assertEqual(arguments[-1], f'for_you_url={url}')
+        name, separator, value = arguments[-3].partition('=')
         self.assertEqual((name, separator), ('failures', '='))
         expected_failures = [{'region': 'us-east-1', 'read': 'price'}]
         self.assertEqual(cast(object, json.loads(value)), expected_failures)
         self.assertEqual(push.title, 'AWS refused a price read')
         self.assertEqual(push.action, AWS_READ_FIX_ACTION)
-        self.assertEqual(set(push.values), {'failures'})
+        self.assertEqual(set(push.values), {'failures', 'for_you_url'})
+        self.assertEqual(push.values['for_you_url'], url)
         self.assertEqual(cast(object, json.loads(push.values['failures'])), expected_failures)
-        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
         self.assertEqual(run.call_args.kwargs['timeout'], timeout)
         with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fixture notice', timeout)):
             self.assertFalse(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
@@ -1373,7 +1426,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(push.body,
                          'AWS refused the price reads in us-east-1 and us-west-1, because our AWS setup does not allow them yet. '
                          + 'The step adds the permission. After 2 hours without the reads, '
-                         + 'test runs on AWS can pick a region that costs more.')
+                         + 'test runs on AWS can pick a region that costs more.' + snapshot_for_you_line())
         self.assertNotIn('DescribeSpotPriceHistory', push.body)
         self.assertNotIn(reason, push.body)
 
@@ -1388,7 +1441,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertIn(
             f'aws_target: snapshot {failure.region} {failure.read} unavailable: {failure.error}: {failure.reason}',
             log.getvalue().splitlines())
-        self.assertEqual(self.notices[0][1].body, PRICE_REFUSAL_BODY)
+        self.assertEqual(self.notices[0][1].body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
 
     def test_fresh_reply_without_an_offer_names_the_missing_price(self) -> None:
         self.omitted = self.gpu[-1]
@@ -1464,8 +1517,8 @@ class HoursCheckTests(CostFixture):
                        + '# range: 0.001..\nsnapshot_notification_timeout_s=5\n'
                        + '# range: 0..1\nbilled_hours_gap_max_ratio=0.15\n')
         self.configure_gate(
-                                 'instance_types.default=c7a.4xlarge\nprice_compare_instance_types=m7a.8xlarge\n'
-                                 + 'gpu_instance_types=g4dn.xlarge\nhana_gpu_instance_types=g6.2xlarge\n'
+                                 'machines=c7a.4xlarge cpu 16, m7a.8xlarge cpu 32\n'
+                                 + 'test_machines=g4dn.xlarge gpu 4, g6.2xlarge gpu 8\n'
                                  + 'spot_candidate_regions=us-east-1 us-east-2\n'
                                  + '# range: 0..100\ngate_wait_usd_per_minute=0\n'
                                  + 'unmeasured_region_extra_seconds={}\n# whole: 1..60\nlifetime_minutes=20\n')
@@ -1473,7 +1526,7 @@ class HoursCheckTests(CostFixture):
         configuration = conf.read(self.settings)
         self.home = configuration.text('region')
         self.other = 'us-east-2'
-        self.size = conf.read_or_repository('cloud_gate').words('instance_types.default')[0]
+        self.size = machines.listed('cpu')[0]
         workload = self.root / 'hana_aws.conf'
         text_setting(workload, 'region', self.other)
         text_setting(workload, 'instance_type', 'm7a.2xlarge')
@@ -1732,7 +1785,7 @@ class HoursCheckTests(CostFixture):
 
     def test_spot_table_shows_separate_hours_and_the_signed_difference(self) -> None:
         one, two = self.day(1), self.day(2)
-        gpu = conf.read_or_repository('cloud_gate').words('gpu_instance_types')[0]
+        gpu = machines.listed('gpu')[0]
         self.gate(self.size, self.home, one, 3600)
         self.gate(self.size, self.other, one, 1800)
         self.gate(gpu, self.home, two, 3600)

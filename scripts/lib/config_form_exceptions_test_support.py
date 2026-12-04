@@ -136,18 +136,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/accounts/accounts.py", "MODEL_TAIL_BLOCK_BYTES",
-        "Read each transcript tail in fixed chunks.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_EDGE_BYTES",
-        "Hash a fixed sample at each end of the cached prefix.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_CACHE_ENTRY_BYTES",
-        "Keep a fixed size ceiling for each cached scan entry.",
-    ),
-    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),
@@ -391,7 +379,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "lanes.natedev.widget-enhancements",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
-            "max_runs.natedev.cargo-liner",
             "peak_hold_seconds.test-affected",
             "program_first_peak_gib.hand-made",
             "program_first_peak_gib.rust-analyzer",

@@ -15,8 +15,8 @@ The showrunner keeps the order of merges.
 
 Set the latest status, next step and ETA of your own List item with this command.
 `the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
-A Working item requires a date, a date and time, or `Waiting for nate` as its ETA.
-The rule allows other ETA statuses with a Needs me, Blocked or Paused mark.
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
 Send the producer no message for this update.
 
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
@@ -227,7 +227,8 @@ Your text to nate while he is away follows this import:
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words> (type in the <name> tab)" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
     `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
@@ -328,9 +329,8 @@ Your text to nate while he is away follows this import:
   The count and `/next question` show the question.
   `update_registration.py answer` sends the answer to the unit (`/next` → question).
   A filed item stays on the list when `open_for_user` omits it.
-  It leaves only through `answer` or `withdraw`.
-  Use `update_registration.py withdraw --item <text>` when the cause of a filed item is gone.
-  It records no answer and relays nothing.
+  Answer the question or close it when its cause is gone.
+  Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
   A held item goes to the user only when it touches money, safety, product behavior the user sees, or an act that cannot be undone.

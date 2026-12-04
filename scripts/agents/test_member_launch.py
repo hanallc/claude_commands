@@ -48,7 +48,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
         self.unit.mkdir()
         self.registry = self.root / "models.conf"
         _ = self.registry.write_text("[production.claude]\ndirector=opus:xhigh\nshowrunner=opus:xhigh\n"
-                                     + "[direct.claude]\nimpl=opus:xhigh\n[producers]\nfixture=claude:opus:xhigh\n"
+                                     + "[direct.claude]\nimpl=opus:xhigh\n[producer_defaults]\nmodel=claude:opus:xhigh\n"
                                      + "[claude.agents]\nopus=xhigh\nfable=high\n")
         self.groups = self.root / "groups.json"
         _ = self.groups.write_text('{"units": "claude2"}')
@@ -234,7 +234,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[producers]\nfixture=codex:gpt-6.2-sol:medium\n"
+        _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"

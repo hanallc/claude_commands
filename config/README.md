@@ -102,6 +102,19 @@ the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
 
+`readers` in `config/live_settings.conf` lists the jobs to start for each config file.
+Each entry pairs a file stem with a reader name, as in `accounts:quota`.
+`/tune` starts each reader after it writes the value on natedev.
+Main synchronization, publish setup and promotion record the changed file stems before they move the live checkout.
+They start the readers after the checkout move and the restoration of waiting rows.
+On Linux, each reader runs in a transient systemd user service.
+On macOS, each reader runs in a detached process.
+The journal records pending readers by config stem, so a rebase preserves failed starts.
+Main synchronization retries those readers even when the checkout is current.
+The `aws-page` reader publishes the AWS page from saved readings and live settings.
+Each successful regional Spot reading saves the requested instance types, including types with no offers.
+The `builds-report` reader requests a refresh on the next Builds feed cycle.
+
 ## Checks
 
 `scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
@@ -462,9 +475,9 @@ The Hana guest reads its execution settings from these sources:
 ## aws_target.conf
 
 This file defines the AWS SSH builder target.
-`offload=off` disables builder routing and controller actions unless the external activation record overrides it.
+`enabled.mac=off` in `build_targets.conf` disables new Mac work.
 `build_targets.conf` lists the active SSH targets.
-Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend on `offload`.
+Cloud gates use `enabled.claude-aws` in `build_targets.conf`.
 
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
@@ -495,7 +508,20 @@ The installed account file supplies these settings:
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
-These include `instance_types.default`, `instance_types.allowed_for_testing`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
+These include `machines`, `test_machines`, `clone_url`, `lifetime_minutes`, and `module_time_limit_s`.
+They also include `cap.trial` and `attempt_allowance_usd`.
+Each machine entry gives its instance type, kind and vCPUs.
+Add `off` as the fourth word to exclude the type from new launches.
+The ledger still reads the kind and vCPUs of an off type.
+The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
+If the live file lacks one of these keys, the reader uses the value from the tested checkout.
+This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
+If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+An invalid live value also causes a refusal.
+It uses the cheapest live Spot offer within the cap.
+List order breaks an exact price tie.
+Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
@@ -514,7 +540,7 @@ The spending guard requires usable live spending settings through `ConfigRead.or
 A missing or malformed live limit refuses spending, even when committed history supplies a usable value.
 The guard compares the counted cost with `daily_limit_usd` and `monthly_limit_usd` directly. The count includes the fixed costs of the day and the reserve of the run that starts.
 Equality refuses deployment, starts and new admission. `limit_action=drain` rejects new work.
-`offload=off` disables ordinary builder accounting and controller AWS calls when no external activation record overrides it.
+The AWS controller uses the AWS target switches in `build_targets.conf`.
 Cloud gates still read account charges and enforce the spending caps.
 
 `accounting_zone` selects day and month boundaries, including clock changes.
@@ -708,23 +734,19 @@ The configured platform selects the mirror layout.
 
 ## build_targets.conf
 
+`enabled.<target>` controls new work on one target.
+`lanes.<target>.<repository>` sets the concurrent run limit.
+A missing lane or zero disables new work for that repository.
+The value `unlimited` permits any count.
+The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+The Mac Linux lane and native Mac lane use separate claims.
+`lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
+`lanes.exempt_unit` permits one unit to exceed a positive local run limit.
+Active claims can report completion after a switch or a lane turns off.
+
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
-
-`build_admission.conf` controls run limits through `max_runs.natedev.<repo>`, `gpu_test_slots`, and `cloud_gate_slots`.
-`max_runs.exempt_unit` names the unit that can exceed a positive repository limit.
-Mac routing uses `offload` in `mac_test.conf`. AWS routing uses `enabled` in `cloud_gate.conf` and `hana_aws.conf`.
-The machine watcher already reads `enabled.hana-aws`.
-Until routing uses the new keys, change `enabled.hana-aws` and `enabled` in `hana_aws.conf` together.
-
-The lane keys take effect when placement, launch, page, and provider readers move to the new keys.
-After that move, `enabled.<target>` controls new work on each target.
-`lanes.<target>.<repo>` sets the lane count for one repository on one target.
-A count of `0` or a missing lane closes the lane. A positive count limits concurrent runs.
-`unlimited` removes the lane limit. The `mac`, `mac-linux`, and `hana-aws` targets accept only `0` or `1`.
-`lanes.natedev.hana.gpu_tests` sets the separate count for Hana GPU tests on natedev.
-`lanes.exempt_unit` names the unit that can exceed a positive cap. Its runs count toward the cap.
 
 `gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
 The Hana gpu-gate wrapper uses the same rule.
@@ -1019,17 +1041,17 @@ The paired trial replaces the size/start trials.
 The setup checks compare plain tool commands on both hosts.
 These stages need no other source repository.
 `deploy.py up` stores routing activation in `~/.local/state/build-targets/aws/routing.json`.
-The controller and sender use this record before the tracked `offload` value.
+The controller and sender read this record for activation.
 The command edits no tracked file.
 
 ### Cloud gate regions
 
-`cloud_gate.conf` uses `enabled=on` for cloud gates.
-With `enabled=off`, gate jobs and targeted tests without a placement assignment run on natedev.
-`enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
+`enabled.claude-aws` in `build_targets.conf` controls cloud gates.
+With the scaler off, eligible gate jobs and targeted tests can use natedev.
+`enabled.hana-gpu` controls the pinned Hana GPU route.
 `hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
-`cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
 The list can include other regions that the account policy permits.
@@ -1041,9 +1063,15 @@ After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
 `hana_gpu_runs_per_region` limits concurrent Hana GPU runs in each region. The default is one.
-`gpu_test_slots` in `build_admission.conf` limits the total Hana GPU claims.
+`lanes.hana-gpu.hana` in `build_targets.conf` limits all Hana work on that target.
 The queue applies the regional limit to Hana GPU runs with `--region`.
-`hana_gpu_spot_max_usd_per_hour` caps the Spot price at 0.25 USD per hour for each Hana GPU type.
+The Hana lane needs a CPU machine and has a Spot cap of 0.25 USD per hour.
+The Hana GPU test lane needs a GPU machine and has the same cap.
+A GPU test counts in both lanes.
+The cap and kind use the `cap` and `needs` keys beside each lane.
+`hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` set caps for individual types.
+When a map is present, the lane uses only types in the map and applies the lower cap.
+The config retains `hana_gpu_instance_types` with the previous route settings. The lane reads `test_machines`.
 
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.

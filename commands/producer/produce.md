@@ -11,7 +11,7 @@ Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
 
 Use `resume <name>` to resume the same conversation in its tab in the `producers` herdr workspace.
-Read the family, model, and effort from `[producers].<name>` in `~/.claude/config/models.conf`.
+Read the family, model, and effort of all producers from `producer_defaults.model` in `~/.claude/config/models.conf`.
 Codex uses the workers account.
 Claude uses the producers account. If the producers group has no selection, use the showrunners account.
 
@@ -102,7 +102,7 @@ The When line then gives the time the item first went Delivered.
 When nate says a Delivered report item does not work, record it with this command:
 `the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
 The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
-Use `No time yet` only for an item less than one hour old.
+Use `No ETA yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
 Use `the_list.py update --id L<n>` to update your items in morty's folder.
@@ -111,9 +111,10 @@ A pause of a session, a unit or the studio changes no List item: not its state, 
 Run an `update` command from a List message as it is.
 Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 Only nate can change a Description that he saved in Studio.
-A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
+A Working item needs an owner and either a date or `No ETA yet`.
 Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
+Give a new ETA with `--clear-mark Paused` if you know the date.
 For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
 For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
 An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
@@ -179,7 +180,7 @@ Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
 Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
-If the question no longer applies, close it with `update_registration.py withdraw --key <question key>`.
+If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
 For usage analysis, use the report in `<producer_folder_root>/morty/tools/README.md`.
@@ -208,7 +209,7 @@ Your text to nate while he is away follows this import:
 
 ## Transfer
 
-Run `agents transfer <name> [--model MODEL --effort EFFORT]` in the session that takes the role.
-Give both options if that session's family differs from the configured family.
+Run `agents transfer <name>` in the session that takes the role.
+That session's family must match `producer_defaults.model`.
 The session restarts without an opening prompt.
 Read the old conversation with the printed `catch_up.py` command.

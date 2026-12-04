@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -43,12 +43,19 @@ def use_test_runs_parent(parent: PreparedTestRunsParent) -> None:
 
 
 def private_roots(folder: Path) -> dict[str, str]:
-    """Give a test run a session root and a showrunner state root in its own folder.
+    """Set the run folder and isolate test state below it.
 
-    Both roots are absent folders, so no test makes a live session folder or reads the live List.
-    The gate and the direct test start both use this default.
+    The run marker stays in the environment after a gate module consumes its lease.
+    Tests create the state folders when they need them.
     """
-    return {SESSION_ROOT_ENV: str(folder / "session"), STATE_ROOT_ENV: str(folder / "showrunner-state")}
+    return {
+        "TMPDIR": str(folder),
+        RUN_FOLDER_ENV: str(folder.resolve()),
+        build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
+        SESSION_ROOT_ENV: str(folder / "session"),
+        STATE_ROOT_ENV: str(folder / "showrunner-state"),
+        "XDG_STATE_HOME": str(folder / "state"),
+    }
 
 
 @contextmanager
@@ -64,14 +71,15 @@ def test_run_folder(
 
 @contextmanager
 def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
-    """Set TMPDIR and the private roots for one run, and restore the caller's values afterward."""
-    previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV, STATE_ROOT_ENV)}
+    """Set the private roots and restore the caller's environment at exit."""
     old_tempdir = tempfile.tempdir
-    request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
-    with build_folders.temporary_build_folder(request) as path, build_folders.mark_test_run_folder(path):
-        os.environ["TMPDIR"] = str(path)
-        os.environ[RUN_FOLDER_ENV] = str(path)
-        os.environ.update(private_roots(path))
+    request = build_folders.TestRunFolder(parent=build_folders.ExplicitBuildParent(parent))
+    with ExitStack() as marker, build_folders.temporary_build_folder(request) as path:
+        # Keep the mark until the folder's removal scan finishes.
+        marker.enter_context(build_folders.mark_test_run_folder(path))
+        roots = private_roots(path)
+        previous = {name: os.environ.get(name) for name in roots}
+        os.environ.update(roots)
         tempfile.tempdir = None
         try:
             yield path

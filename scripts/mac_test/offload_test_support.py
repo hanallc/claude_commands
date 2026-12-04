@@ -99,14 +99,13 @@ fi
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
-    _ = (directory / "build_targets.conf").write_text(
+    _ = write_config_fixture(directory / "build_targets.conf",
         "targets=mac\n"
         + "kind.mac=ssh\n"
         + "platform.mac=macos\n"
         + f"settings.mac={settings_name}\n"
         + UNREACHABLE_WAIT_LINES
         + stall_timeout_lines(stall_timeout_seconds),
-        encoding="utf-8",
     )
 
 
@@ -474,6 +473,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.bin_directory: Path = Path()
         self.config_path: Path = Path()
         self.result_path: Path = Path()
+        self.mac_enabled: str = "on"
         self.environment: dict[str, str] = {}
         self.config: dict[str, str] = {}
         self.fixture: CommandFixture = {
@@ -542,7 +542,6 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.config = {
             "mirror_root": "~/" + FIXTURE_MIRROR_ROOT,
             "mirror_busy_backoff_s": "120",
-            "offload": "on",
             "host": "mac",
             "connect_timeout_s": "6",
             "probe_timeout_s": "300",
@@ -686,29 +685,32 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             return ["--assignment-file", str(assignment_file)]
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
-        """End each unused grant of this test process, except the grant of episode keep.
+        """Cancel waits and unused grants from fixture assignment files.
 
-        Every in-process command has this process as its coordinator, and this process stays alive.
-        The service keeps one grant per Mac scope current (List 519), so an unused grant that never
-        ends makes the next grant for its scope wait for ever (List 737). A coordinator exit ends it.
-        A grant can also come after its command ended, for example after a busy attempt. So a
-        command that asks for a new grant ends the earlier grants first, and while it waits.
+        The fixture supplies these assignments without a Verify coordinator.
+        It must end the retry wait when the adapter command ends.
         """
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("unused fixture placements to end"), admission.loop_turn():
-            unused = [saved for key in admission.server.current_assignments.values()
-                      if (saved := admission.server.assignments.get(key)) is not None
-                      and saved.assignment.owner.pid == os.getpid() and saved.assignment.episode != keep
-                      and isinstance(saved.state, placement.CurrentAssignment)
-                      and isinstance(saved.permission, placement.PermissionAvailable)]
-            for saved in unused:
-                _ = admission.server.handle_request(wire.CancelPlacement(
-                    uuid.uuid4().hex, saved.assignment.episode, saved.assignment.owner, "the command ended"))
+            server = admission.server
+            waiting = cast(Callable[[wire.PlacementRequest], bool], getattr(server, "_placement_waiting"))
+            for episode, request in tuple(server.placement_requests.items()):
+                if (episode == keep or request.owner.pid != os.getpid()
+                        or not (self.root / f"assignment-{episode}.json").is_file()):
+                    continue
+                key = server.current_assignments.get(episode, "")
+                saved = server.assignments.get(key)
+                unused = (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                          and isinstance(saved.permission, placement.PermissionAvailable))
+                if unused or waiting(request):
+                    _ = server.handle_request(wire.CancelPlacement(
+                        uuid.uuid4().hex, episode, request.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
 
     def sync_config(self) -> None:
+        _ = write_config_fixture(self.config_path.with_name("build_targets.conf"), f"enabled.mac={self.mac_enabled}\n")
         ready = self.config_path.with_suffix(".ready")
         _ = write_config_fixture(ready, "".join(f"{name}={value}\n" for name, value in self.config.items()), template="mac_test")
         lines = ready.read_text().splitlines()
@@ -1028,9 +1030,12 @@ raise SystemExit(offload.main())
             command, cwd = HANA_COMMAND_PATTERN, HANA_CWD_PATTERN
         self.assertIn(f"mirror_command_pattern={shlex.quote(command)}\n", remote)
         self.assertIn(f"mirror_file_pattern={shlex.quote(cwd)}\n", remote)
-        self.assertIn('pgrep -u "$(id -u)" -f "$mirror_command_pattern"', remote)
-        self.assertIn('lsof -n -P -a -u "$(id -u)" -d cwd -Fpn', remote)
-        self.assertIn("awk -v pattern=\"$mirror_file_pattern\" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }'", remote)
+        self.assertIn('uid=$(id -u) || return 1', remote)
+        self.assertIn('pgrep -u "$uid" -f "$mirror_command_pattern"', remote)
+        self.assertIn('lsof -n -P -a -u "$uid" -d cwd -Fpn', remote)
+        self.assertIn('MAC_FILE_PATTERN="$mirror_file_pattern" awk', remote)
+        self.assertIn('/^p/ { pid = substr($0, 2) }', remote)
+        self.assertIn('$0 ~ ENVIRON["MAC_FILE_PATTERN"] { print pid }', remote)
         self.assertNotIn("pkill", remote)
         self.assertNotIn("PIPESTATUS", remote)
         self.assertNotIn(FIXTURE_MIRROR_ROOT + "/", remote.replace(FIXTURE_MIRROR_PATTERN + "/", ""))
