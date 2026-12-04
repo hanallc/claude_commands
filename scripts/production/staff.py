@@ -5005,8 +5005,11 @@ def _main(arguments: _Arguments) -> int:
         return 0
     if isinstance(result, StaffSnapshot):
         if arguments.json:
-            print(json.dumps({"rows": [row.to_json() for row in result.rows],
-                              "schema": result.schema, "pending_retire": list(result.pending_retire)}, sort_keys=True))
+            fields: dict[str, object] = {"rows": [row.to_json() for row in result.rows],
+                                         "schema": result.schema, "pending_retire": list(result.pending_retire)}
+            if result.review_sessions:
+                fields["review_sessions"] = result.review_sessions
+            print(json.dumps(fields, sort_keys=True))
         else:
             paths = _paths(list(result.rows))
             for row in sorted(result.rows, key=lambda row: paths[row.id]):
