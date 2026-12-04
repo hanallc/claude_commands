@@ -956,8 +956,12 @@ def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
 def _build_root_for_run(configured_root: Path) -> Path:
     """Use the private build root when the test configuration resolves to the live root."""
     if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
-            and configured_root.resolve() == _live_build_root()):
-        return run / "build"
+            and configured_root.resolve() == (live := _live_build_root())):
+        private = run / "build"
+        resolved = private.resolve()
+        if resolved == live or not path_within(resolved, run):
+            raise LiveBuildRootInTest(f"{private}: cannot use {resolved} as the private build root")
+        return private
     return configured_root
 
 
@@ -1835,6 +1839,9 @@ def may_remove_build_path(path: Path) -> bool:
 
 def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
     physical = path.resolve()
+    if ("CONF_DIR" in os.environ and active_test_run_folder() is not None
+            and path_within(_live_build_root(), physical)):
+        return False
     root = _root_for_paths(physical)
     if path_within(root, physical):
         # The run owner can remove its run folder after the lease ends.
@@ -1850,6 +1857,13 @@ def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
         except FileNotFoundError:
             return False
     return True
+
+
+def _may_remove_after_release(path: Path, *, owner_finished: bool) -> bool:
+    """Use the owner exception only when the marked run ends."""
+    if owner_finished and "CONF_DIR" in os.environ and path.resolve() == active_test_run_folder():
+        return _may_remove_build_path(path, owner_finished=True)
+    return may_remove_build_path(path)
 
 
 def may_remove_folder_tree(*paths: Path) -> bool:
@@ -2042,11 +2056,16 @@ class FixedFolderRemovalRules:
     lock_timing: build_folder_lock.ProbeTiming
 
     @classmethod
-    def read(cls) -> FixedFolderRemovalRules:
+    def read(
+        cls, *, effective_root: Path | Literal["resolve-effective-root"] = "resolve-effective-root",
+    ) -> FixedFolderRemovalRules:
+        """Read the rules and verify the root with an open directory."""
         settings = _settings()
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
-        build = _build_root_path(_build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT)))
+        if not isinstance(effective_root, Path):
+            effective_root = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT))
+        build = _build_root_path(effective_root)
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:
@@ -3501,7 +3520,7 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
             return _removal_lease_refusal(refusal)
         if not os.path.samestat(current, allocated):
             return FolderRemovalResult.CLEANUP_KEPT
-        if not stat.S_ISDIR(current.st_mode) or not _may_remove_build_path(path, owner_finished=owner_finished):
+        if not stat.S_ISDIR(current.st_mode) or not _may_remove_after_release(path, owner_finished=owner_finished):
             return FolderRemovalResult.PROTECTED
         stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True)
         if not isinstance(stage, HeldFolderRemovalLease):
@@ -4408,7 +4427,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                          transient_lock: bool = False,
                          before_stage: RemovalTreeAction | None = None,
                          owner_finished: bool = False, detailed_refusal: bool = False) -> FolderRemovalResult:
-    if not _may_remove_build_path(path, owner_finished=owner_finished):
+    if not _may_remove_after_release(path, owner_finished=owner_finished):
         return FolderRemovalResult.PROTECTED
     for _attempt in range(2):
         with ExitStack() as parents:

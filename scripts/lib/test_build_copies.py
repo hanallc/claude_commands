@@ -884,6 +884,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         temporary = self.make_temporary()
         rules = build_folders.FixedFolderRemovalRules.read()
         settings = conf.read_or_repository("build_folders")
+        effective_root = build_folders.build_root()
         with (
             mock.patch.object(build_folders, "_settings", return_value=settings),
             mock.patch.object(os, "open", side_effect=PermissionError("build root unreadable")),
@@ -891,7 +892,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             mock.patch.object(os, "stat", wraps=os.stat) as status,
         ):
             with self.assertRaisesRegex(build_folders.RemovalTreeChanged, "cannot open the build root"):
-                _ = build_folders.FixedFolderRemovalRules.read()
+                _ = build_folders.FixedFolderRemovalRules.read(effective_root=effective_root)
             status.assert_not_called()
             link_status.assert_not_called()
 

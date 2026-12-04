@@ -28,7 +28,7 @@ from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
-                         process_group, scratch, unit_runs)
+                         process_group, scratch, testing_folders, unit_runs)
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -1112,6 +1112,38 @@ class FolderFormTests(unittest.TestCase):
         (parent / "6.lock").touch()
         self.assertEqual(folders.ci_folders("hana"), [(2, parent / "2"), (10, parent / "10")])
 
+        live = self.root / "disk"
+        for linked in (False, True):
+            run = live / folders.TEST_RUNS_NAME / f"r{int(linked)}"
+            run.mkdir(parents=True)
+            private = run / "build"
+            with (self.subTest(linked=linked), folders.mark_test_run_folder(run),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+                if not linked:
+                    ci = private / "hana/ci/7"
+                    ci.mkdir(parents=True)
+                    self.assertEqual(folders.build_root(), private)
+                    self.assertEqual(folders.ci_folders("hana"), [(7, ci)])
+                    continue
+                private.symlink_to(live, target_is_directory=True)
+                readers: dict[str, Callable[[], object]] = {
+                    "root": folders.build_root,
+                    "CI": lambda: folders.ci_folders("hana"),
+                    "removal scan": folders.FixedFolderRemovalRules.read,
+                }
+                with mock.patch.object(os, "open", wraps=os.open) as opened:
+                    for operation, read in readers.items():
+                        with self.subTest(operation=operation), self.assertRaises(folders.LiveBuildRootInTest):
+                            _ = read()
+                    with (self.subTest(operation="claim"), self.assertRaises(folders.LiveBuildRootInTest),
+                          folders.build_folder_creation(run / "review-changes")):
+                        pass
+                with self.subTest(operation="live access"):
+                    opened_paths = [call.args[0] for call in opened.call_args_list]
+                    self.assertNotIn(private, opened_paths)
+                    self.assertNotIn(live, opened_paths)
+                    self.assertNotIn(live / ".build-claim-locks", list(live.iterdir()))
+
     def test_paths_refuse_invalid_components_and_numbers(self) -> None:
         for name in ("", ".", "..", "parent/child", "/absolute", "bad\x00name", "probe.lock", "probe.lease.json"):
             with self.subTest(name=name):
@@ -1161,6 +1193,20 @@ class FolderFormTests(unittest.TestCase):
                     with (self.assertRaises(folders.BuildFolderClaimHeld),
                           folders.build_folder_claim_lock(output, private, exclusive=True, create=False)):
                         self.fail("A second caller acquired the held claim.")
+
+        home = self.root / "account"
+        live = home / "build"
+        live.mkdir(parents=True)
+        parent = self.root / "private-runs"
+        parent.mkdir()
+        _ = write_config_fixture(self.config, "roots.build=~/build\nroots.build.natedev=~/build\n")
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with testing_folders.test_run_folder(testing_folders.PreparedTestRunsParent(parent)):
+                for path in (home, live):
+                    with self.subTest(protected=path):
+                        self.assertFalse(folders.may_remove_build_path(path))
+            self.assertEqual(list(parent.iterdir()), [])
 
     def test_parse_form_recognizes_only_complete_forms(self) -> None:
         forms: dict[Path, folders.FolderForm] = {
@@ -3206,8 +3252,8 @@ assert not loaded, loaded
                       self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
                       folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", sibling))):
                     pass
-        home = self.root / "guest-home"
-        home.mkdir()
+        system_root = conf.read(template / "build_folders.conf").value("roots.system", Path)
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="guest-home-", dir=system_root))).resolve()
         guest_config = self.root / "guest-config"
         guest_root = "roots.build=~/build\nroots.build.natedev=~/build\n"
         _ = write_config_fixture(guest_config / "build_folders.conf", guest_root)
