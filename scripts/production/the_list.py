@@ -7411,8 +7411,7 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             if number in anchor.related_to:
                 raise ListError(f"Item {number} is already linked.")
             link = SequenceLink(anchor.number, number, LinkOrder.RELATED)
-            combined = sorted({*links.group(item.number), *links.group(number), link})
-            proposed = _sequence_layout(combined, number, SequenceLinkIndex(combined).after_steps)
+            proposed = SequenceLinkIndex((*links.group(anchor.number), link)).steps(anchor.number)
             step = steps.index(column)
             if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
                 raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
@@ -7421,8 +7420,8 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
         return load(keeper, identity) if changed.number == item.number else item
 
 
-def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
-                            source: int, number: int) -> set[SequenceLink]:
+def sequence_links_after_unlink(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
+                                source: int, number: int) -> set[SequenceLink]:
     """Drop the shown links to the member and reconnect the remaining members."""
     kept = {link for link in group if not link.involves(number)}
     remaining = {member for link in group for member in (link.item, link.target)} - {number}
@@ -7460,7 +7459,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
     source = int(identity.removeprefix("L"))
     with _LockedListStore.hold(keeper) as store:
         current, _ = folder_sequence_links(keeper)
-        kept = _detach_sequence_member(keeper, group, source, number)
+        kept = sequence_links_after_unlink(keeper, group, source, number)
         changed_links = kept.symmetric_difference(group)
         owners = {link.item for link in changed_links}
         items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}

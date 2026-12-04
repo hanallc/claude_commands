@@ -5228,8 +5228,11 @@ class StudioSendHolds(send_hold.Holds):
         with self._lock:
             if not request_id or not self.has_hold(request_id):
                 for held in self.sequence_unlinks().get(target.folder, ()):
-                    if held.target == target:
-                        return self._join(request_id, held.hold)
+                    if held.target.number != target.number or held.target.removed_links != target.removed_links:
+                        continue
+                    if held.target.replacement_links() != target.replacement_links():
+                        raise ValueError("An unlink of this item already holds these links with different replacement links.")
+                    return self._join(request_id, held.hold)
             return self.hold(path, headers, body, seconds, request_id=request_id, validate_list=lambda: None)
 
     @override

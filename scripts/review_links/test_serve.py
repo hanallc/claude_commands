@@ -17004,6 +17004,46 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(reopened.sequence_unlinks(), {})
         self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
 
+    def test_sequence_unlink_joins_when_a_card_shows_an_extra_related_link(self) -> None:
+        keeper, before = self.list_keeper_item("Complete the first item")
+        _, after = self.list_keeper_item("Open the second item")
+        _, related = self.list_keeper_item("Keep the Related item")
+        dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,), "related_to": (related.number,)},
+                            source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, first = self.post_sequence_hold(keeper.id, after, before.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            status, state, joined = self.post_sequence_hold(keeper.id, before, before.number)
+            self.assertEqual((status, state, joined.get("hold")), (202, "held", first.get("hold")), joined)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        saved = the_list.load(keeper.id, after.id)
+        self.assertEqual(the_list.after_numbers(saved), ())
+        self.assertEqual(saved.related_to, (related.number,))
+
+    def test_sequence_unlink_refuses_to_join_when_replacement_links_differ(self) -> None:
+        keeper, first = self.list_keeper_item("Complete the first item")
+        _, middle = self.list_keeper_item("Unlink the middle item")
+        _, last = self.list_keeper_item("Keep the last item")
+        for before, after in ((first, middle), (middle, last)):
+            dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, held = self.post_sequence_hold(keeper.id, first, middle.number)
+            self.assertEqual((status, state), (202, "held"), held)
+            status, state, refused = self.post_sequence_hold(keeper.id, last, middle.number)
+            self.assertEqual((status, state), (400, "refused"), refused)
+            self.assertIn("replacement links", str(refused.get("reason")))
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        self.assertEqual(the_list.load(keeper.id, first.id).related_to, (last.number,))
+        self.assertEqual(the_list.load(keeper.id, last.id).related_to, ())
+
     def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
         _, target = self.list_keeper_item("Keep the other item")

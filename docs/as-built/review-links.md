@@ -2709,7 +2709,8 @@ The page sends the unlink to the server at once.
 The server holds it for `undo_seconds.remove`, which is five seconds by default.
 The general Undo setting does not change this time.
 Each item page that shows a link affected by the unlink hides the box until the server answers.
-A second tab that requests the same unlink joins the existing hold.
+A second tab joins the existing hold when both requests remove the same box and make the same link changes.
+The server refuses the second request when its replacement links differ.
 Undo in either tab cancels the hold and restores the box.
 A retry with the same request ID reads the same result after Undo.
 The page shows the reason if the server refuses the unlink.

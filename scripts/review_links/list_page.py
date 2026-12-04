@@ -1957,9 +1957,8 @@ class ListLinks:
     def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
         holds: dict[the_list.SequenceLink, list[HeldSequenceUnlink]] = {}
         for unlink in self.held_unlinks:
-            for edge in unlink.target.links:
-                if edge.involves(unlink.target.number):
-                    holds.setdefault(edge, []).append(unlink)
+            for edge in unlink.target.removed_links:
+                holds.setdefault(edge, []).append(unlink)
         return holds
 
     @cached_property
@@ -2072,11 +2071,21 @@ class HeldSequenceUnlink:
 
 @dataclass(frozen=True)
 class SequenceUnlinkTarget:
-    """Identify an unlink from any member of the same saved group."""
+    """Identify the member to unlink and the Sequence on the source card."""
 
     folder: Path
+    keeper: staff.StaffId
+    source: int
     number: int
     links: tuple[the_list.SequenceLink, ...]
+
+    @property
+    def removed_links(self) -> frozenset[the_list.SequenceLink]:
+        return frozenset(link for link in self.links if link.involves(self.number))
+
+    def replacement_links(self) -> set[the_list.SequenceLink]:
+        kept = the_list.sequence_links_after_unlink(self.keeper, self.links, self.source, self.number)
+        return kept.difference(self.links)
 
     @staticmethod
     def read(body: str) -> SequenceUnlinkTarget | None:
@@ -2085,7 +2094,8 @@ class SequenceUnlinkTarget:
         fields = list_action_fields(body)
         keeper, identity, _, _ = _list_request(fields)
         number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(the_list.list_folder_identity(keeper), number, links)
+        return SequenceUnlinkTarget(the_list.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
+                                    number, links)
 
 
 type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]

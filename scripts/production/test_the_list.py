@@ -485,9 +485,24 @@ class TheListTests(unittest.TestCase):
         links, _ = the_list.folder_sequence_links(MORTY.id)
         self.assertEqual(links.steps(anchor.number), ((3, 4, 5), (6,)))
         request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([1, "related", [3, 4, 5]]))
-        with self.assertRaisesRegex(the_list.ListError, "cannot run in parallel with all items in step 1"):
-            _ = the_list.save_sequence_add(MORTY.id, last.id, request)
+        _ = the_list.save_sequence_add(MORTY.id, last.id, request)
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(anchor.number), ((added.number, 3, 4, 5), (6,)))
+        self.assertEqual(links.steps(added.number), ((prior.number,), (added.number,)))
         self.assertEqual(the_list.load(MORTY.id, added.id).related_to, ())
+
+    def test_sequence_parallel_add_uses_the_link_owners_view(self) -> None:
+        before = self.add("Complete the first item")
+        anchor = self.add("Open the second item", changes={
+            "blocked_by": (the_list.ItemDependency(before.number, the_list.AFTER_CONDITION),)})
+        added = self.add("Add the third item", changes={"related_to": (before.number,)})
+        request = the_list.PageRequest(uuid4().hex, "sequence-add",
+                                       json.dumps([added.number, "related", [anchor.number]]))
+        saved = the_list.save_sequence_add(MORTY.id, anchor.id, request)
+        self.assertEqual(saved.related_to, (added.number,))
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(anchor.number), ((before.number,), (anchor.number, added.number)))
+        self.assertEqual(the_list.load(MORTY.id, added.id), added)
 
     def test_sequence_unlink_keeps_a_related_items_other_links(self) -> None:
         local = self.add("Keep the other local link")
