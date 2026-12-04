@@ -40,17 +40,19 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum
-from functools import cached_property
+from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
+from itertools import combinations
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -191,6 +193,15 @@ class NoWorkListItem(Enum):
 
 
 @dataclass(frozen=True)
+class ConflictingCheckpoints:
+    first: str
+    second: str
+
+
+type CheckpointWorkItem = WorkListItem | NoWorkListItem | ConflictingCheckpoints
+
+
+@dataclass(frozen=True)
 class InvalidFastTrackRange:
     text: str
 
@@ -206,7 +217,7 @@ class Visible:
     readiness: ReadyNow | AfterStep = ReadyNow()
     image: str = ""
     work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
-    fallback_items: tuple[WorkListItem, ...] = ()
+    fallback_items: tuple[WorkListItem | ConflictingCheckpoints, ...] = ()
     reason_items: FastTrackReferences = ()
 
     def how(self) -> str:
@@ -368,12 +379,15 @@ def _commit_work_item(message: str) -> WorkListItem | NoWorkListItem:
     return NoWorkListItem.UNNAMED
 
 
-def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWorkListItem) -> Visible:
+def _with_work_defaults(item: Visible, message: str, phase: CheckpointWorkItem) -> Visible:
     reason_items = _commit_fast_track_items(message)
     ambiguous = (isinstance(reason_items, InvalidFastTrackRange) or len(reason_items) > 1
                  or any("–" in entry for entry in reason_items))
-    defaults = () if ambiguous else tuple(candidate for candidate in (_commit_work_item(message), phase)
-                                          if isinstance(candidate, WorkListItem))
+    scope = re.match(r"[A-Za-z][A-Za-z0-9_-]*\(0*([1-9][0-9]*)\): ", message)
+    scoped_item = WorkListItem(f"L{scope[1]}") if scope else NoWorkListItem.UNNAMED
+    defaults = () if ambiguous else tuple(dict.fromkeys(
+        candidate for candidate in (_commit_work_item(message), scoped_item, phase)
+        if not isinstance(candidate, NoWorkListItem)))
     return replace(item, fallback_items=defaults, reason_items=reason_items if ambiguous else ())
 
 
@@ -1562,30 +1576,39 @@ class _ItemPublicationIntent:
 
 
 def _publication_intent(path: Path, production: Path, merged: str, items: Sequence[Visible], request_id: str, *,
-                        automatic_image: str) -> _ItemPublicationIntent:
+                        automatic_image: str, requested_item: WorkListItem | NoWorkListItem) -> _ItemPublicationIntent:
+    destination = (str(path.resolve()), str(production.resolve()), merged)
     changes = tuple(replace(item, image="") for item in items)
-    parts = (str(path.resolve()), str(production.resolve()), merged, changes)
-    digest = sha256(repr(parts).encode()).hexdigest()
+    request = tuple(replace(item, fallback_items=(), reason_items=(),
+                            work_item=requested_item if request_id else item.work_item) for item in changes)
+    digest = sha256(repr((*destination, request)).encode()).hexdigest()
+    legacy = sha256(repr((*destination, changes)).encode()).hexdigest()
+    digests = tuple(dict.fromkeys((digest, legacy)))
     folder = change_routing.review_root() / ".change-publication"
     if automatic_image:
         image_digest = sha256(automatic_image.encode()).hexdigest()
-        prefix = f"{digest}.{image_digest}"
-        matches = sorted(folder.glob(f"{prefix}.*.auto.json"))
+        matches = [saved for key in digests for saved in folder.glob(f"{key}.{image_digest}.*.auto.json")]
         if matches:
             if len(matches) != 1:
                 raise ChangeReviewError("Several automatic add requests are pending. Repeat with --request-id.")
             saved, = matches
             return _ItemPublicationIntent(saved, saved.name.split(".")[-3])
-        return _ItemPublicationIntent(folder / f"{prefix}.{request_id}.auto.json", request_id)
+        return _ItemPublicationIntent(folder / f"{digest}.{image_digest}.{request_id}.auto.json", request_id)
     if request_id:
-        matches = sorted(folder.glob(f"{digest}.*.{request_id}.auto.json"))
+        matches = [saved for key in digests for saved in folder.glob(f"{key}.*.{request_id}.auto.json")]
         if len(matches) > 1:
             raise ChangeReviewError(f"Several automatic adds use request ID {request_id}.")
-        old_automatic = folder / f"{digest}.{request_id}.auto.json"
-        saved = matches[0] if matches else (
-            old_automatic if record_store.saved_path_exists(old_automatic) else folder / f"{digest}.{request_id}.json")
-        return _ItemPublicationIntent(saved, request_id)
-    return _ItemPublicationIntent(folder / f"{digest}.json", request_id)
+        if matches:
+            return _ItemPublicationIntent(matches[0], request_id)
+        suffix = f".{request_id}.json"
+        names = [f"{key}.{request_id}.auto.json" for key in digests]
+    else:
+        suffix = ".json"
+        names = []
+    names.extend(f"{key}{suffix}" for key in digests)
+    saved = next((folder / name for name in names if record_store.saved_path_exists(folder / name)),
+                 folder / f"{digest}{suffix}")
+    return _ItemPublicationIntent(saved, request_id)
 
 
 def _pending_publication(intent: Path, path: Path, items: Sequence[Visible]) -> _PendingPublication:
@@ -1648,12 +1671,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 merge_changes: Sequence[PublicationChange] = (), added_at: datetime | None = None,
                 on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem,
                 readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "",
-                automatic_image: str = "") -> list[str]:
+                automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
+                ) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
     merge_changes supplies every change of this merge routed to this list.
     added_at puts the time of day after the date in the Merged cell.
+    requested_item identifies the explicit item for a manual add retry.
     """
     if not changes:
         return []
@@ -1813,7 +1838,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             if bind_items:
                 with _image_reference_lock():
                     publication = _publication_intent(path, production, merged, items, request_id,
-                                                      automatic_image=automatic_image)
+                                                      automatic_image=automatic_image, requested_item=requested_item)
                     intent, request_id = publication.path, publication.request_id
                     pending = _pending_publication(intent, path, items)
                     if pending.rows:
@@ -1885,9 +1910,18 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                     if isinstance(explicit, WorkListItem) and explicit.identity not in items:
                         warnings.append(f"change review: {key}: item cell {explicit.identity} names no List item.")
                         explicit = NoWorkListItem.UNNAMED
-                    work_item = (explicit if isinstance(explicit, WorkListItem) else next(
-                        (fallback for fallback in binding.fallback_items if fallback.identity in items),
-                        NoWorkListItem.UNNAMED))
+                    work_item = explicit
+                    if isinstance(work_item, NoWorkListItem):
+                        for fallback in binding.fallback_items:
+                            if isinstance(fallback, ConflictingCheckpoints):
+                                warnings.append(f"change review: {key}: checkpoints {fallback.first[:SHORT]} and "
+                                                + f"{fallback.second[:SHORT]} both carry the commit. No phase item.")
+                                continue
+                            if fallback.identity in items:
+                                work_item = fallback
+                                break
+                            if fallback != binding.work_item:
+                                warnings.append(f"change review: {key}: work item {fallback.identity} names no List item.")
                     holders = destinations.direct_links.get(key, set())
                     if isinstance(work_item, WorkListItem) and holders - {work_item.identity}:
                         raise ChangeReviewError(f"{work_item.identity}: another List item already holds {key}")
@@ -2465,10 +2499,49 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
     return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
+def _checkpoint_work_items(repo: Path, merge: str, ancestry: Mapping[str, tuple[str, ...]],
+                           checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, CheckpointWorkItem]:
+    """Find the nearest checkpoint unless unrelated checkpoints share the commit."""
+    claims = {sha: [sha] for sha in reversed(tuple(ancestry)) if sha in checkpoints}
+    merge_line: list[str] = []
+    if merge in checkpoints:
+        claims[merge] = [merge]
+        if ancestry:
+            merge_line = _git(repo, "show", "-s", "--format=%P", merge, "--").split()[1:2]
+    pending = deque((sha, sha) for sha in claims)
+    while pending:
+        child, checkpoint = pending.popleft()
+        for parent in (merge_line if child == merge else ancestry[child][:1]):
+            if parent in ancestry and parent not in checkpoints:
+                claims.setdefault(parent, []).append(checkpoint)
+                pending.append((parent, checkpoint))
+
+    @cache
+    def unrelated(first: str, second: str) -> bool:
+        return _git(repo, "merge-base", first, second).strip() not in (first, second)
+
+    @cache
+    def resolve(origins: tuple[str, ...]) -> CheckpointWorkItem:
+        for first, second in combinations(origins, 2):
+            if merge in (first, second):
+                continue
+            left, right = sorted((first, second))
+            if unrelated(left, right):
+                return ConflictingCheckpoints(first, second)
+        return checkpoints[origins[0]].work_item
+
+    return {sha: resolve(tuple(origins)) for sha, origins in claims.items()}
+
+
+_NO_CHECKPOINT_ITEMS: Mapping[str, CheckpointWorkItem] = MappingProxyType({})
+
+
 def publication_changes(commits: list[Commit], production: Path, *,
                         record: staff.StaffSnapshot | None = None,
                         known_producer: staff.StaffId | UnknownProducer = UNKNOWN_PRODUCER,
-                        recorded_producers: Mapping[str, tuple[staff.StaffId | UnknownProducer, str]] | None = None) -> list[PublicationChange]:
+                        recorded_producers: Mapping[str, tuple[staff.StaffId | UnknownProducer, str]] | None = None,
+                        checkpoint_items: Mapping[str, CheckpointWorkItem] = _NO_CHECKPOINT_ITEMS,
+                        ) -> list[PublicationChange]:
     """Use checkpoint owners first, then the producer recorded for this merge."""
     record = staff.snapshot() if record is None else record
     recorded = checkpoint_producers(record) if recorded_producers is None else recorded_producers
@@ -2489,7 +2562,7 @@ def publication_changes(commits: list[Commit], production: Path, *,
             identity = known_producer
         source = sources.get(identity) if isinstance(identity, str) else None
         name = source.name if source is not None else name
-        item = _with_work_defaults(item, commit.message, NoWorkListItem.UNNAMED)
+        item = _with_work_defaults(item, commit.message, checkpoint_items.get(commit.sha, NoWorkListItem.UNNAMED))
         changes.append(PublicationChange(item, source if source is not None else UnresolvedSource(), identity, commit.sha, name))
     return changes
 
@@ -2512,6 +2585,54 @@ def merge_commits(repo: Path, merge: str, *, excluded_refs: Sequence[str] = (),
         if include_merges or len(parents) < 2:
             commits.append(Commit(sha, message.split("\n", 1)[0], message, (), int(stamp), ancestry))
     return commits
+
+
+def _carrying_merge(repo: Path, commit: str, production: Path) -> str:
+    """Find where the merge branch first received the commit from a second parent."""
+    try:
+        branch = session_staff.production_merge_git(production, production.read_text(encoding="utf-8").splitlines()).branch
+    except (OSError, UnicodeError, Refusal):
+        branch = "main"
+    ref = f"refs/remotes/origin/{branch}"
+    if branch != "main" and subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref],
+                                          capture_output=True, check=False).returncode:
+        ref = "refs/remotes/origin/main"
+    history = _git(repo, "rev-list", "--topo-order", "--ancestry-path", "--parents", f"{commit}..{ref}", "--")
+    ancestry = {sha: parents for sha, *parents in map(str.split, history.splitlines())}
+    current = next(iter(ancestry), commit)
+    while parents := ancestry.get(current):
+        first, *incoming = parents
+        if first == commit:
+            break
+        if first not in ancestry:
+            if incoming and (incoming[0] == commit or incoming[0] in ancestry):
+                return current
+            break
+        current = first
+    return commit
+
+
+def _with_merged_work_item(repo: Path, merged: str, production: Path, item: Visible,
+                           record: staff.StaffSnapshot) -> Visible:
+    """Use the fields and checkpoint of the commit that carries the row."""
+    sha, message = _git(repo, "show", "-s", "--format=%H%x1f%B", merged, "--").split("\x1f", 1)
+    carrying = _carrying_merge(repo, sha, production)
+    commits = merge_commits(repo, carrying)
+    ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
+    checkpoint_items = _checkpoint_work_items(repo, carrying, ancestry, _recorded_checkpoints(record))
+    if item.change not in checkpoint_changes(message):
+        supplied = commits if carrying == sha else merge_commits(repo, sha)
+        match = next((commit for commit, entry in _checkpoint_entries(supplied) if entry.change == item.change), None)
+        if match is not None:
+            sha, message = match.sha, match.message
+    if isinstance(item.work_item, NoWorkListItem):
+        named = {entry.work_item for entry in entries(message) if isinstance(entry, Visible)
+                 and entry.change == item.change and isinstance(entry.work_item, WorkListItem)}
+        if len(named) > 1:
+            raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
+        if named:
+            item = replace(item, work_item=next(iter(named)))
+    return _with_work_defaults(item, message, checkpoint_items.get(sha, NoWorkListItem.UNNAMED))
 
 
 def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
@@ -5419,13 +5540,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     producers[checkpoint] = checkpoint_owner
                 parents = ancestry[checkpoint]
                 checkpoint = parents[0] if parents else ""
+        checkpoint_items = _checkpoint_work_items(repo, merge, ancestry, checkpoints)
         for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
-                                          recorded_producers=producers):
-            saved_checkpoint = checkpoints.get(change.checkpoint)
-            if (saved_checkpoint is not None and isinstance(saved_checkpoint.work_item, WorkListItem)
-                    and not change.item.reason_items):
-                change = replace(change, item=replace(
-                    change.item, fallback_items=(*change.item.fallback_items, saved_checkpoint.work_item)))
+                                          recorded_producers=producers, checkpoint_items=checkpoint_items):
             readiness = change.item.readiness
             if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
                 matched_step = True
@@ -5954,19 +6071,12 @@ def _run(options: CommandLine) -> int:
                 _require_main(repo, merged)
             path = _list(options)
             item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
-            work_item = NoWorkListItem.UNNAMED
-            message = _git(repo, "show", "-s", "--format=%B", merged, "--") if merged else ""
-            if options.item:
-                work_item = _work_item(options.item.strip(), "--item")
-            elif merged:
-                named = {entry.work_item for entry in entries(message) if isinstance(entry, Visible)
-                         and entry.change == item.change and isinstance(entry.work_item, WorkListItem)}
-                if len(named) > 1:
-                    raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
-                work_item = next(iter(named)) if named else NoWorkListItem.UNNAMED
-            phase = _recorded_checkpoints(staff.snapshot()).get(_git(repo, "rev-parse", "--verify", f"{merged}^{{commit}}")) if merged else None
-            item = _with_work_defaults(replace(item, work_item=work_item), message,
-                                       phase.work_item if phase is not None else NoWorkListItem.UNNAMED)
+            record = staff.snapshot()
+            production = production_doc(options.production, record=record)
+            requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
+            item = replace(item, work_item=requested_item)
+            if merged:
+                item = _with_merged_work_item(repo, merged, production, item, record)
             automatic_image = ""
             if options.image or options.output:
                 if options.request_id:
@@ -5974,11 +6084,11 @@ def _run(options: CommandLine) -> int:
                 else:
                     identity, automatic_image = _register_automatic_image(options.image, options.output)
                 item = replace(item, image=identity)
-            record = staff.snapshot()
             stamp = now()
-            rows = append_rows(path, [item], stamp.date(), merged, production_doc(options.production), rank,
+            rows = append_rows(path, [item], stamp.date(), merged, production, rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
-                               bind_items=True, request_id=request_id, automatic_image=automatic_image)
+                               bind_items=True, request_id=request_id, automatic_image=automatic_image,
+                               requested_item=requested_item)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):
