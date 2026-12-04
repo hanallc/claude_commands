@@ -2686,20 +2686,23 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
 
 
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
-    """Clear a failure only if it predates the successful probe."""
+    """Save the successful answer. Clear only failures that predate the probe."""
     backoff = eligibility.backoff_path(target)
     mark = backoff.parent / "failed_probe"
+    changed = False
     try:
         with claim_state.locked(mark.parent / PROBE_RESULT_LOCK_NAME, wait=False):
             for path in (mark, backoff):
                 try:
                     if path.stat().st_mtime_ns >= probe_started_ns:
-                        return
+                        break
                 except FileNotFoundError:
                     continue
-            changed = mark.exists()
-            mark.unlink(missing_ok=True)
-            backoff.unlink(missing_ok=True)
+            else:
+                changed = mark.exists()
+                mark.unlink(missing_ok=True)
+                backoff.unlink(missing_ok=True)
+            write_text_atomic(backoff.with_name("last_probe_answer"), f"{time.time()}\n", new_file_mode=0o600)
     except BlockingIOError:
         return
     if changed:

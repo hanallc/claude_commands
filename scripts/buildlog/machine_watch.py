@@ -255,7 +255,7 @@ def refused_credential() -> Outage | Usable:
 
 
 def _guest_failure_pending() -> bool:
-    """A successful guest probe retires its older failure records."""
+    """Keep a failed probe visible after its retry window expires."""
     from scripts.mac_test import eligibility
 
     backoff = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET)
@@ -268,6 +268,29 @@ def _guest_failure_pending() -> bool:
             return True
         return True
     return False
+
+
+@dataclass(frozen=True)
+class _FreshGuestAnswer:
+    at: float
+
+
+@dataclass(frozen=True)
+class _NoFreshGuestAnswer:
+    """The watch has no saved guest answer after the outage started."""
+
+
+def _guest_answer_after(since: float) -> _FreshGuestAnswer | _NoFreshGuestAnswer:
+    from scripts.mac_test import eligibility
+
+    path = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET).with_name("last_probe_answer")
+    try:
+        answered = float(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _NoFreshGuestAnswer()
+    if math.isfinite(answered) and answered > since:
+        return _FreshGuestAnswer(answered)
+    return _NoFreshGuestAnswer()
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
@@ -547,6 +570,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
     """Apply the one rule to one machine."""
     from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
     from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
     if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
@@ -560,8 +584,19 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
         path.unlink(missing_ok=True)
         return
+    saved = read_notice(path)
+    awaiting_guest_answer = False
+    if target.name == MAC_LINUX_TARGET and not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.PUSH:
+        answer = _guest_answer_after(saved["since"])
+        if isinstance(answer, _FreshGuestAnswer):
+            saved = NO_SAVED_NOTICE
+            now = max(now, answer.at)
+        else:
+            awaiting_guest_answer = True
     transport = transport_for(target)
     reading = read_machine(target, transport, paths, now)
+    if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
+        reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):
         return
     if isinstance(reading, NoOutage):
@@ -570,7 +605,6 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
     # One outage sends one notice. Only the end of the outage, a change of notice kind, or a machine that is off on
     # purpose clears "sent". A lost or unreadable state file can send one more notice for the same outage.
     kind = notice_kind(transport, reading.cause)
-    saved = read_notice(path)
     kept = saved if not isinstance(saved, NoSavedNotice) and saved["kind"] is kind else NO_SAVED_NOTICE
     if isinstance(reading.since, FirstSeen):
         since = now if isinstance(kept, NoSavedNotice) else kept["since"]
@@ -617,7 +651,7 @@ def cleared(machine: str, since: float) -> bool:
         return False
     if saved["kind"] is not NoticeKind.PUSH or int(saved["since"]) != int(since):
         return True
-    return machine == MAC_LINUX_TARGET and not _guest_failure_pending()
+    return machine == MAC_LINUX_TARGET and isinstance(_guest_answer_after(saved["since"]), _FreshGuestAnswer)
 
 
 def main(args: list[str]) -> int:

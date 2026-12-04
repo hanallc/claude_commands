@@ -3604,13 +3604,36 @@ with (patch.object(conf, 'read', read_config),
         backoff = eligibility.backoff_path(mac_linux.TARGET)
         self.assertTrue(backoff.is_file())
         commit = 'a' * 40
-        good = subprocess.CompletedProcess(['ssh'], 0, commit + '\n', '')
+        good = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\n' + commit + '\n', '')
         with patch.object(mac_linux, 'run_guest_ssh', return_value=good) as ssh:
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain(commit))
             cleared_after_first = not backoff.exists()
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain(commit))
         self.assertEqual(ssh.call_count, 2, 'Both guest main reads must use SSH.')
         self.assertTrue(cleared_after_first, 'The first good answer left the backoff record.')
+
+        mac_shell = self.root / 'mac-without-ssh'
+        self.executable(mac_shell, '#!/bin/sh\nprintf "ssh: command not found\\n" >&2\nexit 127\n')
+        binaries = self.root / 'without-bwrap'
+        binaries.mkdir()
+        for name in ('bash', 'id'):
+            executable = shutil.which(name)
+            assert executable is not None
+            (binaries / name).symlink_to(executable)
+        for case, environment, expected in (
+            ('Mac SSH did not start', {'FIXTURE_MAC_SHELL': str(mac_shell)}, eligibility.ACTIVE_BACKOFF),
+            ('guest lacks bwrap', {'FIXTURE_GUEST_PATH': str(binaries)}, eligibility.NO_BACKOFF),
+        ):
+            with self.subTest(case=case), patch.dict(os.environ, environment):
+                expired = time.time() - 1
+                offload.write_backoff(expired, mac_linux.TARGET, strict=True)
+                if case == 'Mac SSH did not start':
+                    proof = mac_linux.recover_guest_launch(settings, 'fixture')
+                    self.assertEqual(proof, mac_linux.GuestEndPending('ssh: command not found'))
+                else:
+                    with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'bwrap is absent from the guest PATH'):
+                        _ = mac_linux.read_guest_main(settings)
+                self.assertIs(eligibility.read_backoff(expired - 1, mac_linux.TARGET), expected)
 
     def test_route_records_backoff_for_a_guest_outside_the_placement_lists(self) -> None:
         _ = write_config_fixture(self.registry, 'targets=hana-aws,mac,natedev\npinned_targets=hana-gpu\n')

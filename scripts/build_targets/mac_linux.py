@@ -727,26 +727,29 @@ def record_guest_probe_failure(error: BaseException) -> None:
 
 
 @contextmanager
-def guest_probe() -> Generator[None]:
+def guest_probe() -> Generator[Callable[[], None]]:
     """Use the same backoff for placement and background recovery."""
     from scripts.mac_test import offload
 
     started_ns = time_ns()
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
+
+    def record_answer() -> None:
+        with suppress(OSError):
+            offload.record_reachable(TARGET, probe_started_ns=started_ns)
+
     try:
-        yield
+        yield record_answer
     except GuestConnectionFailed as error:
         record_guest_probe_failure(error)
         raise
-    else:
-        with suppress(OSError):
-            offload.record_reachable(TARGET, probe_started_ns=started_ns)
 
 
 def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
                     runner: GuestSshRunner | None = None, placement_probe: bool = False) -> GuestMain | EmptyGuestMain:
-    shell = guest_shell(settings) + '''
+    answer = 'mac-linux guest shell answered'
+    shell = f'printf "%s\\n" {shlex.quote(answer)}\n' + guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
     exit 127
@@ -756,14 +759,17 @@ if [ -f "$checkout/.git/HEAD" ]; then
 fi'''
     command = settings.command(shell)
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
-    with guest_probe():
+    with guest_probe() as record_answer:
         reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
                                                                    runner=runner),
                                     deadline, attempt_limit=settings.connect_attempt_limit, placement_probe=placement_probe)
+        output = reply.stdout.removeprefix(answer + '\n')
+        if output != reply.stdout:
+            record_answer()
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
             raise failure(f'guest main probe exited {reply.returncode}: {reply.stderr.strip() or "no diagnostic"}')
-        commit = reply.stdout.strip()
+        commit = output.strip()
         if not commit:
             return EmptyGuestMain()
         if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit) is None:
