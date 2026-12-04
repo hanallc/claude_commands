@@ -157,6 +157,8 @@ Claude has null credits and `use_credits: false`.
 Codex `use_credits` is true only when `codex_credit_accounts` in `config/accounts.conf` names the account.
 
 On the console Accounts page, Claude credits show the reported credit use and any available USD balance, spend, and limit.
+The **resets** column shows available Fable resets for Claude and available reset credits for Codex.
+A dash means the count is unknown.
 Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
 The default is `all`. Use `none` for an empty list.
 Use `all` and `none` alone. Saves reject mixed or invalid values.
@@ -483,6 +485,14 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+The Accounts page shows a Moves card while a move runs.
+Use **Close** on the card to hide it. The move continues.
+The Moves icon shows a dot and the number of running moves in its title.
+Open the Moves dialog to see each running move's progress in the result column.
+Use **Show** in that row to open the full card again.
+When the move ends, its row shows the result and **Clear**.
+The card expires 10 minutes after the move ends.
 
 Use `agents stop-move GROUP` or the **Stop move** button in the Accounts page Moves view.
 Both stop the running moves for the group.

@@ -1599,11 +1599,12 @@ Each run also closes the open List item of each record closed without an approva
 A rerun files only the records that still have no item.
 The item has the standard item buttons and no Approve or Decline.
 While the record is open, a close of the item records the decline.
-An efficiency line becomes `declined` in the ledger; a proposal gets the answer `declined` with the closing words.
+After an efficiency item closes, the command writes `declined` to the ledger and records the decline in the Review log.
+A proposal close records `declined` with the closing words.
 While the record is open, a new owner of the item records Approve with the owner's name in the Review log.
 A proposal assigned to a unit director is approved for that unit, as Approve on the Review card does.
 An approved record keeps its item open, and a later close keeps the approval.
-A final ledger outcome closes an efficiency item, so a recorded `accepted` closes it at once.
+The `candidates.py outcome` command also closes the efficiency item when it records a final outcome such as `accepted`.
 A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
 The ledger line or the proposal issue stays the record and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
@@ -2627,7 +2628,9 @@ A step with two or more items shows **In parallel**. A note says the next item s
 The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
 `the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
 Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
-The item number is the link. The title follows it in plain text.
+The item number is the link. The title follows it.
+In Linked items, the type icon appears before the title. An item with no type has no icon or extra space.
+Hover over the icon or focus it with the keyboard to see the type name.
 State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
 `the_list.reached_main` is the one rule for this mark.
 An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.
@@ -3404,11 +3407,13 @@ Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+An **Answered** Question offers **Mark read** after its unread mark clears.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
+Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
@@ -3659,8 +3664,9 @@ The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
+Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
 For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
-The question message also includes the title and the look-for points.
+The question message also includes the title, the look-for points and the same change line.
 For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
@@ -3857,29 +3863,48 @@ A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
 Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
 Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
-If neither field names an item, publication uses a recorded phase ID such as `l123` or `l123b`.
+If neither field names an item, use the first number in the recorded phase ID, such as `L123`, `l123b`, or `l123p2`.
 For a manual row, pass `change_review.py add --item L123`.
 With `--merged`, `add` uses the matching change row's item before the commit default.
-Fast-track writes `Change-Review-Item: L123` when its reason starts with `List 123:` or `List item 123:`.
-Publication also reads these prefixes in older fast-track commits.
+Fast-track writes `Change-Review-Item: L123` when its reason names one item.
+Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
+Publication also reads these forms in older fast-track commits.
+The reason must start with an item reference that begins with `List` or `Item`.
+References, parenthesized notes, and list separators can continue the list.
+Outside a note, the first other word or colon ends the list.
+A bare item ID must be a separate word with uppercase `L` directly before the digits.
+A range needs a dash with no spaces and an end above its start.
+An invalid range names no item and gives a warning.
+Each row needs its own item when the reason names a range or several items.
+This includes `Items 1671-1673:`, `List 123, 124:`, and `List 123 (with List 124):`.
+A row without its own item gets a separate item. The warning names the items in the reason.
 Publication attaches each review key to the named work item and saves that number in the row.
 The work item can contain many review keys and can be Closed.
 The link preserves the unread state of a Closed item.
-If the named item is unavailable or another item already holds the key, publication leaves the cell empty and reports the reason.
+If the row names an unavailable item, publication reports the bad cell and tries the commit default and the phase.
+If another item already holds the key, publication reports the conflict and leaves the cell empty.
 When work has no named item, publication uses a direct `ListItem.reviews` key that identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
 This also applies when the named item already holds the old key.
 If an existing link is ambiguous, publication leaves the Item cell empty and reports the conflict.
 Publication creates a separate item when the work has no named item and no item holds its key.
-A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A second edit saves the item number. If that edit fails, publication removes the links it added and retains other List edits.
+Repeat the command to finish publication after a failed write or an interrupted process.
+The retry checks the Review Item cell and the List link before it clears the pending publication.
 A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
+Pass `--list PATH` for a Review file outside the configured Review folder.
 The command moves the link to the work item and updates the Review Item cell.
 The command preserves the work item's state and unread flag.
-The command removes the separate item only if it still matches its original publication and no other record refers to it.
-The command checks the configured Review folder and the Review files named by registered productions.
-The command refuses the move if it cannot read or validate a discovered Review file.
-A failed write restores the original files.
-A repeat of the same command keeps a completed move.
+The command refuses a separate item with Nate's answer or verdict. It also refuses a verdict saved only on the Review row.
+If Nate only read the change, the move writes a `Read change OWNER/C123` line in the work item's log.
+The command refuses the entire move if the separate item has unrelated activity or another saved record refers to it.
+The command checks the configured Review folder, sibling lists, production documents, and registered external Review files.
+It also checks Review files tracked in the Git repository that contains the configured Review folder.
+The command cannot find an untracked Review file outside these sources if it predates the registry.
+The command refuses the entire move if it cannot read or validate a discovered Review file.
+A failed write restores the original files when possible.
+If the command cannot restore the separate item, it retains the saved work item and Review row.
+Repeat the command to finish the move or its pending commit. The commit includes only the move's Review changes.
 A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
@@ -3936,20 +3961,20 @@ An open Studio item shows the changes that name the item and have a saved link o
 The Changes heading counts Works verdicts as closed.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
-The Verdict column shows a green thumbs-up for Works, a red thumbs-down for Does not work, or **Waiting for you**.
-A change that waits for nate shows a button row under it: **Works**, **Does not work**, **Ask showrunner to check**, **Ask question** and **Send feedback**.
-A change with a verdict shows the same row when you expand it, so you can change the verdict.
-**Works** and **Does not work** set or change a verdict without expanding the change.
-They send the text in **Your words** with the verdict.
-The other three buttons expand the change card and put the cursor in its comment box.
-The Studio loads a Review card when the user opens its change row.
+The Verdict column has three icon buttons with labels that show on hover and focus.
+Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
+An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
+The thumbs set or change a verdict without opening the change card.
+The thumbs-down button saves the words from the item box. An empty box saves a verdict without words.
+The first reply or a late receipt clears the submitted words if the item box still has them.
+The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
+**Showrunner checks** opens the change card and puts the cursor in its comment box.
+The user can also open the Review card from the change title.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
-The blue check icon stays visible until the showrunner saves a verdict.
-**Send feedback** saves and sends the words without changing the state of the change or the List item.
-**Ask question** keeps the question and answer with the change.
-The question and answer appear between the Review log and **Your words**.
-A new question keeps the previous answer unread.
+The studio icon stays blue until a verdict ends the check.
+The Review card shows the question and answer between the Review log and **Your words**.
+An unread reply shows **New answer** on the List item.
 **Mark read** on the List item clears the linked answers that the page showed.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.

@@ -4117,7 +4117,11 @@ $("kill-form").addEventListener("submit", async event => {
   await refreshKill();
 });
 
-const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"});
+const RUN_COST_FORMAT_DIGITS = 3;
+const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {
+  style:"currency", currency:"USD",
+  minimumFractionDigits:RUN_COST_FORMAT_DIGITS, maximumFractionDigits:RUN_COST_FORMAT_DIGITS,
+});
 let runningCostTimer;
 let runningRows = {origins:new Map(), displays:new Map(), previewOnly:new Set()};
 function runningCostsAreLive() {
