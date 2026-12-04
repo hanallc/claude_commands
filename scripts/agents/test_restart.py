@@ -64,6 +64,7 @@ from scripts.worktree import worktree_links
 from scripts.herdr.fake_herdr import herdr_listener
 from scripts.direct import pass_record, progress_history
 from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
+from scripts.agents.stop_results import StopResult
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -5578,6 +5579,27 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         stopped.assert_not_called()
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("terminal is unknown", errors.getvalue())
+
+    def test_director_stop_ends_the_restore_record_after_exit(self) -> None:
+        row = self.rows[0]
+        identity = str(row.current_session)
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": identity}
+        with (patch.object(pane_launch, "reference_panes", return_value=[pane]),
+              patch.object(herdr, "check_target", return_value=True),
+              patch.object(pane_record, "end") as ended, redirect_stderr(io.StringIO())):
+            def stop(session: str, *, deadline: float) -> StopResult:
+                self.assertEqual(session, identity)
+                self.assertEqual(deadline, math.inf)
+                ended.assert_not_called()
+                return result
+
+            with patch.object(stop_resume, "stop", side_effect=stop):
+                result = stop_resume.StopFailed(identity, "fixture signal refusal")
+                self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
+                ended.assert_not_called()
+                result = stop_resume.Stopped(identity, 123)
+                self.assertTrue(restart.stop_row(row, herdr.Herdr("agents")))
+        ended.assert_called_once()
 
     def test_restart_all_skips_a_stop_when_the_pane_runs_another_conversation(self) -> None:
         with (patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(

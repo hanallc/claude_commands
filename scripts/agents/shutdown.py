@@ -540,6 +540,7 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     except (OSError, ValueError, RuntimeError) as error:
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
+    accepted = accepted or text == review_hold.PAUSE_NOTICE and result["kind"] == "queued"
     if not accepted:
         purpose = "pause notice" if text == review_hold.PAUSE_NOTICE else "continuation delivery"
         print(f"anomaly: {row.name}: {purpose}: {result}", file=sys.stderr)
@@ -793,7 +794,7 @@ def _lifecycle(options: CommandLine) -> int:
                 held = staff.exit(str(row.id), why)
         else:
             notice = _message(row, review_hold.PAUSE_NOTICE)
-            if not restart_support.message_was_delivered(notice):
+            if notice["kind"] != "queued" and not restart_support.message_was_delivered(notice):
                 code = max(code, 1)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code

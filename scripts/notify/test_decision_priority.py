@@ -35,7 +35,7 @@ class DecisionPriorityTests(unittest.TestCase):
 
     def configure(self, seconds: int) -> None:
         _ = (self.root / "send.conf").write_text(
-            f"# range: 0.001..\ndecision_high_priority_window_seconds={seconds}\n")
+            f"# range: 0.001..\ndecision_high_priority_window_seconds={seconds}\nsession_batch_minutes=15\n")
 
     def test_decision_deadline_window_includes_its_upper_boundary_only(self) -> None:
         for offset, expected in ((3600, "0"), (1800, "1"), (1, "1"), (0, "0"), (-1, "0")):

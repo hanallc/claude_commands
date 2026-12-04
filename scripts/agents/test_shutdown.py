@@ -464,21 +464,21 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(world.stops, [child.current_session])
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
-    def test_pause_reports_a_saved_pause_and_failed_group_notice(self) -> None:
+    def test_pause_reports_success_when_the_offline_notice_is_queued(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
-        failed = {"kind": "rejected", "reason": "director group: fixture transport failure"}
+        queued = {"kind": "queued", "reason": "the director is offline"}
         with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(stop_resume, "stop_unit_workers", return_value=()),
-              patch.object(restart_support, "send_message", return_value=failed),
+              patch.object(restart_support, "send_message", return_value=queued) as send_notice,
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 1)
+            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 0)
         paused = staff.by_id(director.id)
         assert paused is not None
         self.assertIsInstance(paused.paused, staff.Paused)
         self.assertEqual(output.getvalue(), "selected: paused\n")
-        self.assertIn("pause notice", errors.getvalue())
-        self.assertIn("fixture transport failure", errors.getvalue())
+        self.assertEqual(errors.getvalue(), "")
+        send_notice.assert_called_once()
 
     def test_stopped_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")

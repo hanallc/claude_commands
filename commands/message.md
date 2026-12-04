@@ -32,11 +32,12 @@ Send faults, blocks, and nate's own words at once.
   The delay starts at the first kept message or nate's last typed input in the producer's tab, whichever is later.
   A peer prompt leaves the release time unchanged.
 - A showrunner, unit director, or producer can send a message to a director group.
-  The sender uses its own staff identity and omits `--from`.
+  Omit `--from` or give your own staff name.
   The recipient is a live Claude showrunner or unit director with a confirmed socket.
   The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
   The group arrives in one message with each sender and sent time.
-  Urgent messages, explicit socket addresses, and `--once-per-key` use direct delivery.
+  Urgent messages, explicit socket addresses, and messages with `--key` bypass the group.
+  A group waits while nate types in a showrunner's session.
   The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
   If the next message would exceed the group limit, the current group sends first.
 - Use `send.py --urgent` or start the text with `URGENT:` when nate must act before a merge, data loss, or stall.
@@ -54,6 +55,7 @@ Send faults, blocks, and nate's own words at once.
 - For staff workers, unit-director and showrunner relationships, or the other machine, run `~/.claude/scripts/lib/py ~/.claude/scripts/message/roster.py`; `--json` gives `entries` and `problems`.
   The roster hides closed workers by default; `--all` includes them.
 - Send to a roster address with `send.py --to <address> --from "<your session name>" --text "<message>"`.
+  Omit `--from` or give your own staff name when you send as yourself.
   Use `session:<id>` for Claude, `worker:<unit>/<short name>` for staff workers, or `codex:<thread id>` for Codex daemon sessions.
   A unique name also works.
   Addresses find their machine without `--machine`.

@@ -3178,7 +3178,8 @@ class StopResumeTests(unittest.TestCase):
                                  "agent_session": {"kind": "id", "value": "sid-beta"}})
         pane_record.write("agents", second)
 
-    def alive_until_kill(self, _pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+    def alive_until_kill(self, _pid: int, _generation: str, **_limits: float
+                        ) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
 
@@ -4367,47 +4368,70 @@ class StopResumeTests(unittest.TestCase):
         self.assertGreater(self.process.call_count, 4)
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
 
-    def test_account_move_releases_the_director_group_before_signalling(self) -> None:
+    def test_account_move_releases_the_director_group_after_the_process_exits(self) -> None:
         identity = self.entry["session_id"]
-        key = review_hold.BatchRecipientKey.director(identity)
-        key.state_path.parent.mkdir(parents=True, exist_ok=True)
-        key.state_path.touch()
         self.live.return_value = sessions.LiveSessionProcess(123)
         self.process.side_effect = self.alive_until_kill
 
         def release(session: str, *, force: bool = False) -> send.Result:
             self.assertEqual(session, identity)
             self.assertTrue(force)
-            if not key.state_path.exists():
-                return send.Result("skipped", "no director messages are due")
-            self.kill.assert_not_called()
-            key.state_path.unlink()
-            return send.Result("sent", "fixture group released")
+            self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+            self.start.assert_not_called()
+            return send.Result("queued", "fixture offline queue")
 
         with patch.object(send, "release_director_batch", side_effect=release) as flush:
             result = stop_resume.move("alpha", "claude4", why="limit")
         self.assertIsInstance(result, stop_resume.ClaudeUp)
-        flush.assert_any_call(identity, force=True)
-        self.kill.assert_any_call(123, signal.SIGTERM)
+        flush.assert_called_once_with(identity, force=True)
 
-    def test_failed_director_release_blocks_stop_resume_and_account_move(self) -> None:
+    def test_stop_queues_the_director_group_after_exit(self) -> None:
+        identity = self.entry["session_id"]
+        _ = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        relay_state = self.root / "message-state"
+        with (patch.object(review_hold, "_run_timer", return_value=True),
+              patch.object(send, "STATE", relay_state),
+              patch.object(send, "relay") as relay, redirect_stderr(io.StringIO()) as errors):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            queue = send.queue_for(f"session:{identity}")
+
+            def signal_process(_pid: int, _number: int) -> None:
+                self.assertFalse(queue.exists())
+
+            self.kill.side_effect = signal_process
+            self.assertEqual(stop_resume.stop(identity), stop_resume.Stopped(identity, 123))
+            self.assertTrue(queue.exists(), errors.getvalue())
+            entry, = send.read_queue(queue)
+        relay.assert_not_called()
+        self.assertEqual(entry["to"], f"session:{identity}")
+        self.assertIn("Saved report.", entry["text"])
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_failed_director_release_does_not_block_stop_resume_or_account_move(self) -> None:
         identity = self.entry["session_id"]
         self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
         failure = send.Result("failed", "fixture director release failed")
-        with patch.object(send, "release_director_batch", return_value=failure) as release:
-            stopped = stop_resume.stop("alpha")
-            self.assertEqual(stopped, stop_resume.StopFailed(identity, "director group: " + failure.detail))
-            resumed = stop_resume.resume("alpha")
-            self.assertEqual(resumed, stop_resume.ResumeFailed(identity, "director group: " + failure.detail))
-            moved = stop_resume.move("alpha", "claude4", why="limit")
-            self.assertEqual(moved, stop_resume.StopFailed(identity, "director group: " + failure.detail))
-            self.assertEqual(release.call_args_list, [call(identity, force=True)] * 3)
-        self.kill.assert_not_called()
-        self.start.assert_not_called()
+        with (patch.object(send, "release_director_batch", return_value=failure) as release,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped(identity, 123))
+            self.assertIsInstance(stop_resume.resume("alpha"), stop_resume.ClaudeUp)
+            self.kill.reset_mock()
+            self.launched.clear()
+            self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ClaudeUp)
+        self.assertEqual(release.call_args_list, [call(identity, force=True)] * 3)
+        self.assertEqual(errors.getvalue().count(f"director group for {identity}: {failure.detail}"), 3)
+        self.kill.assert_any_call(123, signal.SIGTERM)
 
-    def test_stop_fails_at_its_deadline_while_a_sender_holds_the_director_lock(self) -> None:
+    def test_stop_continues_when_a_sender_holds_the_director_lock(self) -> None:
         identity = self.entry["session_id"]
         key = review_hold.BatchRecipientKey.director(identity)
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
         locked, release = Event(), Event()
 
         def sender() -> None:
@@ -4420,14 +4444,43 @@ class StopResumeTests(unittest.TestCase):
         try:
             self.assertTrue(locked.wait(2))
             began = time.monotonic()
-            result = stop_resume.stop("alpha", deadline=began + 0.1)
-            self.assertLess(time.monotonic() - began, 1)
-            self.assertEqual(result, stop_resume.StopFailed(
-                identity, "director group: deadline passed while waiting for the conversation lock"))
-            self.kill.assert_not_called()
+            with patch.object(send, "release_director_batch") as flush:
+                result = stop_resume.stop("alpha", deadline=began + 0.5)
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertEqual(result, stop_resume.Stopped(identity, 123))
+            self.kill.assert_any_call(123, signal.SIGTERM)
+            flush.assert_not_called()
         finally:
             release.set()
             thread.join(timeout=2)
+
+    def test_stop_keeps_the_group_when_the_batch_state_or_key_state_lock_is_busy(self) -> None:
+        identity = self.entry["session_id"]
+        _ = fixture_member("showrunner", name="selected", runtime_id=identity)
+        key = review_hold.BatchRecipientKey.director(identity)
+        state = self.root / "message-state"
+        state.mkdir()
+        _ = write_config_fixture(self.root / "configuration/send.conf")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = self.alive_until_kill
+        with patch.object(review_hold, "_run_timer", return_value=True):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            for lock_path in (key.state_path.with_suffix(".lock"), state / ".lock"):
+                with (self.subTest(lock=lock_path.name), lock_path.open("a") as lock,
+                      patch.object(send, "STATE", state), redirect_stderr(io.StringIO()) as errors):
+                    self.kill.reset_mock()
+                    self.clock.elapsed = 0
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    began = time.monotonic()
+                    self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
+                                     stop_resume.Stopped(identity, 123))
+                    self.assertLess(time.monotonic() - began, 1)
+                    self.assertIn(lock_path.name, errors.getvalue())
+                    self.kill.assert_any_call(123, signal.SIGTERM)
+                self.assertTrue(review_hold.has_producer_batch(key))
+                self.assertIn("Saved report.", key.state_path.read_text())
+        self.assertFalse((state / "queue").exists())
 
     def test_stop_locks_out_the_first_director_group_until_after_the_signal(self) -> None:
         identity = self.entry["session_id"]

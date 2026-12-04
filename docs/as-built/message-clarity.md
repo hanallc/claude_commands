@@ -74,25 +74,26 @@ Prompts from peers leave the release time unchanged.
 The same timing applies during an ad hoc review.
 
 A showrunner, unit director, or producer can send a message to a director group.
-The sender uses its own staff identity and omits `--from`.
+The sender omits `--from` or gives its own staff name.
 The recipient is an active Claude showrunner or unit director.
 `send.py` checks the owner of the live socket before it stores each message.
 The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
 The release sends one message with the text, sender, and time of each entry.
 If the formatted group would exceed 32 KiB, `send.py` releases the current group before it stores the next message.
 A message larger than the group limit uses direct delivery.
-Urgent messages and `--once-per-key` use direct delivery.
+Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
-A delivered urgent message replaces a pending message with the same key.
 A recipient without a confirmed Claude socket uses normal delivery.
-The pause notice, stop, and resume paths release a saved director group to its original conversation.
-This release uses normal delivery and its offline queue.
+A director group waits while nate types in a showrunner's session.
+A group for a paused director moves to the pause hold.
+Stop releases the group to the original conversation's offline queue after the process exits.
+A failed release keeps the saved messages and lets the lifecycle operation continue.
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID and director batches use the conversation ID.
 An early timer schedules the current release time when necessary.
-After a timer start fails, a send or typed input can release a due group.
-The session-start hook also requests release of a due group.
+If a director group timer cannot start, the new message uses normal delivery.
+Typed input and session start update batches by staff ID. Director groups use separate keys.
 A normal send checks for a due group before it saves the new message.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
