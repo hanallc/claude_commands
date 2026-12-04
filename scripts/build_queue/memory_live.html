@@ -2543,9 +2543,10 @@ function unitName(text) {
   return globalThis.staffNames?.unit(text) ?? esc(text);
 }
 // A row starts with its unit, or else with its owner in its staff color (plain ink when the owner has no staff entry).
-function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""}, note = "") {
+function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""}, note = "", waitReason = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
+    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -4499,9 +4500,10 @@ function renderWalk(d) {
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
-    const reason = w.candidate_reasons || w.order_note
+    const note = w.candidate_reasons || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
+    const reason = (w === d.waiters[0] || w.show_reason) && note !== w.reason ? w.reason : "";
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -4726,9 +4728,9 @@ function fitWalkDetails(reading) {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // The widest row title or small line sets the label column, with the reorder handle space of its row.
-  // A title never wraps; in a pane too narrow for it, it ends in an ellipsis and the row hover gives the full text.
-  const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note)")].map(label =>
+  // Measure labels and order notes with their reorder handle space.
+  // fitWaitNotes gives inline wait reasons the free space on their row.
+  const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason])")].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.

@@ -65,7 +65,7 @@ from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
-from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -1662,6 +1662,7 @@ class MemoryWaitRow(WaitRow):
     candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
+    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -4823,10 +4824,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
-    order_holds = {row.waiter.pid: row.decision.order_hold for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-        order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
@@ -4834,7 +4833,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    wait_reason_places: set[int] = set()
+    blocker_places = parsed.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
@@ -4849,15 +4849,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
-            order = order_holds.get(waiter.pid)
-            blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
-            if blocker:
-                ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, labels=labels, fallback_name=cause.head_name)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB)
-            else:
-                reason = f"behind {codec.select_queue_name(cause.head_name)}"
+            wait_reason_places.add(place)
+            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+                                                     blocker_places=blocker_places)
+            if isinstance(blocker, admission_records.BlockerAtPlace):
+                wait_reason_places.add(blocker.place)
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+                                                            blocker_places=blocker_places)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -4905,6 +4903,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+    for place in wait_reason_places & waiters.keys():
+        waiters[place]["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
