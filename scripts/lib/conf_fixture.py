@@ -1,7 +1,7 @@
 """Apply the shared configuration fixture rules."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
@@ -606,7 +606,6 @@ TEST_CONFIG_DEFAULTS = {
         "dwight=claude:fable:high\n"
         "bob=claude:fable:high\n"
         "director=opus:xhigh\n"
-        "showrunner=opus:high\n"
         "designer=astra:xhigh\n"
         "reviewer=astra:xhigh\n"
         "impl=sol:high\n"
@@ -639,6 +638,8 @@ TEST_CONFIG_DEFAULTS = {
         "luna=gpt-6-luna\n"
         "terra=gpt-6.1-terra\n"
         "mythos=5:1m\n"
+        "[production.claude]\n"
+        "showrunner=opus:high\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
@@ -954,42 +955,88 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
 @lru_cache(maxsize=256)
 def _config_lines(text: str, defaults: str, existing: str, overrides: str, settings: SettingsReader,
                   decimal: NumberReader, explicit: bool) -> tuple[str, ...]:
-    if explicit:
-        lines = text.splitlines()
-    else:
-        fixture_keys = frozenset(settings("\n".join((defaults, existing, overrides))))
-        lines = list(_fixture_template_lines(text, fixture_keys, settings, decimal))
-    # One key for each line, kept in step with the lines, so each search is one list scan.
-    line_keys = [_line_key(line) for line in lines]
-    for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False)):
-        previous = before_limit = ""
-        for raw in layer.splitlines():
-            limit = previous if previous.startswith(LIMIT_PREFIXES) else ""
-            mark = before_limit if keep_shifts and limit else ""
-            before_limit, previous = previous, raw.strip()
-            key, separator, value = raw.partition("=")
-            if not separator or key.lstrip().startswith("#"):
-                continue
-            key = key.strip()
-            if mark and not conf_reads.shifted_original(mark, re.split(r"\s+#", value, maxsplit=1)[0].strip()):
-                mark = ""
-            try:
-                index = line_keys.index(key)
-            except ValueError:
-                added = [part for part in (mark, limit, raw) if part]
-                lines.extend(added)
-                line_keys.extend(map(_line_key, added))
-                continue
-            start = index
-            if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
-                start -= 1
-                limit = limit or lines[start]
-                if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
-                    start -= 1
-            replaced = [part for part in (mark, limit, f"{key}={value}") if part]
-            lines[start:index + 1] = replaced
-            line_keys[start:index + 1] = map(_line_key, replaced)
+    template = list(_config_sections(text))
+    layers = [(list(_config_sections(layer)), keep_shifts)
+              for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False))]
+    first_sections: dict[str, str] = {}
+    for section, block in template:
+        for key in settings("\n".join(block)):
+            _ = first_sections.setdefault(key, section)
+
+    # A layer without a section header still selects the first section with the key.
+    fixture_keys: dict[str, set[str]] = {}
+    if not explicit:
+        for blocks, _ in layers:
+            for section, block in blocks:
+                for key in settings("\n".join(block)):
+                    fixture_keys.setdefault(section or first_sections.get(key, ""), set()).add(key)
+
+    lines: list[str] = []
+    line_keys: list[tuple[str, str]] = []
+    for section, block in template:
+        kept = (block if explicit else
+                _fixture_template_lines("\n".join(block), frozenset(fixture_keys.get(section, ())), settings, decimal))
+        lines.extend(kept)
+        line_keys.extend((section, _line_key(line)) for line in kept)
+    for blocks, keep_shifts in layers:
+        for section, block in blocks:
+            _merge_section(lines, line_keys, first_sections, section, block, keep_shifts)
     return tuple(lines)
+
+
+def _config_sections(text: str) -> Iterator[tuple[str, list[str]]]:
+    section = ""
+    lines: list[str] = []
+    for line in text.splitlines():
+        content = line.partition("#")[0].strip()
+        if content.startswith("[") and content.endswith("]"):
+            if lines:
+                yield section, lines
+            section, lines = content[1:-1], []
+        lines.append(line)
+    if lines:
+        yield section, lines
+
+
+def _merge_section(lines: list[str], line_keys: list[tuple[str, str]], first_sections: dict[str, str],
+                   section: str, block: list[str], keep_shifts: bool) -> None:
+    previous = before_limit = ""
+    for raw in block:
+        limit = previous if previous.startswith(LIMIT_PREFIXES) else ""
+        mark = before_limit if keep_shifts and limit else ""
+        before_limit, previous = previous, raw.strip()
+        key, separator, value = raw.partition("=")
+        if not separator or key.lstrip().startswith(("#", "[")):
+            continue
+        key = key.strip()
+        if mark and not conf_reads.shifted_original(mark, re.split(r"\s+#", value, maxsplit=1)[0].strip()):
+            mark = ""
+        last_section = line_keys[-1][0] if line_keys else ""
+        target = section or first_sections.get(key, last_section)
+        try:
+            index = line_keys.index((target, key))
+        except ValueError:
+            added = [part for part in (mark, limit, raw) if part]
+            index = len(line_keys)
+            while index and line_keys[index - 1][0] != target:
+                index -= 1
+            if not index and target:
+                lines.append(f"[{target}]")
+                line_keys.append((target, ""))
+                index = len(lines)
+            lines[index:index] = added
+            line_keys[index:index] = [(target, _line_key(line)) for line in added]
+            _ = first_sections.setdefault(key, target)
+            continue
+        start = index
+        if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
+            start -= 1
+            limit = limit or lines[start]
+            if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
+                start -= 1
+        replaced = [part for part in (mark, limit, f"{key}={value}") if part]
+        lines[start:index + 1] = replaced
+        line_keys[start:index + 1] = [(target, _line_key(line)) for line in replaced]
 
 
 def _line_key(line: str) -> str:

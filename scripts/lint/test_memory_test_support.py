@@ -11,11 +11,11 @@ import unittest
 from unittest import mock
 
 from scripts.lib import build_folders, conf, conf_fixture
-from scripts.lib.registry_rows import registry_path
+from scripts.lib.registry_rows import registry_path, values as registry_values
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import (
     ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, FixtureConfigValues, commit_config_fixture, config_environment,
-    copy_config_file_fixture, copy_config_fixture, write_config_fixture,
+    copy_config_file_fixture, copy_config_fixture, fixture_config_lines, write_config_fixture,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -91,6 +91,18 @@ class ConfigFixtureTests(unittest.TestCase):
                 _ = write_config_fixture(path, "max_reopens=19\n")
                 _ = write_config_fixture(path)
             text = path.read_text()
+
+            sectioned = root / "sectioned.conf"
+            _ = sectioned.write_text(
+                "[compact_windows]\nshowrunner=283800\n[production.claude]\nshowrunner=opus:high\n")
+            first = fixture_config_lines(sectioned, "", "[production.claude]\nshowrunner=sonnet:high\n"
+                                         + "[producer_defaults]\nmodel=claude:opus:high\n")
+            merged = fixture_config_lines(sectioned, "\n".join(first), "")
+            self.assertEqual(registry_values("\n".join(merged)), {
+                ("compact_windows", "showrunner"): "283800",
+                ("production.claude", "showrunner"): "sonnet:high",
+                ("producer_defaults", "model"): "claude:opus:high",
+            })
         expected = {
             "max_fix_attempts": "17", "max_reopens": "19", "fixture_only": "kept",
             "count": "3", "fixed": "2", "timeout": "4.5", "retry": "0.25", "mode": "1", "unbounded": "7",

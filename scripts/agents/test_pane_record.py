@@ -23,6 +23,7 @@ from scripts.agents import pane_record
 from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
 from scripts.herdr import herdr, pane_launch
@@ -489,7 +490,9 @@ class PaneRecordTests(unittest.TestCase):
         from scripts.production.staff_test_support import fixture_session, isolated_staff_file, isolated_source_readers, source_environment
 
         path = self.root / "staff.json"
+        registry = write_registry(self.root / "models.conf")
         with (isolated_staff_file(path, {}),
+              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""}),
               mock.patch.dict(os.environ, source_environment(self.root / "sources")),
               isolated_source_readers()):
             parent = staff.ensure("showrunner", name="demo", runtime_id="019b3a40-4250-7000-8000-000000000101")
