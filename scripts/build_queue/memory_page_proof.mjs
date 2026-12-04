@@ -19,6 +19,7 @@
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
+// Use --waiting-reasons after the output folder to capture a row with two wait reasons.
 // Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
 // It also saves unsampled-dark.png: the same card when the rows have no memory sample.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
@@ -98,6 +99,7 @@ const capMotionProof = previousPage === '--cap-motion';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const waitingReasonsProof = previousPage === '--waiting-reasons';
 const runningTipProof = previousPage === '--running-tip';
 const runningCardShots = previousPage === '--running-card-shots';
 const runningHeaderShot = previousPage === '--running-header-shot';
@@ -117,7 +119,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || runningHeaderShot || laneLimitsProof || outsideQueueProof || killProof || newItemProof || swapFocusProof
-  || parentSpaceProof || capMotionProof;
+  || parentSpaceProof || capMotionProof || waitingReasonsProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -1822,6 +1824,31 @@ try {
         }
         if (runningTipProof) {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
+          break browserProof;
+        }
+        if (waitingReasonsProof) {
+          servedReading = readings.mac_wait_during_local_pressure;
+          await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const row = await evaluate(`(async () => {
+            await document.fonts.ready;
+            const chart = document.querySelector('.wrow.wait');
+            chart.scrollIntoView({block:'center'});
+            fitLabels();
+            const note = chart.querySelector('.wait-note');
+            const cells = document.querySelector('tr.wait');
+            const box = chart.getBoundingClientRect();
+            const right = cells.getBoundingClientRect().right;
+            return {text:note.textContent, fits:note.scrollWidth <= note.clientWidth,
+              width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
+          })()`);
+          assert.equal(row.text, 'natedev: memory pressure · mac: busy');
+          assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
+          const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
+          await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
+          console.log(JSON.stringify({pass:true,...row}));
           break browserProof;
         }
         if (runningCardShots) {

@@ -64,7 +64,7 @@ from scripts.build_targets import build_targets, targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
-from scripts.build_queue.admission_wire import ReservedCloudSlot
+from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
 from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
@@ -1156,9 +1156,9 @@ GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": M
 CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
 
 
-def placement_reason_text(reason: str) -> str:
-    """Give a recorded placement reason in plain words."""
-    return route_reason(placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason)))
+def candidate_reason_words(reason: str) -> str:
+    """Give the display words for a placement reason."""
+    return placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
 
 
 def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
@@ -1189,7 +1189,8 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = reason or excluded.get(machine, "")
         if not reason and machine in named:
             continue
-        reasons.append(f"{machine}: {placement_reason_text(reason) or GATE_REASON_NOT_RECORDED}")
+        words = candidate_reason_words(reason)
+        reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
     return " · ".join(reasons)
 
 
@@ -1698,6 +1699,7 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     job_start: NotRequired[str]
@@ -2554,7 +2556,7 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
         if reason in ("", "its turn") and candidates and not any(isinstance(state, placement.AllowedHost) for state in candidates):
             recorded = next((state.reason for state in candidates
                              if not isinstance(state, placement.AllowedHost) and state.reason), "")
-            reason = ("AWS slot" if recorded == "cloud slots full" else placement_reason_text(recorded)) or reason
+            reason = ("AWS slot" if recorded == "cloud slots full" else route_reason(candidate_reason_words(recorded))) or reason
         mac_routes = mac_routes_by_target.get(machine)
         if mac_routes is not None:
             mac_held = mac_routes.blocked()
@@ -2566,6 +2568,33 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
             reason = admission_reason
         result[machine] = reason or "—"
     return result
+
+
+def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
+    """Pair each candidate with the reason from the completed queue pass."""
+    reasons: dict[str, str] = {}
+    mac_assignment_wait = False
+    local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    for candidate in step.placement_candidates:
+        state = candidate.eligibility
+        if isinstance(state, placement.FixedExclusion):
+            continue
+        destination = candidate.destination
+        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
+                                                                       admission_records.BuildSpaceHold)):
+            reason = reason_phrase(local_cause, ())
+        elif isinstance(state, placement.AllowedHost):
+            reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
+        else:
+            reason = candidate_reason_words(state.reason)
+            if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
+                mac_assignment_wait = True
+            if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
+                reason = "busy"
+        _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
+    if len(reasons) > 1 or mac_assignment_wait:
+        return " · ".join(f"{target}: {reason}" for target, reason in reasons.items())
+    return ""
 
 
 def route_reason(reason: str) -> str:
@@ -4975,6 +5004,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **local_call_notes(waiter),
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
+        if candidate_reasons := waiting_candidate_reasons(waiter):
+            waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:

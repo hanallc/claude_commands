@@ -2260,6 +2260,7 @@ function stepTooltip(key, data, machineWaits = []) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
+  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2305,8 +2306,8 @@ function stepTooltip(key, data, machineWaits = []) {
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
-    ...(waiting && !machineWaitTable.length && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
-    ...machineWaitTable,
+    ...(machineWaitTable.length ? machineWaitTable : [...candidateReasons,
+      ...(waiting && (candidateReasons.length || namesGuest || hasGateReasons(row)) ? routeFields(row) : [])]),
     ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
@@ -2324,8 +2325,9 @@ function stepTooltip(key, data, machineWaits = []) {
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
-      rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
-      if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+      rows.push(...(candidateReasons.length ? candidateReasons
+        : [field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')]), ...routeFields(row));
+      if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
@@ -4544,9 +4546,10 @@ function renderWalk(d) {
       w.machine_waits?.length ? `machine:${tip}` : "");
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
-    const reason = w.order_note
+    const reason = w.candidate_reasons || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
+    const candidateNote = w.candidate_reasons ? " candidate-note" : "";
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${candidateNote}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -4771,9 +4774,9 @@ function fitWalkDetails(reading) {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // The widest row title or small line sets the label column, with the reorder handle space of its row.
-  // A title never wraps; in a pane too narrow for it, it ends in an ellipsis and the row hover gives the full text.
-  const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note)")].map(label =>
+  // Measure row labels with their reorder handle space. Candidate reasons use the free space from fitWaitNotes.
+  const labels = [...walk.querySelectorAll(
+    ".wrow:not(.held) .row-label :is(.name, .owner), .wrow:not(.held, .candidate-note) .row-label .wait-note")].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.

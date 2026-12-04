@@ -1613,6 +1613,27 @@ process.stdout.write($("leftover-rows").innerHTML);
                 tips, _table = self.render_assignment_table(payload)
                 self.assertIn(because, "\n".join(tips["waiters"][0]))
 
+    def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
+        reason = "held by submitting-session hana run (cleanup)"
+        candidate = placement.CandidateEligibility(
+            placement.PlacementDestination("mac", "mac", "fixture-mac", RepositoryScope("hana")),
+            placement.TemporaryExclusion(reason))
+        page = self.placement_wait_page("/fixture/hana", (candidate,), remote=("mac",))
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        expected = f"mac: {reason}"
+        self.assertIn(f'<span class="wait-note">{expected}</span>', table)
+        self.assertIn(expected, "\n".join(tips["waiters"][0]))
+
+    def test_waiting_gate_note_and_hover_explain_the_daily_spending_limit(self) -> None:
+        local, guest, scaler = gate_candidates(placement.TemporaryExclusion("busy"))
+        aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"),
+                      eligibility=placement.TemporaryExclusion("daily_limit"))
+        page = self.placement_wait_page("/fixture/claude_commands", (local, guest, aws))
+        row, = page["waiters"]
+        self.assertIn("claude-aws: the daily spending limit is reached", row.get("candidate_reasons", ""))
+        self.assertIn("aws: the daily spending limit is reached", row.get("because", ""))
+
     def test_running_gate_reasons_use_saved_eligibility_and_the_actual_machine(self) -> None:
         local, guest, scaler = gate_candidates(placement.AllowedHost())
         aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"),
@@ -5889,6 +5910,38 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row.get("runs_on"), "natedev or Mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
+    def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
+        from scripts.mac_test import eligibility
+
+        with PlacementFixture() as fixture:
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            local = local_candidate(fixture)
+            request = replace(step, identity=replace(step.identity, step="doc", name="demo",
+                verify=admission_records.VerifyCall("doc", "verify doc demo", 1, 1)),
+                constraints=replace(step.constraints, candidates=(local, *step.constraints.candidates)))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            job = targets.RunningJob("doc fixture", datetime.now(UTC), targets.NotSeenIdle())
+            snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots),
+                  mock.patch.object(build_targets, "step_policy",
+                                    return_value=eligibility.KnownRepository("fixture", str(fixture.root)))):
+                return memory_feed.reading()
+
+    def test_verify_wait_row_names_the_local_pressure_and_busy_mac(self) -> None:
+        page = self.mac_wait_during_local_pressure_page()
+        expected = "natedev: memory pressure · mac: busy"
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        self.assertIn(f'<span class="wait-note">{expected}</span>', table)
+        self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
+
     def verify_call_page(self) -> memory_feed.MemoryPage:
         """Read the verify facts from admissions through the private service socket."""
         with AdmissionFixture() as fixture:
@@ -9029,6 +9082,8 @@ def write_browser_fixture(folder: Path) -> None:
             mac_state="free", placement_reason="blocked by fixture owner until released")))
         pages["macroute_other_repository"] = json.loads(memory_feed.page_json(fixture.macroute_page(claim_matches=False)))
         pages["macroute"] = json.loads(memory_feed.page_json(fixture.macroute_page()))
+        pages["mac_wait_during_local_pressure"] = json.loads(memory_feed.page_json(
+            fixture.mac_wait_during_local_pressure_page()))
         pages["macroute_reason"] = json.loads(memory_feed.page_json(fixture.macroute_page(
             local_reason="it edits the merged checkout on natedev with mend and fmt, and the push goes from there")))
         for name, reading in readings.items():
