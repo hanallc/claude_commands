@@ -113,6 +113,12 @@ class _RerunEvidence(TypedDict):
 
 
 _AttemptVerdict = Literal["rejected", "requested"]
+_AttemptEvidence = Literal["disqualified", "incomplete", "confirmed"]
+
+
+class _FirstSlot(TypedDict):
+    attempt: int
+    at: int
 
 
 class _RepoRecovery(TypedDict):
@@ -120,7 +126,7 @@ class _RepoRecovery(TypedDict):
     requested: dict[str, int]
     verdicts: NotRequired[dict[str, dict[str, _AttemptVerdict]]]
     unwritten: NotRequired[dict[str, _RerunEvidence]]
-    deferred: NotRequired[dict[str, int]]
+    first_slots: NotRequired[dict[str, _FirstSlot]]
 
 
 class _JobAnnotation(TypedDict):
@@ -258,15 +264,18 @@ def epoch(stamp: str) -> float:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
-def _attempt_jobs(repo: str, run_id: int, attempt: int, get: Callable[[str, dict[str, str]], object]) -> list[GhJob]:
+def _attempt_jobs(repo: str, run_id: int, attempt: int,
+                  get: Callable[[str, dict[str, str]], object]) -> tuple[list[GhJob], int]:
     jobs: list[GhJob] = []
+    total = 0
     page = 1
     while True:
         data = cast(GhJobs, get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
                                 {"per_page": str(PER_PAGE), "page": str(page)}))
         jobs += data["jobs"]
+        total = max(total, data.get("total_count", 0))
         if len(data["jobs"]) < PER_PAGE or len(jobs) >= data["total_count"]:
-            return jobs
+            return jobs, total
         page += 1
 
 
@@ -288,7 +297,8 @@ class Poll:
             self.requests += 1
             return gh_get(path, fields)
 
-        return _attempt_jobs(self.repo, run_id, attempt, counted_get)
+        jobs, _ = _attempt_jobs(self.repo, run_id, attempt, counted_get)
+        return jobs
 
     def write(self, run: GhRun, attempt: int) -> None:
         if attempt != run["run_attempt"]:
@@ -419,15 +429,47 @@ class _RerunBudget:
         return _credentials_warm(self.timeout())
 
 
-def _runner_loss(repo: str, job: GhJob, budget: _RerunBudget) -> bool:
-    if not job["runner_name"] or any(step["conclusion"] is not None and step["conclusion"] not in _SAFE_CONCLUSIONS
-                                     for step in job.get("steps", [])):
-        return False
-    annotations = cast(list[_JobAnnotation], budget.get(
-        f"repos/{repo}/check-runs/{job['id']}/annotations", {"per_page": str(PER_PAGE)}))
-    failures = [item["message"] for item in annotations if item["annotation_level"] == "failure"]
-    # A full page cannot prove that the remaining annotations contain no other failure.
-    return bool(failures) and len(annotations) < PER_PAGE and all(message.startswith(_RUNNER_LOST) for message in failures)
+def _annotation_evidence(repo: str, job: GhJob, budget: _RerunBudget) -> _AttemptEvidence:
+    path = f"repos/{repo}/check-runs/{job['id']}/annotations"
+    found_loss = False
+    page = 1
+    while True:
+        annotations = cast(list[_JobAnnotation], budget.get(path, {"per_page": str(PER_PAGE), "page": str(page)}))
+        for annotation in annotations:
+            if annotation["annotation_level"] != "failure":
+                continue
+            if not annotation["message"].startswith(_RUNNER_LOST):
+                return "disqualified"
+            found_loss = True
+        if len(annotations) < PER_PAGE:
+            return "confirmed" if found_loss else "incomplete"
+        page += 1
+
+
+def _attempt_evidence(repo: str, run_id: int, attempt: int, budget: _RerunBudget,
+                      first_request: bool) -> tuple[_AttemptEvidence, list[GhJob]]:
+    all_jobs, total = _attempt_jobs(repo, run_id, attempt, budget.get)
+    jobs = [job for job in all_jobs if job["status"] == "completed"
+            and job["conclusion"] is not None and job["conclusion"] not in _SAFE_CONCLUSIONS]
+    if any(job["conclusion"] != "failure" or not job["runner_name"]
+           or any(step["conclusion"] is not None and step["conclusion"] not in _SAFE_CONCLUSIONS
+                  for step in job.get("steps", [])) for job in jobs):
+        return "disqualified", jobs
+    if (len({job["id"] for job in all_jobs}) != total or not jobs
+            or any(job["status"] != "completed" or job["conclusion"] is None for job in all_jobs)):
+        return "incomplete", jobs
+    cutoff = time.time() - _RERUN_SECONDS
+    if first_request and all(job["completed_at"] is not None and epoch(job["completed_at"]) < cutoff for job in jobs):
+        return "disqualified", jobs
+
+    evidence: _AttemptEvidence = "confirmed"
+    for job in jobs:
+        result = _annotation_evidence(repo, job, budget)
+        if result == "disqualified":
+            return result, jobs
+        if result == "incomplete":
+            evidence = result
+    return evidence, jobs
 
 
 def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -453,12 +495,6 @@ def _log_rerun(repo: str, run_id: int, evidence: _RerunEvidence, outcome: str) -
     })
 
 
-def _clear_deferred(recovery: _RepoRecovery, key: str, attempt: int) -> None:
-    deferred = recovery.get("deferred", {})
-    if deferred.get(key) == attempt:
-        del deferred[key]
-
-
 def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
     for repo, recovery in state.items():
         unwritten = recovery.get("unwritten", {})
@@ -474,7 +510,7 @@ def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
                     os.fsync(stream.fileno())
             else:
                 _log_rerun(repo, run_id, evidence, "unconfirmed")
-            _clear_deferred(recovery, key, evidence["attempt"])
+            _ = recovery.get("first_slots", {}).pop(key, None)
         unwritten.clear()
         write_locked_atomic(path, json.dumps(state))
 
@@ -512,7 +548,7 @@ def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _Rer
             print(f"buildlog ci rerun: {repo}/{run_id}: {result.stderr.strip()}")
     _log_rerun(repo, run_id, evidence, outcome)
     del unwritten[key]
-    _clear_deferred(recovery, key, evidence["attempt"])
+    _ = recovery.get("first_slots", {}).pop(key, None)
     if outcome == "requested":
         recovery.setdefault("verdicts", {}).setdefault(key, {})[str(evidence["attempt"])] = "requested"
     write_locked_atomic(path, json.dumps(state))
@@ -529,26 +565,24 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
     recovery = state[repo]
     requested = recovery["requested"]
     verdicts = recovery.setdefault("verdicts", {})
-    if requested.get(key, 0) >= attempt or str(attempt) in verdicts.get(key, {}):
+    first_request = key not in requested
+    evidence, jobs = _attempt_evidence(repo, run_id, attempt, budget, first_request)
+    if evidence == "incomplete":
         return
-    all_jobs = _attempt_jobs(repo, run_id, attempt, budget.get)
-    jobs = [job for job in all_jobs if job["conclusion"] not in _SAFE_CONCLUSIONS]
-    if not jobs or any(job["status"] != "completed" for job in all_jobs):
-        return
-    runner_lost = all(job["conclusion"] == "failure" and _runner_loss(repo, job, budget) for job in jobs)
-    if runner_lost and key in requested:
+    if evidence == "disqualified":
+        verdicts.setdefault(key, {})[str(attempt)] = "rejected"
+    elif not first_request:
         # Check a later attempt only to log its loss.
         _log_rerun(repo, run_id, _rerun_evidence(attempt, jobs), "already_requested")
         requested[key] = attempt
-    elif runner_lost and _jobs_in_rerun_window(jobs):
-        if not budget.warm():
+    else:
+        if not _jobs_in_rerun_window(jobs) or not budget.warm():
             return
         current = cast(GhRun, budget.get(f"repos/{repo}/actions/runs/{run_id}", {}))
         if current["run_attempt"] == attempt and current["status"] == "completed" and _jobs_in_rerun_window(jobs):
             _submit_rerun(repo, run_id, _rerun_evidence(attempt, jobs), budget, state, path)
-            return
-    verdicts.setdefault(key, {})[str(attempt)] = "rejected"
-    _clear_deferred(recovery, key, attempt)
+        return
+    _ = recovery.get("first_slots", {}).pop(key, None)
     write_locked_atomic(path, json.dumps(state))
 
 
@@ -562,31 +596,33 @@ def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _Repo
         return
     recovery = state.setdefault(repo, {"requested": {}})
     verdicts = recovery.setdefault("verdicts", {})
-    deferred = recovery.setdefault("deferred", {})
+    first_slots = recovery.setdefault("first_slots", {})
+    requested = recovery["requested"]
     listed = {str(run["id"]) for run in runs}
-    expired = (verdicts.keys() | deferred.keys()) - listed
+    expired = (verdicts.keys() | first_slots.keys()) - listed
     if expired:
         for key in expired:
             _ = verdicts.pop(key, None)
-            _ = deferred.pop(key, None)
+            _ = first_slots.pop(key, None)
         write_locked_atomic(path, json.dumps(state))
-    # Keep the listing order for new attempts. Retry deferred attempts in the order they last stopped.
-    retry_order = {(key, attempt): index for index, (key, attempt) in enumerate(deferred.items(), 1)}
+    first_times = {(key, slot["attempt"]): slot["at"] for key, slot in first_slots.items()}
     cutoff = time.time() - _RECENT_RUN_SECONDS
-    for run in sorted(runs, key=lambda run: retry_order.get((str(run["id"]), run["run_attempt"]), 0)):
-        if (run["status"] != "completed" or run["conclusion"] != "failure"
-                or epoch(run["updated_at"]) < cutoff):
-            continue
-        _ = budget.timeout()
+    eligible = [run for run in runs if run["status"] == "completed" and run["conclusion"] == "failure"
+                and epoch(run["updated_at"]) >= cutoff and requested.get(str(run["id"]), 0) < run["run_attempt"]
+                and str(run["run_attempt"]) not in verdicts.get(str(run["id"]), {})]
+    ordered = sorted(eligible, key=lambda run: first_times.get((str(run["id"]), run["run_attempt"]), 0))
+    for index, run in enumerate(ordered):
         try:
+            _ = budget.timeout()
+            if index == 0:
+                # Keep the times in order if the system clock moves back.
+                at = max(time.time_ns(), max(first_times.values(), default=0) + 1)
+                first_slots[str(run["id"])] = {"attempt": run["run_attempt"], "at": at}
+                write_locked_atomic(path, json.dumps(state))
             _recover_run(repo, run, budget, state, path)
-        except (GhError, _BudgetExhausted) as error:
-            key = str(run["id"])
-            _ = deferred.pop(key, None)
-            deferred[key] = run["run_attempt"]
-            write_locked_atomic(path, json.dumps(state))
-            if isinstance(error, _BudgetExhausted):
-                raise
+        except _BudgetExhausted:
+            return
+        except GhError as error:
             if budget.warm():
                 print(f"buildlog ci rerun: {repo}: {error}")
 
