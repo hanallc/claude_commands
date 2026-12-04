@@ -2,7 +2,8 @@
   "accounts": {
     "claude_credit_accounts": 45,
     "codex_credit_accounts": 63,
-    "login_sitting_interval_days": 25
+    "login_sitting_interval_days": 25,
+    "next_move_percent": 82
   },
   "agent_notes": {
     "job.timeout_seconds": 61,
