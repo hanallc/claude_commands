@@ -133,7 +133,6 @@ if TYPE_CHECKING:
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
-GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
 # The largest measured module was 0.52 GiB; this includes the 1.2 growth margin.
 UNRECORDED_MODULE_RESERVATION_MIB = 640
 # A module still running this long is killed and the run is red: a hung module holds every gate
@@ -1639,7 +1638,7 @@ raise SystemExit(99)
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,
             "STAFF_FILE": str(root / "staff.json"),
-            GATE_MODULE_TEMP_DIR: str(root),
+            build_folders.GATE_MODULE_TEMP_DIR: str(root),
             "HERDR_PANE_RECORD_DIR": str(root / "herdr-panes"),
             "BUILDLOG_DIR": str(buildlog),
             **private_roots(root),

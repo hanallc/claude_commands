@@ -3337,29 +3337,52 @@ assert not loaded, loaded
                 check()
 
     def test_fixture_with_the_live_root_may_use_a_folder_in_the_gate_module_folder(self) -> None:
-        # A natedev queue run gives each module a TMPDIR beside the run folder, both under /build (List 431, 12-02).
+        # A gate module and its nested runs can use the live build disk.
+        scratch_settings = conf.read("scratch")
         template = self.root / "template"
         write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
         live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
         run = live / folders.TEST_RUNS_NAME / "r1"
-        module = live / folders.TEST_RUNS_NAME / "t1" / "m0001"
+        module = live / folders.TEST_RUNS_NAME / "g-fixture" / "m0001"
         run.mkdir(parents=True)
         module.mkdir(parents=True)
         inner = module / "fixture"
         inner.mkdir()
+        nested = module / "nested" / folders.TEST_RUNS_NAME / "r2"
+        nested.mkdir(parents=True)
+        peer = module.with_name("m0002")
+        peer.mkdir()
+        link = module / "peer-link"
+        link.symlink_to(peer, target_is_directory=True)
 
         def probe(parent: Path) -> AbstractContextManager[Path]:
             return folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(parent)))
 
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_RUN_FOLDER_ENV: str(run),
-                                           folders.GATE_MODULE_FOLDER_ENV: str(module)}),
+                                           folders.GATE_MODULE_TEMP_DIR: str(module)}),
               mock.patch.object(folders, "_test_run_folder", None),
               mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            _ = os.environ.pop(folders.GATE_MODULE_FOLDER_ENV, None)
             with self.subTest(path="in the module folder"):
                 with probe(module) as path:
                     self.assertTrue(path.is_dir())
                     self.assertTrue(path.is_relative_to(module))
                 self.assertFalse(path.exists())
+            with self.subTest(path="nested run"), folders.mark_test_run_folder(nested):
+                with folders.temporary_build_folder(
+                        folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inner)),
+                        keep_on_exit=lambda: True) as path:
+                    proof = path / "proof"
+                    _ = proof.write_text("fixture data")
+                    with scratch.copy_lock(path, scratch_settings=scratch_settings):
+                        self.assertEqual(proof.read_text(), "fixture data")
+                folders.sweep_temporary_build_folders(inner, wait=False)
+                self.assertEqual(list(inner.iterdir()), [])
+            for outside in (peer, link):
+                with (self.subTest(path=outside.name), folders.mark_test_run_folder(nested),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                      folders.build_folder_use(outside)):
+                    pass
             with (self.subTest(path="outside both folders"),
                   self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(live)):
                 pass

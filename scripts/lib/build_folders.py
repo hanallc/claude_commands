@@ -53,8 +53,9 @@ if TYPE_CHECKING:
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
-# gate.py gives each test module its own TMPDIR folder and names it in this variable.
+# The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
+GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -628,7 +629,7 @@ def active_test_run_folder() -> Path | None:
 def _private_test_folders(root: Path) -> list[Path]:
     """The folders in the root that only this test run uses: its run folder and its gate module folder."""
     run = active_test_run_folder()
-    module = os.environ.get(GATE_MODULE_FOLDER_ENV)
+    module = os.environ.get(GATE_MODULE_TEMP_DIR)
     folders = [run, Path(module).resolve() if module else None]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 

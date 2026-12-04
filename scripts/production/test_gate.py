@@ -372,6 +372,7 @@ class GateModuleOwnerTests(unittest.TestCase):
                         module, {"XDG_STATE_HOME": str(parent / "caller-state"), **outer})
                     # The runner consumes the module lease before loading tests.
                     del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                    self.assertEqual(environment[build_folders.GATE_MODULE_TEMP_DIR], str(module))
                     self.assertEqual(environment.get(testing_folders.RUN_FOLDER_ENV), str(module))
                     self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
 
@@ -1485,7 +1486,7 @@ gate.run_gate_suites = fail_suites
         existing.mkdir(parents=True)
         for inherited in (temporary / "missing-module", existing, self.root):
             with (self.subTest(inherited=inherited),
-                  mock.patch.dict(self.environment, {gate.GATE_MODULE_TEMP_DIR: str(inherited)}),
+                  mock.patch.dict(self.environment, {build_folders.GATE_MODULE_TEMP_DIR: str(inherited)}),
                   mock.patch.object(gate, "gate_temporary", wraps=gate.gate_temporary) as allocate):
                 self.clear_gate_events()
                 result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
