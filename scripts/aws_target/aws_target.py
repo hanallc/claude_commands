@@ -21,6 +21,7 @@ from decimal import Decimal
 import fcntl
 from functools import partial
 import json
+from math import inf
 from pathlib import Path
 import re
 import os
@@ -720,10 +721,15 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
 
 
 _ACCOUNT_REFRESH_CLOCK: ContextVar[Callable[[], float]] = ContextVar('account_refresh_clock', default=time.time)
+_ACCOUNT_REFRESH_DEADLINE: ContextVar[float] = ContextVar('account_refresh_deadline', default=inf)
 
 
 def _account_refresh_time() -> float:
     return _ACCOUNT_REFRESH_CLOCK.get()()
+
+
+def _account_refresh_seconds_left() -> float:
+    return _ACCOUNT_REFRESH_DEADLINE.get() - monotonic()
 
 
 @final
@@ -745,8 +751,16 @@ class AccountRefresh:
         if price_read_due(self.directory, configuration, now):
             (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
-                     configuration.number('aws_timeout_s'), self.execute)
+                     configuration.number('aws_timeout_s'), self._execute_cost_read)
         _ = self.refresh_charges(api, now, request_clock=self.clock)
+
+    def _execute_cost_read(self, arguments: Sequence[str], *, capture_output: bool, text: bool,
+                           timeout: float, check: bool, env: dict[str, str] | None = None
+                           ) -> subprocess.CompletedProcess[str]:
+        remaining = min(timeout, _account_refresh_seconds_left())
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(arguments, timeout)
+        return self.execute(arguments, capture_output=capture_output, text=text, timeout=remaining, check=check, env=env)
 
     def refresh_charges(self, api: AwsCli, now: int, *,
                         request_clock: Callable[[], float] | Literal['use supplied time'] = 'use supplied time'
@@ -764,7 +778,7 @@ class AccountRefresh:
 
         clock = request_clock if callable(request_clock) else lambda: now
         return ledger.CostLedger(self.directory).refresh_account_charges(self.settings_path, now,
-                                                                        clock=clock, fetch=fetch)
+            clock=clock, fetch=fetch, seconds_left=_account_refresh_seconds_left)
 
 
 def refused_key_code(error: Exception) -> str:
@@ -809,6 +823,7 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
                     lifecycle: Callable[[], object] | None = None, refresh: Callable[[], object] | None = None,
                     clock: Callable[[], float] = time.time) -> int:
     """Recover lifecycle state before an independent account refresh attempt; make no call after a refused key."""
+    started = monotonic()
     from scripts.aws_target.hana_box import HanaController
     from scripts.aws_target.hana_provider import AwsHanaProvider
     if key_refusal_holds(directory):
@@ -818,12 +833,16 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
 
     def account_step() -> object:
+        tick_timeout = conf.read(workload_path).whole('controller_tick_timeout_s')
+        # Keep one second for saving results and stopping timed-out commands.
+        deadline = _ACCOUNT_REFRESH_DEADLINE.set(started + tick_timeout - 1)
         token = _ACCOUNT_REFRESH_CLOCK.set(clock)
         try:
             run = AccountRefresh(settings_path, directory).tick if refresh is None else refresh
             return run()
         finally:
             _ACCOUNT_REFRESH_CLOCK.reset(token)
+            _ACCOUNT_REFRESH_DEADLINE.reset(deadline)
 
     for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
                        ('account refresh', account_step)):

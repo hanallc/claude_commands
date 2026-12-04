@@ -2571,34 +2571,57 @@ class LedgerTests(CostFixture):
         self.assertEqual(aws_target.refused_key_code(partial), 'InvalidClientTokenId')
 
     def test_account_refresh_saves_the_key_hold_before_either_notice(self) -> None:
-        self.costs({'paid_calls.cost_explorer.daily_limit': '1'})
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'notification_timeout_s': '25'})
         at = self.start + 60
         refusal = aws_target.AwsUnavailable(
             'An error occurred (InvalidClientTokenId) when calling the GetCostAndUsage operation: key refused')
         partial = ledger.ChargeReadError(str(refusal), Decimal('0.01'))
         partial.__cause__ = refusal
         expected = key_refusal.KeyRefused('InvalidClientTokenId', at + 20, False)
-        saved_holds: list[key_refusal.KeyRefused | key_refusal.NoKeyRefusal] = []
-
-        def interrupted_send(*_args: object, **_options: object) -> bool:
-            saved_holds.append(key_refusal.read(self.state))
-            self.assertEqual(self.book.read_snapshot().charge_read_failures,
-                             [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'))])
-            raise SystemExit(45)
-
-        account = aws_target.AccountRefresh(self.settings, self.state, clock=lambda: at + 20)
+        workload = self.root / 'hana_aws.conf'
         api = aws_target.AwsCli('fixture', 'us-east-2', 30)
-        with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=partial) as fetch,
-              mock.patch.object(ledger, 'send_read_failure_notice', side_effect=interrupted_send) as failure,
-              mock.patch.object(ledger, 'send_read_limit_notice', side_effect=interrupted_send) as limit,
-              self.assertRaises(SystemExit) as stopped):
-            _ = account.refresh_charges(api, at)
-        self.assertEqual(stopped.exception.code, 45)
-        fetch.assert_called_once()
-        failure.assert_called_once()
-        limit.assert_called_once()
-        self.assertEqual(saved_holds, [expected, expected])
-        self.assertEqual(key_refusal.read(self.state), expected)
+        for read_seconds, failure_timeout, cap_sends in ((0, 25, 1), (25, 19, 0)):
+            with self.subTest(read_seconds=read_seconds):
+                directory = self.state / str(read_seconds)
+                book = ledger.CostLedger(directory)
+                account = aws_target.AccountRefresh(self.settings, directory, clock=lambda: at + 20)
+                saved_holds: list[key_refusal.KeyRefused | key_refusal.NoKeyRefusal] = []
+                elapsed = 0.0
+
+                def failed_read(*_args: object) -> Sequence[ledger.ChargeRead]:
+                    nonlocal elapsed
+                    elapsed += read_seconds
+                    raise partial
+
+                def interrupted_send(settings: config.SpendingSettings, *_args: object, **_options: object) -> bool:
+                    nonlocal elapsed
+                    saved_holds.append(key_refusal.read(directory))
+                    self.assertEqual(book.read_snapshot().charge_read_failures,
+                                     [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'))])
+                    self.assertEqual(active.active(now=at)[68].since, at)
+                    self.assertEqual(settings.notification_timeout_s, failure_timeout)
+                    if read_seconds:
+                        elapsed += settings.notification_timeout_s
+                    raise SystemExit(45)
+
+                def refresh() -> ledger.ChargeRead | config.MeasurementUnavailable:
+                    return account.refresh_charges(api, at)
+
+                with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(directory)}),
+                      mock.patch.object(aws_target, 'monotonic', side_effect=lambda: elapsed),
+                      mock.patch.object(aws_target, 'fetch_account_charges', side_effect=failed_read) as fetch,
+                      mock.patch.object(ledger, 'send_read_failure_notice', side_effect=interrupted_send) as failure,
+                      mock.patch.object(ledger, 'send_read_limit_notice', side_effect=interrupted_send) as limit):
+                    with self.assertRaises(SystemExit) as stopped:
+                        _ = aws_target.controller_tick(self.settings, directory, workload, lifecycle=lambda: None,
+                                                       refresh=refresh, clock=lambda: at)
+                    self.assertEqual(active.active(now=at)[68].since, at)
+                self.assertEqual(stopped.exception.code, 45)
+                fetch.assert_called_once()
+                failure.assert_called_once()
+                self.assertEqual(limit.call_count, cap_sends)
+                self.assertEqual(saved_holds, [expected] * (1 + cap_sends))
+                self.assertEqual(key_refusal.read(directory), expected)
 
     def test_a_failed_key_hold_write_preserves_the_aws_error_and_partial_fee(self) -> None:
         at = self.start + 60
@@ -2801,7 +2824,7 @@ class LedgerTests(CostFixture):
             run.assert_not_called()
             (self.root / 'alerts.conf').unlink()
 
-            self.configure_targets('enabled.claude-aws=off\n')
+            self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=off\n')
             self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
             self.configure_targets('enabled.claude-aws=on\n')
 
@@ -3296,20 +3319,33 @@ class LedgerTests(CostFixture):
         event, = self.book.read_snapshot().events
         self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
 
-    def test_account_refresh_defers_the_paid_read_when_the_notice_lock_is_busy(self) -> None:
+    def test_account_refresh_defers_the_paid_read_for_a_concurrent_notice(self) -> None:
         at = self.start + 60
         daily = ledger.LimitEvent('daily:2026-01-15', at, 'daily', Decimal(20), Decimal(10), 'builds', 10)
-        self.assertTrue(self.book.save_limit_events((daily,)))
-        fetch = mock.Mock(return_value=())
+        for case in ('busy lock', 'notice saved after the delivery pass'):
+            with self.subTest(case=case):
+                directory = self.state / case
+                directory.mkdir()
+                book = ledger.CostLedger(directory)
+                fetch = mock.Mock(return_value=())
 
-        with (self.state / 'cost-notice.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _ = self.book.refresh_charges(self.settings, at, fetch)
+                def save_notice_then_read_settings(source: Path | conf.ConfigRead) -> config.SpendingSettings:
+                    self.assertTrue(book.save_limit_events((daily,)))
+                    return config.read_settings(source)
 
-        fetch.assert_not_called()
-        state = self.book.read_snapshot()
-        self.assertEqual(state.cost_explorer_reads, [])
-        self.assertEqual(state.events, [daily])
+                if case == 'busy lock':
+                    self.assertTrue(book.save_limit_events((daily,)))
+                    with (directory / 'cost-notice.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        _ = book.refresh_charges(self.settings, at, fetch)
+                else:
+                    with mock.patch.object(ledger, 'read_settings', side_effect=save_notice_then_read_settings):
+                        _ = book.refresh_charges(self.settings, at, fetch)
+
+                fetch.assert_not_called()
+                state = book.read_snapshot()
+                self.assertEqual(state.cost_explorer_reads, [])
+                self.assertEqual(state.events, [daily])
 
     def test_account_refresh_reads_on_the_tick_after_spending_notices(self) -> None:
         at = self.start + 60
@@ -3342,29 +3378,50 @@ class LedgerTests(CostFixture):
 
     def test_account_refresh_counts_the_read_on_the_utc_day_at_request_time(self) -> None:
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
-                    'cost_explorer_read_usd': '.01'})
+                    'cost_explorer_read_usd': '.01', 'paid_calls.cost_explorer.daily_limit': '1'})
+        _ = (self.root / 'alerts.conf').write_text('off=25\n')
         midnight = self.start + 86400
-        times = iter((midnight - 1, midnight))
-
-        def clock() -> float:
-            at = next(times)
-            if at == midnight:
-                with (self.state / 'cost-refresh.lock').open('a') as lock, self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return at
+        rename = os.replace
 
         def fetch(_api: aws_target.AwsCli, start: int, end: int, _at: int,
                   fee: Decimal) -> tuple[ledger.ChargeRead, ...]:
             return charge_readings(start, end, Decimal(1), fee)
 
-        refresh = aws_target.AccountRefresh(self.settings, self.state, clock=clock)
-        with mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fetch) as request:
-            refresh.tick()
+        for boundary in ('before count', 'during count write'):
+            with self.subTest(boundary=boundary):
+                directory = self.state / boundary
+                book = ledger.CostLedger(directory)
+                at = midnight - 1
+                tick_started = False
 
-        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [midnight])
-        request.assert_called_once_with(mock.ANY, self.start, midnight, midnight, Decimal('.01'))
-        reading, = self.book.read_bills()
-        self.assertEqual(reading.at, midnight)
+                def clock() -> float:
+                    nonlocal tick_started, at
+                    if not tick_started:
+                        tick_started = True
+                        return at
+                    with (directory / 'cost-refresh.lock').open('a') as lock, self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if boundary == 'before count':
+                        at = midnight
+                    return at
+
+                def replace_file(source: Path, target: Path) -> None:
+                    nonlocal at
+                    rename(source, target)
+                    if target == book.path:
+                        at = midnight
+
+                refresh = aws_target.AccountRefresh(self.settings, directory, clock=clock)
+                with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fetch) as request,
+                      mock.patch.object(os, 'replace', side_effect=replace_file)):
+                    refresh.tick()
+
+                state = book.read_snapshot()
+                self.assertEqual(state.cost_explorer_reads, [midnight])
+                self.assertEqual(state.charge_read_limit_notices, {midnight: ledger.ChargeReadNoticeDelivered(midnight)})
+                request.assert_called_once_with(mock.ANY, self.start, midnight, midnight, Decimal('.01'))
+                reading, = book.read_bills()
+                self.assertEqual(reading.at, midnight)
 
     def test_repeated_bill_reconciliation_never_reduces_or_duplicates_charges(self) -> None:
         self.running(self.start)

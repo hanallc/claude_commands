@@ -32,6 +32,7 @@ The parent publishes the spending answer before it starts a background sender.
 Placement and reload can finish while the sender runs.
 The account refresh retries pending spending notices.
 A tick skips the paid read if it attempts a spending notice or finds the delivery lock busy.
+The refresh checks for notices ready to send under the delivery lock before it counts the read.
 After the sender releases the delivery lock, it checks for notices that arrived during delivery.
 It makes this check even if a delivery confirmation fails to save.
 The Hana placement preview and start check share one budget notice per day.
@@ -1242,6 +1243,7 @@ The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills without a paid read.
 The ledger saves the daily count before each refresh or probe read.
+If the count write crosses UTC midnight, the ledger counts the read on the new day.
 A refresh saves the returned bill before it saves the reconciliation.
 If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
 A refresh saves the lookback days before it saves the older days.
@@ -1259,6 +1261,8 @@ If AWS refuses the key, the account refresh tries to save the credential hold be
 The account refresh uses the controller clock unless the caller supplies a refresh clock.
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
 The controller tries the hold write again if it sees the refusal code and finds no hold.
+The account refresh limits AWS calls and notice sends to the time left in the controller tick.
+The ledger records alert 68 before it attempts the failure notice.
 Alert 68 sends one notice per failure streak with a key from the first failure.
 The next failed read retries a pending notice with the same key.
 A durable queue receipt marks the notice delivered.
