@@ -939,10 +939,15 @@ A reply to an earlier Ask question keeps the latest question open.
 The native Question identifies the pending Ask if a stop advances the delivery slot before the Question save.
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
+Review uses the Ask ID to place a reply, including when two Asks have the same words.
 For older replies, Review uses the saved exchange and any saved reply position.
+Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
 Review preserves the Ask words, including a first line that starts with `For:`.
-The pending Studio message stores the question ID and the log position of its original Ask.
+The pending Review or Studio message stores its Ask ID and log position.
+The question queue saves the pending Ask and its log entry together. The delivery uses that log position.
+The saved reference survives a unit rename during the save.
+If the delivery slot write fails, Review uses the save receipt to restore the Ask reference and words before delivery.
 The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
@@ -956,7 +961,9 @@ For a legacy entry without a recorded ID, Review renders each saved Ask with the
 The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
 If no Ask matches, Review compares the original Ask text with the full message and then without the first routing line.
 If more than one Ask matches at one step, Review uses the current Ask when its ID and exact text match the delivery slot.
-If two legacy Asks have the same words, an earlier slot with the requested ID can identify the reply.
+Review can pair earlier slots with superseded Asks in save order when their words and counts match.
+An accepted message and the current slot's saved reference can identify one earlier Ask when the slot counts differ.
+The reply log saves the ID of the Ask that the reply answers.
 Review refuses a legacy reply if it cannot identify one Ask.
 Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.

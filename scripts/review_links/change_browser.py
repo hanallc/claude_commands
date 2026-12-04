@@ -826,17 +826,15 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
 def question_message(outcome: change_page.QuestionOutcome, production: str, text: str, unit: str, words: str,
                      key: str = "") -> str:
     """The message the asker gets for an answer, a follow-up or a skip."""
+    if outcome == "question":
+        return change_page.review_ask_text(text, unit, words) + change_page.ASK_REPLY_HEADING + change_page.reply_command(key)
     lead = {"answer": "From the user (via the review page): ",
             "followup": "From the user (via the review page), a follow-up on your question: ",
-            "question": "From the user (via Review), Ask question: ",
             "feedback": "From the user (via Review), feedback sent: ",
             "skip": "From the user (via the review page), skipped for now; it stays open at the end of the list: "}[outcome]
     message = lead + text + (f"\nFor: {unit}" if unit else "")
     if outcome in ("answer", "feedback"):
         return message + "\n" + words
-    if outcome == "question":
-        return (message + "\n" + words.strip() + "\nAnswer with this command:\n"
-                + change_page.reply_command(key))
     if outcome == "followup":
         return (message + "\n" + words.strip() + "\nReply with this command; the question then returns to the user with your reply:\n"
                 + f"~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py reply --production {shlex.quote(production)} "
@@ -892,12 +890,12 @@ def skip_question(production: update_registration.QuestionScope, question: Waiti
 
 
 def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, outcome: change_page.QuestionOutcome,
-                               words: str, recipient: staff.StaffId) -> None:
+                               words: str, recipient: staff.StaffId) -> change_page.SavedNativeAsk | None:
     """Save the selected queue record with its checked route."""
     production = route.production
     if outcome == "skip":
         skip_question(production, question)
-        return
+        return None
     if outcome in ("answer", "feedback"):
         asker = update_registration.question_member(production, question.record.item, route.identities)
 
@@ -908,9 +906,12 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
             close=True, history=record_result)
-        return
+        return None
+
+    ask: change_page.SavedNativeAsk | None = None
 
     def record_followup(item: update_registration.OutstandingItem, now: datetime) -> None:
+        nonlocal ask
         if "followup" in item:
             text = question.record.item["text"]
             raise update_registration.RegistrationFailure("followup", f"{text}: a follow-up already waits for the asker's reply")
@@ -918,8 +919,14 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
         item["followup"] = update_registration.PendingFollowup(
             text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"), recipient=recipient)
         item["waiting_why"] = reason
+        if outcome == "question":
+            events = review_events.decode(item.get("review_log", ""))
+            event = review_events.ReviewLog(now.astimezone(user_zone()), "nate", "question: " + words)
+            item["review_log"] = review_events.encode((*events, event))
+            ask = change_page.SavedNativeAsk(len(events), words.strip())
 
     _ = update_registration.write_selected_item(question.record, production, "followup", record_followup)
+    return ask
 
 def save_question_record(production: update_registration.QuestionScope, question: WaitingQuestion,
                          outcome: change_page.QuestionOutcome, words: str,
@@ -1101,14 +1108,15 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             status.write_slots(page, page.rows[0], slots)
             status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, page.rows[0]), "claimed")
 
+        ask: change_page.SavedNativeAsk | None = None
         try:
             if not isinstance(save, QuestionQueueSave):
                 save_question_record(production, question, outcome, words, save, before_write=claim_delivery,
                                      recipient=recipient)
             else:
                 claim_delivery()
-                if checked_route:
-                    save_checked_queue_outcome(route, question, outcome, words, recipient)
+                if checked_route or outcome == "question":
+                    ask = save_checked_queue_outcome(route, question, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)
                     recipient = question_receiver(question.owner, outcome, saved_relay)
@@ -1126,11 +1134,11 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             raise
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
-        status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent)
-        if isinstance(save, QuestionQueueSave) and outcome != "skip":
+        status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent, saved_ask=ask)
+        if isinstance(save, QuestionQueueSave) and outcome not in ("skip", "question"):
             with review_items.after_store_write(question.key):
-                update_registration.record_review_log(question.record.path,
-                    ('feedback sent' if outcome == 'feedback' else outcome)+": "+words, owner=question.owner)
+                label = "feedback sent" if outcome == "feedback" else outcome
+                update_registration.record_review_log(question.record.path, label + ": " + words, owner=question.owner)
     return change_page.MessageDelivery(page, page.rows[0], (recipient,), message, attempt, (question.owner,)), answer
 
 

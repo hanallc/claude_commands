@@ -1460,11 +1460,16 @@ class DeliveryStatus:
         return self.root / (".review-link-saved-" + name)
 
     def mark_review_saved(self, page: ReviewMessagePage | UserQuestionPage, row: str, slots: DeliverySlots,
-                          intent: DeliveryIntent) -> None:
+                          intent: DeliveryIntent, *, saved_ask: SavedNativeAsk | None = None) -> None:
         """Keep proof of a saved action while the caller holds the delivery lock."""
-        if (isinstance(page, UserQuestionPage) and studio_review_delivery(page)
-                and page.saved.get("kind") == "question" and isinstance(slots.question, OpenQuestion)):
-            page.saved["review_ask"] = native_ask_reference(page, slots.question)
+        if isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question" and "scoped_reply" not in page.saved:
+            question = slots.question
+            if isinstance(question, NoQuestion):
+                question = OpenQuestion(page.saved.get("question_id", ""), page.saved.get("question_text", ""), NoDelivery())
+            if isinstance(question, OpenQuestion) and (ask := saved_ask or saved_native_ask(page, question)) is not None:
+                page.saved["review_ask"] = ask.reference(question.question_id)
+                page.saved["question_text"] = ask.text
+                slots = replace(slots, question=replace(question, text=ask.text))
         try:
             self.write_slots(page, row, slots)
         except Exception as error:
@@ -3293,21 +3298,60 @@ class OutboundReviewMessage:
         return error.replace(self.token, "[reply token]") if self.token else error
 
 
-def native_ask_reference(page: UserQuestionPage, question: OpenQuestion) -> str:
-    """Name the saved Ask while the caller holds the delivery lock."""
+@dataclass(frozen=True)
+class SavedNativeAsk:
+    position: int
+    text: str
+
+    def reference(self, question_id: str) -> str:
+        return f"{question_id}:{self.position}"
+
+
+def saved_native_ask(page: UserQuestionPage, question: OpenQuestion) -> SavedNativeAsk | None:
+    """Find the saved Ask while the caller holds the delivery lock."""
     try:
         record = update_registration.read_question_record(page.review_list, page.saved["owner"])
         events = review_events.decode(record.item.get("review_log", ""))
     except (OSError, ValueError, update_registration.InputError) as error:
         print(f"review-links question log {page.review_list}: {error}", file=sys.stderr)
-        return ""
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
-        if event.who == "nate" and event.words.startswith("question: "):
-            if event.words.removeprefix("question: ").split() == question.text.split():
-                return f"{question.question_id}:{index}"
-            break
-    return ""
+        return None
+    asks = native_asks(events)
+    if not asks:
+        return None
+    position = max(asks)
+    words = asks[position]
+    prompt = question.text
+    if words.split() == prompt.split():
+        return SavedNativeAsk(position, words)
+    # The route name can change between formatting the message and saving the Ask.
+    if prompt.startswith("For: ") and words.split() == prompt.partition("\n")[2].split():
+        return SavedNativeAsk(position, words)
+    return None
+
+
+def restore_review_ask_save(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent,
+                            question: OpenQuestion) -> tuple[MessageDelivery, OpenQuestion]:
+    """Restore the Ask slot from a confirmed save receipt."""
+    page, row = delivery.page, delivery.row
+    if not isinstance(page, UserQuestionPage) or "scoped_reply" in page.saved:
+        return delivery, question
+    with status.locked():
+        slots = status.slots(page, row)
+        metadata = status.metadata_page(page)
+        if (intent not in slots.intents() or review_open_question(page, slots, intent) != question
+                or not isinstance(metadata, UserQuestionPage) or metadata.saved["saved"]
+                or metadata.saved["message"] != delivery.message):
+            return delivery, question
+        confirmed, reference = status.read_review_save_receipt(page, row, intent)
+        if not confirmed or not reference:
+            return delivery, question
+        ask = saved_native_ask(metadata, question)
+        if ask is None or ask.reference(question.question_id) != reference:
+            return delivery, question
+        page = replace(metadata, saved={**metadata.saved, "saved": True, "review_ask": reference, "question_text": ask.text})
+        question = replace(question, text=ask.text)
+        status.write_slots(page, row, replace(slots, question=question))
+        return replace(delivery, page=page), question
 
 
 def scoped_reply_message(key: str, proof: reply_tokens.ReplyTokenProof, prefix: str = "") -> OutboundReviewMessage:
@@ -3416,7 +3460,10 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                 started = True
             outbound = outbound_review_message(delivery)
             if isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question" and "scoped_reply" not in page.saved:
-                outbound = replace(outbound, review_ask=native_ask_reference(page, question))
+                reference = page.saved.get("review_ask", "")
+                if not reference and (ask := saved_native_ask(page, question)) is not None:
+                    reference = ask.reference(question.question_id)
+                outbound = replace(outbound, review_ask=reference)
 
     def send(recipient: staff.StaffId | MissingRecipient) -> DeliveryFailure | QuestionSendState:
         if isinstance(recipient, MissingRecipient):
@@ -3428,6 +3475,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         return QuestionSendState.UNKNOWN if outcome == "pending" else QuestionSendState.SENT
 
     try:
+        delivery, question = restore_review_ask_save(delivery, status, intent, question)
+        page = delivery.page
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         run = run_question_delivery(recipients, authorize, send,
                                    lambda result: result is QuestionSendState.UNKNOWN or (
@@ -3524,10 +3573,23 @@ def without_ask_routing_line(message: str, header: str) -> str:
     return message
 
 
+def review_ask_text(title: str, unit: str, words: str) -> str:
+    route = f"\nFor: {unit}" if unit else ""
+    return REVIEW_ASK_LEAD + title + route + "\n" + words.strip()
+
+
+def native_ask_route_unit(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> str:
+    if "review_submission" in record.item:
+        return ""
+    try:
+        scope = update_registration.question_scope(record.owner, members)
+        return update_registration.question_relay(record, scope, update_registration.QuestionStaff.for_record(members)).unit
+    except (OSError, ValueError, Refusal, update_registration.RegistrationFailure):
+        return ""
+
+
 def stored_ask_words(page: UserQuestionPage) -> str:
     """Read Ask words from an older message without a separate copy."""
-    from scripts.review_links import change_browser
-
     message, _, _ = page.saved["message"].rpartition(ASK_REPLY_HEADING)
     header = REVIEW_ASK_LEAD + page.saved["question"] + "\n"
     if not message.startswith(header):
@@ -3539,9 +3601,8 @@ def stored_ask_words(page: UserQuestionPage) -> str:
         record = read_delivery_question(page.review_list, page.saved["owner"])
     except (OSError, ValueError):
         return words
-    route = change_browser.shown_question_route(record, staff.snapshot())
-    if isinstance(route, change_browser.QuestionRoute) and route.relay.unit:
-        return words.removeprefix(f"For: {route.relay.unit}\n")
+    if unit := native_ask_route_unit(record, staff.snapshot()):
+        return words.removeprefix(f"For: {unit}\n")
     return words
 
 
@@ -4162,11 +4223,8 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
     return changed
 
 
-def matching_delivered_asks(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, key: str,
+def matching_delivered_asks(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
                             command: str, asks: dict[int, str], delivered: set[str]) -> list[int]:
-    from scripts.review_links import change_browser
-
-    base_command = reply_command(key)
     delayed_ending = " " + " ".join((CURRENT_ASK_REPLY_HEADING + command).split())
     title = record.item["text"]
 
@@ -4176,8 +4234,7 @@ def matching_delivered_asks(record: update_registration.QuestionRecord, members:
         matches: list[int] = []
         earlier_blocks: list[str] = []
         for index, words in asks.items():
-            formatted = change_browser.question_message("question", "", title, unit, words, key)
-            block = formatted.removesuffix(ASK_REPLY_HEADING + base_command)
+            block = review_ask_text(title, unit, words)
             if (" ".join((block + ASK_REPLY_HEADING + command).split()) in messages
                     or " ".join(delayed_ask_message(block, command).split()) in messages
                     or (delayed and any(
@@ -4187,8 +4244,7 @@ def matching_delivered_asks(record: update_registration.QuestionRecord, members:
             earlier_blocks.append(block)
         return matches
 
-    route = change_browser.shown_question_route(record, members)
-    unit = route.relay.unit if isinstance(route, change_browser.QuestionRoute) else ""
+    unit = native_ask_route_unit(record, members)
     matches = matches_delivered(delivered, unit)
     if unit and not matches:
         matches = matches_delivered(delivered, "")
@@ -4210,8 +4266,30 @@ def native_asks(events: tuple[review_events.ReviewLog, ...]) -> dict[int, str]:
             if event.who == "nate" and event.words.startswith("question: ")}
 
 
+def earlier_legacy_ask_position(question: OpenQuestion, slots: DeliverySlots, candidates: list[int],
+                               asks: dict[int, str], events: tuple[review_events.ReviewLog, ...]) -> int:
+    """Match earlier slots to their superseded Asks in save order."""
+    latest = slots.question
+    last = max(asks)
+    if not isinstance(latest, (OpenQuestion, AnsweredQuestion)) or latest.text.split() != asks[last].split():
+        return -1
+    recorded = {events[index].feedback_request_id for index in asks}
+    earlier = [identity for identity, words in slots.earlier_questions.items()
+               if identity not in recorded and words.split() == question.text.split()]
+    positions = [index for index in candidates if index < last and native_ask_superseded(events, asks, index)]
+    if question.question_id in earlier and len(earlier) == len(positions):
+        return positions[earlier.index(question.question_id)]
+    return -1
+
+
+def native_ask_superseded(events: tuple[review_events.ReviewLog, ...], asks: dict[int, str], start: int) -> bool:
+    end = next((index for index in asks if index > start), len(events))
+    marker = "Superseded followup: " + " ".join(asks[start].split())
+    return any(event.who == "nate" and " ".join(event.words.split()) == marker for event in events[start + 1:end])
+
+
 def sent_native_question(record: update_registration.QuestionRecord, key: str, question_id: str,
-                         members: staff.StaffSnapshot, slots: DeliverySlots
+                         members: staff.StaffSnapshot, slots: DeliverySlots, latest_reference: str
                          ) -> DeliveredNativeAsk | NoQuestion:
     """Recover an earlier Ask from its accepted Review message."""
     from scripts.message.review_hold import message_state_directory
@@ -4265,7 +4343,7 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
         if len(matches) != 1:
             raise question_record.AnswerRefused("The recorded Ask ID does not identify one saved Ask.")
     elif legacy_messages:
-        matches = matching_delivered_asks(record, members, key, command, asks, legacy_messages)
+        matches = matching_delivered_asks(record, members, command, asks, legacy_messages)
         if not matches:
             raise question_record.AnswerRefused("The delivered question does not match any saved Ask.")
         if len(matches) > 1:
@@ -4276,7 +4354,15 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
                     and latest in matches and slot.text == asks[latest]):
                 matches = [latest]
             elif earlier is not None and any(asks[index].split() == earlier.split() for index in matches):
-                return NoQuestion()
+                # The saved reference proves which Ask owns the current slot.
+                if not isinstance(slot, (OpenQuestion, AnsweredQuestion)) or (
+                        latest_reference != f"{slot.question_id}:{latest}"
+                        and events[latest].feedback_request_id != slot.question_id):
+                    return NoQuestion()
+                earlier_matches = [index for index in matches if index < latest]
+                if len(earlier_matches) != 1:
+                    return NoQuestion()
+                matches = earlier_matches
             else:
                 raise question_record.AnswerRefused("The delivered question matches more than one saved Ask.")
     else:
@@ -4295,11 +4381,9 @@ def sent_native_question(record: update_registration.QuestionRecord, key: str, q
                 if saved_id and saved_id != question_id:
                     continue
                 return DeliveredNativeAsk(AnsweredQuestion(question_id, exchange["followup"], exchange["reply"]), start)
-    superseded = "Superseded followup: " + " ".join(prompt.split())
     pending = record.item.get("followup")
     if (start == max(asks) and pending is not None and pending["text"].split() == prompt.split()
-            or any(event.who == "nate" and " ".join(event.words.split()) == superseded
-                   for event in events[start + 1:end])):
+            or native_ask_superseded(events, asks, start)):
         return DeliveredNativeAsk(OpenQuestion(question_id, prompt, NoDelivery()), start)
     if recorded or references:
         raise question_record.AnswerRefused("The recorded Ask does not wait for an answer.")
@@ -4319,7 +4403,10 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     def delivered_ask(current: update_registration.QuestionRecord, slots: DeliverySlots) -> DeliveredNativeAsk | NoQuestion:
         nonlocal recovered_record, recovered_slots, recovered
         if current != recovered_record or slots != recovered_slots:
-            recovered = sent_native_question(current, key, question_id, members, slots)
+            metadata = status.metadata_page(page)
+            reference = (metadata.saved.get("review_ask", "")
+                         if isinstance(metadata, UserQuestionPage) and metadata.saved["saved"] else "")
+            recovered = sent_native_question(current, key, question_id, members, slots, reference)
             recovered_record = current
             recovered_slots = slots
         return recovered
@@ -4377,11 +4464,15 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             if position < 0 and len(candidates) > 1:
                 if latest_slot:
                     position = candidates[-1]
-                elif question_id not in slots.earlier_questions:
-                    raise question_record.AnswerRefused("The delivered question matches more than one saved Ask.")
+                elif question_id in slots.earlier_questions:
+                    position = earlier_legacy_ask_position(question, slots, candidates, asks, events)
             # A stopped save can advance the slot before it saves the native Ask.
             latest = (pending is not None and pending["text"].split() == question.text.split()
                       and (position == max(asks) if position >= 0 else latest_slot and not asks))
+            if position < 0 and not latest:
+                reason = ("matches more than one saved Ask" if len(candidates) > 1
+                          else "does not match any saved Ask")
+                raise question_record.AnswerRefused(f"The delivered question {reason}.")
             if not latest:
                 current.item["followup"] = {"text": question.text, "sent": ""}
             update_registration.record_followup_reply(current.item, text, who, review_unavailable=unavailable)
@@ -4392,9 +4483,9 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             if position >= 0:
                 events = (*events[:position], replace(events[position], feedback_request_id=question_id),
                           *events[position + 1:])
-                answer = review_events.decode(current.item.get("review_log", ""))[-1]
-                current.item["review_log"] = review_events.encode(
-                    (*events, replace(answer, feedback_request_id=answer_log_id(question_id))))
+            answer = review_events.decode(current.item.get("review_log", ""))[-1]
+            current.item["review_log"] = review_events.encode(
+                (*events, replace(answer, feedback_request_id=answer_log_id(question_id))))
             update_registration.write_question_record(current)
             finish_slot = latest
         if finish_slot:
