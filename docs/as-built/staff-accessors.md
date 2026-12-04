@@ -198,6 +198,7 @@ The shared pane launch builder uses `set_home`.
 | `commands/showrunner/units.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/producer/morty-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
+| `docs/as-built/showrunner-guard.md` | write | staff.py set-doc restores the saved sdlc document binding. |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
 | `docs/as-built/unit-rename.md` | write | staff.py add-former-name (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
@@ -271,6 +272,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/conversation_pause_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
+| `scripts/hooks/hook_dispatch.py` | read | The guard checks enrollment through showrunner_guard_writes. |
 | `scripts/hooks/idle_update.py` | read | StaffSnapshot and Kind (types); the prompt hook passes the row |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
@@ -279,6 +281,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
 | `scripts/hooks/showrunner_guard.py` | read | by_current_session, find, LiveDoc |
+| `scripts/hooks/showrunner_guard_writes.py` | read | `local_proves_guard_unenrolled` checks local staff and the showrunner document before the guard runs. |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |

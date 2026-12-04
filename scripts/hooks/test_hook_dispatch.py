@@ -1203,6 +1203,11 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                             self.assertIn("The guard scope check exceeded the policy timeout.", result.stderr)
                     else:
                         self.assertEqual(result.stderr, "")
+        with self.subTest(fault="stalled document"), self.stalled_document():
+            result = self.run_front("dispatch", "Edit", protected)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertIn("The showrunner guard hook failed for a protected call.", result.stderr)
+            self.assertIn("The local enrollment check exceeded its deadline.", result.stderr)
 
     def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
         target = self.main / "commands/new.md"
@@ -1239,7 +1244,7 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                 raise AssertionError("The guard must skip its child for an unenrolled session.")
 
             def unexpected_snapshot():
-                raise AssertionError("The enrollment check must read only the local session row.")
+                raise AssertionError("The enrollment check must skip the full staff snapshot.")
 
             dispatch.run_hook = unexpected_child
             staff.snapshot = unexpected_snapshot
@@ -1259,6 +1264,10 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                     })
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assert_allow(result)
+        with self.subTest(fault="malformed staff row"), self.malformed_staff_row():
+            result = self.run_front("dispatch", "Edit", {"file_path": str(target)}, session_id="unregistered-session")
+            self.assert_unknown(result, "identity")
+            self.assertIn("staff row must be an object", result.stderr)
         with self.subTest(other_hook="refuses"):
             _ = (self.root / "refusing_hook.py").write_text(
                 "import sys\nprint('fixture hook refuses', file=sys.stderr)\nraise SystemExit(2)\n"

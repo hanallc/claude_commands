@@ -10,8 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Mapping
-from contextlib import redirect_stdout
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -366,6 +366,29 @@ class GuardFixture(unittest.TestCase):
         return subprocess.run([sys.executable, *args], input=json.dumps(payload), text=True,
                               capture_output=True, check=False, env=self.environment, cwd=self.root,
                               timeout=TEST_HANG_GUARD_SECS)
+
+    @contextmanager
+    def stalled_document(self) -> Generator[None]:
+        path = self.main / "owner-production-live.md"
+        saved = path.with_suffix(".saved")
+        _ = path.rename(saved)
+        try:
+            os.mkfifo(path)
+            yield
+        finally:
+            _ = saved.replace(path)
+
+    @contextmanager
+    def malformed_staff_row(self) -> Generator[None]:
+        path = Path(self.environment["STAFF_FILE"])
+        original = path.read_text()
+        fields = json_object(cast(object, json.loads(original)))
+        rows = cast(list[object], fields["rows"])
+        try:
+            _ = path.write_text(json.dumps({**fields, "rows": [*rows, None]}))
+            yield
+        finally:
+            _ = path.write_text(original)
 
     def git(self, *args: str) -> str:
         result = subprocess.run(["git", "-C", str(self.main), *args], text=True, capture_output=True, check=True,
@@ -740,6 +763,16 @@ class ShowrunnerGuardTests(GuardFixture):
                         tool = "apply_patch"
                     result = self.run_front(front, tool, fields, cwd=self.outside, fault="file target")
                     self.assertIn(str(known), self.assert_deny(result))
+        with self.subTest(front="Codex", fault="stalled document"), self.stalled_document():
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"})
+            reason = self.assert_deny(result)
+            self.assertIn("guard hook failed for a protected call", reason)
+            self.assertIn("The local enrollment check exceeded its deadline.", reason)
+        with self.subTest(front="Codex", fault="malformed staff row"), self.malformed_staff_row():
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                    session_id="unregistered-session")
+            self.assert_unknown(result, "identity")
+            self.assertIn("staff row must be an object", result.stderr)
         with self.subTest(fault="unavailable cwd", tool="Agent"):
             result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, fault="unavailable cwd")
             self.assertIn(AGENT_REASON, self.assert_deny(result))

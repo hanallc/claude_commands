@@ -19,8 +19,10 @@ They report an unknown identity or target.
 The Claude dispatcher also checks the scope after a PreToolUse child fault and applies the same rule.
 It uses the configured policy timeout for this check.
 The Mac skips the guard and its staff lookup because no showrunner is enrolled there.
-On the staff host, the Claude dispatcher checks the local session row and reads the showrunner's document.
-A confirmed unenrolled session skips the guard child, its capture files, and its budget reads.
+On the staff host, both clients use the 5 s hook I/O allowance to check the local staff record and the showrunner's document.
+A confirmed unenrolled session skips the full staff snapshot.
+Claude also skips the guard child and its capture files.
+A read timeout sends PreToolUse to the guard fault rule and produces a report from PostToolUse.
 
 `production_lifecycle.py move-files --production <name>` uses the lifecycle move approval.
 Only the named executor can use the approval for the two recorded destinations during its open window.
@@ -32,7 +34,7 @@ It reports partial coverage if another call overwrites the snapshot or the compa
 It records observed writes in `~/.local/state/showrunner/<staff-id>/guard-writes.log`.
 `config/showrunner_write_guard.conf` supplies the policy and report budgets.
 
-## Restore the sdlc document binding after a resume failure
+## Restore the sdlc binding and pane entry after a resume failure
 
 Use the staff ID and the old document path saved in the sdlc launch record.
 Run the command from `~/.claude` with the current live document path.
@@ -42,6 +44,29 @@ The command restores the binding only if the current binding matches the expecte
 scripts/lib/py scripts/production/staff.py set-doc "<sdlc-staff-id>" \
     --machine "<machine>" --path "<old-doc>" --state live \
     --expected-machine "<machine>" --expected-path "<live-doc>" --expected-state live
+```
+
+Use the backup at `~/.local/state/showrunner/<sdlc-staff-id>/item154/launch.json`.
+Save the staff row in its `staff` field and the raw pane entry in its `pane` field before the move.
+Restore that pane entry in the same Herdr session before you retry the resume.
+
+```sh
+scripts/lib/py -c '
+import json
+import sys
+from pathlib import Path
+from scripts.agents import pane_record
+from scripts.herdr import pane_launch
+from scripts.lib import atomic_file
+
+backup = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+entry = backup["pane"]
+path = pane_record.record_path(sys.argv[2])
+with pane_launch.locked(path):
+    entries = pane_launch.read_entries(path)
+    entries[entry["pane_id"]] = entry
+    atomic_file.write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+' "<launch.json>" "<Herdr session>"
 ```
 
 ## Record the installation

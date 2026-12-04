@@ -6,13 +6,16 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from enum import Enum
 from pathlib import Path
+from threading import current_thread, main_thread
 from typing import TypedDict, cast
 from uuid import uuid4
 
@@ -21,6 +24,8 @@ from scripts.lib.showrunner_state import state_root
 
 GUARD_REPORT_PREFIX = "showrunner guard report: "
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
+ENROLLMENT_TIMEOUT = "The local enrollment check exceeded its deadline."
+HOOK_IO_OVERHEAD_SECONDS = 5
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _RUNTIME_FOLDERS = frozenset(("debug", "telemetry", "cache", "backups", "jobs"))
 _RUNTIME_FILES = frozenset(("stats-cache.json", "daemon.log"))
@@ -34,6 +39,47 @@ _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 def guard_applies_here() -> bool:
     """Use the guard on the staff host and in private test fixtures."""
     return sys.platform != "darwin" or bool(os.environ.get("STAFF_FILE"))
+
+
+class GuardEnrollmentCheck(Enum):
+    UNENROLLED = "unenrolled"
+    NEEDS_GUARD = "needs guard"
+    TIMED_OUT = "timed out"
+
+
+class EnrollmentDeadline(Exception):
+    """The local enrollment check reached its deadline."""
+
+
+def _enrollment_deadline(signum: int, frame: object) -> None:
+    del signum, frame
+    raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
+
+
+def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
+    """Skip only when the local record proves the session has no enrollment."""
+    if not guard_applies_here():
+        return GuardEnrollmentCheck.UNENROLLED
+    if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
+        return GuardEnrollmentCheck.NEEDS_GUARD
+    if current_thread() is not main_thread() or any(signal.getitimer(signal.ITIMER_REAL)):
+        return GuardEnrollmentCheck.NEEDS_GUARD
+    try:
+        handler = signal.signal(signal.SIGALRM, _enrollment_deadline)
+        try:
+            _ = signal.setitimer(signal.ITIMER_REAL, HOOK_IO_OVERHEAD_SECONDS)
+            from scripts.production import staff
+
+            if staff.local_proves_guard_unenrolled(session):
+                return GuardEnrollmentCheck.UNENROLLED
+        finally:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            _ = signal.signal(signal.SIGALRM, handler)
+    except EnrollmentDeadline:
+        return GuardEnrollmentCheck.TIMED_OUT
+    except Exception:
+        return GuardEnrollmentCheck.NEEDS_GUARD
+    return GuardEnrollmentCheck.NEEDS_GUARD
 
 
 class CheckoutSnapshot(TypedDict):

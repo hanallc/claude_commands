@@ -40,12 +40,15 @@ from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
+from scripts.notify import review
 from scripts.production import (
     add_showrunner, production_admission, production_doc, promote_showrunner,
-    showrunners, staff, unit_lookup,
+    showrunners, staff, unit_lookup, update_registration,
 )
-from scripts.production import production_lifecycle
+from scripts.production import add_unit_test_support, production_lifecycle
 from scripts.production.ci_points import REQUIRED_CI_JOB
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.issues import frontmatter
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, TRIAL, MergeCheckpointFixture
 from scripts.production.production_names import CARGO_LINER_PRODUCTION, MOVE_RECORD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -55,6 +58,7 @@ from scripts.worktree import worktrees
 
 
 RUN_FRONT = """
+import os
 import runpy
 import sys
 from concurrent.futures import Future
@@ -62,6 +66,10 @@ from unittest.mock import patch
 
 path, event, fault, *args = sys.argv[1:]
 sys.argv = [path, *args]
+
+if machine := os.environ.get("GUARD_PROOF_MACHINE"):
+    from scripts.agents import remote
+    remote.local_machine = lambda: machine
 
 if args:
     from scripts.hooks import hook_dispatch
@@ -136,6 +144,23 @@ for name in ("showrunner_guard", "hook_dispatch"):
     setattr(hooks, name, module)
     spec.loader.exec_module(module)
 """
+
+RESTORE_PANE = '''
+import json
+import sys
+from pathlib import Path
+from scripts.agents import pane_record
+from scripts.herdr import pane_launch
+from scripts.lib import atomic_file
+
+backup = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+entry = backup["pane"]
+path = pane_record.record_path(sys.argv[2])
+with pane_launch.locked(path):
+    entries = pane_launch.read_entries(path)
+    entries[entry["pane_id"]] = entry
+    atomic_file.write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\\n")
+'''
 
 CODEX_TOOLS = ("Bash", "apply_patch")
 OTHER_CLAUDE = guard_group("", CLAUDE_COMMANDS["PreToolUse"].replace("pre_tool_use", "stop"))
@@ -435,22 +460,29 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         notes = self.owner_notes
         notes.mkdir(parents=True)
         self.prepare_writer_routes()
-        routes = self.writer_routes()
-        for route, argv, saved, text in routes:
+        environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": self.session_id}
+        for route, argv, saved, text in self.writer_routes():
             with self.subTest(route=route):
-                self.check_writer_guard(argv, self.session_id)
-                run = self.run_fixture(argv)
+                command = ["scripts/lib/py", *argv]
+                self.check_writer_guard(command, environment, self.main)
+                run = subprocess.run(command, cwd=self.main, env=environment, capture_output=True,
+                                     text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn(text, saved.read_text())
+        with self.subTest(route="launch LOG"):
+            self.check_standby_writer()
+        with self.subTest(route="question record"):
+            self.check_question_writer(environment)
         with self.subTest(route="checkpoint batch and review publication"):
             self.check_checkpoint_writers()
 
-    def check_writer_guard(self, argv: list[str], session: str) -> None:
-        command = shlex.join(["scripts/lib/py", *argv])
-        for client in ("Claude", "Codex"):
-            with self.subTest(client=client):
-                result = self.hook(client, "Bash", {"command": command}, session=session, cwd=self.main)
-                self.assert_allow(result)
+    def check_writer_guard(self, command: list[str], environment: dict[str, str], cwd: Path) -> None:
+        inputs = {"command": shlex.join(command)}
+        session = environment["CLAUDE_CODE_SESSION_ID"]
+        with patch.dict(self.environment, environment, clear=True):
+            for client in ("Claude", "Codex"):
+                with self.subTest(client=client):
+                    self.assert_allow(self.hook(client, "Bash", inputs, session=session, cwd=cwd))
 
     def prepare_writer_routes(self) -> None:
         notes = self.owner_notes
@@ -486,61 +518,87 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         ))
         notes = self.owner_notes
         log = self.main / "owner-LOG.md"
-        add_record = """
-import sys
-from pathlib import Path
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import add_unit
-from scripts.production.production_doc import read_production
-
-worktree = Path(sys.argv[1])
-add_unit.record(add_unit.UnitLaunch(
-    production=read_production("owner"), branch="fixture-unit", worktree=worktree,
-    plan=add_unit.Standby(), port=add_unit.OmittedCell(), session=add_unit.NewSession(),
-    timeout=TEST_HANG_GUARD_SECS, identity=add_unit.UnitIdentity("fixture-unit", "fixture-unit"),
-))
-"""
-        question = """
-import sys
-from pathlib import Path
-from scripts.production import staff, update_registration
-
-owner = staff.native_id(sys.argv[1])
-item = update_registration.OutstandingItem(since="2026-12-03T10:00", text="Check the fixture?",
-    asked_by=owner, question="Check the fixture?")
-update_registration.write_question_record(
-    update_registration.QuestionRecord(Path(sys.argv[2]), owner, owner, item, "open"))
-"""
-        question_file = notes / "question-fixture.md"
-        checkpoint_step = """
-import sys
-from pathlib import Path
-from scripts.production import checkpoint_gate
-
-step = checkpoint_gate.CheckpointTestStep(
-    "fixture", [sys.executable, "-c", "print('Checkpoint test output.')"], Path.cwd())
-checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
-"""
-        checkpoint_log = notes / "checkpoint-tests.log"
         return (
             ("load", [lifecycle, "load", "--production", "owner", "--scratch", str(self.outside / "scratch")],
              notes / "state" / notes.name / "session/showrunner_state.json", '{"next":[]}'),
             ("open", [lifecycle, "open", "--production", "owner"], self.owner_doc, "PRODUCTION — running."),
             ("registration LOG", [registration, "log", "--production", "owner", "Keep the production LOG."],
              log, "Keep the production LOG."),
-            ("launch LOG", ["-c", add_record, str(self.outside)], log, "added fixture-unit (standby)"),
             ("CI point", [ci, "ci", "collect", "--production", "owner", "--state-dir", str(notes / "ci")],
              notes / "ci/ci_points.json", self.git("-C", str(self.integration), "rev-parse", "HEAD")),
-            ("question record", ["-c", question, notes.name, str(question_file)], question_file, "Check the fixture?"),
-            ("checkpoint test log", ["-c", checkpoint_step, str(checkpoint_log)], checkpoint_log,
-             "Checkpoint test output.\nfixture_EXIT=0"),
         )
+
+    def check_standby_writer(self) -> None:
+        class StandbyWriterFixture(add_unit_test_support.AddUnitTestCase):
+            pass
+
+        fixture = StandbyWriterFixture()
+        try:
+            StandbyWriterFixture.setUpClass()
+            fixture.setUp()
+            _ = fixture.git("switch", "-c", "main")
+            integration = fixture.root / "integration"
+            _ = fixture.git("worktree", "add", str(integration), "build-followups")
+            doc = fixture.checkout / "owner-production-live.md"
+            enrolled_document(doc, integration)
+            fixture.production_name = "owner"
+            with patch.dict(os.environ, fixture.env, clear=True):
+                owner = showrunners.owner_for("build-followups")
+                owner = staff.rename(owner.id, fixture.production_name)
+                _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc))
+                staging = fixture.root / "natemerge"
+                _ = fixture.git("worktree", "add", "-qb", "natemerge", str(staging))
+                _ = staff.ensure("unit", name="natemerge", parent=staff.ReportsTo(owner.id),
+                                 worktree=staff.PresentWorktree(remote.local_machine(), staging), unit_type="merge",
+                                 runtime_id=fixture_runtime_id("standby-writer-natemerge"))
+            fixture.env.update(CLAUDE_CODE_SESSION_ID=owner.current_session, PYTHONPATH=str(self.main),
+                               GUARD_PROOF_MACHINE=remote.local_machine())
+            unit = "fixture-standby"
+            fixture.prepare_herdr_launch(unit, "--standby")
+            arguments = ["--production", "owner", unit, "--standby"]
+            launcher = str(ROOT / "scripts/lib/py")
+            script = str(add_unit_test_support.SCRIPT)
+            self.check_writer_guard([launcher, script, *arguments], fixture.env, fixture.checkout)
+            run = subprocess.run([launcher, "-c", add_unit_test_support.LINUX_LAUNCHER_CLI, script, *arguments],
+                                 cwd=fixture.checkout, env=fixture.env, capture_output=True, text=True, check=False,
+                                 timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            worktree = fixture.unit_tree(unit)
+            self.assertTrue(worktree.is_dir())
+            event = f"added {unit} (standby), worktree {worktree}"
+            self.assertIn(event, [line.partition(": ")[2] for line in fixture.log.read_text().splitlines()])
+        finally:
+            _ = fixture.doCleanups()
+            StandbyWriterFixture.doClassCleanups()
+
+    def check_question_writer(self, environment: dict[str, str]) -> None:
+        folder = self.root / "proposals"
+        folder.mkdir()
+        question = "Check the fixture?"
+        arguments = ["ask", "--production", "owner", "--ask", question]
+        self.check_writer_guard(["scripts/lib/py", "scripts/production/update_registration.py", *arguments],
+                                environment, self.main)
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(question)):
+            run = invoke_cli(update_registration, update_registration.main, arguments, environment, self.main,
+                             production_state=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        records = list(folder.glob("question-*.md"))
+        self.assertEqual(len(records), 1, run.stdout)
+        saved = frontmatter(records[0])
+        self.assertEqual((saved["status"], saved["production_id"], saved["asked_by"]),
+                         (["open"], [self.owner_notes.name], [self.owner_notes.name]))
+        self.assertIn(question, records[0].read_text().split("---", 2)[2].splitlines())
 
     def check_checkpoint_writers(self) -> None:
         fixture = MergeCheckpointFixture()
         fixture.bind_fixture(self.root / "checkpoint-publication")
         with isolated_staff_file(Path(fixture.env["STAFF_FILE"]), fixture.env):
             fixture.build_fixture()
+            fixture.known_flakes = "fixture"
+            fixture.production_doc()
+            test_output = "Guarded checkpoint test output."
+            fixture.executable(fixture.bin / "checkpoint-test",
+                               (fixture.bin / "checkpoint-test").read_text() + f"\nprint({test_output!r})\n")
             _ = fixture.git("switch", "--detach", "main", cwd=fixture.promote)
             _ = fixture.git("switch", "main")
             integration = fixture.root / "integration"
@@ -571,17 +629,32 @@ checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
                 "alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS,
             ]) + "\n")
             arguments = ["--production", owner.name, "--batch", str(batch)]
-            with patch.dict(self.environment, {"STAFF_FILE": fixture.env["STAFF_FILE"]}):
-                self.check_writer_guard([str(self.main / "scripts/production/merge_checkpoint.py"), *arguments],
-                                        merge_unit.current_session)
+            fixture.env.update(CLAUDE_CODE_SESSION_ID=merge_unit.current_session, PYTHONPATH=str(self.main))
+            command = [str(ROOT / "scripts/lib/py"), str(ROOT / "scripts/production/merge_checkpoint.py")]
+            self.check_writer_guard([*command, *arguments], fixture.env, fixture.checkout)
             result = fixture.invoke(arguments)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             published = fixture.git("rev-parse", "production", cwd=fixture.origin)
             self.assertEqual(fixture.git("rev-parse", f"{published}^2", cwd=fixture.origin), checkpoint)
             self.assertIn("alpha phase 2", fixture.log.read_text())
             self.assertTrue(fixture.events("checkpoint-test"), result.stdout)
+            scratch = Path(fixture.env["MERGE_CHECKPOINT_SCRATCH"])
+            batch_log = (scratch / f"merge_{checkpoint[:7]}_test.log").read_text()
+            self.assertIn(test_output, batch_log.splitlines())
+            self.assertIn("merge_test_1_EXIT=0", batch_log.splitlines())
             self.assertIn("Guarded review result", review_list.read_text() if review_list.is_file() else "",
                           result.stdout + result.stderr)
+            with self.subTest(route="ordinary checkpoint recovers a known flake"):
+                _ = live_doc.write_text(live_doc.read_text().removesuffix(f"- **Promote:** {fixture.checkout}\n"))
+                manifest = '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2024"\n'
+                checkpoint = fixture.checkpoint("crates/fixture/Cargo.toml", manifest)
+                _ = (fixture.state / "fail-once-test-fixture").touch()
+                arguments = ["--production", owner.name, "alpha", "3", checkpoint, "--started", STARTED,
+                             "--review-trial", TRIAL, "--delivers", DELIVERS]
+                self.check_writer_guard([*command, *arguments], fixture.env, fixture.checkout)
+                result = fixture.invoke(arguments)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("known flake fixture: red in batch, green alone", fixture.log.read_text())
 
     def test_the_guard_allows_the_approved_move_files_route(self) -> None:
         with (patch.dict(os.environ, self.environment, clear=True),
@@ -609,6 +682,9 @@ checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
 
     def check_approved_move(self, owner: staff.StaffRow, executor: staff.StaffRow) -> Path:
         assert isinstance(owner.doc, staff.LiveDoc)
+        if owner.name == "sdlc":
+            owner = self.save_resume_backup(owner, owner.doc.path.parent)
+            assert isinstance(owner.doc, staff.LiveDoc)
         assert isinstance(owner.showrunner_log, staff.ShowrunnerLog)
         document = owner.doc.path
         legacy = document.parent
@@ -647,11 +723,30 @@ checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
             self.rehearse_resume_rollback(owner, legacy, live_doc)
         return live_doc
 
+    def save_resume_backup(self, owner: staff.StaffRow, legacy: Path) -> staff.StaffRow:
+        records = self.root / "pane-records"
+        backup = self.state / owner.id / "item154/launch.json"
+        backup.parent.mkdir(parents=True)
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(pane_record, "RECORD_DIR", records)):
+            owner = staff.set_home(owner.id, staff.SessionHome(self.account))
+            entry = pane_launch.launch("w1:p1", owner.current_session, str(legacy), self.environment,
+                                       ["claude", "-n", owner.name, "--model", "opus"])
+            pane_record.write("agents", entry)
+            raw_entry = pane_launch.read_entries(pane_record.record_path("agents"))[entry["pane_id"]]
+            _ = backup.write_text(json.dumps({"pane": raw_entry, "staff": owner.to_json()}))
+        return owner
+
     def rehearse_resume_rollback(self, owner: staff.StaffRow, legacy: Path, live_doc: Path) -> None:
         assert isinstance(owner.doc, staff.LiveDoc)
         main_tip = self.git("rev-parse", "main")
         old_document = owner.doc.path.read_bytes()
         new_binding = staff.LiveDoc(remote.local_machine(), live_doc)
+        backup = self.state / owner.id / "item154/launch.json"
+        saved = json_object(cast(object, json.loads(backup.read_text())))
+        old_entry = json_object(saved["pane"])
+        old_binding = staff.StaffRow.from_json(saved["staff"]).doc
+        assert isinstance(old_binding, staff.LiveDoc)
         launches: list[tuple[str, str]] = []
 
         def launch(_tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, *_args: object,
@@ -663,13 +758,13 @@ checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
             return sessions.LiveSessionProcess(os.getpid())
 
         records = self.root / "pane-records"
-        records.mkdir()
+        environment = {**self.environment, "HERDR_PANE_RECORD_DIR": str(records)}
         _ = write_config_fixture(self.main / "config/shutdown.conf")
         transcript = self.project / f"{owner.current_session}.jsonl"
         _ = transcript.write_text(json.dumps({"sessionId": owner.current_session, "cwd": str(legacy)}) + "\n")
         pane = "w1:p1"
         tab = herdr.TabSession(pane, owner.name, "", owner.current_session)
-        with (patch.dict(os.environ, self.environment, clear=True),
+        with (patch.dict(os.environ, environment, clear=True),
               patch.object(pane_record, "RECORD_DIR", records),
               patch.object(herdr, "herdr_binary", return_value=str(self.outside / "herdr")),
               patch.object(herdr.Herdr, "panes", return_value=[]),
@@ -683,29 +778,33 @@ checkpoint_gate.run_logged_step(step, Path(sys.argv[1]))
               patch.object(stop_resume, "_start_session", side_effect=launch),
               patch.object(stop_resume, "_watch_resume")):
             client = herdr.Herdr("agents")
-            owner = staff.set_home(owner.id, staff.SessionHome(self.account))
-            assert isinstance(owner.doc, staff.LiveDoc)
-            entry = pane_launch.launch(pane, owner.current_session, str(self.main), self.environment,
-                                       ["claude", "-n", owner.name])
-            _ = entry.pop("staff_id", None)
-            _ = pane_record.record_path(client.session).write_text(json.dumps({pane: entry}))
+            record_path = pane_record.record_path(client.session)
+            changed_entry = {**old_entry, "model": "sonnet"}
+            _ = record_path.write_text(json.dumps({pane: changed_entry}))
             _ = staff.set_doc(owner.id, new_binding, expected=owner.doc)
             failed = stop_resume.resume(owner.name, client=client, keep_workers=True)
             assert isinstance(failed, stop_resume.ResumeFailed), failed
             self.assertEqual((failed.session_id, failed.reason),
                              (owner.current_session, "Fixture launch failed in main."), failed.reason)
+            self.assertEqual(pane_launch.read_entries(record_path)[pane], changed_entry)
             restored = subprocess.run(
                 ["scripts/lib/py", "scripts/production/staff.py", "set-doc", owner.id,
-                 "--machine", owner.doc.machine, "--path", str(owner.doc.path), "--state", "live",
+                 "--machine", old_binding.machine, "--path", str(old_binding.path), "--state", "live",
                  "--expected-machine", new_binding.machine, "--expected-path", str(new_binding.path),
                  "--expected-state", "live"],
-                cwd=self.main, env=self.environment, capture_output=True, text=True, check=False,
+                cwd=self.main, env=environment, capture_output=True, text=True, check=False,
                 timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
             self.assertEqual(staff.by_id(owner.id), owner)
+            restored_pane = subprocess.run(["scripts/lib/py", "-c", RESTORE_PANE, str(backup), client.session],
+                                           cwd=self.main, env=environment, capture_output=True, text=True,
+                                           check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(restored_pane.returncode, 0, restored_pane.stdout + restored_pane.stderr)
+            self.assertEqual(pane_launch.read_entries(record_path)[pane], old_entry)
             resumed = stop_resume.resume(owner.name, client=client, keep_workers=True)
-            self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)
+            assert isinstance(resumed, stop_resume.ClaudeUp), resumed
+            self.assertEqual(resumed.session_id, owner.current_session)
             retained = pane_record.read_strict(client.session)[pane]
             self.assertEqual(pane_record.resume_launch(retained)["cwd"], str(legacy))
         self.assertEqual(launches, [(owner.current_session, str(folder)) for folder in (self.main, legacy)])
@@ -1059,7 +1158,15 @@ class TerminalRecoveryProofTests(MergeCheckpointFixture):
         self.write(self.promote, settings, json.dumps({"hooks": {
             event: [guard_group(CLAUDE_MATCHER, command)] for event, command in CLAUDE_COMMANDS.items()
         }}) + "\n")
-        self.write(self.promote, dispatcher, installed + "\n\ndef _skip_showrunner_guard(session):\n    return False\n")
+        self.write(self.promote, dispatcher, installed + """
+
+from scripts.hooks import showrunner_guard_writes as fixture_guard_writes
+
+def fixture_check_local_enrollment(session):
+    return fixture_guard_writes.GuardEnrollmentCheck.NEEDS_GUARD
+
+fixture_guard_writes.check_local_enrollment = fixture_check_local_enrollment
+""")
         self.write(self.promote, policy, healthy + "\n\ndef claude_front(payload):\n"
                    + '    return Deny("Defective guard blocked the serving merge unit.")\n')
         _ = self.git("add", "--", settings, dispatcher, policy, cwd=self.promote)

@@ -563,8 +563,19 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
-            if isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook)) and _skip_showrunner_guard(session):
-                continue
+            if isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook)):
+                from scripts.hooks import showrunner_guard_writes as guard_writes
+
+                enrollment = guard_writes.check_local_enrollment(session)
+                if enrollment is guard_writes.GuardEnrollmentCheck.UNENROLLED:
+                    continue
+                if enrollment is guard_writes.GuardEnrollmentCheck.TIMED_OUT:
+                    detail = guard_writes.ENROLLMENT_TIMEOUT
+                    if isinstance(spec, ShowrunnerGuardHook):
+                        results.append(_showrunner_result(HookResult(spec.filename, 1, "", detail), payload))
+                    else:
+                        results.append(HookResult(spec.filename, 0, "", guard_writes.GUARD_REPORT_PREFIX + detail))
+                    continue
             timeout = spec.timeout if isinstance(spec, HookSpec) else lambda spec=spec: spec.timeout
             if not isinstance(spec, ShowrunnerGuardHook):
                 results.append(run_hook(HOOKS / spec.filename, payload, timeout))
@@ -588,27 +599,6 @@ def _approved_hooks(hooks: Sequence[HookRegistration],
             yield spec
         else:
             return
-
-
-def _skip_showrunner_guard(session: object) -> bool:
-    try:
-        from scripts.hooks.showrunner_guard_writes import SESSION_ID, guard_applies_here
-
-        if not guard_applies_here():
-            return True
-        if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
-            return False
-        from scripts.production import staff
-
-        if not staff.is_owner():
-            return False
-        row = staff.local_by_current_session(session)
-        if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
-            return True
-        lines = row.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
-        return not staff.declares_merge_checkout(lines)
-    except Exception:
-        return False
 
 
 def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],

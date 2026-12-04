@@ -12,7 +12,7 @@ from scripts.hooks.showrunner_guard import CODEX_TOOLS, Resolver, post_tool_fron
 
 
 def main(*, resolver: Resolver = resolve_production_paths) -> int:
-    return post_tool_front(sys.stdin.read(), resolver=resolver, tools=CODEX_TOOLS)
+    return post_tool_front(sys.stdin.read(), resolver=resolver, tools=CODEX_TOOLS, check_local_enrollment=True)
 
 
 if __name__ == "__main__":

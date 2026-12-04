@@ -208,6 +208,15 @@ if front in ("dispatch",""")
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertRegex(result.stderr, r"^showrunner guard report: [^\n]+\n\Z")
         self.assertFalse(self.log.exists())
+        for codex in (False, True):
+            with self.subTest(codex=codex, fault="malformed staff row"), self.malformed_staff_row():
+                result = self.hook("valid", post=True, codex=codex, session="unregistered-session")
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertIn("showrunner guard report: staff row must be an object", result.stderr)
+            with self.subTest(codex=codex, fault="stalled document"), self.stalled_document():
+                result = self.hook("valid", post=True, codex=codex)
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertIn("showrunner guard report: The local enrollment check exceeded its deadline.", result.stderr)
 
 
 class GuardReportReadinessTests(GuardReadinessFixture):

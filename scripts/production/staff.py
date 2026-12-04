@@ -14,6 +14,7 @@ if __name__ == "__main__":
     raise SystemExit(staff_cli.main())
 
 import fcntl
+import io
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -2002,6 +2003,33 @@ def local_by_current_session(session_id: str) -> StaffRow | None:
                 row = StaffRow.from_json(fields)
                 return None if row.awaits_legacy_removal else row
     return None
+
+
+def local_proves_guard_unenrolled(session_id: str) -> bool:
+    """Prove a session has no guard enrollment from the local staff record."""
+    if not is_owner():
+        return False
+    fields = _local_fields()
+    # Let the full reader validate records that contain lifecycle state.
+    if (fields.get("pending_retire", []) != [] or fields.get("inputs", []) != []
+            or fields.get("retirement_cleanup", {}) != {} or fields.get("priority_request_proofs", {}) != {}
+            or fields.get("sealed_design_starts", []) != [] or fields.get("design_workers", {}) != {}):
+        return False
+    diagnostics = io.StringIO()
+    with redirect_stderr(diagnostics):
+        rows = _rows(fields.get("rows"))
+    if diagnostics.getvalue() or any(isinstance(row.design_claim, DesignWorkerClaim) for row in rows):
+        return False
+    for row in rows:
+        if row.current_session != session_id:
+            continue
+        if row.kind != "showrunner":
+            return True
+        if not isinstance(row.doc, LiveDoc):
+            return False
+        lines = row.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
+        return not declares_merge_checkout(lines)
+    return True
 
 
 def backend(row: StaffRow) -> ClaudeBackend | CodexBackend | BackendUnavailable:

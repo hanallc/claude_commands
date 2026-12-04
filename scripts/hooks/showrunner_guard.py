@@ -236,9 +236,9 @@ def hook_timeout() -> float:
 
 def post_hook_timeout() -> float:
     try:
-        return showrunner_guard_writes.report_budget() + 5
+        return showrunner_guard_writes.report_budget() + showrunner_guard_writes.HOOK_IO_OVERHEAD_SECONDS
     except (OSError, ValueError):
-        return 5
+        return showrunner_guard_writes.HOOK_IO_OVERHEAD_SECONDS
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | NotEnrolled:
@@ -1600,6 +1600,7 @@ def evaluate(
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
     tools: frozenset[str] = CLAUDE_TOOLS | CODEX_TOOLS,
     record_writes: bool = False,
+    check_local_enrollment: bool = False,
 ) -> Decision:
     try:
         payload = _object(cast(object, json.loads(raw)))
@@ -1610,6 +1611,12 @@ def evaluate(
         return Unknown("target", "the payload has no tool name")
     if tool not in tools:
         return Allow()
+    if check_local_enrollment:
+        local = showrunner_guard_writes.check_local_enrollment(payload.get("session_id"))
+        if local is showrunner_guard_writes.GuardEnrollmentCheck.UNENROLLED:
+            return Allow()
+        if local is showrunner_guard_writes.GuardEnrollmentCheck.TIMED_OUT:
+            return after_child_fault(raw, showrunner_guard_writes.ENROLLMENT_TIMEOUT, tools=tools, resolver=resolver)
     try:
         enrollment = _enrollment(payload, resolver)
     except Exception as error:
@@ -1674,14 +1681,16 @@ def claude_front(
                     tools=CLAUDE_TOOLS, record_writes=True)
 
 
-def after_child_fault(raw: str, detail: str) -> Decision:
+def after_child_fault(
+    raw: str, detail: str, *, tools: frozenset[str] = CLAUDE_TOOLS, resolver: Resolver = resolve_production_paths,
+) -> Decision:
     """Check the call again within the configured policy timeout."""
     result: Future[Decision] = Future()
     refusal = Deny(f"The showrunner guard hook failed for a protected call. {detail}")
 
     def check_scope() -> None:
         try:
-            decision = evaluate(raw, tools=CLAUDE_TOOLS, policy=lambda enrolled, operations: refusal,
+            decision = evaluate(raw, tools=tools, resolver=resolver, policy=lambda enrolled, operations: refusal,
                                 policy_timeout_seconds=timeout)
             result.set_result(decision)
         except BaseException as error:
@@ -1704,16 +1713,23 @@ def codex_front(
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
-                    tools=CODEX_TOOLS, record_writes=True)
+                    tools=CODEX_TOOLS, record_writes=True, check_local_enrollment=True)
 
 
 def post_tool_front(
     raw: str, *, resolver: Resolver = resolve_production_paths, tools: frozenset[str] = CLAUDE_TOOLS,
+    check_local_enrollment: bool = False,
 ) -> int:
     try:
         payload = _object(cast(object, json.loads(raw)))
         tool = payload.get("tool_name")
         if isinstance(tool, str) and tool in tools:
+            if check_local_enrollment:
+                local = showrunner_guard_writes.check_local_enrollment(payload.get("session_id"))
+                if local is showrunner_guard_writes.GuardEnrollmentCheck.UNENROLLED:
+                    return 0
+                if local is showrunner_guard_writes.GuardEnrollmentCheck.TIMED_OUT:
+                    raise TimeoutError(showrunner_guard_writes.ENROLLMENT_TIMEOUT)
             enrollment = _enrollment(payload, resolver)
             if isinstance(enrollment, Enrolled):
                 showrunner_guard_writes.compare(payload, enrollment.session_id, enrollment.staff_id,
