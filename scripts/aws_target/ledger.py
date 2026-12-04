@@ -4534,6 +4534,7 @@ class CostLedger:
         first_reserved = first_request is not FirstCostExplorerRequest.RESERVE_AT_SEND
         first_fee_saved = first_request is FirstCostExplorerRequest.FEE_RESERVED
         reserved_attempts = 0
+        before_attempt: tuple[list[int], dict[int, ChargeReadLimitPending | ChargeReadNoticeDelivered]] | None = None
 
         def release_reservation(state: LedgerEvidence, at: int, *, fee_saved: bool) -> None:
             state.cost_explorer_reads.remove(at)
@@ -4544,7 +4545,7 @@ class CostLedger:
                 del state.charge_read_limit_notices[day_start]
 
         def reserve_attempt(first: bool) -> None:
-            nonlocal attempt_at, first_fee_saved, pending_limits, reserved_attempts
+            nonlocal attempt_at, before_attempt, first_fee_saved, pending_limits, reserved_attempts
             check_notices = first and prioritize_notices and not first_reserved
             notice_lock = (exclusive(self.directory / 'cost-notice.lock', wait=False) if check_notices
                            else nullcontext(LockResult.ACQUIRED))
@@ -4562,6 +4563,7 @@ class CostLedger:
                 if moving_reservation:
                     release_reservation(state, now, fee_saved=first_fee_saved)
                     first_fee_saved = False
+                before_attempt = state.cost_explorer_reads, state.charge_read_limit_notices
                 try:
                     allowed = self._count_read(state, settings, attempt_at, charge_request=True,
                                                replaces_reservation=moving_reservation)
@@ -4581,6 +4583,8 @@ class CostLedger:
             if count < reserved_attempts:
                 with self._locked() as state:
                     release_reservation(state, attempt_at, fee_saved=True)
+                    if before_attempt is not None:
+                        state.cost_explorer_reads, state.charge_read_limit_notices = before_attempt
                     self._publish(state)
                     _ = self._write_cost_read_status(state)
                     pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()

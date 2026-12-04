@@ -3643,11 +3643,13 @@ class LedgerTests(CostFixture):
             _ = api.call('get-cost-and-usage', service='ce')
             return charge_readings(start, end, Decimal(1), fee)
 
-        for boundary in ('before count', 'during count write', 'deadline during count write'):
+        for boundary in ('before count', 'during count write', 'deadline during count write', 'deadline after midnight'):
             with self.subTest(boundary=boundary):
                 directory = self.state / boundary
                 book = ledger.CostLedger(directory)
-                at = midnight - 1
+                after_midnight = boundary == 'deadline after midnight'
+                deadline_during_write = boundary == 'deadline during count write' or after_midnight
+                at = midnight + 1 if after_midnight else midnight - 1
                 tick_started = False
                 expired = False
 
@@ -3666,23 +3668,31 @@ class LedgerTests(CostFixture):
                     nonlocal at, expired
                     rename(source, target)
                     if target == book.path:
-                        if boundary == 'deadline during count write':
+                        if deadline_during_write:
                             expired = True
                         else:
                             at = midnight
 
                 execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{}', ''))
                 refresh = aws_target.AccountRefresh(self.settings, directory, clock=clock, execute=execute)
-                if boundary == 'deadline during count write':
+                if deadline_during_write:
+                    reads = [midnight - 1] if after_midnight else []
+                    fees = [ledger.CostExplorerRequestFee(read, Decimal('.01')) for read in reads]
+                    notices = {self.start: ledger.ChargeReadNoticeDelivered(midnight - 1)} if after_midnight else {}
+                    if after_midnight:
+                        with book.transaction() as state:
+                            state.cost_explorer_reads.extend(reads)
+                            state.cost_explorer_request_fees.extend(fees)
+                            state.charge_read_limit_notices.update(notices)
                     with (mock.patch.object(aws_target, '_account_refresh_seconds_left',
                                             side_effect=lambda: 0.0 if expired else 5.0),
                           mock.patch.object(os, 'replace', side_effect=replace_file)):
                         refresh.tick()
                     execute.assert_not_called()
-                    state = book.read_snapshot()
-                    self.assertEqual(state.cost_explorer_reads, [])
-                    self.assertEqual(state.cost_explorer_request_fees, [])
-                    self.assertEqual(state.charge_read_limit_notices, {})
+                    state = ledger.CostLedger(directory).read_snapshot()
+                    self.assertEqual(state.cost_explorer_reads, reads)
+                    self.assertEqual(state.cost_explorer_request_fees, fees)
+                    self.assertEqual(state.charge_read_limit_notices, notices)
                     self.assertEqual(state.charge_read_failures, [])
                     self.assertNotIn(68, active.active(now=at))
                     continue
