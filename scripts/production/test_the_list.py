@@ -39,7 +39,7 @@ from scripts.notify import review
 from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
+from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -509,6 +509,31 @@ class TheListTests(unittest.TestCase):
                 self.assertLessEqual(len(body), the_list.LIST_POST_MAX_BYTES)
                 _ = list_page.save_action(self.root, body)
                 self.assertEqual(the_list.load(MORTY.id, item.id).description, "x")
+
+        alias_folder = record_store.state_root() / os.fsdecode(b"\xff") / "list"
+        alias_folder.parent.mkdir()
+        alias_folder.symlink_to(path.parent, target_is_directory=True)
+        item = self.add()
+        with self.subTest(description="default limit with an invalid alias"):
+            _ = self.list_config.write_text(settings.replace("max_chars.latest_status=70000", "max_chars.latest_status=200"))
+            self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the layout.",
+                                          "--source", "morty"), (0, "", ""))
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the layout.")
+        with self.subTest(description="high limit with short text"):
+            _ = self.list_config.write_text(settings)
+            with studio_cache.recorded_reads() as reads:
+                self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the wide layout.",
+                                              "--source", "morty"), (0, "", ""))
+            self.assertNotIn(record_store.state_root(), reads)
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the wide layout.")
+        with self.subTest(description="oversize with an invalid alias"):
+            _ = self.list_config.write_text(settings)
+            before_item = the_list.load(MORTY.id, item.id)
+            code, output, errors = self.command("update", "--id", item.id, "--description", "界" * 12_000,
+                                                "--source", "morty")
+            self.assertEqual((code, output), (1, ""))
+            self.assertRegex(errors, too_large)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before_item)
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
@@ -2913,11 +2938,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
         cases = ((RUNNER, "unread", MORTY.id, False, False), (OWNER, "unread", MORTY.id, False, False),
-                 (RUNNER, "read", MORTY.id, False, False), (RUNNER, "unread", BOB.id, False, False),
+                 (RUNNER, "read", MORTY.id, False, False), (OTHER, "read", MORTY.id, False, False),
+                 (RUNNER, "unread", BOB.id, False, False),
                  (RUNNER, "unread", BOB.id, True, False), (RUNNER, "unread", BOB.id, True, True))
-        for owner, unread_state, keeper, folder_alias, missing_producer in cases:
-            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
+        unread_changes = cast(Callable[[the_list.ListItem], Generator[the_list.ItemChange]],
+                              getattr(the_list, "_unread_changes"))
+        for caller, unread_state, keeper, folder_alias, missing_producer in cases:
+            with self.subTest(caller=caller.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
                               missing_producer=missing_producer):
+                owner = RUNNER if caller == OTHER else caller
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
                 path = the_list.folder(keeper) / f"{item.id}.md"
                 if keeper != MORTY.id:
@@ -2938,12 +2967,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(item.producer, keeper)
                 if unread_state == "read":
                     item = the_list.mark_read(keeper, item.id, source="nate")
-                target = the_list.unread_update(item)
                 updated = START + timedelta(minutes=1)
                 # Return the alias last so the lookup must select the physical keeper.
                 order = (patch.object(the_list, "_list_folder_keepers", return_value=iter((keeper, OTHER.id)))
                          if missing_producer else nullcontext())
-                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}),
                       patch.object(the_list, "now", return_value=updated),
                       patch.object(session_send, "send_argv") as send):
                     self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
@@ -2952,13 +2980,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 saved = the_list.load(keeper, item.id)
                 if missing_producer:
                     self.assertIn(f'producer: "{keeper}"\n', path.read_text(encoding="utf-8"))
-                self.assertEqual(the_list.unread_update(saved), target)
-                entry = the_list.ItemChange(updated, the_list.OwnerUpdateChange("Updated", {
+                event = the_list.FieldChange if caller == OTHER else the_list.OwnerUpdateChange
+                entry = the_list.ItemChange(updated, event("Updated", {
                     "latest_status": "The plan is ready.", "next_step": "Review the plan.",
                     "eta": the_list.EtaStatus.PAUSED,
-                }), owner.name)
+                }), caller.name)
+                self.assertEqual(saved.unread_since, updated)
+                self.assertEqual(next(unread_changes(saved), None), entry)
+                self.assertNotEqual(the_list.question_update_fingerprint(saved, frozenset()),
+                                    the_list.question_update_fingerprint(item, frozenset()))
                 self.assertEqual(saved, replace(item, latest_status="The plan is ready.", next_step="Review the plan.",
-                                                eta=the_list.EtaStatus.PAUSED, updated=updated, log=(*item.log, entry)))
+                                                eta=the_list.EtaStatus.PAUSED, updated=updated, unread_since=updated,
+                                                log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_owner_update_through_a_folder_link_saves_the_linked_folder(self) -> None:
@@ -2977,6 +3010,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "The plan is ready.")
         self.assertEqual(other.read_bytes(), before)
+        legacy = staff.StaffId("legacy")
+        copy_list_item(item.id, source_keeper=legacy, destination_keeper=BOB.id)
+        configured.unlink()
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The checks are ready."),
+                             (1, "", f"the_list: More than one List folder holds {item.id}.\n"))
+        self.assertEqual(other.read_bytes(), before)
+        self.assertEqual(the_list.load(BOB.id, item.id), the_list.load(legacy, item.id))
 
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -3139,6 +3180,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
                                              + f"The List refuses {refused}.\n"))
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        working = self.add(changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+                                    "eta": date(2026, 11, 20)})
+        closed = the_list.close(MORTY.id, item.id, "Stop tracking.", source="nate")
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        owner_refusals = (
+            (working, "--eta", "Paused", "A Working item needs an owner and an ETA. Set --owner and --eta."),
+            (working, "--latest-status", "x" * (limit + 1),
+             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+            (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            for saved, option, value, reason in owner_refusals:
+                with self.subTest(option=option, reason=reason):
+                    self.assertEqual(self.command("update", "--id", saved.id, option, value),
+                                     (1, "", f"the_list: {reason}\n"))
+                    self.assertEqual(the_list.load(MORTY.id, saved.id), saved)
         self.assertEqual(self.notices, [])
 
     def test_producer_update_rejects_an_invalid_owner(self) -> None:
@@ -5808,6 +5866,55 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 if page:
                     receipt = the_list.load(MORTY.id, item.id).log[-2].what
                     self.assertEqual(receipt, the_list.PageRequest("read", "read", ""))
+
+        key = "question/check-the-layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", START, RUNNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=RUNNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
+        updates = (
+            (RUNNER, "--latest-status", "The layout fits.", ()),
+            (MORTY, "--latest-status", "The labels fit.", ("--source", "morty")),
+            (MORTY, "--owner", OWNER.id, ("--source", "morty")),
+        )
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.ANSWERED):
+            # Retain the old Answered state of a record with a read reply.
+            stored = working.replace('state: "Working"\n', f'state: "{state.value}"\n', 1)
+            for caller, option, value, source_options in updates:
+                with self.subTest(state=state.value, caller=caller.name, option=option):
+                    _ = path.write_text(stored)
+                    before = the_list.load(row.keeper, identity)
+                    self.assertIs(before.state, state)
+                    self.assertIs(the_list.unread_update(before), the_list.NoUnreadUpdate.ABSENT)
+                    with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                        self.assertEqual(self.command("update", "--id", identity, option, value, *source_options),
+                                         (0, "", ""))
+                    saved = the_list.load(row.keeper, identity)
+                    self.assertEqual((saved.state, saved.latest_status, saved.owner),
+                                     (state, value if option == "--latest-status" else before.latest_status,
+                                      OWNER.id if option == "--owner" else before.owner))
+                    self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
+
+        _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
+        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        status = "The gate passed."
+        updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
+        before_update = path.read_text().rpartition("\n- ")[0]
+        stamp = updated.log[-1].time.isoformat(sep=" ")
+        for source, keeps_unread in (("nate", True), ("nate 13:20", True), ("nate via Studio", True),
+                                     ("nate via Studio 13:20", True), ("natemerge", False)):
+            with self.subTest(legacy_source=source):
+                _ = path.write_text(f'{before_update}\n- {stamp} Updated latest_status: "{status}" — {source}\n')
+                ask = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
+                                       why="It needs nate.", config=False, requester=row.keeper, source="morty")
+                given = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate").item
+                self.assertEqual(the_list.open_asks(given), ())
+                self.assertEqual(isinstance(given.unread_since, datetime), keeps_unread)
 
     def test_page_item_actions_save_the_notice_in_the_same_write(self) -> None:
         cases: tuple[tuple[Literal["remove", "park"], the_list.Parking], ...] = (
