@@ -15,7 +15,6 @@ except FileNotFoundError:
 
 import argparse
 import bisect
-import fcntl
 import os
 import re
 import shlex
@@ -46,6 +45,7 @@ from scripts.production import behavior_check, change_review, checkpoint_gate, l
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
+from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
@@ -64,7 +64,6 @@ ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
 PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
 CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
-CHECKPOINT_MERGE_LOCK_FDS: ContextVar[tuple[int, ...]] = ContextVar("checkpoint_merge_lock_fds", default=())
 
 
 class ValidateAndPush(NamedTuple):
@@ -245,7 +244,7 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
-    pass_fds = CHECKPOINT_MERGE_LOCK_FDS.get() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
+    pass_fds = main_push_lock.held_merge_lock_fds() if args[:2] == ("push", "origin") else ()
     return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
                                                                pass_fds=pass_fds))
 
@@ -1651,7 +1650,7 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     try:
         _ = CHECKPOINT_PUSH_STARTED.set(True)
         publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment,
-                                          pass_fds=CHECKPOINT_MERGE_LOCK_FDS.get())
+                                          pass_fds=main_push_lock.held_merge_lock_fds())
         published = publication.splitlines()[-1].split() if publication else []
         if (len(published) != 2 or not MERGE_TARGET_ID.fullmatch(published[0])
                 or published[1] not in ("pushed", "contained")):
@@ -2667,24 +2666,6 @@ class BatchStopped(BaseException):
 
 
 @contextmanager
-def merge_lock(checkout: Path, name: str) -> Generator[None]:
-    """Hold the shared merge lock and let the publisher inherit it."""
-    path = main_push_lock.common_directory(checkout) / f"{main_push_lock.MERGE_LOCK_PREFIX}{name}.lock"
-    with path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"merge lock: waiting — another operation holds {name}'s checkpoint lock", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        descriptors = CHECKPOINT_MERGE_LOCK_FDS.set((lock.fileno(),))
-        try:
-            yield
-        finally:
-            # The last process with this descriptor releases the lock when it closes the descriptor.
-            CHECKPOINT_MERGE_LOCK_FDS.reset(descriptors)
-
-
-@contextmanager
 def checkpoint_stop_signal() -> Generator[None]:
     """Stop on the first SIGTERM until publication is confirmed."""
     stopped = False
@@ -3424,10 +3405,13 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
     matching_rows = False
     try:
         saved_rows = saved_batch_rows(path.read_text(encoding="utf-8"))
+        state = saved_rows.merge_state()
     except FileNotFoundError:
         pass
+    except ValueError as error:
+        raise Refusal(f"cannot read batch record {path}: {error}. "
+                      "check that no batch runs, remove this file, then resend the batch") from error
     else:
-        state = saved_rows.merge_state()
         matching_rows = saved_rows.text == rows
         if not matching_rows:
             if saved_rows.has_published_checkpoint(checkout, published):
