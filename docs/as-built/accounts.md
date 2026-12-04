@@ -979,16 +979,21 @@ The total row stays last, including when the account list is empty.
 Each role has a pause switch. A paused role turns on the switches for all roles below it.
 The lower switches are dimmed and disabled. Their tooltip names the role that paused them.
 Select an available switch to preview the exact studio message. Select Cancel to close the preview.
+Show nate the exact message and wait for Go before sending the order.
 Select Go to apply the order. The dialog shows any failure.
 The staff owner waits for the previous order to finish.
 The owner sends the message before it applies holds or changes worker state.
 The announcement has its own time limit. The response lists each known delivery result.
 A director receives one announcement. A stopped worker receives its own queued copy when it starts.
 A newer order replaces the older order in the same recipient's queue.
+The staff copy holds a notice for each member with no known machine before either roster read starts.
+Those members can read the notice when they start on either machine.
 Codex reads the queue at startup. Claude reads the queue through its message checks.
 The Mac sends the order to the staff owner through the shared SSH command.
-The owner sends a local order copy to the Mac with the worker update.
-Mac workers use this copy when they check for a studio pause.
+The staff owner includes the current order in every staff copy it sends to the Mac.
+Mac workers read their local staff copy when they check for a studio pause.
+After rollout, set `CODEX_HOME` to each affected home.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
 The Roles warning stays with its order. A server code reload waits for the order and its response.
 The order changes session state and preserves all List items.
 

@@ -980,6 +980,108 @@ class UnresolvedStaffName(Enum):
 NAME_UNAVAILABLE = "Name unavailable"
 
 
+STUDIO_ROLES: tuple[tuple[str, Kind], ...] = (
+    ("producers", "producer"), ("showrunners", "showrunner"), ("units", "unit"), ("workers", "worker"),
+)
+STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
+
+
+@dataclass(frozen=True)
+class StudioRoleOrder:
+    action: str
+    role: str
+    key: str
+    since: str
+    resume_workers: tuple[StaffId, ...] = ()
+    incomplete_roles: tuple[str, ...] = ()
+    applying: bool = False
+
+    def message(self) -> str:
+        return studio_role_message(self.action, self.role)
+
+    def fields(self) -> dict[str, object]:
+        return {"action": self.action, "role": self.role, "key": self.key, "since": self.since,
+                "resume_workers": list(self.resume_workers), "incomplete_roles": list(self.incomplete_roles),
+                "applying": self.applying}
+
+    def encode(self) -> str:
+        return json.dumps(self.fields())
+
+    @classmethod
+    def decode(cls, source: str) -> StudioRoleOrder:
+        return cls.from_json(cast(object, json.loads(source)))
+
+    @classmethod
+    def from_json(cls, raw: object) -> StudioRoleOrder:
+        fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+        match fields:
+            case {"action": str(action), "role": str(role), "key": str(key), "since": str(since)} if (
+                    action in ("pause", "resume") and role in STUDIO_ROLE_NAMES and key and since):
+                workers = _studio_order_strings(fields.get("resume_workers", []))
+                incomplete = _studio_order_strings(fields.get("incomplete_roles", []))
+                applying = fields.get("applying", False)
+                if set(incomplete) <= set(STUDIO_ROLE_NAMES) and isinstance(applying, bool):
+                    return cls(action, role, key, since, tuple(map(StaffId, workers)), incomplete, applying)
+            case _:
+                pass
+        raise ValueError("The studio role order is invalid.")
+
+
+def _studio_order_strings(value: object) -> tuple[str, ...]:
+    if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
+        return tuple(cast(list[str], value))
+    raise ValueError("The studio role order has an invalid list.")
+
+
+def studio_role_message(action: str, role: str) -> str:
+    index = STUDIO_ROLE_NAMES.index(role)
+    roles = _studio_role_series(STUDIO_ROLE_NAMES[index:])
+    supersedes = "This order replaces every earlier pause or resume order."
+    if action == "resume":
+        return f"Resume order from nate: {roles} are resumed now. {supersedes} {roles.capitalize()}: continue your work."
+    parts = [f"Pause order from nate: {roles} are paused now. {supersedes}",
+             f"{roles.capitalize()}: stop your current turn and wait."]
+    if index:
+        others = _studio_role_series(STUDIO_ROLE_NAMES[:index])
+        parts.append(f"{others.capitalize()}: keep working.")
+    parts.append("List items keep their state, and no one sets Paused on an item for this pause.")
+    return " ".join(parts)
+
+
+def _studio_role_series(names: tuple[str, ...]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+@dataclass(frozen=True)
+class NoStudioRoleOrder:
+    """The staff owner has no current studio order."""
+
+
+@dataclass(frozen=True)
+class NoStudioAnnouncement:
+    """The staff copy has no studio announcement for startup."""
+
+
+@dataclass(frozen=True)
+class PendingStudioAnnouncement:
+    key: str
+    text: str
+    recipients: frozenset[StaffId]
+
+    def fields(self) -> dict[str, object]:
+        return {"key": self.key, "text": self.text, "recipients": sorted(self.recipients)}
+
+    @classmethod
+    def from_json(cls, raw: object) -> PendingStudioAnnouncement:
+        if isinstance(raw, dict):
+            match cast(dict[str, object], raw):
+                case {"key": str(key), "text": str(text), "recipients": recipients} if key and text:
+                    return cls(key, text, frozenset(map(StaffId, _studio_order_strings(recipients))))
+                case _:
+                    pass
+        raise ValueError("The pending studio announcement is invalid.")
+
+
 @dataclass(frozen=True)
 class StaffSnapshot:
     rows: tuple[StaffRow, ...]
@@ -1000,6 +1102,18 @@ class StaffSnapshot:
     design_workers: Mapping[DesignWorkerClaim, StaffId] = field(default_factory=dict[DesignWorkerClaim, StaffId], kw_only=True)
     sealed_design_starts: frozenset[DesignWorkerClaim] = field(default=frozenset(), kw_only=True)
 
+    studio_role_order: StudioRoleOrder | NoStudioRoleOrder = field(default_factory=NoStudioRoleOrder, kw_only=True)
+    studio_announcement: PendingStudioAnnouncement | NoStudioAnnouncement = field(
+        default_factory=NoStudioAnnouncement, kw_only=True)
+
+    def studio_fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {}
+        if isinstance(self.studio_role_order, StudioRoleOrder):
+            fields["studio_role_order"] = self.studio_role_order.fields()
+        if isinstance(self.studio_announcement, PendingStudioAnnouncement):
+            fields["studio_announcement"] = self.studio_announcement.fields()
+        return fields
+
     def __post_init__(self) -> None:
         retired = tuple(row for row in self.rows if row.awaits_legacy_removal)
         if retired:
@@ -1015,7 +1129,7 @@ class StaffSnapshot:
     def encode(self) -> str:
         fields: dict[str, object] = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
                                      "pending_retire": list(self.pending_retire), "inputs": list(self.inputs),
-                                     **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
+                                     **_design_worker_fields(self.design_workers, self.sealed_design_starts), **self.studio_fields()}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
         return json.dumps(fields, sort_keys=True)
@@ -1959,6 +2073,17 @@ def _local_fields() -> dict[str, object]:
     return _record_fields(_local_text())
 
 
+def local_studio_role_order() -> StudioRoleOrder | NoStudioRoleOrder:
+    """Read the current order without constructing the staff rows."""
+    return _staff_studio_role_order(_local_fields())
+
+
+def _staff_studio_role_order(fields: Mapping[str, object]) -> StudioRoleOrder | NoStudioRoleOrder:
+    if "studio_role_order" in fields:
+        return StudioRoleOrder.from_json(fields["studio_role_order"])
+    return NoStudioRoleOrder()
+
+
 # A process reads the same staff text many times; the last clean parse serves each read of that text.
 _PARSED: dict[str, tuple[str, StaffSnapshot]] = {}
 
@@ -2089,6 +2214,9 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          tuple(sorted({StaffId(item) for item in cast(list[str], pending)})),
                          tuple(cast(list[str], inputs)), cast(int, fields.get("schema", 2)),
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
+                         studio_role_order=_staff_studio_role_order(fields),
+                         studio_announcement=PendingStudioAnnouncement.from_json(fields["studio_announcement"])
+                         if "studio_announcement" in fields else NoStudioAnnouncement(),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts)
@@ -2533,7 +2661,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
     document: dict[str, object] = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
-                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+                                   **_design_worker_fields(design_workers, previous.sealed_design_starts), **previous.studio_fields()}
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
@@ -2546,26 +2674,41 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         atomic_file.write_text_atomic(_file(), content)
     else:
         atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
-    _copy_to_mac()
+    studio_changed = any(document.get(key) != retained.get(key) for key in ("studio_role_order", "studio_announcement"))
+    _ = _copy_to_mac(retry_studio_order=studio_changed)
 
 
-def _copy_to_mac(*, detached: bool = True) -> None:
+def sync_mac_staff_copy() -> bool:
+    """Publish the current staff record before a peer worker resumes."""
+    return _copy_to_mac(detached=False)
+
+
+def retry_studio_staff_copy() -> None:
+    from scripts.lib.file_lock import exclusive
+
+    with exclusive(_default_file().with_name("mac-copy-retry.lock")):
+        while not _copy_to_mac(detached=False):
+            time.sleep(15)
+
+
+def _copy_to_mac(*, detached: bool = True, retry_studio_order: bool = False) -> bool:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
     from scripts.agents import remote
 
     try:
         if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
-            return
+            return True
         if detached:
-            code = "from scripts.production import staff; staff._copy_to_mac(detached=False)"
+            action = "retry_studio_staff_copy()" if retry_studio_order else "_copy_to_mac(detached=False)"
+            code = f"from scripts.production import staff; staff.{action}"
             # A retained stderr pipe would make captured CLI callers wait for SSH.
             with _default_file().with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
                 _ = subprocess.Popen(
                     [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", code], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
                 )
-            return
+            return True
         path = _default_file()
         command = '''set -e
 directory="$HOME/.local/state/staff"
@@ -2587,8 +2730,10 @@ mv -f "$temporary" "$directory/staff.json"
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
+        return True
     except (OSError, subprocess.SubprocessError) as error:
         print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
+        return False
 
 
 def worktree_host(name: str) -> str:
@@ -2644,7 +2789,8 @@ def _staff_transaction(
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
         *,
         seal_design_start: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM,
-        before_replace: Callable[[], None] | None = None, report_unchanged: bool = True) -> _Result:
+        before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
+        update_snapshot: Callable[[StaffSnapshot], StaffSnapshot] | None = None) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -2664,6 +2810,8 @@ def _staff_transaction(
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
+            if update_snapshot is not None:
+                updated = update_snapshot(updated)
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -2692,6 +2840,34 @@ def _staff_transaction(
         if isinstance(error, StaffUnreadable):
             raise
         raise StaffUnreadable(f"cannot write staff record: {error}") from error
+
+
+def publish_studio_order(order: StudioRoleOrder) -> None:
+    _update_studio_staff(lambda record: replace(record, studio_role_order=order))
+
+
+def stage_studio_announcement(announcement: PendingStudioAnnouncement) -> None:
+    _update_studio_staff(lambda record: replace(record, studio_announcement=announcement))
+
+
+def complete_studio_announcements(key: str, recipients: frozenset[StaffId]) -> None:
+    def complete(record: StaffSnapshot) -> StaffSnapshot:
+        pending = record.studio_announcement
+        if not isinstance(pending, PendingStudioAnnouncement) or pending.key != key:
+            return record
+        remaining = pending.recipients - recipients
+        if remaining == pending.recipients:
+            return record
+        return replace(record, studio_announcement=replace(pending, recipients=remaining))
+
+    _update_studio_staff(complete)
+
+
+def _update_studio_staff(update: Callable[[StaffSnapshot], StaffSnapshot]) -> None:
+    if not is_owner():
+        raise StaffRefused("Only the staff owner can publish a studio order.")
+    _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None,
+                       update_snapshot=update, report_unchanged=False)
 
 
 def _record_transaction(

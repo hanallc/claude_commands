@@ -12,7 +12,7 @@ import sys
 from typing import cast
 
 from scripts.hooks import review_hold_delivery
-from scripts.message import review_hold
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
@@ -36,6 +36,7 @@ def main() -> None:
                 previous_session = str(handoff.old_id)
         except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
             pass
+    send.show_studio_announcement_at_start(record, previous_session or session)
     review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
     key = review_hold_delivery.key_in(record, session)
     if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:

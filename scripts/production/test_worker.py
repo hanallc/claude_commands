@@ -1512,6 +1512,7 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent.id
         record = staff.snapshot()
         order = shutdown.RoleOrder("pause", "workers", "test-order", "2026-12-03T16:00:00+00:00")
+        staff.publish_studio_order(order)
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(sys, "stdin", io.StringIO(order.encode())),

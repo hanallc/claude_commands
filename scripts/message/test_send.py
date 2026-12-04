@@ -27,6 +27,7 @@ import signal
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
@@ -6378,6 +6379,60 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("Read the review.", output.getvalue())
         self.assertIn("from reviewer", output.getvalue())
         self.assertEqual(send.pending(send.CodexQueueOwner(thread)), "")
+
+    def test_unplaced_staff_reads_the_latest_studio_notice_from_either_staff_copy(self) -> None:
+        thread = fixture_runtime_id("unplaced-studio-recipient")
+        self.staff_member(thread, "Stopped unit")
+        leader_id = staff.native_id(fixture_runtime_id("unplaced-studio-showrunner"))
+        leader = staff.StaffRow(leader_id, "showrunner", "Showrunner", staff.StaffRoot(), current_session=leader_id)
+        member = replace(self.staff_rows[thread], parent=staff.ReportsTo(leader_id))
+        base = staff.StaffSnapshot((leader, member))
+        pause = staff.PendingStudioAnnouncement("pause", "Studio pause.", frozenset({member.id}))
+        resume = staff.PendingStudioAnnouncement("resume", "Studio resume.", frozenset({member.id}))
+        old_copy = staff.StaffSnapshot.decode(replace(base, studio_announcement=pause).encode())
+        new_copy = staff.StaffSnapshot.decode(replace(base, studio_announcement=resume).encode())
+        with (mock.patch.object(staff, "local_snapshot", return_value=new_copy),
+              mock.patch.object(staff, "is_owner", return_value=True), redirect_stdout(io.StringIO()) as codex):
+            self.assertEqual(send.pending(send.CodexQueueOwner(thread), emit=True,
+                                          output=send.CodexHookContext("SessionStart")), resume.text)
+            self.assertEqual(send.pending(send.CodexQueueOwner(thread), emit=True,
+                                          output=send.CodexHookContext("SessionStart")), "")
+        self.assertEqual(cast(dict[str, dict[str, str]], json.loads(codex.getvalue()))["hookSpecificOutput"],
+                         {"hookEventName": "SessionStart", "additionalContext": resume.text})
+
+        with (mock.patch.object(send, "STATE", self.root / "mac-message"),
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", return_value=new_copy),
+              redirect_stdout(io.StringIO()) as claude):
+            send.show_studio_announcement_at_start(old_copy, thread)
+            send.show_studio_announcement_at_start(old_copy, thread)
+        self.assertEqual(cast(dict[str, dict[str, str]], json.loads(claude.getvalue()))["hookSpecificOutput"],
+                         {"hookEventName": "SessionStart", "additionalContext": resume.text})
+
+    def test_studio_broadcast_keeps_unplaced_staff_notice_when_rosters_time_out(self) -> None:
+        thread = "stopped-thread"
+        self.staff_member(thread, "Stopped unit")
+        member = self.staff_rows[thread]
+        notice = staff.PendingStudioAnnouncement("pause", "Studio pause.", frozenset({member.id}))
+        membership = staff.StaffSnapshot((member,), studio_announcement=notice)
+
+        def stalled_roster(*_args: object) -> roster.Roster:
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            return roster.Roster([], [])
+
+        release = threading.Event()
+        with (mock.patch.object(broadcast, "_read_roster", side_effect=stalled_roster),
+              mock.patch.object(broadcast, "_peer_recipients", side_effect=stalled_roster),
+              mock.patch.object(broadcast, "_run_send") as send_local_queue):
+            try:
+                deliveries = broadcast.broadcast_all("nate", notice.text, membership,
+                                                      review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                                                      deadline=time.monotonic(), studio_order=True)
+            finally:
+                release.set()
+        self.assertIn(broadcast.SessionDelivery("Stopped unit [staff:stopped-thread]", "kept",
+                                               "In the staff startup copy."), deliveries)
+        send_local_queue.assert_not_called()
 
     def test_a_stopped_session_receives_both_studio_orders_in_queue_order_at_start(self) -> None:
         identity = "stopped-thread"

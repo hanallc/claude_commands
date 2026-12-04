@@ -2658,8 +2658,6 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
   const moving = movePeriod();
-  const orderTimeout = page.querySelector('main')?.dataset.roleOrderTimeoutSeconds;
-  if (orderTimeout !== undefined) view.closest('main').dataset.roleOrderTimeoutSeconds = orderTimeout;
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);

@@ -77,6 +77,10 @@ from scripts.lib import process_group, process_start, conf, berth_board, git_exc
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
+from scripts.production.staff import (
+    STUDIO_ROLE_NAMES as STUDIO_ROLE_NAMES, STUDIO_ROLES as STUDIO_ROLES,
+    studio_role_message as studio_role_message,
+)
 from scripts.production import (
     broadcast,
     staff,
@@ -156,71 +160,15 @@ class CommandLine(argparse.Namespace):
     pause_reason: str | None = None
 
 
-STUDIO_ROLES: tuple[tuple[str, staff.Kind], ...] = (
-    ("producers", "producer"), ("showrunners", "showrunner"), ("units", "unit"), ("workers", "worker"),
-)
-STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
+RoleOrder = staff.StudioRoleOrder
 STUDIO_PAUSE_REASON = "studio role order"
 STUDIO_ORDER_QUEUE_KEY = "studio-role-order"
-
-
-@dataclass(frozen=True)
-class RoleOrder:
-    action: str
-    role: str
-    key: str
-    since: str
-    resume_workers: tuple[staff.StaffId, ...] = ()
-    incomplete_roles: tuple[str, ...] = ()
-    applying: bool = False
-
-    def message(self) -> str:
-        return studio_role_message(self.action, self.role)
-
-    def fields(self) -> dict[str, object]:
-        return {"action": self.action, "role": self.role, "key": self.key, "since": self.since,
-                "resume_workers": self.resume_workers, "incomplete_roles": self.incomplete_roles,
-                "applying": self.applying}
-
-    def encode(self) -> str:
-        return json.dumps(self.fields())
-
-    @classmethod
-    def decode(cls, source: str) -> RoleOrder:
-        raw = cast(object, json.loads(source))
-        fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-        match fields:
-            case {"action": str(action), "role": str(role), "key": str(key), "since": str(since)} if (
-                    action in ("pause", "resume") and role in STUDIO_ROLE_NAMES and key and since):
-                workers = _order_strings(fields.get("resume_workers", []))
-                incomplete = _order_strings(fields.get("incomplete_roles", []))
-                applying = fields.get("applying", False)
-                if set(incomplete) <= set(STUDIO_ROLE_NAMES) and isinstance(applying, bool):
-                    return cls(action, role, key, since, tuple(map(staff.StaffId, workers)), incomplete, applying)
-            case _:
-                pass
-        raise ValueError("The studio role order is invalid.")
 
 
 def _order_strings(value: object) -> tuple[str, ...]:
     if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
         return tuple(cast(list[str], value))
     raise ValueError("The studio role order has an invalid list.")
-
-
-def studio_role_message(action: str, role: str) -> str:
-    index = STUDIO_ROLE_NAMES.index(role)
-    roles = broadcast.series(list(STUDIO_ROLE_NAMES[index:]), "and")
-    supersedes = "This order replaces every earlier pause or resume order."
-    if action == "resume":
-        return f"Resume order from nate: {roles} are resumed now. {supersedes} {roles.capitalize()}: continue your work."
-    parts = [f"Pause order from nate: {roles} are paused now. {supersedes}",
-             f"{roles.capitalize()}: stop your current turn and wait."]
-    if index:
-        others = broadcast.series(list(STUDIO_ROLE_NAMES[:index]), "and")
-        parts.append(f"{others.capitalize()}: keep working.")
-    parts.append("List items keep their state, and no one sets Paused on an item for this pause.")
-    return " ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -231,8 +179,8 @@ class RoleOrderResult:
     deliveries: tuple[broadcast.SessionDelivery, ...] = ()
 
 
-def _role_order_path() -> Path:
-    return staff.record_path().with_name("studio-role-order.json")
+def _role_order_lock() -> Path:
+    return staff.record_path().with_name("studio-role-order.lock")
 
 
 def current_role_order() -> RoleOrder | None:
@@ -246,9 +194,12 @@ def current_role_order() -> RoleOrder | None:
 
 def _local_role_order() -> RoleOrder | None:
     try:
-        return RoleOrder.decode(_role_order_path().read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        order = staff.local_studio_role_order()
+    except staff.StaffAbsent:
+        if not staff.is_owner():
+            raise
         return None
+    return order if isinstance(order, RoleOrder) else None
 
 
 def studio_workers_paused() -> bool:
@@ -368,7 +319,11 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
         machine = stop_resume.member_machine(parent) if parent is not None else ""
         (peer if machine and not unit_machine_is_local(machine) else here).add(identity)
     result = _role_worker_groups(record, frozenset(here), order)
-    if peer or not os.environ.get("STAFF_FILE"):
+    if peer:
+        if order.action == "resume" and not staff.sync_mac_staff_copy():
+            result.failures.append("Cannot publish the staff copy for worker resume on the Mac.")
+            result.pending.update(peer)
+            return result
         try:
             code, output = run_remote(["_role-order-workers", *sorted(peer)], stdin=order.encode())
         except (OSError, subprocess.SubprocessError):
@@ -394,13 +349,12 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
 
 def _remote_role_workers(identities: list[str]) -> int:
     order = RoleOrder.decode(sys.stdin.read())
-    path = _role_order_path()
+    path = _role_order_lock()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive(path.with_suffix(".lock")), redirect_stdout(sys.stderr):
+    with exclusive(path), redirect_stdout(sys.stderr):
         previous = _local_role_order()
         if previous is not None and previous.since > order.since:
             raise ValueError("The Mac has a newer studio role order.")
-        write_text_atomic(path, order.encode() + "\n")
         result = _role_worker_groups(staff.initial_snapshot(), frozenset(map(staff.StaffId, identities)), order)
     print(json.dumps({"pending": sorted(result.pending), "failures": result.failures}))
     return 0
@@ -433,12 +387,15 @@ def run_role_order(action: str, role: str) -> RoleOrderResult:
         raise ValueError("Choose pause or resume and one studio role.")
     if not staff.is_owner():
         code, output = run_remote(["_role-order-apply", action, role], limit=remote.WhileLinkAlive(kind="while link alive"))
-        if code:
-            return RoleOrderResult(1, "The studio role order is unconfirmed. It may have been applied.")
-        return _decode_role_order_reply(output)
-    path = _role_order_path()
+        if not code and output:
+            try:
+                return _decode_role_order_reply(output)
+            except ValueError as error:
+                print(f"The studio role order reply is invalid. {error}", file=sys.stderr)
+        return RoleOrderResult(1, "The studio role order is unconfirmed. It may have been applied.")
+    path = _role_order_lock()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive(path.with_suffix(".lock")):
+    with exclusive(path):
         previous = _local_role_order()
         record = staff.initial_snapshot()
         selected = _role_order_rows(role, record)
@@ -451,14 +408,17 @@ def run_role_order(action: str, role: str) -> RoleOrderResult:
                           tuple(sorted(resume_workers)), applying=True)
         rows = {row.id: row for row in selected}
         rows.update((row.id, row) for row in record.rows if _has_studio_hold(row))
-        return _finish_role_order(path, order, record, rows, selected, affected)
+        return _finish_role_order(order, record, rows, selected, affected)
 
 
-def _finish_role_order(path: Path, order: RoleOrder, record: staff.StaffSnapshot,
+def _finish_role_order(order: RoleOrder, record: staff.StaffSnapshot,
                        rows: dict[staff.StaffId, staff.StaffRow], selected: tuple[staff.StaffRow, ...],
                        affected: set[staff.StaffId]) -> RoleOrderResult:
     failures: list[str] = []
     deliveries: tuple[broadcast.SessionDelivery, ...] = ()
+    announcement = staff.PendingStudioAnnouncement(order.key, order.message(), broadcast.unplaced_staff(record))
+    staff.stage_studio_announcement(announcement)
+    record = replace(record, studio_announcement=announcement)
     try:
         seconds = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("studio_order_seconds")
         receipts = broadcast.broadcast_all("nate", order.message(), record,
@@ -470,7 +430,7 @@ def _finish_role_order(path: Path, order: RoleOrder, record: staff.StaffSnapshot
         failures.append(f"Studio announcement: {error}")
     failures.extend(delivery.line() for delivery in deliveries
                     if delivery.outcome not in ("sent", "forwarded", "kept", "skipped"))
-    write_text_atomic(path, order.encode() + "\n")
+    staff.publish_studio_order(order)
     failed_holds: dict[staff.StaffId, str] = {}
     for row in rows.values():
         try:
@@ -503,7 +463,7 @@ def _finish_role_order(path: Path, order: RoleOrder, record: staff.StaffSnapshot
         }
         finished = replace(order, resume_workers=tuple(sorted(pending)), applying=False,
                            incomplete_roles=tuple(role for role in STUDIO_ROLE_NAMES if role in incomplete))
-        write_text_atomic(path, finished.encode() + "\n")
+        staff.publish_studio_order(finished)
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
         failures.append(f"The studio role order is incomplete. {error}")
         finished = order

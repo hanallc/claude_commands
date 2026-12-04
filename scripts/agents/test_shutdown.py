@@ -54,7 +54,7 @@ class StudioRoleOrderTests(StaffTestCase):
 
     def test_studio_order_report_names_the_worker_holder(self) -> None:
         self._write_order_config("studio_order_seconds=60\n")
-        leader = fixture_member("showrunner", name="fixture")
+        leader = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc("natedev", self.root / "fixture.md"))
         director = fixture_member("unit", name="fixture-director", parent=leader.id,
                                   worktree=staff.PresentWorktree("natedev", self.root))
         member = fixture_worker("impl", director.id)
@@ -91,6 +91,10 @@ class StudioRoleOrderTests(StaffTestCase):
                      _kind: review_hold.SessionMessageKind, **_options: object) -> tuple[()]:
             self.assertEqual(message, shutdown.studio_role_message("pause", "showrunners"))
             self.assertIsNone(shutdown.current_role_order())
+            pending = staff.local_snapshot().studio_announcement
+            assert isinstance(pending, staff.PendingStudioAnnouncement)
+            self.assertEqual(pending.recipients, frozenset({leader.id}))
+            self.assertEqual(pending.text, message)
             for row in record.rows:
                 self.assertIsInstance(row.paused, staff.Active)
             return ()
@@ -106,6 +110,33 @@ class StudioRoleOrderTests(StaffTestCase):
             current = staff.initial_snapshot().by_id(row.id)
             assert current is not None
             self.assertIsInstance(current.paused, staff.Paused)
+
+    def test_mac_reports_unconfirmed_when_the_owner_reply_has_invalid_fields(self) -> None:
+        replies = (
+            '{"code": false, "detail": "", "order": null, "deliveries": []}',
+            '{"code": 0, "detail": "", "order": [], "deliveries": []}',
+            '{"code": 0, "detail": "", "deliveries": []}',
+            '{"code": 0, "detail": ""',
+        )
+        for reply in replies:
+            with (self.subTest(reply=reply), patch.object(staff, "is_owner", return_value=False),
+                  patch.object(shutdown, "run_remote", return_value=(0, reply)) as remote_order,
+                  redirect_stderr(io.StringIO())):
+                result = shutdown.run_role_order("pause", "units")
+            self.assertEqual(result, shutdown.RoleOrderResult(
+                1, "The studio role order is unconfirmed. It may have been applied."))
+            remote_order.assert_called_once_with(["_role-order-apply", "pause", "units"],
+                                                 limit=remote.WhileLinkAlive(kind="while link alive"))
+
+    def test_mac_reports_unconfirmed_when_no_owner_reply_arrives(self) -> None:
+        for code in (255, 0):
+            with (self.subTest(code=code), patch.object(staff, "is_owner", return_value=False),
+                  patch.object(shutdown, "run_remote", return_value=(code, "")) as remote_order):
+                result = shutdown.run_role_order("pause", "units")
+            self.assertEqual(result, shutdown.RoleOrderResult(
+                1, "The studio role order is unconfirmed. It may have been applied."))
+            remote_order.assert_called_once_with(["_role-order-apply", "pause", "units"],
+                                                 limit=remote.WhileLinkAlive(kind="while link alive"))
 
     def test_resume_retries_an_unfinished_mac_worker_after_the_role_changes(self) -> None:
         leader = fixture_member("showrunner", name="fixture")

@@ -386,17 +386,28 @@ def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple
     return SessionDelivery(label, "not reached", detail)
 
 
+def _announcement_staff(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+    return [row for row in record.find()
+            if not isinstance(row.exited, staff.Exited) and not isinstance(row.worktree, staff.RemovedWorktree)]
+
+
+def _recipient_machine(row: staff.StaffRow, record: staff.StaffSnapshot) -> str:
+    parent = record.parent_of(row) if row.kind == "worker" else None
+    location = staff.member_machine(row) or (staff.member_machine(parent) if parent is not None else "")
+    host = roster.remote.machine_alias(location) if location else None
+    return host.alias if isinstance(host, roster.remote.MachineAlias) else ""
+
+
+def unplaced_staff(record: staff.StaffSnapshot) -> frozenset[staff.StaffId]:
+    return frozenset(row.id for row in _announcement_staff(record) if not _recipient_machine(row, record))
+
+
 def _saved_recipients(membership: staff.StaffSnapshot) -> dict[str, dict[str, Recipient]]:
     targets: dict[str, dict[str, Recipient]] = {}
-    for row in membership.find():
-        if (not row.current_session or isinstance(row.exited, staff.Exited)
-                or isinstance(row.worktree, staff.RemovedWorktree)):
-            continue
-        parent = membership.parent_of(row) if row.kind == "worker" else None
-        location = staff.member_machine(row) or (staff.member_machine(parent) if parent is not None else "")
-        host = roster.remote.machine_alias(location) if location else None
-        machine = host.alias if isinstance(host, roster.remote.MachineAlias) else ""
-        targets.setdefault(machine, {})[row.current_session] = Recipient(row.name, f"staff:{row.id}")
+    for row in _announcement_staff(membership):
+        if row.current_session:
+            machine = _recipient_machine(row, membership)
+            targets.setdefault(machine, {})[row.current_session] = Recipient(row.name, f"staff:{row.id}")
     return targets
 
 
@@ -410,12 +421,17 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
     here, peer = roster.machine_name(), roster.remote.other_machine()
     saved = _saved_recipients(membership)
     saved_addresses = {native: recipient.address for targets in saved.values() for native, recipient in targets.items()}
+    pending_order = membership.studio_announcement
+    shared = (pending_order.recipients
+              if studio_order and isinstance(pending_order, staff.PendingStudioAnnouncement) else frozenset[staff.StaffId]())
+    shared_addresses = {f"staff:{identity}": identity for identity in shared}
+    confirmed: set[staff.StaffId] = set()
     deliveries: list[BroadcastSessionDelivery] = []
     pool = ThreadPoolExecutor(max_workers=AT_ONCE)
     try:
         rosters = {pool.submit(_read_roster, roster.ThisMachine(), membership): here,
                    pool.submit(_peer_recipients, membership): peer}
-        sends: dict[Future[BroadcastSessionDelivery], Recipient] = {}
+        sends: dict[Future[BroadcastSessionDelivery], tuple[Recipient, str]] = {}
 
         def send_targets(machine: str, targets: dict[str, Recipient]) -> None:
             route = ("--here",) if machine == here else ("--machine", machine)
@@ -427,7 +443,7 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                 address = saved_addresses.get(native, recipient.address) if queue_key else recipient.address
                 message_key = f"{queue_key}:{address}" if queue_key else ""
                 sends[pool.submit(_session_delivery, recipient, sender, text, route, deadline,
-                                  address=address, message_key=message_key)] = recipient
+                                  address=address, message_key=message_key)] = (recipient, address)
 
         while rosters or sends:
             pending = cast(list[Future[object]], [*rosters, *sends])
@@ -450,23 +466,37 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                     if isinstance(entry.reach, roster.Messageable):
                         targets[native or entry.reach.address] = Recipient(shown.render(), entry.reach.address)
                     elif unknown is not None:
-                        targets[native] = unknown
+                        if unknown.address in shared_addresses:
+                            deliveries.append(SessionDelivery(unknown.label(), "kept", "In the staff startup copy."))
+                        else:
+                            targets[native] = unknown
                     elif native not in targets:
                         label = Recipient(shown.render(), shown.address).label()
                         deliveries.append(SessionDelivery(label, "not reached", entry.reach.reason))
                 send_targets(machine, targets)
             if not rosters:
-                send_targets(here, saved.pop("", {}))
+                unknown = saved.pop("", {})
+                send_targets(here, {native: recipient for native, recipient in unknown.items()
+                                    if recipient.address not in shared_addresses})
+                deliveries.extend(SessionDelivery(recipient.label(), "kept", "In the staff startup copy.")
+                                  for recipient in unknown.values() if recipient.address in shared_addresses)
             for sending in sends.keys() & ready:
-                del sends[sending]
-                deliveries.append(sending.result())
+                _, address = sends.pop(sending)
+                delivery = sending.result()
+                if isinstance(delivery, SessionDelivery) and delivery.outcome in ("sent", "skipped"):
+                    if identity := shared_addresses.get(address):
+                        confirmed.add(identity)
+                deliveries.append(delivery)
         deliveries.extend(SessionDelivery(f"{machine} roster", "not confirmed", "Roster read timed out.")
                           for machine in rosters.values())
-        deliveries.extend(SessionDelivery(recipient.label(), "not confirmed") for recipients in saved.values()
-                          for recipient in recipients.values())
-        deliveries.extend(SessionDelivery(recipient.label(), "not confirmed") for recipient in sends.values())
+        deliveries.extend(SessionDelivery(recipient.label(), "kept", "In the staff startup copy.")
+                          if recipient.address in shared_addresses else SessionDelivery(recipient.label(), "not confirmed")
+                          for recipients in saved.values() for recipient in recipients.values())
+        deliveries.extend(SessionDelivery(recipient.label(), "not confirmed") for recipient, _ in sends.values())
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    if confirmed and isinstance(pending_order, staff.PendingStudioAnnouncement):
+        staff.complete_studio_announcements(pending_order.key, frozenset(confirmed))
     return tuple(sorted(deliveries, key=lambda item: (item.session.casefold(), item.outcome)))
 
 

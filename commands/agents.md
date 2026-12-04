@@ -16,12 +16,6 @@ Use the `agents` program.
   When nate asks in his own words for a pause where the workers continue, use `--keep-workers` without a question to him.
   For a Codex director, the command refuses `--keep-workers` and offers the default pause.
   A production pause reports each refusal and pauses the other selected directors.
-  Choose `producers`, `showrunners`, `units`, or `workers`. The order includes all roles below the selected role.
-  Show nate the exact message and wait for Go before sending the order. The Roles table shows the message.
-  Each order replaces the earlier role settings. The command reports the send result for each session.
-  A newer order replaces an older order in the same recipient's queue. Codex reads the queue at startup.
-  Claude reads pending messages through the ordinary message checks. A stopped worker's director can receive its order.
-  After rollout, set `CODEX_HOME` to each affected home and run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
 - A session, unit, or studio pause preserves each List item's state, Paused mark, and ETA status.
   An item owner sets its Paused mark when they set the item aside.
 - Use `agents resume --production SHOWRUNNER` to resume its units.

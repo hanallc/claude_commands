@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -857,6 +858,28 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_studio_order_and_startup_notice_survive_staff_writes_and_copy(self) -> None:
+        member = fixture_member("showrunner", name="unplaced")
+        order = staff.StudioRoleOrder("pause", "showrunners", "fixture-order", "2026-12-04T06:00:00+00:00")
+        notice = staff.PendingStudioAnnouncement(order.key, order.message(), frozenset({member.id}))
+        staff.stage_studio_announcement(notice)
+        staff.publish_studio_order(order)
+        _ = staff.set_hold(member.id, staff.Paused(order.since, "nate", "studio role order"))
+        for record in (staff.StaffSnapshot.decode(self.staff_file.read_text()),
+                       staff.StaffSnapshot.decode(staff.local_snapshot().encode())):
+            self.assertEqual(record.studio_role_order, order)
+            self.assertEqual(record.studio_announcement, notice)
+        self.assertFalse(self.staff_file.with_name("studio-role-order.json").exists())
+
+    def test_studio_staff_copy_retries_after_a_failed_send(self) -> None:
+        self.staff_file.parent.mkdir(parents=True, exist_ok=True)
+        with (mock.patch.object(staff, "_default_file", return_value=self.staff_file),
+              mock.patch.object(staff, "_copy_to_mac", side_effect=[False, True]) as copy,
+              mock.patch.object(time, "sleep") as retry_delay):
+            staff.retry_studio_staff_copy()
+        self.assertEqual(copy.call_args_list, [mock.call(detached=False), mock.call(detached=False)])
+        retry_delay.assert_called_once()
+
     def retirement_document(self, runner: staff.StaffRow, filename: str) -> staff.StaffRow:
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
                                              "staff@example.invalid", {

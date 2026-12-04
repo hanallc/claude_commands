@@ -3391,6 +3391,46 @@ def _pending_owner_is_current(session: sessions.SessionRecord) -> bool:
             and current["messagingSocketPath"] == session["messagingSocketPath"])
 
 
+@dataclass(frozen=True)
+class StudioStartupNotice:
+    key: str
+    text: str
+
+
+def _studio_startup_notice(membership: staff.StaffSnapshot, session: str) -> StudioStartupNotice | staff.NoStudioAnnouncement:
+    identity = staff.StaffId(os.environ.get("STAFF_ID", ""))
+    member = membership.by_current_session(session) or membership.by_id(identity)
+    if member is not None:
+        identity = member.id
+    if not identity:
+        return staff.NoStudioAnnouncement()
+    if not staff.is_owner():
+        try:
+            membership = staff.authority_snapshot()
+        except staff.StaffUnreadable:
+            pass
+    announcement = membership.studio_announcement
+    if isinstance(announcement, staff.PendingStudioAnnouncement) and identity in announcement.recipients:
+        return StudioStartupNotice(f"studio-start:{announcement.key}:{identity}", announcement.text)
+    return staff.NoStudioAnnouncement()
+
+
+def _unread_studio_notice(notice: StudioStartupNotice) -> bool:
+    # Callers hold the message lock through output and receipt.
+    state = read_key_states().get(notice.key, {"last": {}})
+    return not state.get("once_accepted")
+
+
+def show_studio_announcement_at_start(membership: staff.StaffSnapshot, session: str) -> None:
+    notice = _studio_startup_notice(membership, session)
+    if isinstance(notice, StudioStartupNotice):
+        with locked():
+            if _unread_studio_notice(notice):
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                        "additionalContext": notice.text}}), flush=True)
+                record_once_locked((notice.key,))
+
+
 def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT) -> str:
     """Drain native session keys and the current member's fixed staff key."""
@@ -3403,6 +3443,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
     if isinstance(to, str) and to.startswith("codex:"):
         to = CodexQueueOwner(to.removeprefix("codex:"))
     membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
+    notice = (_studio_startup_notice(membership, to.thread_id)
+              if isinstance(to, CodexQueueOwner) and isinstance(output, CodexHookContext)
+              and output.event == "SessionStart" else staff.NoStudioAnnouncement())
     explicit_staff = isinstance(to, str) and to.startswith("staff:")
     session: sessions.SessionRecord | None = None
     if isinstance(to, CodexQueueOwner):
@@ -3567,10 +3610,14 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
+        if isinstance(notice, StudioStartupNotice) and _unread_studio_notice(notice):
+            text = f"{text}\n\n{notice.text}" if text else notice.text
         if emit and text:
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)
             print(rendered, flush=True)
+            if isinstance(notice, StudioStartupNotice):
+                record_once_locked((notice.key,))
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
