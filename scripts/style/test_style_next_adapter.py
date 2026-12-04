@@ -262,6 +262,8 @@ class InstalledBinaryTests(StylePlanFixture):
         self.proposals_field(self.root / "proposals")
         self.sync()
         self.finish_judging()
+        database = style_ledger.ledger_location(self.repo).database
+        (revision_id, initial_revision), = ledger_rows(database)["ledger_revision"]
         saved = self.root.parent / "before-selection"
         _ = shutil.copytree(self.root, saved, symlinks=True)
         self.addCleanup(shutil.rmtree, saved)
@@ -276,7 +278,12 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertEqual(rust[0], python[0])
         self.assertEqual(rust[1], python[1])
         for table, rows in python[2].items():
-            if table not in PYTHON_REFILL_MEMO:
+            if table == "ledger_revision":
+                for selection in (python, rust):
+                    (row_id, revision), = selection[2][table]
+                    self.assertEqual(row_id, revision_id)
+                    self.assertNotEqual(revision, initial_revision)
+            elif table not in PYTHON_REFILL_MEMO:
                 self.assertEqual(rust[2][table], rows, table)
         self.assertTrue(python[2]["tickets"])
 
