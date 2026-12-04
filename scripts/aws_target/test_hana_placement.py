@@ -773,6 +773,14 @@ class HanaGpuPlacementTests(CostFixture):
             self.assertEqual(adapter.hana_claim_refusal((*three, 'Hana GPU test'), gpu_tests=gpu_tests),
                              'All Hana GPU claims are in use')
 
+    def test_hana_routes_skip_off_gpu_and_cpu_types(self) -> None:
+        _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace(
+            'g6.2xlarge gpu 8', 'g6.2xlarge gpu 8, g6.4xlarge gpu 16 off').replace(
+            'c7a.4xlarge cpu 16', 'c7a.4xlarge cpu 16, m7a.4xlarge cpu 16 off'))
+        transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
+        self.assertEqual(adapter.gpu_setup(transport), ('g4dn.2xlarge', 'g6.2xlarge'))
+        self.assertEqual(adapter.gpu_setup(transport, standard_spot=True), ('c7a.4xlarge',))
+
     def test_live_setup_checks_the_switch_and_lane_for_gpu_and_standard_spot(self) -> None:
         registry = self.root / 'build_targets.conf'
         transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
@@ -906,6 +914,15 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertIn('Hana final cannot use --box-type', stderr)
                 self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
                 self.assertEqual(report.path, placement.DispatchPathSettled())
+
+    def test_hana_refuses_an_off_box_type(self) -> None:
+        _ = self.gpu_settings.write_text(self.gpu_settings.read_text().replace(
+            'g6.2xlarge gpu 8', 'g6.2xlarge gpu 8 off'))
+        requests: list[object] = []
+        status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', ''), requests=requests)
+        self.assertEqual((status, stdout, requests), (75, '', []))
+        self.assertIn('--box-type g6.2xlarge is off in cloud_gate.conf', stderr)
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
 
     def test_a_cargo_kind_sends_its_judgment_to_a_standard_spot_box(self) -> None:
         from scripts.aws_target import gpu_size_trial

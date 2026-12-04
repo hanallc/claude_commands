@@ -245,6 +245,8 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
         switch = cloud_gate_launch_switch()
         if not isinstance(switch, AwsOn):
             return Unavailable(cloud_gate_off_reason(switch))
+        if refusal := pin.off_box_refusal(values):
+            return Unavailable(refusal)
         directory = target_config.ssh_target_state_directory('aws')
         path = directory / 'gate-deployment.json'
         if not path.is_file():
@@ -1354,6 +1356,9 @@ class GateWorker:
         private_source = request.get('source_form') == gate_source.SOURCE_FORM
         pin = saved_pin(request)
         values = settings()
+        if refusal := pin.off_box_refusal(values):
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            return CloudDeclined(refusal, 'aws_closed')
         paired = request.get('task') == 'paired'
         offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
         sizes = offer_policy.types

@@ -36,6 +36,24 @@ class MachinesTests(unittest.TestCase):
         self.assertEqual(ledger.spot_quota_class('c7a.4xlarge', config), ledger.SpotQuotaClass.G_AND_VT)
         self.assertEqual(ledger.gate_vcpus('unknown.xlarge', config), 0)
 
+    def test_off_types_keep_their_specs_and_leave_the_launch_lists(self) -> None:
+        config = self.config('machines=c7a.4xlarge cpu 16 off, m7a.4xlarge cpu 16\n'
+                             + 'test_machines=g4dn.2xlarge gpu 8, g6.4xlarge gpu 16 off, g6.2xlarge gpu 8\n')
+        self.assertEqual(machines.listed('cpu', config), ('m7a.4xlarge',))
+        self.assertEqual(machines.listed('gpu', config, list_name='test_machines'), ('g4dn.2xlarge', 'g6.2xlarge'))
+        for size, enabled in (('m7a.4xlarge', True), ('c7a.4xlarge', False), ('g6.4xlarge', False)):
+            with self.subTest(size=size):
+                machine = machines.spec(size, config)
+                assert machine is not None
+                self.assertIs(machine.enabled, enabled)
+        self.assertEqual(ledger.gate_vcpus('g6.4xlarge', config), 16)
+        self.assertEqual(ledger.spot_quota_class('g6.4xlarge', config), ledger.SpotQuotaClass.G_AND_VT)
+
+    def test_a_fourth_word_other_than_off_is_a_config_error(self) -> None:
+        config = self.config('machines=c7a.4xlarge cpu 16\ntest_machines=g6.4xlarge gpu 16 on\n')
+        with self.assertRaisesRegex(conf.Unusable, r'test_machines.*expected off'):
+            _ = machines.listed('gpu', config)
+
     def test_refuses_bad_entries_and_duplicate_types(self) -> None:
         for bad in ('g6.2xlarge accelerator 8', 'g6.2xlarge gpu 0', 'g6.2xlarge gpu',
                     'm7a.8xlarge gpu 8', 'g6.2xlarge gpu 8, g6.2xlarge gpu 9'):

@@ -128,3 +128,8 @@ class GateTypeListTest(unittest.TestCase):
     def test_a_box_type_of_another_kind_is_refused(self) -> None:
         self.assertEqual(self.refusal(gate_pin('g6.2xlarge', '')), (
             '--box-type g6.2xlarge is not a configured gate type (c7a.8xlarge, m7a.8xlarge, c7a.4xlarge, m7a.4xlarge)', []))
+
+    def test_an_off_box_type_is_refused_before_the_deployment_read(self) -> None:
+        self.write_types('m7a.4xlarge cpu 16 off')
+        self.assertEqual(self.refusal(gate_pin('m7a.4xlarge', '')),
+                         ('--box-type m7a.4xlarge is off in cloud_gate.conf', []))

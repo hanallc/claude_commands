@@ -911,7 +911,10 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     }
 
     def check_step() -> tuple[str, ...]:
-        setup = _gpu_step_types(transport, identity.key, package, kind, command, conf.read(transport.settings))
+        settings = conf.read(transport.settings)
+        if refusal := pin.off_box_refusal(settings):
+            raise ValueError(refusal)
+        setup = _gpu_step_types(transport, identity.key, package, kind, command, settings)
         if isinstance(setup, HanaStepRefused):
             raise ValueError(setup.reason)
         if not _gpu_lane_open(gpu_tests=gpu_tests):

@@ -57,6 +57,16 @@ class GatePin:
 
         return gate_spot_policy(values).types
 
+    def off_box_refusal(self, values: conf.ConfigRead) -> str | None:
+        """Give the reason when the pinned type is off."""
+        from scripts.aws_target import machines
+
+        if isinstance(self.box_type, Pinned):
+            machine = machines.spec(self.box_type.value, values)
+            if machine is not None and not machine.enabled:
+                return f'{BOX_TYPE_FLAG} {self.box_type.value} is off in cloud_gate.conf'
+        return None
+
     def words(self) -> str:
         """Give the gate.py flags of the pin, for a reason."""
         return ' '.join(f'{flag} {value.value}' for flag, value in ((BOX_TYPE_FLAG, self.box_type), (REGION_FLAG, self.region))
@@ -125,6 +135,8 @@ def read_pin_refusal(pin: GatePin) -> str | None:
         home = conf.read(account_settings_path()).text('region')
         regions = gate_regions(home)
         values = conf.read_or_repository('cloud_gate')
+        if refusal := pin.off_box_refusal(values):
+            return refusal
         types = pin.gate_types(values)
     except (OSError, ValueError, conf.Unusable) as error:
         return f'The gate cannot check {pin.words()}: {error}'

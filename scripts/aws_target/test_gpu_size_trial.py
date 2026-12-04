@@ -4809,6 +4809,14 @@ sys.exit(status)
         self.assertIsInstance(launched.state, ledger.GateTerminated)
         self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'refused')
 
+    def test_resumed_comparison_skips_a_type_that_is_now_off(self) -> None:
+        self.upload_before_comparison_resume()
+        first, second = self.fake.types
+        override_fixture_settings(conf.path('cloud_gate'), f'test_machines={first} gpu 8 off, {second} gpu 8')
+        self.execute()
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], [second])
+        self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'off')
+
     def test_comparison_resumes_a_capacity_refusal_before_or_after_settlement(self) -> None:
         first, second = self.fake.types
         self.fake.launch_errors[self.fake.region, first] = (

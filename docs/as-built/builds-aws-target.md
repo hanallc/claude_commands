@@ -1574,8 +1574,9 @@ Missing or unreadable evidence returns 2.
 
 A new gate ranks only variants from its deployment.
 `cloud_gate.conf` lists the instance types, kinds and vCPUs in `machines` and `test_machines`.
-A gate can use any listed type of the kind in `needs.claude-aws.claude_commands`.
-`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` outside that kind before the run waits.
+An `off` fourth word disables the type for new launches and keeps its kind and vCPUs available for old ledger records.
+A gate can use an enabled type of the kind in `needs.claude-aws.claude_commands`.
+`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` that is off or outside that kind before the run waits.
 `deploy.py up` records the CPU and GPU grants in `gate-deployment.json`.
 The stack allows each saved type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
@@ -2201,9 +2202,9 @@ The command shows verdicts only for a readable record that matches the current d
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.
-The route checks the deployment grant for each configured Hana machine type.
-Hana GPU tests use the GPU types in `test_machines`.
-Hana CPU steps use the CPU types in `machines`.
+The route checks the deployment grant for each enabled Hana machine type.
+Hana GPU tests use the enabled GPU types in `test_machines`.
+Hana CPU steps use the enabled CPU types in `machines`.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.

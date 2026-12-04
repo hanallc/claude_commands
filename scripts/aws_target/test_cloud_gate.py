@@ -2331,6 +2331,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(self.execute()['status'], 'complete')
         self.assertEqual({launch['InstanceType'] for launch in self.fake.launches}, {'m7a.4xlarge'})
 
+    def test_the_gate_skips_an_off_type_that_the_stack_allows(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf',
+                                  'machines=m7a.8xlarge cpu 32 off, m7a.4xlarge cpu 16')
+        self.deployment['instance_types'] = ['m7a.8xlarge', 'm7a.4xlarge']
+        with redirect_stdout(StringIO()):
+            self.assertEqual(self.execute()['status'], 'complete')
+        self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.4xlarge'])
+
     def test_pin_with_no_deployed_row_declines_before_launch(self) -> None:
         self.request[REGION_PIN] = 'fixture-other-region'
         self.assertEqual(self.execute(), {'status': gate_dispatch.AWS_CLOSED,

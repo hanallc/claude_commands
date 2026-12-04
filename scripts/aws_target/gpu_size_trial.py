@@ -2985,6 +2985,10 @@ class GpuTrialWorker:
             policy = (trial_spot_policy(gate_settings) if comparison else
                       _hana_spot_placement().hana_spot_policy(gate_settings, gpu_tests=isinstance(mode.step, NextestStep)))
             if size not in policy.types:
+                machine = machines.spec(size, gate_settings)
+                if comparison and machine is not None and not machine.enabled:
+                    cloud_gate.save(box / 'outcome.json', {'status': 'off'})
+                    continue
                 raise ValueError(f'{size} is outside the current machine list')
             maximum = min(conf.decimal(str(price)), policy.cap)
             offer: PricedSubnet | str = 'price unavailable'

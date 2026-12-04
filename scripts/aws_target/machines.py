@@ -17,6 +17,7 @@ class MachineSpec:
     kind: MachineKind
     vcpus: int
     list_name: ListName
+    enabled: bool = True
 
 
 def machine_kind(value: str) -> MachineKind:
@@ -39,14 +40,16 @@ def _parse_list(raw: str, list_name: ListName) -> tuple[tuple[str, MachineSpec],
     rows: dict[str, MachineSpec] = {}
     for entry in raw.split(','):
         fields = entry.split()
-        if len(fields) != 3:
-            raise ValueError(f'{entry.strip()!r}: expected type, kind and vCPUs')
-        name, kind, vcpus = fields
+        if len(fields) not in (3, 4):
+            raise ValueError(f'{entry.strip()!r}: expected type, kind, vCPUs and optional off')
+        name, kind, vcpus, *mark = fields
+        if mark and mark != ['off']:
+            raise ValueError(f'{entry.strip()!r}: expected off as the fourth word')
         if not re.fullmatch(r'[a-z0-9]+\.[a-z0-9-]+', name):
             raise ValueError(f'{name!r}: invalid instance type')
         if name in rows:
             raise ValueError(f'{name}: duplicate instance type')
-        rows[name] = MachineSpec(machine_kind(kind), conf.positive_whole(vcpus), list_name)
+        rows[name] = MachineSpec(machine_kind(kind), conf.positive_whole(vcpus), list_name, enabled=not mark)
     return tuple(rows.items())
 
 
@@ -66,15 +69,15 @@ def _configuration(configuration: conf.ConfigRead | None) -> conf.ConfigRead:
 
 
 def spec(instance_type: str, configuration: conf.ConfigRead | None = None) -> MachineSpec | None:
-    """Return the configured machine, or None for an unknown type."""
+    """Return the configured machine even if it is off. Return None for an unknown type."""
     return _read_lists(_configuration(configuration)).get(instance_type)
 
 
 def listed(kind: MachineKind, configuration: conf.ConfigRead | None = None, *,
            list_name: ListName | None = None) -> tuple[str, ...]:
-    """Return the types of this kind in configuration order."""
+    """Return enabled types of this kind in configuration order."""
     return tuple(name for name, machine in _read_lists(_configuration(configuration)).items()
-                 if machine.kind == kind and (list_name is None or machine.list_name == list_name))
+                 if machine.enabled and machine.kind == kind and (list_name is None or machine.list_name == list_name))
 
 
 def ranked_offers[Offer](offers: Iterable[Offer], types: tuple[str, ...], cap: Decimal, *,

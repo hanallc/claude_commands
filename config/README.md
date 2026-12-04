@@ -498,6 +498,8 @@ The checkout retains its source, module selection, build settings, and settings 
 These include `machines`, `test_machines`, `clone_url`, `lifetime_minutes`, and `module_time_limit_s`.
 They also include `cap.trial` and `attempt_allowance_usd`.
 Each machine entry gives its instance type, kind and vCPUs.
+Add `off` as the fourth word to exclude the type from new launches.
+The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.

@@ -340,7 +340,7 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
-| `test_machines` | Three GPU types | List the trial types and their vCPUs. |
+| `test_machines` | Two enabled GPU types and one off | List the trial types and their vCPUs. Add `off` as the fourth word to disable a type. |
 | `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
 | `slots` | `9` | Supply the later queue limit. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
