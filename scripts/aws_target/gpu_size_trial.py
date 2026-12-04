@@ -10,7 +10,7 @@ from importlib import import_module
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -34,10 +34,10 @@ import tomllib
 from typing import cast, final, Literal, Protocol
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
-from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
+from scripts.aws_target.config import SpotPolicy, SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
@@ -124,9 +124,15 @@ def standard_spot_vcpus(instance_type: str) -> int:
         return 1
     if family in ('t2', 't3', 't3a', 't4g'):
         return BURSTABLE_VCPUS.get(size, 0)
-    if family in STANDARD_SPOT_SIZED_FAMILIES:
-        return largest_gate_vcpus((instance_type,))
-    return 0
+    return observed_size_vcpus(size) if family in STANDARD_SPOT_SIZED_FAMILIES else 0
+
+
+def observed_size_vcpus(size: str) -> int:
+    """Count an observed AWS instance whose family uses these size names."""
+    if size == 'large':
+        return 2
+    match = re.fullmatch(r'([1-9][0-9]*)?xlarge', size)
+    return 4 * int(match[1] or '1') if match else 0
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,7 @@ class TrialLimits:
     limit_usd: Decimal
     lifetime_minutes: int
     spot_max_usd_per_hour: dict[str, Decimal]
+    vcpus: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -243,10 +250,7 @@ class _HanaSpotPlacement(Protocol):
                   ) -> tuple[str, ...] | HanaStepRefused:
         ...
 
-    def price_caps(self, text: str) -> dict[str, Decimal]:
-        ...
-
-    def hana_cpu_spot_caps(self, settings: conf.ConfigRead) -> dict[str, Decimal]:
+    def hana_spot_policy(self, settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolicy:
         ...
 
 
@@ -254,37 +258,25 @@ def _hana_spot_placement() -> _HanaSpotPlacement:
     return cast(_HanaSpotPlacement, cast(object, import_module('scripts.aws_target.hana_placement_adapter')))
 
 
-def price_caps(text: str) -> dict[str, Decimal]:
-    return _hana_spot_placement().price_caps(text)
-
-
 def settings() -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
-    maximums = price_caps(source.text('gpu_size_trial_spot_max_usd_per_hour'))
-    for name in maximums:
-        if not re.fullmatch(r'(?:g6\.(?:[248]xlarge|xlarge)|g4dn\.xlarge)', name):
-            raise ValueError('The GPU trial has an unsupported type: ' + name)
+    policy = trial_spot_policy(source)
+    if not policy.types:
+        raise ValueError('The GPU trial needs at least one GPU type in test_machines')
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
-                       source.whole('gpu_size_trial_lifetime_minutes'), maximums)
+                       source.whole('gpu_size_trial_lifetime_minutes'), dict.fromkeys(policy.types, policy.cap),
+                       {size: ledger.gate_vcpus(size, source) for size in policy.types})
 
 
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
-    if request.quota_class is ledger.SpotQuotaClass.STANDARD:
-        maximums = _hana_spot_placement().hana_cpu_spot_caps(source)
-        for size in request.instance_types:
-            if size not in maximums:
-                raise ValueError('No Hana standard Spot price cap for ' + size)
-    else:
-        types = source.words('hana_gpu_instance_types')
-        maximums = price_caps(source.text('hana_gpu_spot_max_usd_per_hour'))
-        for size in request.instance_types:
-            if (size not in types or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)
-                    or largest_gate_vcpus((size,)) < 8 or size not in maximums):
-                raise ValueError('No eligible Hana GPU type and price cap for ' + size)
+    policy = _hana_spot_placement().hana_spot_policy(source, gpu_tests=isinstance(request.step, NextestStep))
+    unavailable = tuple(size for size in request.instance_types if size not in policy.types)
+    if unavailable:
+        raise ValueError('No eligible Hana type and price cap for ' + ', '.join(unavailable))
+    maximums = {size: policy.cap for size in policy.types if size in request.instance_types}
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
-                       source.whole('hana_gpu_lifetime_minutes'),
-                       {size: maximums[size] for size in request.instance_types})
+                       source.whole('hana_gpu_lifetime_minutes'), maximums)
 
 
 def string_list(value: object) -> tuple[str, ...]:
@@ -385,7 +377,7 @@ def required_vcpus(limits: TrialLimits) -> int:
     """Derive the trial quota from every configured launch type."""
     needed = 0
     for size in limits.spot_max_usd_per_hour:
-        vcpus = largest_gate_vcpus((size,))
+        vcpus = limits.vcpus.get(size)
         if not vcpus:
             raise ValueError('No vCPU count is available for configured GPU type: ' + size)
         needed = max(needed, vcpus)
@@ -2207,8 +2199,10 @@ class GpuTrialWorker:
         api = self.gates.regional_api(region)
         gpu = quota_class is ledger.SpotQuotaClass.G_AND_VT
         quota = spot_quota(api, GPU_SPOT_QUOTA if gpu else STANDARD_SPOT_QUOTA)
-        count_vcpus = run_cost.gate_vcpus if gpu else standard_spot_vcpus
-        defaults = {size: count_vcpus(size) for size in instance_types}
+        configuration = cloud_gate.settings()
+        defaults = {size: ledger.gate_vcpus(size, configuration) for size in instance_types}
+        if any(not count for count in defaults.values()):
+            raise ValueError('The Hana offer includes a type outside the machine lists')
         if quota < min(vcpus or 1 for vcpus in defaults.values()):
             return {}
         # A one-time RunInstances request launches or fails immediately and leaves no open request.
@@ -2224,7 +2218,10 @@ class GpuTrialWorker:
                 if gpu or STANDARD_SPOT_TYPE.fullmatch(size):
                     sizes[ledger.text(instance, 'InstanceId')] = size
 
-        defaults.update((size, count_vcpus(size)) for size in set(sizes.values()) if size not in defaults)
+        for size in set(sizes.values()) - defaults.keys():
+            # Count active instances that were not part of this launch list.
+            defaults[size] = ledger.gate_vcpus(size, configuration) or (
+                observed_size_vcpus(size.partition('.')[2]) if gpu else standard_spot_vcpus(size))
         unknown = sorted(size for size, vcpus in defaults.items() if not vcpus)
         if unknown:
             if gpu:
@@ -2355,7 +2352,8 @@ class GpuTrialWorker:
                     offers.append(EligibleHanaGpuOffer(region, size, ledger.text(offer.subnet, 'zone'), total,
                                                        offer.price))
         if offers:
-            return tuple(sorted(offers, key=lambda offer: offer.estimated_total_usd))
+            return tuple(machines.ranked_offers(offers, tuple(prices), max(prices.values()),
+                instance_type=lambda offer: offer.instance_type, price=lambda offer: money(str(offer.spot_price))))
         return NoEligibleHanaGpuOffer()
 
     def offered_zones(self, regional: dict[str, object], size: str) -> list[dict[str, object]]:
@@ -2386,8 +2384,10 @@ class GpuTrialWorker:
         reply = api.call('describe-spot-price-history', '--instance-types', size, '--product-descriptions', 'Linux/UNIX',
                          '--start-time', datetime.fromtimestamp(self.gates.clock(), UTC).isoformat())
         prices = ledger.regional_spot_prices(api.region, reply, (size,), int(self.gates.clock()))
-        available = [PricedSubnet(price.usd_per_hour, subnet) for subnet in subnets for price in prices
-                     if price.zone == subnet['zone'] and price.instance_type == size and price.usd_per_hour <= maximum]
+        eligible = machines.ranked_offers(prices, (size,), maximum,
+            instance_type=lambda price: price.instance_type, price=lambda price: price.usd_per_hour)
+        available = [PricedSubnet(price.usd_per_hour, subnet) for subnet in subnets for price in eligible
+                     if price.zone == subnet['zone']]
         return available or ('price above max' if prices else 'price unavailable')
 
     def upload(self, bucket: str, key: str, path: Path, timeout_s: int) -> None:
@@ -2980,7 +2980,13 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
-            maximum = conf.decimal(str(price))
+            gate_settings = cloud_gate.settings()
+            comparison = isinstance(mode, GpuSizeComparison)
+            policy = (trial_spot_policy(gate_settings) if comparison else
+                      _hana_spot_placement().hana_spot_policy(gate_settings, gpu_tests=isinstance(mode.step, NextestStep)))
+            if size not in policy.types:
+                raise ValueError(f'{size} is outside the current machine list')
+            maximum = min(conf.decimal(str(price)), policy.cap)
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
@@ -2999,8 +3005,6 @@ class GpuTrialWorker:
                 subnet = offer.subnet
             self.gates.charges()
             lifetime = int(str(online['lifetime_minutes'])) * 60
-            gate_settings = cloud_gate.settings()
-            comparison = isinstance(mode, GpuSizeComparison)
             expiry_backstop_s = stop_margin_s = 0
             if comparison:
                 expiry_backstop_s = gate_settings.whole('expiry_schedule_minutes') * 60 + gate_settings.whole('expiry_timeout_s')

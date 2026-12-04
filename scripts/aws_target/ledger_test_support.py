@@ -192,6 +192,9 @@ def install_aws_fixture_settings(folder: Path) -> None:
     """Install fixed AWS settings in the private folder."""
     install_cost_settings(folder / 'aws_target.conf')
     write_gate_config(folder / 'cloud_gate.conf')
+    registry = folder / 'build_targets.conf'
+    if not registry.exists():
+        _ = write_config_fixture(registry, '')
     _ = write_hana_config(folder / 'hana_aws.conf')
 
 

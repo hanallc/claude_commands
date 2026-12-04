@@ -1,6 +1,5 @@
 """Exercise guarded deployment with a private AWS executable and no network."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import write_config_fixture
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -30,11 +29,14 @@ from unittest import mock
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gate_source, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
+from scripts.aws_target import machines
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, numeric_settings, text_setting, write_hana_config
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
 from scripts.aws_target.test_spot_end import Disk, FakeEc2, TAG as HANA_TAG
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf, file_lock
 from scripts.mac_test import mac_test
@@ -1511,6 +1513,7 @@ class HanaSetupFailureTests(CostFixture):
                 self.assertEqual(self.policy_calls, [])
 
     def test_hana_setup_takes_the_box_at_the_deadline_and_holds_it_through_the_probe(self) -> None:
+        _ = write_config_fixture(conf.path('build_targets'), 'enabled.hana-aws=on\n')
         subject, _ = self.policy_update_fixture([{
             'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
             'Action': 'Modify', 'Replacement': 'False',
@@ -2219,7 +2222,7 @@ class DeploymentTests(CostFixture):
             self.replace(key, value)
         gates = self.root / 'cloud_gate.conf'
         self.configure_gate(
-            "regions=us-east-1\nroot_gib=40\nspot_max_usd_per_hour=0.8\nshared_usd_per_month=1\n")
+            "regions=us-east-1\nroot_gib=40\nshared_usd_per_month=1\n")
         # Quota cases assume these targets; pin them in place so a /tune of the shipped values never breaks a test.
         _ = gates.write_text(re.sub(r'^(gpu_spot_quota_request_vcpus)=.*$', r'\1=4',
                                     re.sub(r'^(spot_quota_request_vcpus)=.*$', r'\1=128', gates.read_text(), flags=re.M), flags=re.M))
@@ -2741,8 +2744,8 @@ sys.exit(7)
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
-        self.configure_gate('instance_types.default=m7a.8xlarge m7a.4xlarge\n'
-            + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
+        self.configure_gate('machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\n'
+            + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
             + 'spot_candidate_regions=us-east-2\n'
             + 'gpu_setup_dry_run_retry_timeout_s=1\ngpu_setup_dry_run_retry_interval_s=1')
         text_setting(self.settings, 'region', 'us-east-2')
@@ -3281,8 +3284,8 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-west-2 us-east-1 us-east-2 us-west-2')
         gpu_types = ('g6.xlarge', 'g4dn.xlarge', 'g4ad.xlarge', 'g5.xlarge')
         # The fixture names its own types, so a tuned live value never changes this test.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'gpu_instance_types', ' '.join(gpu_types))
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32')
+        text_setting(self.root / 'cloud_gate.conf', 'test_machines', machine_entries(gpu_types, 'gpu'))
         price_regions: list[str] = []
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
@@ -3329,17 +3332,14 @@ sys.exit(7)
             ('m7a.4xlarge m7a.8xlarge', {'us-east-1': 'timeout', 'us-west-2': 32}, 32),
             ('m7a.xlarge', {'us-east-1': 2, 'us-west-2': 4}, 4),
             ('m7a.large', {'us-east-1': 1, 'us-west-2': 2}, 2),
-            ('m7a', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.metal', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.unknown', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a m7a.metal m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
+            ('m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
         for command in ('prices',):
             for instance_types, quotas, largest in cases:
                 with self.subTest(command=command, quotas=quotas, instance_types=instance_types):
                     gates = self.root / 'cloud_gate.conf'
                     text_setting(gates, 'regions', ' '.join(quotas))
                     text_setting(gates, 'spot_candidate_regions', ' '.join(quotas))
-                    text_setting(gates, 'instance_types.default', instance_types)
+                    text_setting(gates, 'machines', machine_entries(instance_types.split()))
                     subject = self.deployment()
                     subject.admin.credentials = subject.admin.get()
                     calls: list[tuple[str, str]] = []
@@ -3402,9 +3402,7 @@ sys.exit(7)
                             expected.append(line)
                         else:
                             expected.append(f'{region}: Spot quota {quota} vCPUs')
-                            if largest == 0:
-                                expected.append(f'{region}: gate vCPU count is unknown')
-                            elif quota < largest:
+                            if quota < largest:
                                 expected.append(f'{region}: cannot run one gate ({largest} vCPUs); ask AWS for a Spot vCPU quota increase in this region.')
                     self.assertEqual(lines, expected)
                     self.assertNotIn('fixture-admin-secret', output)
@@ -3484,7 +3482,7 @@ sys.exit(7)
         other, candidate = 'us-west-2', 'eu-north-1'
         text_setting(gates, 'regions', home + ' ' + other)
         text_setting(gates, 'spot_candidate_regions', other + ' ' + candidate)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         applied = {'L-34B43A08': 120, 'L-3819A6DF': 32}
         day_ago = datetime.fromtimestamp(self.now - 86400, UTC)
         hours_ago = datetime.fromtimestamp(self.now - 10800, UTC).isoformat()
@@ -3590,7 +3588,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         history = 'list-requested-service-quota-change-history-by-quota'
         cases = (
             ('get-service-quota', 'AccessDeniedException'), (history, 'AccessDeniedException'),
@@ -3660,7 +3658,7 @@ sys.exit(7)
         applied = 4
         for size, needed in (('g4dn.xlarge', 4), ('g6.8xlarge', 32)):
             with self.subTest(size=size):
-                text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', json.dumps({size: '1'}))
+                text_setting(gates, 'test_machines', machine_entries((size,), 'gpu'))
                 subject = self.deployment()
                 def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
                     operation = arguments[arguments.index('service-quotas') + 1]
@@ -3685,7 +3683,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         needed = 32
         history = 'list-requested-service-quota-change-history-by-quota'
         for failure in ('get-service-quota', history):
@@ -3714,7 +3712,7 @@ sys.exit(7)
 
     def test_quota_status_omits_identifiers_from_a_closed_request(self) -> None:
         gates = self.root / 'cloud_gate.conf'
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.xlarge gpu 4')
         subject = self.deployment()
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -4367,7 +4365,7 @@ sys.exit(7)
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
+            'GateInstanceTypes': machines.listed('cpu', gates), 'GateGpuInstanceTypes': machines.listed('gpu', gates)}
         names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
         def render(value: object) -> object:
             if isinstance(value, str):
@@ -4509,11 +4507,9 @@ sys.exit(7)
                     self.assertEqual(progress[0], f'{command}: {title} (can take several minutes)')
                     self.assertRegex(progress[1], '^' + re.escape(f'{command}: {title}') + r' done in \d+ s$')
 
-    def test_gate_up_allows_each_default_and_testing_type(self) -> None:
-        # List 1051: a --box-type run can launch a type allowed for testing, so the stack allows both lists.
+    def test_gate_up_grants_every_cpu_type(self) -> None:
         subject, commands = self.gate_fixture()
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.allowed_for_testing', 'c7a.4xlarge m7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32, c7a.4xlarge cpu 16')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
@@ -4533,7 +4529,7 @@ sys.exit(7)
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
-        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.8')
+        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
         saved = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual(saved['artifact_prefix'], 'artifacts/fixture-role:')
         self.assertEqual(saved['revision'], 'fixture-revision')
@@ -4542,16 +4538,15 @@ sys.exit(7)
         self.assertEqual(after, before + (ledger.PricedResource('gate-shared', Decimal(1)),))
         self.assertTrue(any('execute-change-set' in args for args in commands))
 
-    def test_gate_setup_grants_and_records_the_sorted_union_of_gpu_trial_types(self) -> None:
+    def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g6.2xlarge g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98,"g4dn.xlarge":0.5}')
+            'regions=us-east-2\ntest_machines=g6.2xlarge gpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
         applied = next(row['ParameterValue'] for row in parameters if row['ParameterKey'] == 'GateGpuInstanceTypes')
-        expected = ['g4dn.2xlarge', 'g4dn.xlarge', 'g6.2xlarge']
+        expected = ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']
         self.assertEqual(applied, ','.join(expected))
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['gpu_instance_types'], expected)
 
@@ -4574,8 +4569,7 @@ sys.exit(7)
     def test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98}')
+            'regions=us-east-2\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         subject.clock = lambda: self.now + 3 if any('abort-multipart-upload' in args for args in commands) else self.now
         with (mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'fixture-admin', 'AWS_PROFILE': 'build-admin'}),
               redirect_stdout(StringIO()) as output):

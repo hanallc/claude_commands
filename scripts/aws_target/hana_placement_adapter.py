@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from decimal import Decimal
-import json
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.aws_target import machines
+from scripts.aws_target.config import SpotPolicy, lane_spot_policy
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.aws_target.gpu_command_policy import nextest_name_filters, refuse_gpu_command_overrides
@@ -575,49 +576,34 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
     return GpuCargoCommand(verb, arguments)
 
 
-def price_caps(text: str) -> dict[str, Decimal]:
-    """Read the price cap for each instance type."""
-    from scripts.lib import conf
-
-    prices = cast(object, json.loads(text))
-    if not isinstance(prices, dict):
-        raise ValueError('Expected an object with text keys')
-    maximums: dict[str, Decimal] = {}
-    for name, value in cast(dict[str, object], prices).items():
-        price = conf.decimal(str(value))
-        if not 0 < price <= 10:
-            raise ValueError('GPU trial prices must be greater than zero and at most 10 USD/hour')
-        maximums[name] = price
-    if not maximums:
-        raise ValueError('The GPU trial needs at least one type')
-    return maximums
-
-
-def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
-    """Read the price caps for Standard Spot types that can run Hana."""
-    from scripts.aws_target import ledger
-
-    caps = settings.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
-    for size in caps:
-        if ledger.spot_quota_class(size) is not ledger.SpotQuotaClass.STANDARD or not ledger.gate_vcpus(size):
-            raise ValueError('Unsupported Hana standard Spot type: ' + size)
-    return caps
+def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolicy:
+    """Read the Hana lane that runs this step."""
+    lane = 'hana-gpu.hana.gpu_tests' if gpu_tests else 'hana-gpu.hana'
+    policy = lane_spot_policy(lane, settings)
+    if gpu_tests:
+        for size in policy.types:
+            machine = machines.spec(size, settings)
+            if (machine is None or machine.list_name != 'test_machines' or machine.vcpus < 8
+                    or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)):
+                raise ValueError(f'{size}: Hana GPU tests need a supported test machine with at least 8 vCPUs')
+    return policy
 
 
 def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False,
               configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
     """Read the Hana GPU lane and the saved gate grants without calling AWS."""
-    if not _gpu_lane_open():
+    if not _gpu_lane_open(gpu_tests=not standard_spot):
         return HanaStepRefused(GPU_SETUP_REQUIRED)
     return _gpu_granted_sizes(transport, standard_spot=standard_spot, configuration=configuration)
 
 
-def _gpu_lane_open() -> bool:
+def _gpu_lane_open(*, gpu_tests: bool = False) -> bool:
     from scripts.build_targets import target_config
 
     try:
-        return not isinstance(gpu_claim_limit(), target_config.ClosedLane)
+        return (not isinstance(gpu_claim_limit(), target_config.ClosedLane)
+                and (not gpu_tests or not isinstance(gpu_claim_limit(gpu_tests=True), target_config.ClosedLane)))
     except (OSError, ValueError):
         return False
 
@@ -631,21 +617,14 @@ def _gpu_granted_sizes(transport: HanaGpuNextestTransport, *, standard_spot: boo
 
     settings = conf.read(transport.settings) if configuration is None else configuration
     try:
-        if standard_spot:
-            try:
-                sizes = tuple(hana_cpu_spot_caps(settings))
-            except ValueError as error:
-                return HanaStepRefused(str(error))
-            key = 'instance_types'
-        else:
-            sizes = tuple(settings.words('hana_gpu_instance_types'))
-            key = 'gpu_instance_types'
+        sizes = hana_spot_policy(settings, gpu_tests=not standard_spot).types
+        key = 'instance_types' if standard_spot else 'gpu_instance_types'
         record = claim_state.read_json_object(ssh_target_state_directory('aws') / 'gate-deployment.json')
         granted = record.get(key) if record else None
         if sizes and isinstance(granted, list) and all(size in granted for size in sizes):
             return sizes
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        return HanaStepRefused(str(error))
     return HanaStepRefused(GPU_SETUP_REQUIRED)
 
 
@@ -656,7 +635,9 @@ def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, 
     from scripts.build_queue import placement
 
     policy = fixed_gpu_step(transport, repository, package, kind, command, configuration=configuration)
-    if isinstance(policy, placement.AllowedHost) and not _gpu_lane_open():
+    cargo = gpu_cargo_command(kind, command) if command else None
+    gpu_tests = cargo.verb == 'nextest' if isinstance(cargo, GpuCargoCommand) else kind in ('test', 'final')
+    if isinstance(policy, placement.AllowedHost) and not _gpu_lane_open(gpu_tests=gpu_tests):
         return placement.FixedExclusion(GPU_SETUP_REQUIRED)
     return policy
 
@@ -754,11 +735,33 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
-def gpu_claim_limit() -> target_config.LaneLimit:
+def gpu_claim_limit(*, gpu_tests: bool = False) -> target_config.LaneLimit:
     from scripts.build_targets import target_config
     from scripts.lib import conf
 
-    return target_config.enabled_lane_limit(conf.read("build_targets"), "hana-gpu", "hana")
+    registry = conf.read("build_targets")
+    if not target_config.target_enabled(registry, "hana-gpu"):
+        return target_config.ClosedLane()
+    return target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=gpu_tests)
+
+
+def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
+    """Count every claim in the Hana lane and GPU tests in its test lane."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    registry = conf.read('build_targets')
+    enabled = target_config.target_enabled(registry, 'hana-gpu')
+    total_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana'))
+    if not enabled or (total_limit is not None and len(claim_jobs) >= total_limit):
+        return 'All Hana GPU claims are in use'
+    if gpu_tests:
+        test_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True))
+        # An old final claim can be either step. Count it until it ends.
+        test_claims = sum(job in ('Hana GPU test', 'Hana GPU final') for job in claim_jobs)
+        if test_limit is not None and test_claims >= test_limit:
+            return 'All Hana GPU test claims are in use'
+    return ''
 
 
 def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvidenceKey,
@@ -895,10 +898,13 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         raise ValueError('The Hana GPU claim holder is unavailable')
     holder = placement.ClaimHolderIdentity(store.host_name(), pid, process.start)
     region_pin = pin.region.value if isinstance(pin.region, Pinned) else ''
+    cargo = gpu_cargo_command(kind, command)
+    gpu_tests = isinstance(cargo, GpuCargoCommand) and cargo.verb == 'nextest'
+    claim_kind = 'test' if gpu_tests else 'check' if kind == 'final' else kind
     record: claim_state.RemoteJobClaim = {
         'claim_id': claim_id, 'episode': assignment.episode, 'attempt': assignment.attempt,
         'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
-        'proc_start': holder.start_time, 'what': f'Hana GPU {kind}', 'worktree': str(repo),
+        'proc_start': holder.start_time, 'what': f'Hana GPU {claim_kind}', 'worktree': str(repo),
         'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,
         'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
         'gpu_region': region_pin, 'gpu_region_pin': region_pin,
@@ -908,7 +914,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         setup = _gpu_step_types(transport, identity.key, package, kind, command, conf.read(transport.settings))
         if isinstance(setup, HanaStepRefused):
             raise ValueError(setup.reason)
-        if not _gpu_lane_open():
+        if not _gpu_lane_open(gpu_tests=gpu_tests):
             raise ValueError(GPU_SETUP_REQUIRED)
         if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
             raise ValueError('The Hana GPU target is held')
@@ -946,10 +952,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                 raise ValueError('This Hana GPU claim already exists')
             if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
                 raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
-            limit = gpu_claim_limit()
-            if (isinstance(limit, target_config.ClosedLane)
-                    or isinstance(limit, target_config.CappedLane) and len(claims) >= limit.count):
-                raise ValueError('All Hana GPU claims are in use')
+            if refusal := hana_claim_refusal(tuple(held.record['what'] for held in claims), gpu_tests=gpu_tests):
+                raise ValueError(refusal)
             if any('gpu_region' not in held.record for held in claims):
                 raise ValueError('An earlier Hana GPU claim has no saved region')
             if any(held.path == path for held in claims):

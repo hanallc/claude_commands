@@ -16,6 +16,7 @@ from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ha
 from scripts.aws_target.config import DeploymentSettings
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import CostFixture, text_setting
 from scripts.aws_target.test_hana_box import IDENTITY, FakeProvider, record_lifecycle_image, write_lifecycle_configuration
 from scripts.lib import conf
@@ -367,6 +368,7 @@ class PlanSetupTests(CostFixture):
                 self.assertEqual(self.calls, [*PLAN_CALLS, *S3_SIMULATIONS, *REPLACEMENT_SIMULATIONS])
 
     def test_plan_blocks_claims_after_the_idle_check_and_through_the_last_simulation(self) -> None:
+        text_setting(conf.path('build_targets'), 'enabled.hana-aws', 'on')
         workload = conf.path('hana_aws')
         text_setting(workload, 'enabled', 'on')
         self.prepare_hana()
@@ -417,6 +419,7 @@ class PlanSetupTests(CostFixture):
                                         + 'Run the same command again when the controller releases it.\n'))
 
     def test_claimed_box_refuses_without_waiting_or_creating_a_change_set(self) -> None:
+        text_setting(conf.path('build_targets'), 'enabled.hana-aws', 'on')
         workload = conf.path('hana_aws')
         text_setting(workload, 'enabled', 'on')
         self.prepare_hana()
@@ -747,21 +750,17 @@ class GatePlanTests(CostFixture):
     def write_gate_configuration(self) -> None:
         _ = conf.path('cloud_gate').write_text(f'''\
 regions={' '.join(self.regions)}
-instance_types.default=m7a.8xlarge
-instance_types.allowed_for_testing=
+machines=m7a.8xlarge cpu 32
 packages=git python3
 credential_file={self.credentials_path}
-hana_gpu_instance_types={GATE_HANA_GPU_TYPE}
-hana_gpu_spot_max_usd_per_hour={json.dumps({GATE_HANA_GPU_TYPE: '0.5'})}
-hana_cpu_spot_max_usd_per_hour={{"c7a.4xlarge":0.25}}
-gpu_size_trial_spot_max_usd_per_hour={json.dumps({GATE_TRIAL_GPU_TYPE: '0.25'})}
+test_machines={machine_entries((GATE_HANA_GPU_TYPE, GATE_TRIAL_GPU_TYPE), 'gpu')}
+# range: 0.01..10
+cap.trial=1.00
 gpu_size_trial_limit_usd=2
 # whole: 1..
 gpu_size_trial_lifetime_minutes=10
 # range: 1..
 api_timeout_s=5
-# range: 0..
-spot_max_usd_per_hour=0.5
 # whole: 1..
 root_gib=30
 # whole: 1..

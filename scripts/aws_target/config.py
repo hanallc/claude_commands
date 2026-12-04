@@ -9,6 +9,7 @@ from collections.abc import Callable
 import json
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target import machines
 from scripts.lib import conf
 from scripts.build_targets import target_config
 
@@ -68,27 +69,32 @@ def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tup
     return regions
 
 
-# The cloud_gate keys of the gate types (List 1051). Only a --box-type run takes a type of the second list.
-DEFAULT_GATE_TYPES = 'instance_types.default'
-TESTING_GATE_TYPES = 'instance_types.allowed_for_testing'
+@dataclass(frozen=True)
+class SpotPolicy:
+    types: tuple[str, ...]
+    cap: Decimal
+
+
+def lane_spot_policy(lane: str, values: conf.ConfigRead) -> SpotPolicy:
+    """Read a lane's required kind and hourly cap."""
+    registry = conf.read_or_repository('build_targets')
+    kind = registry.value(f'needs.{lane}', machines.machine_kind, recover_invalid=False)
+    cap = registry.value(f'cap.{lane}', machines.spot_cap, recover_invalid=False)
+    return SpotPolicy(machines.listed(kind, values), cap)
+
+
+def gate_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
+    return lane_spot_policy('claude-aws.claude_commands', values)
+
+
+def trial_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
+    cap = values.value('cap.trial', machines.spot_cap, recover_invalid=False)
+    return SpotPolicy(machines.listed('gpu', values, list_name='test_machines'), cap)
 
 
 def default_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read the types a run takes when no --box-type names one, in tie-break order."""
-    return values.words(DEFAULT_GATE_TYPES)
-
-
-def testing_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read the types that only a --box-type run can name. An empty value names none."""
-    found = values.values(TESTING_GATE_TYPES)
-    if TESTING_GATE_TYPES not in found:
-        raise conf.Unusable(f'{TESTING_GATE_TYPES}: key is missing')
-    return tuple(found[TESTING_GATE_TYPES].split())
-
-
-def allowed_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read every type a --box-type run can name: the default types, then the types allowed for testing."""
-    return tuple(dict.fromkeys((*default_gate_types(values), *testing_gate_types(values))))
+    """Read the CPU types for gate history and page reports."""
+    return machines.listed('cpu', values)
 
 
 def gate_deployment(path: Path, home: str) -> dict[str, object]:

@@ -15,7 +15,6 @@ import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from threading import local
@@ -30,10 +29,10 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, user_zone
 from scripts.alerts import active, switch
-from scripts.aws_target import hana_result, remote
+from scripts.aws_target import hana_result, machines as aws_machines, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, default_gate_types, money,
+    LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
     read_settings,
 )
 
@@ -245,10 +244,14 @@ class GateReservation:
     gpu_bundle_transfer: GpuBundleTransfer | NoGpuBundleTransfer = NoGpuBundleTransfer()
 
 
-def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int) -> GateReservation:
+def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
+                 policy: SpotPolicy | None = None) -> GateReservation:
     """Use the same booking terms for placement and the worker."""
-    return GateReservation(attempt, now, expires, money(str(values.number('spot_max_usd_per_hour'))),
-        money(str(values.number('attempt_allowance_usd'))), instance_type=default_gate_types(values)[0])
+    policy = gate_spot_policy(values) if policy is None else policy
+    if not policy.types:
+        raise conf.Unusable('No machine type matches the cloud gate lane')
+    return GateReservation(attempt, now, expires, policy.cap,
+        money(str(values.number('attempt_allowance_usd'))), instance_type=policy.types[0])
 
 
 def gate_charge_source(attempt: str) -> str:
@@ -495,21 +498,15 @@ class SpotQuotaClass(str, Enum):
     P = 'p'
 
 
-def spot_quota_class(instance_type: str) -> SpotQuotaClass:
-    family = instance_type.partition('.')[0]
-    if family.startswith(('g', 'vt')):
-        return SpotQuotaClass.G_AND_VT
-    if family.startswith('p'):
-        return SpotQuotaClass.P
-    return SpotQuotaClass.STANDARD
+def spot_quota_class(instance_type: str, configuration: conf.ConfigRead | None = None) -> SpotQuotaClass:
+    machine = aws_machines.spec(instance_type, configuration)
+    return SpotQuotaClass.G_AND_VT if machine is not None and machine.kind == 'gpu' else SpotQuotaClass.STANDARD
 
 
-def gate_vcpus(instance_type: str) -> int:
-    """Return the vCPU count that the type's size names, or zero for an unknown size."""
-    size = re.fullmatch(r'[^.]+\.(large|([1-9][0-9]*)?xlarge)', instance_type)
-    if not size:
-        return 0
-    return 2 if size[1] == 'large' else 4 * int(size[2] or '1')
+def gate_vcpus(instance_type: str, configuration: conf.ConfigRead | None = None) -> int:
+    """Return the configured vCPU count, or zero for an unknown type."""
+    machine = aws_machines.spec(instance_type, configuration)
+    return machine.vcpus if machine is not None else 0
 
 
 @dataclass(frozen=True)
@@ -1024,10 +1021,14 @@ class LedgerEvidence:
 
     def live_gate_vcpus(self, now: float) -> dict[SpotQuotaPool, int]:
         counts: dict[SpotQuotaPool, int] = {}
-        for row in self.gate_reservations:
-            if isinstance(row.state, GateRunning) and row.region and row.expires > now:
-                pool = SpotQuotaPool(row.region, spot_quota_class(row.instance_type))
-                counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type)
+        running = (row for row in self.gate_reservations
+                   if isinstance(row.state, GateRunning) and row.region and row.expires > now)
+        values = None
+        for row in running:
+            if values is None:
+                values = conf.read_or_repository('cloud_gate')
+            pool = SpotQuotaPool(row.region, spot_quota_class(row.instance_type, values))
+            counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type, values)
         return counts
 
     def clear_expired_quota_refusals(self, now: float, cooldown: float) -> None:

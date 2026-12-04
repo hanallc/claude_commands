@@ -36,11 +36,11 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, allowed_gate_types,
+from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, gate_spot_policy, trial_spot_policy,
     aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
@@ -2755,10 +2755,10 @@ class Deployment:
         api = self._api(settings)
         from scripts.aws_target import cloud_gate
         values = cloud_gate.settings()
-        configured_types = allowed_gate_types(values)
+        configured_types = machines.listed('cpu', values)
         largest = largest_gate_vcpus(configured_types)
-        sizes = tuple(dict.fromkeys([*configured_types,
-                                    'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge', *values.words('gpu_instance_types')]))
+        sizes = tuple(dict.fromkeys((*configured_types, 'r7a.8xlarge', 'm8a.8xlarge', 'c8a.8xlarge',
+                                      *machines.listed('gpu', values))))
         regions = tuple(dict.fromkeys([*gate_regions(settings.region), *values.words('spot_candidate_regions')]))
         _ = self.admin.get()
         print('region type zone price')
@@ -2951,8 +2951,7 @@ class Deployment:
             template = ledger.mapping(cast(object, json.loads(source)))
             definitions = ledger.mapping(template['Parameters'])
             spending = read_settings(self.settings_path)
-            gpu_types = sorted(gpu_size_trial.settings().spot_max_usd_per_hour.keys()
-                               | set(values.words('hana_gpu_instance_types')))
+            gpu_types = list(machines.listed('gpu', values, list_name='test_machines'))
             wait_s = conf.read(self.settings_path).whole('stack_wait_timeout_s')
             print('plan guard: home gate stack and scaler credentials passed', flush=True)
             images = ledger.rows(api.call('describe-images', '--image-ids', settings.ami_id), 'Images')
@@ -3075,7 +3074,7 @@ class Deployment:
 
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate, gpu_size_trial
+        from scripts.aws_target import aws_trial, cloud_gate
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
             gate_probe.invalidate_record(self.directory)
@@ -3101,9 +3100,9 @@ class Deployment:
             for position, region in enumerate(additional, 1):
                 with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
                     networks.append(self.regional_network(api, settings, region))
-            comparison_caps = gpu_size_trial.settings().spot_max_usd_per_hour
-            gpu_types = sorted(comparison_caps.keys() | set(values.words('hana_gpu_instance_types')))
-            gpu_caps = comparison_caps | gpu_size_trial.price_caps(values.text('hana_gpu_spot_max_usd_per_hour'))
+            trial_policy = trial_spot_policy(values)
+            gpu_types = list(trial_policy.types)
+            gpu_caps = dict.fromkeys(gpu_types, trial_policy.cap)
             parameters = gate_parameters(settings, values, partition, account, networks, gpu_types)
             book = ledger.CostLedger(self.directory)
             inventory = book.read_snapshot().inventories
@@ -3126,7 +3125,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
-                'instance_types': allowed_gate_types(values),
+                'instance_types': machines.listed('cpu', values),
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -3375,10 +3374,10 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateInstanceTypes': ','.join(allowed_gate_types(values)),
+        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateRootGiB': str(values.whole('root_gib')),
-        'GateSpotMaxPrice': str(values.number('spot_max_usd_per_hour')),
+        'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
         'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),

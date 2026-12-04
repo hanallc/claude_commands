@@ -676,8 +676,8 @@ class HanaGpuPlacementTests(CostFixture):
         gpu_target = target_config.SshTarget('hana-gpu', 'linux', self.gpu_settings)
         _ = self.gpu_settings.write_text(
             'execution_transport=hana-gpu\n'
-            + f'hana_gpu_repository={KEY}\nhana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
-            + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
+            + f'hana_gpu_repository={KEY}\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
+            + 'machines=c7a.4xlarge cpu 16\n'
             + '# range: 1..60\napi_timeout_s=30\n')
         self.account_dir.mkdir(parents=True)
         self.grants = self.account_dir / 'gate-deployment.json'
@@ -749,7 +749,6 @@ class HanaGpuPlacementTests(CostFixture):
         from scripts.lib import conf
 
         grants = self.grants.read_text()
-        settings = self.gpu_settings.read_text()
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         cargo = ('cargo', 'check', '--workspace')
@@ -757,13 +756,22 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
                          placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
         _ = self.grants.write_text(grants)
-        _ = self.gpu_settings.write_text(settings.replace('"c7a.4xlarge":0.25', '"c7a.4xlarge":0'))
+        _ = write_config_fixture(self.root / 'build_targets.conf', 'cap.hana-gpu.hana=0\n')
         request = gpu_size_trial.HanaGpuRequest(('--workspace',), ('c7a.4xlarge',),
             step=gpu_size_trial.CargoStep('check'))
-        with self.assertRaisesRegex(conf.Unusable, 'GPU trial prices must be greater than zero') as refusal:
+        with self.assertRaisesRegex(conf.Unusable, 'cap.hana-gpu.hana') as refusal:
             _ = gpu_size_trial.hana_nextest_limits(request)
         self.assertEqual(self.candidate(kind='check', command=cargo).eligibility,
                          placement.FixedExclusion(str(refusal.exception)))
+
+    def test_gpu_and_cpu_claims_share_the_four_place_hana_lane(self) -> None:
+        _ = write_config_fixture(self.root / 'build_targets.conf',
+            'lanes.hana-gpu.hana=4\nlanes.hana-gpu.hana.gpu_tests=4\n')
+        three = ('Hana GPU check', 'Hana GPU test', 'Hana GPU build')
+        for gpu_tests in (True, False):
+            self.assertEqual(adapter.hana_claim_refusal(three, gpu_tests=gpu_tests), '')
+            self.assertEqual(adapter.hana_claim_refusal((*three, 'Hana GPU test'), gpu_tests=gpu_tests),
+                             'All Hana GPU claims are in use')
 
     def test_live_setup_checks_the_switch_and_lane_for_gpu_and_standard_spot(self) -> None:
         registry = self.root / 'build_targets.conf'

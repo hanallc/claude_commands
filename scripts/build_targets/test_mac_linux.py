@@ -1641,6 +1641,11 @@ fi
         self.assertEqual(self.route(), 'mac-linux is off (build_targets.conf enabled.mac-linux=off)')
         self.assert_guest_clean()
 
+    def test_missing_lane_names_the_lane_without_ssh(self) -> None:
+        _ = self.registry.write_text('enabled.mac-linux=on\n', encoding='utf-8')
+        self.assertEqual(self.route(), 'mac-linux has no open lane (build_targets.conf lanes.mac-linux.claude_commands)')
+        self.assert_guest_clean()
+
     def test_guest_end_proof_is_durable_before_the_report_send_fails(self) -> None:
         assignment = replace(self.placed, attempt=f'{16:032x}')
         destination = assignment.destination

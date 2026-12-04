@@ -16,6 +16,7 @@ from unittest import mock
 
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
@@ -57,8 +58,7 @@ class AwsErrorCodeTests(unittest.TestCase):
 class HanaGpuSnapshotTests(CostFixture):
     def test_snapshot_reads_and_displays_hana_gpu_prices(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-1\n'
-                                  + 'gpu_instance_types=g6.2xlarge\n'
-                                  + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge')
+                                  + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         now = 1768478400
         reads: list[str] = []
 
@@ -128,7 +128,7 @@ class HoursGapPolicyTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
-        self.configure_gate('instance_types.default=m7a.8xlarge\n')
+        self.configure_gate('machines=m7a.8xlarge cpu 32\n')
         end = instant('2026-01-15T00:00:00Z')
         book = ledger.CostLedger(self.state)
         with book.transaction():
@@ -268,8 +268,8 @@ class SpotPlacementTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('regions=' + ' '.join(self.regions) + '\ninstance_types.default='
-                                 + ' '.join(self.types))
+        self.configure_gate('regions=' + ' '.join(self.regions) + '\nmachines='
+                                 + machine_entries(self.types))
         self.credential_file = self.root / '.config/aws-build/credentials'
         self.credential_file.parent.mkdir(parents=True)
         self.credential_file.touch()

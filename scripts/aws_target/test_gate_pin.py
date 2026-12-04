@@ -8,7 +8,6 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import config, run_cost
-from scripts.aws_target.config import allowed_gate_types, default_gate_types
 from scripts.aws_target.gate_pin import (BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, Pinned, command_pin, gate_pin,
                                          pin_refusal, read_pin_refusal, saved_pin)
 from scripts.aws_target.run_cost import GateLaunchVariant
@@ -74,7 +73,7 @@ class GatePinTest(unittest.TestCase):
 
 
 class GateTypeListTest(unittest.TestCase):
-    """List 1051: a --box-type run can name a type that a normal run never takes."""
+    """Gate pins use the types of the gate lane."""
     root: Path = Path()
     account: Path = Path()
     gates: Path = Path()
@@ -85,11 +84,19 @@ class GateTypeListTest(unittest.TestCase):
         self.account = self.root / 'aws_target.conf'
         _ = self.account.write_text('region=us-east-2\n')
         self.gates = self.root / 'cloud_gate.conf'
-        self.write_types('c7a.4xlarge m7a.4xlarge')
+        self.write_types('m7a.4xlarge cpu 16')
+        registry = self.root / 'build_targets.conf'
+        _ = registry.write_text('needs.claude-aws.claude_commands=cpu\ncap.claude-aws.claude_commands=0.80\n')
+        _ = self.enterContext(mock.patch.object(conf, 'read_or_repository', side_effect=self.read_config))
 
-    def write_types(self, testing: str) -> None:
-        _ = self.gates.write_text(f'instance_types.default=c7a.8xlarge m7a.8xlarge c7a.4xlarge\n'
-                                  + f'instance_types.allowed_for_testing={testing}\n')
+    def read_config(self, name: str) -> conf.ConfigRead:
+        return conf.read(self.root / f'{name}.conf')
+
+    def write_types(self, extra: str = '') -> None:
+        cpu = 'c7a.8xlarge cpu 32, m7a.8xlarge cpu 32, c7a.4xlarge cpu 16'
+        if extra:
+            cpu += ', ' + extra
+        _ = self.gates.write_text(f'machines={cpu}\ntest_machines=g6.2xlarge gpu 8\n')
 
     def refusal(self, pin: GatePin) -> tuple[str | None, list[tuple[str, ...]]]:
         """Return the refusal and the types of each deployment read."""
@@ -101,42 +108,23 @@ class GateTypeListTest(unittest.TestCase):
 
         with (mock.patch.object(config, 'account_settings_path', return_value=self.account),
               mock.patch.object(config, 'gate_regions', return_value=('us-east-2',)),
-              mock.patch.object(conf, 'read_or_repository', return_value=conf.read(self.gates)),
               mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.root),
               mock.patch.object(run_cost, 'read_deployed_gate_variants', side_effect=deployed)):
             return read_pin_refusal(pin), reads
 
-    def test_only_a_box_type_run_takes_a_type_allowed_for_testing(self) -> None:
+    def test_gate_accepts_any_type_of_the_needed_kind(self) -> None:
         values = conf.read(self.gates)
-        default = ('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge')
-        self.assertEqual(default_gate_types(values), default)
-        self.assertEqual(allowed_gate_types(values), (*default, 'm7a.4xlarge'))
-        self.assertEqual(NO_PIN.gate_types(values), default)
-        self.assertEqual(gate_pin('', 'eu-south-2').gate_types(values), default)
-        self.assertEqual(gate_pin('m7a.4xlarge', '').gate_types(values), (*default, 'm7a.4xlarge'))
+        types = ('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge', 'm7a.4xlarge')
+        self.assertEqual(NO_PIN.gate_types(values), types)
+        self.assertEqual(self.refusal(gate_pin('m7a.4xlarge', '')), (None, [types]))
+        self.assertEqual(self.refusal(gate_pin('', 'us-east-2')), (None, [types]))
 
     def test_the_hourly_price_read_covers_both_lists(self) -> None:
         from scripts.aws_target.aws_target import gate_sizes
 
-        _ = self.gates.write_text(self.gates.read_text()
-                                  + 'price_compare_instance_types=m7a.8xlarge r7a.8xlarge\ngpu_instance_types=g6.xlarge\n')
         self.assertEqual(gate_sizes(conf.read(self.gates)),
-                         ('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge', 'm7a.4xlarge', 'r7a.8xlarge', 'g6.xlarge'))
+                         ('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge', 'm7a.4xlarge', 'g6.2xlarge'))
 
-    def test_a_box_type_allowed_for_testing_passes_the_queue_check(self) -> None:
-        self.assertEqual(self.refusal(gate_pin('m7a.4xlarge', '')),
-                         (None, [('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge', 'm7a.4xlarge')]))
-        self.assertEqual(self.refusal(gate_pin('', 'us-east-2')), (None, [('c7a.8xlarge', 'm7a.8xlarge', 'c7a.4xlarge')]))
-
-    def test_a_box_type_on_neither_list_is_refused_with_both_lists(self) -> None:
-        self.assertEqual(self.refusal(gate_pin('g6.8xlarge', '')), (
-            '--box-type g6.8xlarge is in neither cloud_gate instance_types.default (c7a.8xlarge m7a.8xlarge c7a.4xlarge)'
-            + ' nor instance_types.allowed_for_testing (c7a.4xlarge m7a.4xlarge)', []))
-        self.write_types('')
-        self.assertEqual(self.refusal(gate_pin('m7a.4xlarge', '')), (
-            '--box-type m7a.4xlarge is in neither cloud_gate instance_types.default (c7a.8xlarge m7a.8xlarge c7a.4xlarge)'
-            + ' nor instance_types.allowed_for_testing (empty)', []))
-
-
-if __name__ == '__main__':
-    _ = unittest.main()
+    def test_a_box_type_of_another_kind_is_refused(self) -> None:
+        self.assertEqual(self.refusal(gate_pin('g6.2xlarge', '')), (
+            '--box-type g6.2xlarge is not a configured gate type (c7a.8xlarge, m7a.8xlarge, c7a.4xlarge, m7a.4xlarge)', []))

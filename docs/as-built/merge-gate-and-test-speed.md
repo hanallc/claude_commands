@@ -339,12 +339,13 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `instance_types.default` | `c7a.8xlarge m7a.8xlarge c7a.4xlarge m7a.4xlarge` | List the types for a run without `--box-type`. Use this order to break an exact price tie. |
-| `instance_types.allowed_for_testing` | `c7a.4xlarge m7a.4xlarge` | Supply more types that only a `--box-type` run can name. |
+| `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
+| `test_machines` | Three GPU types | List the trial types and their vCPUs. |
+| `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
 | `slots` | `9` | Supply the later queue limit. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |
-| `spot_max_usd_per_hour` | `0.8` | Bound the Spot price and cost reservation. |
+| `cap.claude-aws.claude_commands` (`build_targets.conf`) | `0.80` | Limit the Spot price and cost reservation. |
 | `attempt_allowance_usd` | `0.02` | Reserve storage, IPv4, and transfer charges. |
 | `log_push_s` | `5` | Send progress logs. |
 | `result_poll_s` | `2` | Check remote results. |

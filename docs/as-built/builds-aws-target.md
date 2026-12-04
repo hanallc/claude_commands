@@ -1397,9 +1397,8 @@ The snapshot retains prices and quotas from the last successful read.
 The snapshot lines give the age and result of each region's last read.
 A failure line gives the time, failed read, error class, and AWS error message.
 A region without a snapshot says that it has no snapshot.
-The standard types come from `instance_types.default`, `instance_types.allowed_for_testing`, and `price_compare_instance_types`.
-The GPU types come from `gpu_instance_types`.
-The hourly snapshot reads the lists for both groups.
+The AWS page and the hourly snapshot read both machine lists through `scripts/aws_target/machines.py`.
+The reader uses the declared kind and vCPU count for each type.
 Below the Prices and quotas card, the page shows one run table per standard type.
 Each run table has one line per candidate region.
 The user asked for this layout on 2026-11-14 through builds. Each line has these columns.
@@ -1574,13 +1573,11 @@ It returns 1 when a gate reservation is open and 0 when none is open.
 Missing or unreadable evidence returns 2.
 
 A new gate ranks only variants from its deployment.
-`cloud_gate.conf` has two type lists (List 1051).
-A run with no `--box-type` takes only a type of `instance_types.default`.
-A `--box-type` run can also name a type of `instance_types.allowed_for_testing`.
-The queue refuses a `--box-type` on neither list before the run waits (`read_pin_refusal()` in `gate_pin.py`).
-The reason names both lists.
-The user, 2026-12-01: "we should be able to set defaults but they should never limit testing".
-`deploy.py up` saves both lists, default types first, as `instance_types` in `gate-deployment.json`, and the stack allows each type.
+`cloud_gate.conf` lists the instance types, kinds and vCPUs in `machines` and `test_machines`.
+A gate can use any listed type of the kind in `needs.claude-aws.claude_commands`.
+`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` outside that kind before the run waits.
+`deploy.py up` records the CPU and GPU grants in `gate-deployment.json`.
+The stack allows each saved type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
 When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
@@ -1602,24 +1599,21 @@ Readers accept rows with missing or unreadable `gate_job` values.
 The controller saves the job with the attempt ID in `current.json`.
 The request and every launch history row for the attempt use that saved job.
 An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
-Resumed launches keep the saved ranking and evidence without another live read.
+A resumed launch checks live offers before it sends a new request.
+An uncertain earlier send uses the saved token to find the instance.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-Placement can try a type without run history.
-A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
-Among those types, price decides; a run outside the daily limit keeps the price order.
-nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
-A box that expires without a final result writes an `expired` launch history row.
+Placement can try a type without run history.A box that expires without a final result writes an `expired` launch history row.
 Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
 The break-even report and the run table use the same run history for each page.
 The billed run list keeps only finished runs.
-The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
+The worker excludes regions with a recent quota refusal or insufficient quota room.
 The quota check adds the new box to known live gate vCPUs.
-A G or VT type uses the G and VT quota. Other types use the Standard quota.
+A type of kind GPU uses the G and VT quota. A type of kind CPU uses the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
 The worker logs why it skips each type and region during ranking.
 If the run time rules remove every variant, the gate refuses before launch.
@@ -1636,13 +1630,9 @@ A variant that passes the median check can still need more time than the request
 The worker skips that variant and checks the next one.
 If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
-Within each group, variants with a current price come first, ranked by the lowest Spot USD per hour.
-A full or refused region goes to its capacity group, so the next cheapest region with room comes first.
-The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
-This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
-The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
-If any variant has a current price, equal prices and unpriced variants follow the order of `instance_types.default`, then `instance_types.allowed_for_testing`, then input order.
-If every variant lacks a current price, the worker preserves input order within each capacity group.
+The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
+List order breaks an exact price tie.
+The worker refuses to launch when it has no live offer within the cap.
 The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
 It also includes regional extra seconds times `gate_wait_usd_per_minute`, divided by 60.
@@ -1660,7 +1650,7 @@ A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types.default`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs among the configured CPU machines.
 A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
@@ -1674,7 +1664,7 @@ Each value is about 10 MB per gate, the 2026-11-14 bill, at that region's inter-
 A region outside the map uses `remote_region_transfer_usd`.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
-Without applicable fresh prices, the gate preserves configured order except for capacity cooldowns.
+
 
 `capacity_cooldown_seconds=1800` moves recently refused capacity to the end of the launch order.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
@@ -1716,7 +1706,7 @@ The prices command prints regional Spot prices without resource identities.
 It reads gate regions, then `spot_candidate_regions`, without duplicates.
 It preserves the configured order within each list.
 `spot_candidate_regions` supplies the candidate regions for Spot work and price reads.
-`gpu_instance_types=g6.xlarge g4dn.xlarge g4ad.xlarge g5.xlarge` adds GPU types to the existing price rows.
+The price table reads all declared CPU and GPU types.
 The table header follows the administrator passphrase prompt.
 Whole quota values have no decimal suffix.
 `deploy.py prices` shows the Standard Spot vCPU quota (`L-34B43A08`) for every region in its combined list.
@@ -1760,7 +1750,7 @@ A request that has neither date shows `age unknown`.
 The report keeps unknown status text and counts the request as open.
 A quota with no requests prints `No requests.`
 The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The summary uses the trial's shared vCPU calculation over `gpu_size_trial_spot_max_usd_per_hour`.
+The summary uses the vCPU counts for the GPU types in `test_machines`.
 It does not use the requested quota as proof of an applied quota.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -1836,8 +1826,9 @@ Local measurement needs about 19 GiB because only one extracted archive remains 
 These estimates cover the trial folder; Nix store use is separate.
 
 The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest type the trial launches (`gpu_size_trial_spot_max_usd_per_hour`).
-It uses the existing type-size vCPU calculation and refuses a type whose vCPU count is unknown.
+It selects the first region whose applied G and VT Spot quota fits the largest GPU type in `test_machines`.
+The service refuses a type with no configured vCPU count.
+The service uses the cheapest live Spot offer for each comparison type, up to `cap.trial=1.00`.
 If no region fits, the refusal reports the required vCPUs and each region's applied value.
 The quota request size remains separate from this selection rule.
 It checks regional offerings and current Spot prices.
@@ -2210,8 +2201,10 @@ The command shows verdicts only for a readable record that matches the current d
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.
-The route checks `gpu_instance_types` in the deployment record for each type in `hana_gpu_instance_types`.
-The route checks `instance_types` in the deployment record for each type in `hana_cpu_spot_max_usd_per_hour`.
+The route checks the deployment grant for each configured Hana machine type.
+Hana GPU tests use the GPU types in `test_machines`.
+Hana CPU steps use the CPU types in `machines`.
+Each route chooses the cheapest live Spot offer within the cap of its lane.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
@@ -2221,6 +2214,8 @@ Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
 The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
+`lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
+A GPU test counts in both lanes.
 `hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
@@ -2268,7 +2263,7 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
+- `--box-type <type>` selects a granted type of the kind the step needs.
 - `final` refuses `--box-type` before either step starts because the steps require different types.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.

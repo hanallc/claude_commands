@@ -158,7 +158,16 @@ CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build
 def target_enabled(registry: conf.ConfigRead, target: str, *,
                    missing: bool | conf.UseConfiguredValue = False) -> bool:
     """Read the switch for new work on this target."""
-    return registry.value(f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
+    key = f"enabled.{target}"
+    if target == "mac-linux" and missing is False and registry.repository_allowed:
+        # Preserve the guest switch's recovery when the live file omits it.
+        try:
+            return registry.value(key, conf.on_off, recover_invalid=False)
+        except conf.Unusable:
+            if registry.effective_key(key) in registry.keys():
+                raise
+            return False
+    return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
 
 
 def lane_repository_name(repository: str) -> str:

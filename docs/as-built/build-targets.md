@@ -21,6 +21,9 @@ A held target admits only work that its hold rules permit.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
   Cloud gates remain separate from this target registry.
+- The `needs` key beside an AWS lane names its machine kind.
+- The `cap` key gives its maximum Spot price in USD per hour.
+- A Hana GPU test counts in the Hana lane and the GPU test lane.
 - `target_config.py` reads configuration through `scripts.lib.conf` without importing coordination state readers.
   `LocalTarget(name, platform)` and `SshTarget(name, platform, settings)` form the `Target` union.
   `Platform` is `linux` or `macos`. `ConfigError` aliases `conf.Unusable`.

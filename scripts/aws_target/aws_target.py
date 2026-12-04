@@ -30,10 +30,10 @@ from typing import cast, final
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target import hana_spend, key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -183,16 +183,13 @@ def file_price_read_action(failures: Sequence[SnapshotFailure], *, key: str) -> 
 
 
 def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Include Hana GPU types when the price configuration has the new key."""
-    hana = values.origin('hana_gpu_instance_types', str.split)
-    return tuple(dict.fromkeys((*values.words('gpu_instance_types'),
-                                *(hana.value if not isinstance(hana, conf.UnavailableValue) else ()))))
+    """Read the GPU types for price reports."""
+    return machines.listed('gpu', values)
 
 
 def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Every type a cloud gate can launch or compare."""
-    return tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'),
-                                *gpu_price_sizes(values))))
+    """Read the CPU and GPU types for price reports."""
+    return (*machines.listed('cpu', values), *gpu_price_sizes(values))
 
 
 def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:

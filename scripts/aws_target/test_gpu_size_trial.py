@@ -29,7 +29,8 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, gpu_size_trial as trial, hana_placement_adapter, ledger
+from scripts.aws_target import cloud_gate, gpu_size_trial as trial, hana_placement_adapter, ledger, machines
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
@@ -116,6 +117,8 @@ class GpuTrialTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install_aws_fixture_settings(self.root / 'config')
+        override_fixture_settings(self.root / 'config/cloud_gate.conf',
+            'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / 'config'),
                 'HOME': str(self.root), 'XDG_STATE_HOME': str(self.root / 'state'),
                 'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets'),
@@ -127,20 +130,19 @@ class GpuTrialTests(unittest.TestCase):
         config = conf.path('cloud_gate')
         override_fixture_settings(config,
             'gpu_size_trial_limit_usd=4\ngpu_size_trial_lifetime_minutes=25\n'
-            + 'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.73}')
+            + 'test_machines=g6.2xlarge gpu 8\ncap.trial=1.00')
         after = trial.settings()
         source = conf.read('cloud_gate')
         self.assertEqual(after.lifetime_minutes, source.whole('gpu_size_trial_lifetime_minutes'))
         self.assertEqual(after.limit_usd, conf.decimal(source.text('gpu_size_trial_limit_usd')))
-        self.assertEqual(list(after.spot_max_usd_per_hour), list(trial.mapping(cast(object, json.loads(source.text('gpu_size_trial_spot_max_usd_per_hour'))))))
+        self.assertEqual(after.spot_max_usd_per_hour, {'g6.2xlarge': Decimal('1.00')})
         self.assertNotEqual(before, after)
 
-    def test_price_map_refuses_bad_values_and_types(self) -> None:
-        for value in ('{}', '{"g6.xlarge":0}', '{"g6.xlarge":11}', '{"g6.xlarge":"NaN"}',
-                      '{"m7a.8xlarge":0.5}', '[]'):
+    def test_trial_refuses_bad_caps(self) -> None:
+        for value in ('0', '11', 'NaN', 'bad'):
             with self.subTest(value=value):
-                override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_spot_max_usd_per_hour=' + value)
-                with self.assertRaises(ValueError):
+                override_fixture_settings(conf.path('cloud_gate'), 'cap.trial=' + value)
+                with self.assertRaisesRegex(ValueError, 'cap.trial'):
                     _ = trial.settings()
 
     def test_hardware_check_requires_at_least_one_hardware_adapter(self) -> None:
@@ -519,7 +521,7 @@ elif name == 'cargo':
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
         override_fixture_settings(conf.path('cloud_gate'),
-            'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
+            'test_machines=g6.2xlarge gpu 8')
         holder = build_hold.Holder('fixture holder', datetime.now(UTC), 'fixture', build_hold.UnknownReleaseEta(), 'fixture')
         holds = build_hold.HomeHolds((holder,))
         attempt = 'f' * 64
@@ -1860,9 +1862,8 @@ class GpuOnlineTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         override_fixture_settings(conf.path('cloud_gate'), """spot_candidate_regions=us-east-1 us-east-2 us-west-2
-hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge
-hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98}
-hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}
+test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8
+machines=c7a.4xlarge cpu 16
 hana_gpu_lifetime_minutes=90
 gpu_size_trial_limit_usd=6
 # whole: 1..60
@@ -1878,8 +1879,8 @@ gpu_size_trial_root_gib=100
 expiry_schedule_minutes=1
 expiry_timeout_s=30
 gpu_size_trial_lifetime_minutes=60
-gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 """)
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.98')
         override_fixture_settings(conf.path('hana_aws'), '# range: 0.001..\ngp3_usd_per_gib_month=0.08\n')
         self.costs({'ipv4_usd_per_month': '3.65'})
         candidates = conf.read('cloud_gate').words('spot_candidate_regions')
@@ -1984,10 +1985,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             yield
 
     def test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles(self) -> None:
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
         types = ('g4dn.2xlarge', 'g6.2xlarge', 'g6.4xlarge')
         override_fixture_settings(conf.path('cloud_gate'),
-            'hana_gpu_instance_types=' + ' '.join(types) + '\n'
-            + 'hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98,"g6.4xlarge":1.32}')
+            'test_machines=' + machine_entries(types, 'gpu'))
         first, second, third = conf.read('cloud_gate').words('spot_candidate_regions')[:3]
         self.fake.quotas = {first: 4, second: 8, third: 8}
         self.fake.live_prices = {
@@ -2008,7 +2009,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(result, {'attempt': launch['ClientToken'], 'commit': 'a' * 40, 'tree': 'b' * 40,
                                   'exit_code': 0, 'stdout': NEXTEST_PASSED, 'stderr': NEXTEST_PLAN})
         self.assertEqual(launch['InstanceType'], 'g6.2xlarge')
-        self.assertEqual((booking.region, booking.usd_per_hour), (second, Decimal('.98')))
+        self.assertEqual((booking.region, booking.usd_per_hour), (second, Decimal('.25')))
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
         settled, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(settled.state, ledger.GateTerminated)
@@ -2124,18 +2125,34 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     _ = trial.nextest_request({'hana_nextest': {
                         'arguments': list(arguments), 'instance_types': list(requested)}})
 
+    def test_hana_cpu_offers_use_the_cheapest_cpu_within_the_lane_cap(self) -> None:
+        cpus = ('c7a.4xlarge', 'm7a.4xlarge')
+        override_fixture_settings(conf.path('cloud_gate'), 'machines=' + machine_entries(cpus))
+        request = trial.HanaGpuRequest(('--workspace',), cpus, region=Pinned(self.fake.region),
+                                       step=trial.CargoStep('check'))
+        limits = trial.hana_nextest_limits(request)
+        first, second = cpus
+        self.fake.live_prices = {(self.fake.region, first): Decimal('.25'), (self.fake.region, second): Decimal('.20')}
+        ranked = self.worker.select_nextest_offer(self.deployment, limits.spot_max_usd_per_hour,
+            lifetime_minutes=limits.lifetime_minutes, request=request, check_quota=False)
+        assert isinstance(ranked, tuple), ranked
+        self.assertEqual([row.instance_type for row in ranked], [second, first])
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.26') for size in cpus}
+        self.assertIsInstance(self.worker.select_nextest_offer(self.deployment, limits.spot_max_usd_per_hour,
+            lifetime_minutes=limits.lifetime_minutes, request=request, check_quota=False), trial.NoEligibleHanaGpuOffer)
+
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
         self.fake.live_prices[self.fake.region, cpu] = Decimal('.15')
         self.fake.quotas[self.fake.region] = 16
         request = trial.HanaGpuRequest(('--workspace',), (cpu,), step=trial.CargoStep('check'))
         for caps, grants, reason in (
-            ({'m7a.4xlarge': '.25'}, [cpu, 'm7a.4xlarge'], 'No Hana standard Spot price cap for ' + cpu),
+            ({'m7a.4xlarge': '.25'}, [cpu, 'm7a.4xlarge'], 'No eligible Hana type and price cap for ' + cpu),
             ({cpu: '.25'}, [], 'Update the gate setup'),
             ({cpu: '.25'}, [cpu], ''),
         ):
             with self.subTest(caps=caps, grants=grants):
-                override_fixture_settings(conf.path('cloud_gate'), 'hana_cpu_spot_max_usd_per_hour=' + json.dumps(caps))
+                override_fixture_settings(conf.path('cloud_gate'), 'machines=' + machine_entries(tuple(caps)))
                 trial.write_json(self.root / 'targets/aws/gate-deployment.json',
                                  {**self.deployment, 'instance_types': [cpu, 'm7a.4xlarge']})
                 self.deployment['instance_types'] = grants
@@ -3823,8 +3840,9 @@ sys.exit(status)
                 self.assertEqual(parse_qs(urlsplit(url).query)['X-Amz-Security-Token'], [self.fake.session_token])
 
     def test_hana_nextest_above_price_cap_refuses_before_launch(self) -> None:
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
         size = 'g6.2xlarge'
-        self.fake.live_prices = {(self.fake.region, size): Decimal('1')}
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.26')}
         code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
         self.assertEqual(output, '')
@@ -4249,16 +4267,13 @@ sys.exit(status)
         self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def selection_fixture(self, types: str) -> tuple[tuple[str, ...], int]:
-        price = next(iter(trial.settings().spot_max_usd_per_hour.values()))
         override_fixture_settings(conf.path('cloud_gate'),
-            'gpu_size_trial_spot_max_usd_per_hour='
-            + json.dumps({name: str(price) for name in types.split()}) + '\n'
+            'test_machines=' + machine_entries(types.split(), 'gpu') + '\n'
             + 'spot_candidate_regions=fixture-first fixture-second fixture-last')
         values = conf.read('cloud_gate')
         regions = values.words('spot_candidate_regions')
         self.deployment['regions'] = [{'region': region} for region in regions]
-        prices = trial.mapping(cast(object, json.loads(values.text('gpu_size_trial_spot_max_usd_per_hour'))))
-        return regions, largest_gate_vcpus(tuple(prices))
+        return regions, largest_gate_vcpus(machines.listed('gpu', values))
 
     def test_small_types_accept_a_region_with_room_for_two_boxes(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g4dn.xlarge')
@@ -4296,7 +4311,6 @@ sys.exit(status)
 
     def test_unknown_gpu_vcpu_count_refuses_before_aws_reads(self) -> None:
         limits = trial.settings()
-        _ = self.selection_fixture('fixture.unknown')
         price = next(iter(limits.spot_max_usd_per_hour.values()))
         unknown = replace(limits, spot_max_usd_per_hour={'fixture.unknown': price})
         with self.assertRaisesRegex(ValueError, 'No vCPU count is available for configured GPU type: fixture.unknown'):

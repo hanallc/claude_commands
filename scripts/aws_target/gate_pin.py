@@ -52,10 +52,10 @@ class GatePin:
                 and (not isinstance(self.region, Pinned) or variant.region == self.region.value))
 
     def gate_types(self, values: conf.ConfigRead) -> tuple[str, ...]:
-        """Read the types this run can take: every allowed type when --box-type names one, else the default types."""
-        from scripts.aws_target.config import allowed_gate_types, default_gate_types
+        """Read the gate lane types in price tie order."""
+        from scripts.aws_target.config import gate_spot_policy
 
-        return allowed_gate_types(values) if isinstance(self.box_type, Pinned) else default_gate_types(values)
+        return gate_spot_policy(values).types
 
     def words(self) -> str:
         """Give the gate.py flags of the pin, for a reason."""
@@ -114,8 +114,7 @@ def pin_refusal(pin: GatePin, deployed: Sequence[GateLaunchVariant], regions: Se
 
 def read_pin_refusal(pin: GatePin) -> str | None:
     """Check a pin against the configured regions and the local deployment before the run waits."""
-    from scripts.aws_target.config import (DEFAULT_GATE_TYPES, TESTING_GATE_TYPES, account_settings_path,
-                                           default_gate_types, gate_regions, testing_gate_types)
+    from scripts.aws_target.config import account_settings_path, gate_regions
     from scripts.aws_target.run_cost import read_deployed_gate_variants
     from scripts.build_targets import target_config
     from scripts.lib import conf
@@ -126,12 +125,10 @@ def read_pin_refusal(pin: GatePin) -> str | None:
         home = conf.read(account_settings_path()).text('region')
         regions = gate_regions(home)
         values = conf.read_or_repository('cloud_gate')
-        lists = ((DEFAULT_GATE_TYPES, default_gate_types(values)), (TESTING_GATE_TYPES, testing_gate_types(values)))
         types = pin.gate_types(values)
     except (OSError, ValueError, conf.Unusable) as error:
         return f'The gate cannot check {pin.words()}: {error}'
     if isinstance(pin.box_type, Pinned) and pin.box_type.value not in types:
-        named = ' nor '.join(f'{key} ({" ".join(sizes) or "empty"})' for key, sizes in lists)
-        return f'{BOX_TYPE_FLAG} {pin.box_type.value} is in neither cloud_gate {named}'
+        return f'{BOX_TYPE_FLAG} {pin.box_type.value} is not a configured gate type ({", ".join(types) or "none"})'
     deployed = read_deployed_gate_variants(target_config.ssh_target_state_directory('aws'), types, home)
     return pin_refusal(pin, deployed, regions)

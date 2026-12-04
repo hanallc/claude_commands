@@ -2071,7 +2071,7 @@ process.stdout.write($("leftover-rows").innerHTML);
     def scaler_type_fixture(self, command: tuple[str, ...] = ("gate.py",)
                             ) -> tuple[admission_records.QueueRead, gate_dispatch.GateDispatchRecord]:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-            "instance_types.default=c7a.4xlarge m7a.8xlarge\ninstance_types.allowed_for_testing=c7a.8xlarge\n")
+            "machines=c7a.4xlarge cpu 16, m7a.8xlarge cpu 32, c7a.8xlarge cpu 32\ntest_machines=g6.2xlarge gpu 8\n")
         base = reservation_reading()
         now = base.explanation.now
         folder = "/fixture/claude_commands"
@@ -2463,7 +2463,7 @@ process.stdout.write($("leftover-rows").innerHTML);
 
     def legacy_gate_fixture(self) -> tuple[wire.CloudQueueRead, ledger.GateWorkerOwner, Path]:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-                                 "log_push_s=5\ninstance_types.default=c7a.8xlarge c7a.4xlarge\n")
+                                 "log_push_s=5\nmachines=c7a.8xlarge cpu 32, c7a.4xlarge cpu 16\ntest_machines=g6.2xlarge gpu 8\n")
         _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\n")
         reading = cloud_reading(captured_reading())
         cloud = reading.cloud[0]
@@ -5669,7 +5669,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row.get("mac_text"), "")
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
-    def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
+    def test_verify_wait_with_a_closed_natedev_lane_lists_the_mac(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
@@ -5684,10 +5684,8 @@ const refresh = createPageRefresh(tick);
                 identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)),
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
-            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            reason = reply.wait.reason
-            self.assertEqual(reason.cause if isinstance(reason, admission_records.HeadAdmissionStatus) else reason,
-                             admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host))
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("repository lane is closed"))
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
@@ -5699,8 +5697,8 @@ const refresh = createPageRefresh(tick);
                 page = memory_feed.reading()
             row, = page["waiters"]
             self.assertEqual(row["pid"], request.owner.pid)
-            self.assertEqual(row.get("runs_on"), "natedev or Mac")
-            self.assertEqual(row.get("targets"), ["natedev", "mac"])
+            self.assertEqual(row.get("runs_on"), "mac")
+            self.assertEqual(row.get("targets"), ["mac"])
 
     def verify_call_page(self) -> memory_feed.MemoryPage:
         """Read the verify facts from admissions through the private service socket."""
@@ -6138,7 +6136,7 @@ const refresh = createPageRefresh(tick);
                 assert limits is not None
                 self.assertEqual(limits.mac.state, "Held")
                 self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
-                                 [("hana", 0, 1)])
+                                 [("hana", 0, 1), ("fixture", None, None)])
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
@@ -7124,6 +7122,7 @@ const refresh = createPageRefresh(tick);
                                             (), total=64 * gib, ci_use=2 * gib, agent_swap_demand=2 * gib)
 
     def test_swap_share_tracks_the_configured_policy(self) -> None:
+        _ = write_config_fixture(self.root / 'build_targets.conf', '')
         for share in (20, 65):
             with self.subTest(share=share):
                 _ = write_config_fixture(self.root / "build_admission.conf", f"agent_swap_share_percent={share}\n")

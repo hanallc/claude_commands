@@ -41,6 +41,7 @@ def hana_target(fixture: PlacementFixture) -> target_config.SshTarget:
     settings = fixture.root / 'hana.conf'
     _ = settings.write_text('execution_transport=hana-control\nhost=fixture-hana\n# whole: 1..\n'
         + 'aws_timeout_s=7\n# whole: 1..\nstep_memory_gib=24\n')
+    _ = write_config_fixture(fixture.root / 'build_targets.conf', 'enabled.fixture-hana=on\nlanes.fixture-hana.hana=1\nlanes.fixture-hana.fixture-repository=1\n')
     return target_config.SshTarget('fixture-hana', 'linux', settings)
 
 
@@ -50,7 +51,7 @@ def hana_fallback_request(fixture: PlacementFixture, *, include_mac: bool = Fals
     _ = write_config_fixture(fixture.root / 'build_targets.conf',
         f'targets={target.name},mac,natedev\nkind.{target.name}=ssh\nplatform.{target.name}=linux\n'
         + f'settings.{target.name}={target.settings.name}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n'
-        + 'kind.natedev=local\n')
+        + f'enabled.{target.name}=on\nlanes.{target.name}.hana=1\nkind.natedev=local\n')
     request = placement_request(fixture)
     mac = request.constraints.candidates[0]
     remote = replace(mac, destination=replace(mac.destination, provider='ssh', target=target.name, host='fixture-hana'))
@@ -908,8 +909,8 @@ class HanaGpuQueueTests(unittest.TestCase):
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
             _ = settings.write_text('execution_transport=hana-gpu\n'
-                + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
-                + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
+                + f'hana_gpu_repository={repository}\ntest_machines=g6.2xlarge gpu 8\n'
+                + 'machines=c7a.4xlarge cpu 16\n'
                 + '# range: 1..60\napi_timeout_s=30\n')
             _ = write_config_fixture(fixture.root / 'build_targets.conf',
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'

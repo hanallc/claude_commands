@@ -495,7 +495,13 @@ The installed account file supplies these settings:
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
-These include `instance_types.default`, `instance_types.allowed_for_testing`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
+These include `machines`, `test_machines`, `clone_url`, `lifetime_minutes`, and `module_time_limit_s`.
+They also include `cap.trial` and `attempt_allowance_usd`.
+Each machine entry gives its instance type, kind and vCPUs.
+The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+It uses the cheapest live Spot offer within the cap.
+List order breaks an exact price tie.
+Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
@@ -1039,7 +1045,10 @@ All regions use the same daily and monthly spend caps.
 `hana_gpu_runs_per_region` limits concurrent Hana GPU runs in each region. The default is one.
 `lanes.hana-gpu.hana` in `build_targets.conf` limits all Hana work on that target.
 The queue applies the regional limit to Hana GPU runs with `--region`.
-`hana_gpu_spot_max_usd_per_hour` caps the Spot price at 0.25 USD per hour for each Hana GPU type.
+The Hana lane needs a CPU machine and has a Spot cap of 0.25 USD per hour.
+The Hana GPU test lane needs a GPU machine and has the same cap.
+A GPU test counts in both lanes.
+The cap and kind use the `cap` and `needs` keys beside each lane.
 
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.
