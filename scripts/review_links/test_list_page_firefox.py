@@ -2356,8 +2356,8 @@ window.fetch=async(_url,options)=>{
   source.querySelector('.list-toggle').click();
   recordDetails(source).querySelector('a[data-record-jump]').click();
   const waiting=row();
-  check(linked(waiting) && chip('delivered').dataset.filterCount==='1',
-   'The link opens the waiting item outside Working and counts it in Delivered.');
+  check(linked(waiting) && chip('answering').dataset.filterCount==='1',
+   'The link opens the waiting item outside Working and counts it in Answering.');
   const list=document.querySelector('[data-list]');
   const refreshed=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
@@ -2374,9 +2374,9 @@ window.fetch=async(_url,options)=>{
    recordDetails(answered).querySelector('[data-question="Q1"]')?.textContent.includes('The gate passed.'),
    'The refresh displays the answer and keeps the linked item open.');
   check(chip('working').getAttribute('aria-pressed')==='true' &&
-   chip('needs-me').dataset.filterCount==='1' && chip('delivered').dataset.filterCount==='0' &&
+   chip('answered').dataset.filterCount==='1' && chip('answering').dataset.filterCount==='0' &&
    document.querySelector('[data-list-count]').textContent.startsWith('1 of 2'),
-   'The item counts in Needs me and stays outside the Working results.');
+   'The item counts in Answered and stays outside the Working results.');
   chip('working').click();
   check(linked(answered),'The selected filter keeps the link open.');
   await reload('answered');
@@ -2531,9 +2531,9 @@ const change=async path=>{
   check(recordDetails(row()).querySelector('[data-waiting-questions] time[datetime]'),
    'the save response supplies the asked time for the waiting row');
   const key=row().dataset.key;
-  await open('working');
+  await open('answering');
   check(!row().hidden && !row().querySelector('[data-open-question-note]').hidden,
-   'The saved question has its note and stays in Working.');
+   'Answering shows the saved question and its note.');
   await open('all',key);
   check(!row().hidden && recordIsOpen(row()) &&
    recordDetails(row()).querySelector('[data-waiting-note]')?.textContent==='morty will answer.' &&
@@ -2567,7 +2567,9 @@ const change=async path=>{
   await change('/newer');
   check(await act('question','Which check is next?')==='',
    'the saved question shows no status message for a newer unread update');
-  check(hasDot() && !row().hidden,'The unread item stays in Working after the question saves.');
+  check(hasDot() && row().hidden &&
+   frame.contentDocument.getElementById('filter-show-answering').dataset.filterCount==='1',
+   'The unread item moves from Working to Answering after the question saves.');
   const nextQuestion=(current)=>recordDetails(current).querySelector('[data-waiting-questions] [data-question="Q2"]');
   const firstAnswer=(current)=>recordDetails(current).querySelector('[data-log-index="Q1-answered"]');
   check(nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),

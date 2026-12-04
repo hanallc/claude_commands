@@ -566,7 +566,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_waiting_item_shows_the_park_actions_and_unread_delivery_uses_delivered(self) -> None:
+    def test_waiting_item_shows_park_actions_and_uses_answering_after_delivery(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Wait for an answer during delivery", number=1)
@@ -591,7 +591,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
             after = self.render_card_fixture(root, include_counts=False, status=status).decode()
-            self.assertRegex(after, r'data-filter-value="delivered"[^>]*data-filter-count="1"')
+            self.assertRegex(after, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
         self.browser_actions(before, setup, r"""<script>
 const failures=[];
@@ -607,14 +607,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.browser_actions(after, setup, r"""<script>
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
-document.getElementById('filter-show-delivered').click();
-if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the unread delivery');
+document.getElementById('filter-show-answering').click();
+if(row.hidden || row.dataset.unread!=='true') failures.push('Answering shows the unread delivery');
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
 const suggested=[...recordDetails(row).querySelectorAll('[data-feedback-form] [data-suggested]')];
 if(suggested.length!==1 || suggested[0].value!=='read')
- failures.push('The ordinary unread Delivered item suggests Mark read.');
+ failures.push('The unread delivery suggests Mark read.');
 document.getElementById('filter-show-working').click();
 if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -1496,7 +1496,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does the menu fit?"))))
             self.answer_studio_question(item)
             with self.studio_review_server() as origin:
-                self.open_studio_review_fixture(origin, "?show=needs-me")
+                self.open_studio_review_fixture(origin, "?show=answered")
                 self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                 self.studio_click(f'{row}.querySelector(".list-toggle")')
                 self.studio_wait(form)
