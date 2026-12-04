@@ -7497,6 +7497,10 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
                 raise ListError(refusal)
     if closed_initial:
         sync_folder(source.reservation.parent)
+        pending = frozenset(_read_pending_exchanges(source.reservation))
+        if (pending and pending.issubset(item.filed_exchanges)
+                and confirmed_exchanges(source.key, destination, pending) == pending):
+            _clear_exchange_journal(source.reservation.with_suffix(".pending"))
 
 
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
@@ -7598,11 +7602,16 @@ class ListCloseCaller:
 
 
 def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, caller: ListCloseCaller,
+                             members: staff.StaffSnapshot,
                              *, producer_may_close: bool = False) -> None:
     member = caller.member
     if prompt.asker == member.id or (member.kind == "producer" and item.producer == member.id
                                     and producer_may_close):
         return
+    if member.kind == "showrunner" and not isinstance(prompt.asker, list_exchange.Nate):
+        asker = members.by_id(prompt.asker)
+        if asker is not None and asker.kind == "unit" and asker.reports_to(member.id):
+            return
     raise ListError("Only the asker or the item's producer can close this New question."
                     if producer_may_close and item.state is ItemState.NEW else _QUESTION_CLOSE_REFUSAL)
 
@@ -7783,7 +7792,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
                     and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
                     and _withdrawal_allows_producer_retry(item, withdrawal, caller.member.id)))
-            _require_question_closer(item, initial, caller, producer_may_close=producer_may_close)
+            _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
             if isinstance(answer, list_exchange.ExchangeAnswer):
                 if item.state is ItemState.CLOSED:
                     raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
@@ -7803,6 +7812,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 filing_close = withdrawal
+                if (item.state is not ItemState.CLOSED and caller.member.kind == "producer"
+                        and caller.member.id != withdrawal.caller):
+                    filing_close = replace(withdrawal, closer_name=caller.member.name)
             elif (unanswered or legacy_withdrawn and not ordinary_close) and not skip_run:
                 moment = now()
                 _ = _closed_item(item, moment, words, source, schedule)
@@ -7874,7 +7886,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                 if not native or not isinstance(assigned_to, ListCloseCaller):
                     raise ListError(_QUESTION_CLOSE_REFUSAL)
                 prompt = _native_prompt(native)
-                _require_question_closer(item, prompt, assigned_to,
+                _require_question_closer(item, prompt, assigned_to, staff.snapshot(),
                                          producer_may_close=skips_run and isinstance(
                                              prompt.answer, list_exchange.QuestionWithoutAnswer))
                 move = QuestionMove.CLOSE_WITHOUT_ANSWER if skips_run else QuestionMove.CLOSE
@@ -9707,7 +9719,8 @@ def _notify_question_asker(item: ListItem, reservation: Path,
                 _send_assignment_notice(recipient, message, once_key=once_key)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
-            raise ListError(f"{item.id} was closed. The notice to {asker_name} was not sent. {details}") from error
+            raise ListError(f"{item.id} close is saved. Repeat the close to send only the notice to {asker_name}. "
+                            + details) from error
         try:
             if sent:
                 sync_folder(receipt.parent)

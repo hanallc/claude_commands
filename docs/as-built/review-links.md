@@ -3306,8 +3306,8 @@ Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until it closes.
-The asker or the item's producer can close a question to Nate in any state before Nate answers.
-Only the asker can close a question that Nate answered.
+Before Nate answers, the asker, the asking unit's parent showrunner, or the item's producer can close the question in any state.
+After Nate answers, only the asker or the asking unit's parent showrunner can close the question.
 Clear the **Needs me** mark before you close a question outside **New**.
 An unread reply stays unread when the question closes.
 To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
@@ -3318,28 +3318,32 @@ If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
 The **Closed** log entry credits `--source` for the closing words.
-For a non-producer, the saved **Closed** log entry also records the closer's name. Studio omits this field.
-If filing failed after a withdrawal, the asker or the item's producer can close the question.
+The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
+If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
+The log names the producer when they finish an open row after another caller saved the withdrawal.
 If ordinary filing saved the closed row before the receipt failed, the retry keeps the row's closing words.
 A retry keeps the saved words while the close needs a List write, receipt sync, or notice receipt.
 If you supply different words during recovery, the command shows the saved words when recovery completes.
 After the close completes, the command refuses different words.
-After a producer close saves, an asker with a staff row receives one notice with the item, closer, and saved words.
+After filing, the asker receives one notice if the withdrawal names another caller and the asker has a staff row.
+The notice includes the item, closer, and saved words.
+Skipping a repeated run sends no close notice.
 The notice uses the source saved with the close to name whose words they are.
-A notice failure leaves the close saved. Repeat the close to finish the notice.
+A notice failure leaves the close saved. Repeat the close to send only the notice.
 The notice uses the same delivery key on each attempt.
-The type edit requires a receipt for a due notice.
+A type edit requires a receipt for a due notice so the close command can still retry delivery.
 If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
 If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
 On a retry with a matching receipt, the command syncs the receipt directory before it removes the recovery record.
 The command syncs the directory again to save the removal.
 If this sync fails, the command restores the recovery record with mode `0600`.
 The withdrawal records whether the item was **New** when the close passed authorization.
-The item's producer can retry their own matching saved close in any state.
-The item's producer can also finish a matching close that started in **New**, except for the asker's close of an earlier withdrawal.
+On a closed row with an unfinished receipt, the producer can retry their own saved close.
+They can also retry a close that began in **New** if the asker did not close an earlier withdrawal.
 For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
-For a **Closed** question to Nate with a closed initial exchange, a type edit verifies the receipt and syncs its directory.
+If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
+The edit clears the exchange journal if every entry matches the saved row and receipt.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
