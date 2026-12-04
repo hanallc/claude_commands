@@ -67,11 +67,8 @@ class HanaOffloadTests(unittest.TestCase):
         _ = self.transport.settings.write_text("""\
 execution_transport=hana-control
 host=fixture-host
-enabled=on
 repository_identity=https://github.com/hanallc/hana
 kinds=check
-# whole: 1..
-max_steps=1
 # whole: 1..
 free_floor_gib=30
 # whole: 1..

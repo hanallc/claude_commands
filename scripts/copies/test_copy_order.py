@@ -1784,7 +1784,7 @@ placement_once
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,hana,natedev")
             + "kind.hana=ssh\nplatform.hana=linux\nsettings.hana=hana_aws.conf\n")
         _ = write_config_fixture(config / "hana_aws.conf",
-            "enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
+            "execution_transport=hana-control\nhost=fake-hana\n"
             + "repository_identity=https://example.com/team/hana\nkinds=check\n")
 
         admitted = self.root / "admitted-source"

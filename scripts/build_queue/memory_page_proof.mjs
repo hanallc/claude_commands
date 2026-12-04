@@ -515,7 +515,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
     if (path === 'memory_live.html') {
       const gateReasons = [
         ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
-        ['wait:gate-proof-aws-off', 'aws: cloud gates are off (cloud_gate.conf enabled=off)'],
+        ['wait:gate-proof-aws-off', 'aws: cloud gates are off (check the switch and lane in build_targets.conf)'],
         ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
         ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
       ];

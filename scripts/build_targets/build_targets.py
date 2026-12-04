@@ -499,7 +499,7 @@ def fixed_remote_candidates(
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
-                policy = hana_placement_adapter.gpu_step(transport,
+                policy = hana_placement_adapter.fixed_gpu_step(transport,
                     repository.key if isinstance(repository, eligibility.KnownRepository) else '',
                     package, kind, command, configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
@@ -510,11 +510,11 @@ def fixed_remote_candidates(
 
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
-            elif isinstance(route, hana_placement.HanaStepRefused):
-                policy = placement.FixedExclusion(route.reason)
+            elif refusal := hana_placement_adapter.fixed_step_refusal(configuration,
+                    repository.key if isinstance(repository, eligibility.KnownRepository) else '', kind):
+                policy = placement.FixedExclusion(refusal)
             elif command:
                 judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)
                 if isinstance(judgment, hana_placement.HanaStepRefused):
@@ -605,7 +605,7 @@ def natedev_followup_targets(constraints: placement.PlacementConstraints, target
             continue
         repository = eligibility.KnownRepository(destination.scope.name)
         excluded = eligibility.linux_only_packages(conf.read(target.settings), repository)
-        if isinstance(excluded, set) and excluded and eligibility.has_linux_only(repo_root, package, excluded):
+        if excluded and eligibility.has_linux_only(repo_root, package, excluded):
             names.append(target.name)
     return names
 
@@ -968,7 +968,8 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
             return repository
         # An excluded step reads no probe settings.
         config = (eligibility.probe_settings(configuration) if isinstance(configuration, conf.ConfigRead)
-                  else eligibility.read_config(target.settings) if isinstance(target, SshTarget) else eligibility.read_config())
+                  else eligibility.read_config(target.settings, target=name) if isinstance(target, SshTarget)
+                  else eligibility.read_config())
         if isinstance(answer, CapacityNotRead):
             settings = config.source if isinstance(config, eligibility.OffloadConfig) else config.configuration.source
             answer = mac_test.free_now(mac_test.state_paths(name), settings, repo_root, session=session,
@@ -978,7 +979,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
         if isinstance(error, conf.Unusable) and isinstance(configuration, conf.ConfigRead):
             raise
         return ExcludedTarget(target, f"state unreadable: {error}")
-    if answer in ("blocked", "backoff"):
+    if answer in ("off", "blocked", "backoff"):
         return ExcludedTarget(target, answer)
     if answer == "bad" and not recover_mac_backoff:
         if request_disk_recovery is not None:
@@ -1098,7 +1099,22 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
     if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
-    return eligibility.read_config(target.settings)
+    return eligibility.read_config(target.settings, target=target.name)
+
+
+def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
+    """Read local eligibility without loading target status."""
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
+
+    registry = target_config.read_registry()
+    if not target_config.target_enabled(registry, target.name):
+        return ExcludedTarget(target, "off")
+    repository = eligibility.repository_identity(repo_root)
+    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
+            registry, target.name, repository.policy_name), target_config.ClosedLane):
+        return ExcludedTarget(target, "repo")
+    return EligibleTarget(target)
 
 
 def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
@@ -1110,7 +1126,7 @@ def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
         if args.target == "natedev":
             local = local_target()
             print("natedev_only pinned to natedev")
-            print_eligible_target(EligibleTarget(local))
+            print_eligible_target(local_command_eligibility(local, Path(args.repo_root)))
             return 0
         target = target_config.configured_ssh_target(args.target)
         kind = cast(StepKind, args.kind)
@@ -1604,7 +1620,7 @@ def command_kind_eligible(repo_root: Path, package: str, kind: StepKind, routing
             else ssh_target_eligibility(target, repo_root, package, kind,
                 LocalRequired(decision.reason) if isinstance(decision, NatedevOnly) else routing,
                 selection=Pinned(target.name) if mac_only else ROUTED, new_step=new_step)
-            if isinstance(target, SshTarget) else EligibleTarget(target)
+            if isinstance(target, SshTarget) else local_command_eligibility(target, repo_root)
             for target in read_targets()
             if not mac_only or isinstance(target, SshTarget) and target.platform == "macos"
         )

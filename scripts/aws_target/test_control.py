@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 from scripts.review_links.browser_test_support import assert_status_states
-from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledger, run_cost, spend, spot_table
+from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledger, machines, run_cost, spend, spot_table
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import plan_identity, quota_requests
 from scripts.aws_target.control_test_support import TestClock
@@ -86,17 +86,16 @@ class ControlTests(CostFixture):
         _ = (self.root / 'build_steps.conf').write_text('names.gate=gate\n')
         values_path = self.root / 'cloud_gate.conf'
         self.configure_gate("""spot_candidate_regions=us-east-1 us-west-1 us-east-1
-instance_types.default=c7a.4xlarge m7a.2xlarge
-price_compare_instance_types=m7a.8xlarge c7a.4xlarge
-gpu_instance_types=g6.2xlarge g4dn.xlarge
-hana_gpu_instance_types=g6.2xlarge g4dn.2xlarge
+machines=c7a.4xlarge cpu 16, m7a.2xlarge cpu 8, m7a.8xlarge cpu 32
+test_machines=g6.2xlarge gpu 8, g4dn.xlarge gpu 4, g4dn.2xlarge gpu 8
 gate_wait_usd_per_minute=0
 region_transfer_usd={"us-west-1":0.00015}
 """)
         values = conf.read(values_path)
         self.regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-        self.standard = values.words('instance_types.default')
-        self.compare = tuple(size for size in values.words('price_compare_instance_types') if size not in self.standard)
+        *standard, comparison = machines.listed('cpu', values)
+        self.standard = tuple(standard)
+        self.compare = (comparison,)
         self.gpu = ('g6.2xlarge', 'g4dn.xlarge', 'g4dn.2xlarge')
         self.sizes = (*self.standard, *self.compare, *self.gpu)
         self.quota = deploy.largest_gate_vcpus(self.sizes) * 3 + 1
@@ -694,6 +693,8 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual((standard.rows[0][1], f'{standard.values[0][1]:.4f}'), (usd, usd))
 
     def test_a_type_without_runs_borrows_the_times_of_its_vcpu_count(self) -> None:
+        self.configure_gate('machines=c7a.4xlarge cpu 16, m7a.2xlarge cpu 8, m7a.8xlarge cpu 32,'
+                            + ' c7a.8xlarge cpu 32, m7a.4xlarge cpu 16')
         home = self.regions[0]
         events: list[dict[str, object]] = []
         for attempt, size, box_s in (('eight', 'c7a.8xlarge', 240), ('four', 'c7a.4xlarge', 420)):
@@ -815,6 +816,9 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_paid_cells_name_why_no_bill_counts_and_the_cheapest_is_a_placement_type(self) -> None:
         self.assertEqual(self.snapshot(), 0)
         self.deploy_gate_zones()
+        atomic_file.write_text_atomic(self.state / 'gate-deployment.json',
+            json.dumps(ledger.mapping(cast(object, json.loads((self.state / 'gate-deployment.json').read_text())))
+                       | {'instance_types': list(self.standard)}))
         size, = self.compare
         home = self.regions[0]
         events: list[dict[str, object]] = []
@@ -1513,8 +1517,8 @@ class HoursCheckTests(CostFixture):
                        + '# range: 0.001..\nsnapshot_notification_timeout_s=5\n'
                        + '# range: 0..1\nbilled_hours_gap_max_ratio=0.15\n')
         self.configure_gate(
-                                 'instance_types.default=c7a.4xlarge\nprice_compare_instance_types=m7a.8xlarge\n'
-                                 + 'gpu_instance_types=g4dn.xlarge\nhana_gpu_instance_types=g6.2xlarge\n'
+                                 'machines=c7a.4xlarge cpu 16, m7a.8xlarge cpu 32\n'
+                                 + 'test_machines=g4dn.xlarge gpu 4, g6.2xlarge gpu 8\n'
                                  + 'spot_candidate_regions=us-east-1 us-east-2\n'
                                  + '# range: 0..100\ngate_wait_usd_per_minute=0\n'
                                  + 'unmeasured_region_extra_seconds={}\n# whole: 1..60\nlifetime_minutes=20\n')
@@ -1522,7 +1526,7 @@ class HoursCheckTests(CostFixture):
         configuration = conf.read(self.settings)
         self.home = configuration.text('region')
         self.other = 'us-east-2'
-        self.size = conf.read_or_repository('cloud_gate').words('instance_types.default')[0]
+        self.size = machines.listed('cpu')[0]
         workload = self.root / 'hana_aws.conf'
         text_setting(workload, 'region', self.other)
         text_setting(workload, 'instance_type', 'm7a.2xlarge')
@@ -1781,7 +1785,7 @@ class HoursCheckTests(CostFixture):
 
     def test_spot_table_shows_separate_hours_and_the_signed_difference(self) -> None:
         one, two = self.day(1), self.day(2)
-        gpu = conf.read_or_repository('cloud_gate').words('gpu_instance_types')[0]
+        gpu = machines.listed('gpu')[0]
         self.gate(self.size, self.home, one, 3600)
         self.gate(self.size, self.other, one, 1800)
         self.gate(gpu, self.home, two, 3600)

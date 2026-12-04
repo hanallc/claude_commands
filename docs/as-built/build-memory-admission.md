@@ -173,7 +173,7 @@ They do not consume memory room, CI room, head protection, start spacing, or pro
 Local waits and cloud waits have separate admission orders.
 Cloud gates wait in arrival order when all cloud slots are in use.
 The wait text includes the used slots and the slot limit.
-`cloud_gate_slots=16` sets the limit in `config/build_admission.conf`.
+`lanes.claude-aws.claude_commands=8` sets the limit in `config/build_targets.conf`.
 The used slots count cloud reservations and current scaler assignments.
 The view publishes that count as `cloud_slots_used`, and the AWS limit of the Builds page shows it.
 The service reads the limit through its configuration check before each pass.
@@ -921,9 +921,9 @@ A different placement answer clears the deadline.
 The service also clears deadlines for episodes that are no longer active.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
-The Mac allows one claim per repository.
-Native Mac and mac-linux runs share that claim across all checkouts of the repository.
-New claims use unnumbered files. Adoption and cleanup can still use saved numbered claim files.
+Native Mac and mac-linux each allow one claim per repository across all its checkouts.
+Mac Linux claims use a separate file in the Mac claim directory.
+Adoption and cleanup can still use saved numbered claim files.
 The Mac resolves the repository before it takes the claim lock.
 The key follows local clone origins to the upstream repository. Git alternates supply objects only.
 The Mac runner reads the step history key from the submitting checkout. This read includes Git worktree URL rewrites.
@@ -1965,7 +1965,7 @@ A gate that only waits, under no taken run, is not kept. It waits for the releas
 Work under no taken run is kept by its own identity.
 Unreadable claims or admission state keep every outermost gate.
 With unreadable admission state, the drain reads each run from `BUILDLOG_RUN` (`pid:start`) of the working process or an ancestor, and keeps it when that run is a live ancestor.
-The unit in `max_runs.exempt_unit` gets no verify run slot, so the drain keeps its run only while a step has a local reservation.
+The unit in `lanes.exempt_unit` gets no verify run slot, so the drain keeps its run only while a step has a local reservation.
 Between its steps the drain does not keep it. A slot for exempt runs is a queue change.
 It publishes the hold with the first keep list and records a boot-relative start-tick bound immediately before publication.
 A second scan adds only identities that started before that bound.
@@ -2001,11 +2001,11 @@ The CI client that nixos pins (bbc8803f4) does not know `HomeHeld`.
 `snapshot_codec` writes it as `BehindHead` with a `_home_hold` field, and current readers restore it.
 Current readers also read records written before List 846: the `_natedev_hold` field and the `NatedevHeld` kind.
 GPU slot waits use the same shape with a `_gpu_slot` field.
-Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
-An absent key sets no repository run limit.
-A value of zero holds new runs on that machine.
-`max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
-`max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
+Repository run limits use `lanes.<target>.<repository>` in `build_targets.conf`.
+A missing key or a value of zero closes the lane to new runs.
+Use `unlimited` to admit runs without a repository limit.
+`lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
+`lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
@@ -2032,9 +2032,9 @@ The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
 Local `gate` and `test-affected` runs count while they hold a reservation.
-`max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
+`lanes.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
-The unit in `max_runs.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
+The unit in `lanes.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
 The Builds page shows the count, limit, repository, and machine for a run-limit wait, and each machine the run can use.
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.

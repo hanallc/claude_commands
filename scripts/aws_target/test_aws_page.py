@@ -19,9 +19,10 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import (
-    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, quota_requests, run_cost, spot_table,
+    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
 )
 from scripts.aws_target import spend as aws_spend
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
@@ -94,10 +95,8 @@ class PageCostFixture(ledger_test_support.CostFixture):
         self.configure_gate("""
 regions=us-east-1
 spot_candidate_regions=us-east-1
-instance_types.default=m7a.8xlarge
-price_compare_instance_types=c7a.8xlarge
-gpu_instance_types=g6.2xlarge
-hana_gpu_instance_types=g6.2xlarge
+machines=m7a.8xlarge cpu 32, c7a.8xlarge cpu 32
+test_machines=g6.2xlarge gpu 8
 gate_wait_usd_per_minute=0
 unmeasured_region_extra_seconds={}
 # whole: 1..
@@ -257,6 +256,10 @@ class AwsPageLaunchStateTests(PageCostFixture):
                                  'reason': 'AWS could not authenticate the launch credentials.',
                                  'first_at': self.now - 60, 'count': 1, 'latest_attempt_at': self.now - 60})
 
+    def test_a_closed_gate_lane_shows_the_launch_alert_with_the_switch_on(self) -> None:
+        self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=0')
+        self.assertEqual(self.published_launch_state()['kind'], 'off')
+
     def test_publisher_settings_have_fixed_fixture_values(self) -> None:
         settings = conf.read(self.settings)
         self.assertEqual((settings.whole('spend_pace_days'), settings.whole('run_cost_days'),
@@ -284,7 +287,7 @@ class AwsPageLaunchStateTests(PageCostFixture):
               mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
             self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
             self.assertNotIn(size, leaf.read_text())
-            ledger_test_support.text_setting(conf.path('cloud_gate'), 'hana_gpu_instance_types', size)
+            self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
             with conf_reads.record_reads(read_log):
                 self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
             self.assertIn(size, leaf.read_text())
@@ -506,9 +509,8 @@ class AwsCombinedTableTests(PageCostFixture):
         config = self.root / 'cloud_gate.conf'
         self.configure_gate('max_gate_minutes=60\n')
         for key, value in (
-            ('spot_candidate_regions', ' '.join(reversed(regions))), ('instance_types.default', ' '.join(standard)),
-            ('price_compare_instance_types', standard[1]), ('gpu_instance_types', gpu),
-            ('hana_gpu_instance_types', gpu),
+            ('spot_candidate_regions', ' '.join(reversed(regions))), ('machines', machine_entries(standard)),
+            ('test_machines', machine_entries((gpu,), 'gpu')),
         ):
             ledger_test_support.text_setting(config, key, value)
         prices = [
@@ -590,24 +592,24 @@ class AwsCombinedTableTests(PageCostFixture):
 """)
 
     def test_disabled_cloud_gates_replace_the_launch_status(self) -> None:
-        self.configure_gate('enabled=off')
+        self.configure_targets('enabled.claude-aws=off')
         self.run_browser_checks('', """
     const block = document.getElementById("launch-state");
     check(block.dataset.kind === "off" && !block.hidden, "Disabled cloud gate state shows");
     check(getComputedStyle(block).borderInlineStartWidth === "3px", "The off alert has the red edge");
-    check(block.innerText === "Cloud gates are off (cloud_gate.conf enabled=off). Gates run on natedev.",
+    check(block.innerText === "Cloud gates are off (check the switch and lane in build_targets.conf). Gates run on natedev.",
           "The disabled state explains where gates run");
 """, blocked=True)
 
     def test_invalid_cloud_gate_switch_keeps_the_other_page_blocks(self) -> None:
-        self.configure_gate('enabled=invalid')
+        self.configure_targets('enabled.claude-aws=invalid')
         at = ledger_test_support.instant('2026-01-15T11:59:00Z')
         with ledger.CostLedger(self.state).transaction() as evidence:
             evidence.observations.append(ledger.InstanceObservation(at, 'stopped', 'fixture'))
             evidence.inventories.append(ledger.ResourceInventory(at, (), 'fixture', builder_removed=True))
         self.run_browser_checks('?show=quota', """
     const block = document.getElementById("launch-state");
-    check(block.innerText === "cloud_gate.conf enabled is not valid. Gates run on natedev.",
+    check(block.innerText === "The cloud gate switch in build_targets.conf is invalid. Gates run on natedev.",
           "The invalid switch explains where gates run");
     check(getComputedStyle(block).borderInlineStartWidth === "3px", "The invalid alert has the red edge");
     check(document.querySelectorAll("#spend-tiles .tile").length === 3, "Spend still renders");
@@ -877,14 +879,7 @@ class AwsCombinedTableTests(PageCostFixture):
 
     def test_cost_switch_uses_the_configured_gate_name_without_standard_types(self) -> None:
         ledger_test_support.text_setting(self.root / 'build_steps.conf', 'names.gate', 'fixture gate')
-        read_words = conf.ConfigRead.words
-
-        def words(settings: conf.ConfigRead, key: str) -> tuple[str, ...]:
-            if key in ('instance_types.default', 'instance_types.allowed_for_testing', 'price_compare_instance_types'):
-                return ()
-            return read_words(settings, key)
-
-        with mock.patch.object(conf.ConfigRead, 'words', new=words):
+        with mock.patch.object(machines, 'listed', return_value=()):
             self.run_browser_checks('?prices=cost', """
     check(scopeCosts().tables.length === 0, "The gate scope has no tables");
     check(document.querySelector("#show [data-measure='cost']").textContent === "Cost per fixture gate",
@@ -1134,7 +1129,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
             f'regions={east} {west} {north}\nspot_candidate_regions={west} {east} {candidate_only}\n'
-            + f'instance_types.default={" ".join((*deployed_types, undeployed_type))}\n'
+            + f'machines={machine_entries((*deployed_types, undeployed_type))}\n'
             + 'gate_wait_usd_per_minute=0.02\nmax_gate_minutes=12\n'
             + f'region_transfer_usd={json.dumps({east: 0.30, west: 0.08})}\n'
             + f'region_extra_gate_seconds={json.dumps({west: 30})}\n')
@@ -1309,7 +1304,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         region, small, large = 'us-east-2', 'c7a.4xlarge', 'c7a.8xlarge'
         self.text_setting('region', region)
-        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types.default={small} {large}\n'
+        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\nmachines={machine_entries((small, large))}\n'
                             + 'max_gate_minutes=20\ngate_wait_usd_per_minute=0\n')
         zone = region + 'a'
         _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [

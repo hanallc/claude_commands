@@ -267,7 +267,7 @@ class CheckpointGateTests(unittest.TestCase):
     def test_claude_gate_without_target_override_launches_with_default_targets(self) -> None:
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev\nenabled.natedev=on\n")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
             write_gate(fixture.root, GATE, 0)
             local = local_candidate(fixture)
             # The checkpoint passes no names (List 845): gate-step reads the config default, or the
@@ -339,7 +339,7 @@ class CheckpointGateTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac-linux,natedev\nenabled.mac-linux=off\nenabled.natedev=off\n")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   mock.patch.object(subprocess, "run",

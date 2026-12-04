@@ -37,7 +37,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                                 "commit", "-qm", "Fixture", "--allow-empty"], check=True)
             alias = root / "checkout"
             alias.symlink_to(repository, target_is_directory=True)
-            _ = write_config_fixture(root / "mac_test.conf", "offload=on\nlinux_only.hana=\n", template="mac_test")
+            _ = write_config_fixture(root / "mac_test.conf", "linux_only.hana=\n", template="mac_test")
             request = placement_request(fixture, since=fixture.clock.now())
             fixture.clock.advance(3600)
             _ = publish_candidate(fixture, request)
@@ -263,10 +263,10 @@ class ClaimProcessStartTests(unittest.TestCase):
         for provider, first_scope, second_scope, expected, expected_authorizations in cases:
             with self.subTest(provider=provider, first=first_scope, second=second_scope), PlacementFixture() as fixture:
                 target = "mac" if provider == "mac" else "box"
-                _ = (fixture.root / "build_targets.conf").write_text(
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                     + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-                _ = write_config_fixture(fixture.root / "box.conf", "offload=on\n", template="mac_test")
+                _ = write_config_fixture(fixture.root / "box.conf", "", template="mac_test")
                 _ = write_config_fixture(fixture.root / "machines.conf", "mac.hosts=fixture-mac\n")
                 paths = mac_test.StatePaths(fixture.root / "provider", target,
                     platform="macos" if provider == "mac" else "linux")
