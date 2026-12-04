@@ -5152,13 +5152,12 @@ font-size:12px;color:var(--ink-2)}
 border-radius:7px;background:var(--card);color:var(--ink);font:inherit;font-size:18px;line-height:1;cursor:pointer}
 .sequence-add:is(:hover,:focus-visible,[aria-expanded="true"]){border-color:var(--accent);color:var(--accent)}
 .sequence-add[data-sequence-add="after"]{position:absolute;top:34px;left:calc(100% + 8px)}
-.sequence-tools{display:flex;justify-content:center;margin-block-start:auto;order:1}
+.sequence-tools{display:flex;justify-content:center;margin-block-start:auto}
 .sequence-start{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:12px;color:var(--ink-2)}
 .sequence-start>svg{flex:none;width:14px;height:14px;fill:none;stroke:var(--ink-3);stroke-width:2;stroke-linecap:round;
 stroke-linejoin:round}
 .sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 @container(max-width:640px){.sequence-line{flex-direction:column;flex-wrap:nowrap}
- .sequence-tools{order:0}
  .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
 .list-changes{margin-block:16px}
 .list-changes>ul>li>details{margin:0;min-width:0}
@@ -9976,7 +9975,7 @@ function toggleSequencePicker(button){
  add.hidden=previous===button;
  if(add.hidden){hideLinkMatches(add);return;}
  button.setAttribute('aria-expanded','true');
- button.closest('.sequence-step').append(add);
+ button.closest('.sequence-step').querySelector('.sequence-tools').before(add);
  const input=add.querySelector('[data-link-add-input]');
  input.value='';input.focus({preventScroll:true});
  showLinkMatches(input);
