@@ -17768,9 +17768,10 @@ addEventListener('DOMContentLoaded', async () => {
                 popen = Mock(return_value=child)
                 captured = b""
 
-                def exchange(*, timeout: float | None = None) -> tuple[bytes, bytes]:
+                def exchange(*, timeout: float) -> tuple[bytes, bytes]:
                     nonlocal captured
-                    if timeout is None:
+                    if kill.called:
+                        self.assertEqual(timeout, reply_seconds)
                         return captured, b""
                     command = cast(list[str], popen.call_args.args[0])
                     request = request_pipe.readline().decode()
@@ -17858,12 +17859,14 @@ addEventListener('DOMContentLoaded', async () => {
                 result = {"Self": {"UserID": 52}}
             return subprocess.CompletedProcess(args, 0, json.dumps(result))
 
-        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
+        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
+                  reply_seconds: float) -> bytes:
             nonlocal elapsed
             self.assertEqual(checks, ["whois", "status"])
             self.assertEqual(started, request_started + elapsed)
             self.assertEqual(seconds, 7.5)
             self.assertEqual(startup_seconds, 3)
+            self.assertEqual(reply_seconds, 0.5)
             elapsed += seconds
             order = shutdown.RoleOrder("pause", "units", arguments[4], "2026-12-03T16:00:00+00:00")
             report = json.dumps({"code": 0, "detail": "", "order": order.fields(),

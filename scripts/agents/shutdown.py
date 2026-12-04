@@ -55,7 +55,7 @@ from collections.abc import Generator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
 from io import StringIO
 from zoneinfo import ZoneInfo
@@ -526,13 +526,15 @@ def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
     return True
 
 
-def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
+def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
+                    reply_seconds: float) -> bytes:
     owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
     command = ["ssh", "-T", "-o", "BatchMode=yes", other_machine(), f"{owner} {shlex.quote(arguments[0])}"]
     payload = json.dumps(arguments[1:]).encode()
     startup_deadline = started + startup_seconds
     try:
-        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
     except OSError as error:
         raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
     with child:
@@ -558,7 +560,13 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
                 except subprocess.TimeoutExpired:
                     # The timeout can omit output when both pipes close before SSH exits.
                     child.kill()
-                    return child.communicate()[0]
+                    try:
+                        return child.communicate(timeout=reply_seconds)[0]
+                    except subprocess.TimeoutExpired as error:
+                        # A helper can keep a pipe open after SSH stops.
+                        with suppress(ProcessLookupError):
+                            process_group.send_process_group(child.pid, signal.SIGKILL)
+                        return error.stdout or b""
             except OSError as error:
                 raise StudioOrderUnconfirmed() from error
         finally:
@@ -578,7 +586,8 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
     arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
                  str(owner_seconds), roster.sender_address(caller)]
     try:
-        output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds)
+        output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds,
+                                 reply_seconds=budget.reply_seconds)
     except StudioOrderNotSent as error:
         return RoleOrderResult(1, str(error))
     try:

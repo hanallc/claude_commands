@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
@@ -201,9 +202,10 @@ class StudioRoleOrderTests(StaffTestCase):
                     now = started + newline_seconds
                 return os.write(descriptor, payload)
 
-            def exchange(*, timeout: float | None = None) -> tuple[bytes, bytes]:
+            def exchange(*, timeout: float) -> tuple[bytes, bytes]:
                 nonlocal captured
-                if timeout is None:
+                if kill.called:
+                    self.assertEqual(timeout, 1)
                     kill.assert_called_once_with()
                     poll.return_value = -signal.SIGKILL
                     return captured, b""
@@ -268,9 +270,11 @@ class StudioRoleOrderTests(StaffTestCase):
                    + f"os.write(1, {report!r})\n"
                    + "os.close(1)\nos.close(2)\nsignal.pause()\n")
 
-        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int) -> subprocess.Popen[bytes]:
+        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
+                      start_new_session: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(command[0], "ssh")
-            return subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr)
+            return subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
+                                    start_new_session=start_new_session)
 
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(shutdown, "other_machine", return_value="natedev"),
@@ -278,6 +282,48 @@ class StudioRoleOrderTests(StaffTestCase):
                                                        TimeoutExpired=subprocess.TimeoutExpired))):
             result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
         self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
+
+    def test_mac_recovers_the_owner_report_while_an_ssh_helper_holds_stderr(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
+                                 + "studio_order_reply_seconds=0.2\n")
+        report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
+        program = ("import os, signal, sys\n"
+                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
+                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
+                   + "if os.fork() == 0:\n"
+                   + "    os.close(1)\n"
+                   + "    os.write(2, b'Helper diagnostic.\\n')\n"
+                   + "    signal.alarm(7)\n"
+                   + "    signal.pause()\n"
+                   + "    os._exit(0)\n"
+                   + f"os.write(1, {report!r})\n"
+                   + "signal.pause()\n")
+        processes: list[subprocess.Popen[bytes]] = []
+
+        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
+                      start_new_session: bool = False) -> subprocess.Popen[bytes]:
+            self.assertEqual(command[0], "ssh")
+            child = subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
+                                     start_new_session=start_new_session)
+            processes.append(child)
+            return child
+
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(shutdown, "other_machine", return_value="natedev"),
+              patch.object(process_group, "send_process_group", wraps=process_group.send_process_group) as stop_group,
+              patch.object(shutdown, "subprocess", Mock(wraps=subprocess, PIPE=subprocess.PIPE, Popen=start_ssh,
+                                                       TimeoutExpired=subprocess.TimeoutExpired))):
+            started = time.monotonic()
+            result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
+        child, = processes
+        stop_group.assert_called_once_with(child.pid, signal.SIGKILL)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        for stream in (child.stdin, child.stdout, child.stderr):
+            assert stream is not None
+            self.assertTrue(stream.closed)
 
     def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
         for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
