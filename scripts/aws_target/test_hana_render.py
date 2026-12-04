@@ -84,6 +84,7 @@ UNSHIPPED_IMPORTS = {
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},
     'lib/limit_stops.py': {'lib/main_publish.py'},
+    'lib/public_items.py': {'production/change_routing.py', 'production/the_list.py', 'review_links/go_ledger.py'},
     'lib/python_startup/sitecustomize.py': {'lib/testing_folders.py'},
     'lib/scratch.py': {'direct/phase_table.py', 'production/proposals_table.py', 'production/unit_lookup.py',
         'production/production_doc.py', 'direct/plan_history.py', 'accounts/__init__.py', 'accounts/accounts.py'},
