@@ -7876,6 +7876,25 @@ def _full_session_model(model: str) -> bool:
     return bool(re.fullmatch(r"(?:claude-[a-z][a-z0-9-]*-[0-9][a-z0-9-]*|gpt-[0-9][a-z0-9.-]*)", model))
 
 
+def _worker_transcript_records(source: Path, started: datetime) -> Generator[tuple[datetime, dict[str, object]]]:
+    """Read complete records from the end of this launch."""
+    from scripts.herdr import herdr
+    from scripts.lib.transcripts import open_transcript
+
+    with open_transcript(source) as stream:
+        for line in herdr.complete_transcript_lines_from_end(stream):
+            try:
+                row = _model_fields(cast(object, json.loads(line)))
+            except (ValueError, RecursionError):
+                continue
+            timestamp = row.get("timestamp")
+            stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
+            if stamp is not None:
+                if stamp < started:
+                    break
+                yield stamp, row
+
+
 class SessionModelReader:
     """Read a live footer, a worker's session records, or its launch settings."""
 
@@ -7952,46 +7971,44 @@ class SessionModelReader:
 
     @staticmethod
     def _claude_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
-        """Read the latest real assistant turn after launch."""
-        from scripts.herdr import herdr
+        """Verify the shared reader's model pair against a turn from this launch."""
+        from scripts.agents import pane_record
+        from scripts.lib.transcripts import transcript_paths
 
-        cursor = herdr.TranscriptCursor(herdr.SessionTranscript(home, identity), started)
-        latest = started
-        current: SessionModel = SessionModelUnknown()
-        for at, row in cursor.read_turns():
-            if row.get("type") != "assistant" or row.get("sessionId", identity) != identity or at < latest:
-                continue
-            model = _model_fields(row.get("message")).get("model")
-            if not isinstance(model, str) or not _full_session_model(model):
-                continue
-            latest = at
-            effort = row.get("effort")
-            current = (ObservedSessionModel(model, effort)
-                       if isinstance(effort, str) and effort in MODEL_EFFORTS else SessionModelUnknown())
-        return current
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", identity):
+            return SessionModelUnknown()
+        latest: tuple[datetime, str, object] | None = None
+        try:
+            for source in transcript_paths(home / "projects", f"*/{identity}.jsonl"):
+                with closing(_worker_transcript_records(source, started)) as records:
+                    for at, row in records:
+                        if row.get("type") != "assistant" or row.get("sessionId", identity) != identity:
+                            continue
+                        model = _model_fields(row.get("message")).get("model")
+                        if not isinstance(model, str) or not _full_session_model(model):
+                            continue
+                        if latest is None or at > latest[0]:
+                            latest = at, model, row.get("effort")
+                        break
+            if latest is not None:
+                turn = pane_record.claude_turn_settings(identity, home)
+                if (isinstance(turn, pane_record.ClaudeTurnSettings) and (turn.model, turn.effort) == latest[1:]
+                        and turn.effort in MODEL_EFFORTS):
+                    return ObservedSessionModel(turn.model, turn.effort)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return SessionModelUnknown()
 
     @staticmethod
     def _codex_transcript_model(home: Path, identity: str, started: datetime) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
-        from scripts.herdr import herdr
-        from scripts.lib.transcripts import open_transcript
         from scripts.production import worker_admission
 
         later_model, later_effort = "", ""
         try:
             source = worker_admission.codex_transcript_source(identity, home)
-            with open_transcript(source) as stream:
-                for line in herdr.complete_transcript_lines_from_end(stream):
-                    try:
-                        row = _model_fields(cast(object, json.loads(line)))
-                    except (ValueError, RecursionError):
-                        continue
-                    timestamp = row.get("timestamp")
-                    stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
-                    if stamp is None:
-                        continue
-                    if stamp < started:
-                        break
+            with closing(_worker_transcript_records(source, started)) as records:
+                for _, row in records:
                     payload = _model_fields(row.get("payload"))
                     if row.get("type") == "turn_context":
                         model, effort = payload.get("model"), payload.get("effort")

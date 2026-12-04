@@ -2302,15 +2302,18 @@ class AccountsTests(unittest.TestCase):
                 "message": {"model": "claude-opus-5-5"},
             }) + "\n"
 
-        _ = path.write_text(turn(-1, "xhigh") + turn(2, "ultra", session="other-worker"), encoding="utf-8")
+        _ = path.write_text(turn(-1, "xhigh") * 512 + turn(2, "ultra", session="other-worker"), encoding="utf-8")
         arguments = ["claude", "--model", "claude-opus-5-5", "--effort", "medium"]
         reader = accounts.SessionModelReader()
         with (patch.object(reader, "_footer", return_value=()),
               patch.object(reader, "_worker_launch", return_value=(arguments, started))):
-            self.assertEqual(reader.worker(home, identity, "claude"),
-                             accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+            with patch.object(json, "loads", wraps=json.loads) as decode:
+                self.assertEqual(reader.worker(home, identity, "claude"),
+                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+            self.assertLess(decode.call_count, 10)
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
+                _ = stream.write('{"type":"assistant","nested":' + "[" * 12000 + "0" + "]" * 12000 + "}\n")
             self.assertEqual(reader.worker(home, identity, "claude"),
                              accounts.ObservedSessionModel("claude-opus-5-5", "high"))
 
