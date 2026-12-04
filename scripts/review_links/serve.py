@@ -5812,7 +5812,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             request = replace(request, page_state=replace(
                 request.page_state, viewport=screenshot.viewport, include_screenshot=True))
 
-        def capture(_page: str, _state: new_item_dialog.BugPageState) -> bool:
+        def capture() -> bool:
             if isinstance(screenshot, new_item_dialog.PageScreenshot):
                 return self.review_cache.attach_page_screenshot(saved, screenshot.png)
             return False
