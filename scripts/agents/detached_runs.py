@@ -1309,10 +1309,15 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 return CompletionReplay.RETRY
         if (_cancels_pass(record) and delivery in ("", ORPHAN_RESULT_PENDING)) or release_undelivered:
             delivery = _complete_stopped_run(path, record, release_undelivered=release_undelivered)
-            if delivery is CompletionReplay.RETRY or _worker_result_pending(delivery):
+            if delivery is CompletionReplay.RETRY:
                 return CompletionReplay.RETRY
-            if (_stop_fallback_delivered(record, delivery)
+            parked = delivery == PARKED_WORKER_RESULT
+            if ((parked or _stop_fallback_delivered(record, delivery))
                     and _complete_worker_dispatch(record, pane_wait) == CompletionReplay.RETRY):
+                return CompletionReplay.RETRY
+            if parked:
+                delivery = _read_record(path).get("delivery", "")
+            if _worker_result_pending(delivery):
                 return CompletionReplay.RETRY
             if delivery.startswith("finished: the pane pass "):
                 pending_close = cast(Callable[[staff.StaffId, Path], bool],
@@ -1369,6 +1374,10 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
                           release_undelivered: bool = False) -> str | Literal[CompletionReplay.RETRY]:
     """End the proved pane pass or deliver the ordinary stopped result."""
     from scripts.herdr import worker_panes
+
+    if not release_undelivered and _stopped_result_has_parked_pass(record):
+        # The run-finished event restores the worker and submits the result under the worker lock.
+        return _save_delivery(path, PARKED_WORKER_RESULT, if_current=record.get("delivery", ""))
 
     run = Path(record["session_dir"])
     runs = _runs_dir(record["session_dir"])
@@ -1968,6 +1977,24 @@ FAILED_RESULT_PUSH = "result push failed: "
 UNCONFIRMED_RESULT_PUSH = UNCONFIRMED_WORKER_RESULT + "result push: "
 
 
+def _stopped_result_has_parked_pass(record: RunRecord) -> bool:
+    """Check that the stopped run belongs to the worker's parked pass."""
+    from scripts.direct import progress_history
+    from scripts.herdr import worker_panes
+
+    try:
+        membership = staff.local_snapshot()
+        member = _run_owner(record, membership)
+        if isinstance(member, staff.StaffRow) and member.kind == "worker":
+            run = worker_panes.worker_run(member, record=membership)
+            passed = worker_panes.worker_pass(member, run, record=membership)
+            return (result_pass_ownership(record, member, run, passed) is ResultPassOwnership.CURRENT
+                    and progress_history.parked_worker_pass(passed))
+    except (OSError, ValueError, recorder_state.OldRecorderState):
+        return False
+    return False
+
+
 def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | None = None) -> bool:
     linked = record.get("pane_dispatch_id")
     if (record["status"] != "finished" or record.get("self_stop") or record.get("scope_error")
@@ -1976,7 +2003,7 @@ def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | No
         return False
     delivery = record.get("delivery", "")
     if delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION)) and delivery != ORPHAN_RESULT_PENDING:
-        return True
+        return not _stopped_result_has_parked_pass(record)
     if not delivery.startswith(UNCONFIRMED_WORKER_RESULT) or delivery.startswith(UNCONFIRMED_RESULT_PUSH):
         return False
     attempt: object = record.get("worker_result_attempt")

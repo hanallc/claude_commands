@@ -4972,6 +4972,76 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsNone(staff.by_id(row.id))
         self.assertNotIn(pane, self.fixture.world.locations)
 
+    def test_stopped_run_restores_its_parked_worker_and_allows_the_next_assignment(self) -> None:
+        self.check_stopped_parked_worker(prior_done=True)
+
+    def test_stopped_run_restores_a_parked_worker_without_a_prior_done(self) -> None:
+        self.check_stopped_parked_worker(prior_done=False)
+
+    def check_stopped_parked_worker(self, *, prior_done: bool) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        path, _ = self.detached_record(row, row.name)
+        scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
+                                                "device": 4, "inode": 9}
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            record = worker_lifecycle.read_json_object(path)
+            record.update(pane_dispatch_id=instance)
+            atomic_file.write_text_atomic(path, json.dumps(record))
+            self.agent.without_done = not prior_done
+            self.agent.complete(pane)
+            self.agent.without_done = False
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+            self.assertNotIn(pane, self.fixture.world.locations)
+            self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            record["command_slice"] = scope
+            atomic_file.write_text_atomic(path, json.dumps(record))
+            with (patch.object(process_stop, "supported", return_value=True),
+                  patch.object(process_stop, "slice_has_ended", return_value=False),
+                  patch.object(process_stop, "stop_slice") as stop_slice,
+                  patch.object(detached_runs, "_stop_caller_is_owner", return_value=False)):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "Stop the fixture check", str(path)]), 0)
+            stop_slice.assert_called_once()
+            stopped = worker_lifecycle.read_json_object(path)
+            stopped.update(exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
+            atomic_file.write_text_atomic(path, json.dumps(stopped))
+
+            received: list[tuple[str, str]] = []
+            run_command = self.fixture.world.run
+
+            def accept_result(*arguments: str, deadline: float = math.inf) -> str:
+                result = run_command(*arguments, deadline=deadline)
+                if arguments[:2] == ("agent", "prompt") and f"Detached run: {row.name}\n" in arguments[3]:
+                    target, text = arguments[2:4]
+                    received.append((target, text))
+                    self.agent.append(target, "user", text)
+                    self.fixture.world.locations[target]["agent_status"] = "working"
+                return result
+
+            with (patch.object(process_stop, "slice_has_ended", return_value=True),
+                  patch.object(self.fixture.world, "run", side_effect=accept_result)):
+                _ = detached_runs.main(["deliver", str(path)])
+                self.assertEqual(len(received), 1, worker_lifecycle.read_json_object(path).get("delivery"))
+                reopened, message = received[0]
+                self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
+                self.assertIn("Result: STOPPED (exit 143)", message)
+                self.assertIn("Stop reason: Stop the fixture check", message)
+                if prior_done:
+                    self.assertIn(f"DONE {instance}", message)
+                self.agent.append(reopened, "assistant", f"The stop result arrived.\nDONE {instance}")
+                self.fixture.world.locations[reopened]["agent_status"] = "done"
+                self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        result = self.command("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                              "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(result, (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], instance)
+
     def save_stop_canceled_worker_runs(self) -> tuple[staff.StaffRow, str, str]:
         self.agent.without_done = True
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
