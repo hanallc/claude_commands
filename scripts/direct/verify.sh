@@ -3964,11 +3964,14 @@ placement_once() {
                 buildlog_memory_event left ;;
             refused$'\t'*)
                 local refusal=${line#*$'\t'}
-                if [[ "$refusal" == 'retry deadline has not passed' && "${last_decline:-}" == unreachable ]]; then
-                    refusal=unreachable
+                if [[ "$refusal" == 'retry deadline has not passed'
+                        && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
+                    refusal=$last_decline
                 fi
                 if [[ ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-}" == mac )
-                        && ( "$refusal" == unreachable || "$refusal" == backoff ) ]]; then
+                        && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
+                            || "$refusal" == 'retry deadline has not passed'
+                            || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
                     # Give a waiting Mac-only step one probe before the backoff ends.
                     if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then

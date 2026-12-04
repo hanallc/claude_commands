@@ -1290,8 +1290,13 @@ class MacAttemptSameBoot:
 class MacAttemptRestarted:
     """The same Mac reports a different boot session UUID."""
 
+    boot: claim_state.MacAttemptBoot
     verdict: ReportedMacStatus | MacNextestSetupFailed | MissingMacStatus
     observed_at: float
+
+
+class MacRestartNotConfirmed:
+    """The attempt has no proof of a restart."""
 
 
 @dataclass(frozen=True)
@@ -1471,7 +1476,6 @@ class FixedOffloadClearance(Enum):
     LAUNCH_REFUSED = "the holder can check clearance after a confirmed launch refusal"
     CONFIRMED = "the holder confirmed clearance"
     RETAINED_AFTER_LAUNCH_REFUSAL = "the holder exited after a confirmed launch refusal and kept the folder"
-    RESTARTED = "the Mac restarted while the attempt held the folder"
 
 
 class CaptureStopped(RuntimeError):
@@ -1558,6 +1562,7 @@ class ProcessController:
         self.mac_repository: claim_state.SavedMacRepository = claim_state.NO_SAVED_MAC_REPOSITORY
         self.mac_attempt_boot: claim_state.MacAttemptBoot | claim_state.MacAttemptBootUnavailable = (
             claim_state.MacAttemptBootUnavailable())
+        self.mac_restart: MacAttemptRestarted | MacRestartNotConfirmed = MacRestartNotConfirmed()
         self.native_verdict: NativeMacVerdictChannel | None = None
 
     @contextmanager
@@ -2131,7 +2136,7 @@ def write_result(
         elif isinstance(result, DeclinedMacRun) and result.reason == "disk":
             reason = "disk"
             description = f"disk: {result.detail}" if result.detail else reason
-        elif isinstance(result, DeclinedMacRun) and result.reason in ("source_changed", "runner"):
+        elif isinstance(result, DeclinedMacRun) and result.reason in ("source_changed", "runner", "unreachable"):
             reason = result.reason
         if not decline_already_shown(result.reason, last_decline):
             print(f"mac_test: not running on the {label} ({description})")
@@ -2290,6 +2295,10 @@ def reports_held_build_folder(line: bytes) -> bool:
     return isinstance(reason, str) and bool(reason.strip())
 
 
+class MacFolderReceiptUnavailable(OSError):
+    """The connection ended before the holder sent its folder receipt."""
+
+
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
                         repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
@@ -2315,14 +2324,19 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         reply = b""
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
-                _, line = next(replies, (RunStream.RUNNER, b""))
+                try:
+                    _, line = next(replies, (RunStream.RUNNER, b""))
+                except TimeoutError as error:
+                    raise MacFolderReceiptUnavailable("the remote build folder receipt timed out") from error
+                if not line:
+                    raise MacFolderReceiptUnavailable("the connection ended before the remote build folder receipt")
                 if line.startswith(b"build_folder_held="):
                     if not line.endswith(b"\n"):
                         raise ValueError("the remote host sent an incomplete build folder refusal")
                     if not reports_held_build_folder(line):
                         raise ValueError("the remote host sent an invalid build folder refusal")
                     raise BlockingIOError("the fixed build folder is held")
-                if not line.startswith(b"build_folder="):
+                if not line.startswith(b"build_folder=") or not line.endswith(b"\n"):
                     raise ValueError("the remote host did not report its build folder")
                 value = cast(object, json.loads(line.removeprefix(b"build_folder=")))
                 if not isinstance(value, str) or not Path(value).is_absolute() or "\n" in value:
@@ -4117,7 +4131,7 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
         return MacReconnectIdentityUnavailable()
     record_reachable(target, probe_started_ns=probe_started_ns)
     if current != boot:
-        return MacAttemptRestarted(verdict, time.time())
+        return MacAttemptRestarted(current, verdict, time.time())
     return MacAttemptSameBoot(fence_state, verdict)
 
 
@@ -4125,6 +4139,7 @@ def wait_for_mac_reconnect(controller: ProcessController, config: OffloadConfig,
                            outage: eligibility.MacOutageWindow
                            ) -> MacAttemptSameBoot | MacAttemptRestarted | MacReconnectIdentityUnavailable:
     last: MacAttemptSameBoot | MacReconnectIdentityUnavailable = MacReconnectIdentityUnavailable(no_reply=True)
+    only_transport_failures = True
     while time.monotonic() < outage.deadline:
         reply = reconnect_mac_attempt(controller, config, target, outage.deadline)
         if isinstance(reply, MacAttemptRestarted):
@@ -4132,21 +4147,51 @@ def wait_for_mac_reconnect(controller: ProcessController, config: OffloadConfig,
         if isinstance(reply, MacAttemptSameBoot):
             if reply.fence is not MacFenceState.RUNNING or reply.verdict != MISSING_MAC_STATUS:
                 return reply
-            last = reply
-        elif not reply.no_reply:
-            last = reply
+            only_transport_failures = False
+        else:
+            only_transport_failures = only_transport_failures and reply.no_reply
+        last = reply
         remaining = outage.deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(remaining, eligibility.SERVER_ALIVE_INTERVAL_SECONDS))
+    if isinstance(last, MacReconnectIdentityUnavailable):
+        return MacReconnectIdentityUnavailable(no_reply=only_transport_failures)
     return last
+
+
+def remember_mac_restart(controller: ProcessController, restart: MacAttemptRestarted) -> None:
+    """Keep the restart proof with the exact attempt during cleanup."""
+    controller.mac_restart = restart
+    identity, repository = controller.claim_identity, controller.mac_repository
+    boot = controller.mac_attempt_boot
+    if (not isinstance(identity, claim_state.ClaimIdentity)
+            or not isinstance(repository, claim_state.MacRepositoryIdentity)
+            or not isinstance(boot, claim_state.MacAttemptBoot)):
+        return
+    paths = claim_state.state_paths(controller.claim_target)
+    path = paths.claims / repository.claim_file
+    try:
+        with claim_state.locked(paths.lock):
+            record = claim_state.read_run(path)
+            if (isinstance(record, claim_state.NoRun) or "remote_host" not in record
+                    or claim_state.claim_identity(record) != identity or record["pid"] != os.getpid()):
+                return
+            origin = record.get("mac_watch_origin")
+            if (origin is not None and origin["machine_id"] == boot.machine_id
+                    and origin.get("boot_session_uuid") == boot.session_uuid):
+                origin["restart_boot_session_uuid"] = restart.boot.session_uuid
+                write_text_atomic(path, json.dumps(record, separators=(",", ":")) + "\n")
+    except (OSError, claim_state.StateReadError) as error:
+        print(f"mac_test: could not save the restart observation: {error}", file=sys.stderr, flush=True)
 
 
 def settle_restarted_mac(controller: ProcessController, config: OffloadConfig,
                          request: OffloadRequest, repository: KnownRepository) -> LeftoverCheckResult:
     """Clear the old fence and folder only after checks for current users."""
-    identity, boot = controller.claim_identity, controller.mac_attempt_boot
-    if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(boot, claim_state.MacAttemptBoot):
+    identity, restart = controller.claim_identity, controller.mac_restart
+    if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(restart, MacAttemptRestarted):
         return LeftoverCheckFailed("the exact Mac attempt is unavailable")
+    boot = restart.boot
     try:
         connection = eligibility.read_connection_settings(config.source)
     except (OSError, ValueError) as error:
@@ -4272,6 +4317,7 @@ def claim_for_run(
     controller.mac_repository = claim_state.NO_SAVED_MAC_REPOSITORY
     controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
     controller.mac_attempt_boot = claim_state.MacAttemptBootUnavailable()
+    controller.mac_restart = MacRestartNotConfirmed()
     controller.expected_claim = claim_state.NO_CLAIM_IDENTITY
     if isinstance(request.admission, MacClaimFromWait) and not retire_wait:
         controller.expected_claim = request.admission.identity
@@ -4387,7 +4433,8 @@ def claimed_run(
                     release_allowed = False
                     return MacRecoveryPending(UnreadableMacHolder(), elapsed_seconds(started))
                 if isinstance(answer, MacAttemptRestarted):
-                    controller.fixed_clearance = FixedOffloadClearance.RESTARTED
+                    remember_mac_restart(controller, answer)
+                    release_allowed = False
                     return MacRunRestarted(elapsed_seconds(started), observed_at=answer.observed_at)
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
@@ -4507,16 +4554,19 @@ def claimed_run(
                 if not recovered_pending and isinstance(identity, claim_state.ClaimIdentity):
                     controller.pending = SettledDispatchOperations()
                     forget_settled_start(pending_start_path(request.target, identity, scope_key=controller.claim_scope_key))
-        elif (type(remote_status) is MissingMacStatus and isinstance(remote_status.cleanup, CleanupUnconfirmed)
+        elif ((type(remote_status) is MissingMacStatus and isinstance(remote_status.cleanup, CleanupUnconfirmed)
+                or isinstance(remote_status, (ReportedMacStatus, MacNextestSetupFailed))
+                and isinstance(remote_status.cleanup, (CleanupUnconfirmed, CleanupStreamTimedOut)))
                 and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
             reconnected = reconnect_mac_attempt(controller, config, request.target, time.monotonic() + config.probe_timeout_s)
-            if isinstance(reconnected, MacReconnectIdentityUnavailable):
+            if isinstance(remote_status, MissingMacStatus) and isinstance(reconnected, MacReconnectIdentityUnavailable):
                 return MacRecoveryPending(UnreadableMacHolder(), elapsed_seconds(started))
         else:
             reconnected = MacReconnectIdentityUnavailable()
         if isinstance(reconnected, MacAttemptRestarted):
-            controller.fixed_clearance = FixedOffloadClearance.RESTARTED
-            remote_status = reconnected.verdict
+            remember_mac_restart(controller, reconnected)
+            if not isinstance(remote_status, (ReportedMacStatus, MacNextestSetupFailed)):
+                remote_status = reconnected.verdict
             recovered_pending = True
             if isinstance(remote_status, MissingMacStatus):
                 return MacRunRestarted(elapsed_seconds(started), observed_at=reconnected.observed_at)
@@ -4572,11 +4622,12 @@ def claimed_run(
         if fetch_fence:
             fetch_fence += INHERIT_DISPATCH_FENCE
         fetched = (fetch_folder(controller, config, request, repository, fence_setup=fetch_fence)
-                   if not recovered_pending and not setup_failed and isinstance(request.fetch, FetchFolder) else FetchNotRun())
+                   if isinstance(controller.mac_restart, MacRestartNotConfirmed) and not setup_failed
+                   and isinstance(request.fetch, FetchFolder) else FetchNotRun())
         if isinstance(fetched, FetchFailed) and fixed_folder:
             answer = reconnect_mac_attempt(controller, config, request.target, time.monotonic() + config.probe_timeout_s)
             if isinstance(answer, MacAttemptRestarted):
-                controller.fixed_clearance = FixedOffloadClearance.RESTARTED
+                remember_mac_restart(controller, answer)
                 recovered_pending = True
         if (not recovered_pending and post_fetch_cleanup and isinstance(remote_status, ReportedMacStatus)
                 and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
@@ -4603,12 +4654,17 @@ def claimed_run(
                 controller.mirror_launch_refusal_key = ""
             remote_status = replace(remote_status, cleanup=(
                 cleanup.cleanup if isinstance(cleanup, (ReportedMacStatus, MissingMacStatus)) else CleanupUnconfirmed()))
+            if (isinstance(remote_status.cleanup, (CleanupUnconfirmed, CleanupStreamTimedOut))
+                    and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
+                answer = reconnect_mac_attempt(controller, config, request.target, time.monotonic() + config.probe_timeout_s)
+                if isinstance(answer, MacAttemptRestarted):
+                    remember_mac_restart(controller, answer)
         evidence.completion = "confirmed"
         output = mirror_target(repository, request.target, request.slot)
         report_cleanup(remote_status.cleanup, request.target,
                        path=output if Path(output).is_absolute() else f"~/{output}",
                        free_floor_gib=config.free_floor_gib)
-        if controller.fixed_clearance is FixedOffloadClearance.RESTARTED:
+        if isinstance(controller.mac_restart, MacAttemptRestarted):
             release_allowed = False
         elif isinstance(remote_status.cleanup, CleanupStreamTimedOut):
             release_allowed = False
@@ -5358,12 +5414,16 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 controller.fixed_clearance = FixedOffloadClearance.PENDING
                 _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
             except (OSError, ValueError, subprocess.SubprocessError, copies.CopyError) as error:
+                if isinstance(error, MacFolderReceiptUnavailable):
+                    controller.attempt_evidence.execution = execution_identity.ExecutionNotStarted()
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)
                 if not isinstance(controller.pending, SettledDispatchOperations):
                     return LostMacRun(elapsed_seconds(started), str(error))
                 if isinstance(error, (BlockingIOError, copies.BusyRemoteMirror)):
                     return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
+                if isinstance(error, MacFolderReceiptUnavailable):
+                    return DeclinedMacRun("unreachable", elapsed_seconds(started), str(error))
                 return DeclinedMacRun("state", elapsed_seconds(started), str(error))
             result = claimed_run(controller, config, selected, repository, started)
     finally:
@@ -5372,20 +5432,27 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
-    if controller.fixed_clearance is FixedOffloadClearance.RESTARTED:
-        checked = settle_restarted_mac(controller, config, selected, repository)
-        observe_cleanup(controller.attempt_evidence, checked)
-        report_leftover_check(checked, selected)
-        if isinstance(checked, LeftoversEnded):
+    if (not release_ready and isinstance(result, (PassedOnMac, FailedOnMac, NoTestMatchedOnMac))
+            and isinstance(controller.mac_restart, MacRestartNotConfirmed)
+            and isinstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)):
+        # The Mac can restart after the command's cleanup receipt and before folder clearance.
+        answer = reconnect_mac_attempt(controller, config, request.target, time.monotonic() + config.probe_timeout_s)
+        if isinstance(answer, MacAttemptRestarted):
+            remember_mac_restart(controller, answer)
+    if isinstance(controller.mac_restart, MacAttemptRestarted):
+        while True:
+            checked = settle_restarted_mac(controller, config, selected, repository)
+            observe_cleanup(controller.attempt_evidence, checked)
+            if isinstance(checked, LeftoversEnded):
+                break
+            report_leftover_check(checked, selected)
+            time.sleep(eligibility.SERVER_ALIVE_INTERVAL_SECONDS)
+        while True:
             released = finish_offload_claim(controller, request.target,
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
             if isinstance(released, ClaimReleaseConfirmed):
                 return result
-            controller.pending = PendingStartOperation()
-            controller.attempt_evidence.cleanup = "unconfirmed"
-        if isinstance(result, (PassedOnMac, FailedOnMac)):
-            return result
-        return MacRecoveryPending(LostRunLeftovers(), elapsed_seconds(started))
+            time.sleep(eligibility.SERVER_ALIVE_INTERVAL_SECONDS)
     if not release_ready:
         # These results already keep the claim with their own cause, such as a saved outage fence.
         if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage, MacRecoveryPending)):

@@ -313,6 +313,7 @@ class MacWatchOrigin(TypedDict):
     mirror_root: str
     machine_id: str
     boot_session_uuid: NotRequired[str]
+    restart_boot_session_uuid: NotRequired[str]
 
 
 def _mac_uuid(value: object) -> str | None:
@@ -327,7 +328,7 @@ def mac_machine_id(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class MacAttemptBoot:
-    """Identify the Mac boot that prepared an exact attempt."""
+    """Identify the Mac boot observed for an exact attempt."""
 
     machine_id: str
     session_uuid: str
@@ -359,6 +360,9 @@ def read_mac_watch_origin(value: object) -> MacWatchOrigin | None:
     boot = _mac_uuid(fields.get("boot_session_uuid"))
     if boot is not None:
         origin["boot_session_uuid"] = boot
+        restart = _mac_uuid(fields.get("restart_boot_session_uuid"))
+        if restart is not None and restart != boot:
+            origin["restart_boot_session_uuid"] = restart
     return origin
 
 
