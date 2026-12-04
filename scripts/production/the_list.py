@@ -339,13 +339,6 @@ class ReadCurrentUpdate(StrEnum):
     CURRENT = "current update"
 
 
-QuestionReplyRevision = NewType("QuestionReplyRevision", str)
-
-
-class UnrecordedQuestionReplies(Enum):
-    FORM_WITHOUT_REVISION = "the form did not sign the replies"
-
-
 @dataclass(frozen=True)
 class PageRequest:
     """Identify the action and its input for a retry."""
@@ -5213,6 +5206,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                  and bool(unread_answer_ids(item)))
             closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
             preserve_unread = (tags_only or type_only or closed_link_change
+                               or (_is_question_type(changed) and _staff_field_update(event, source))
                                or keep_reply_update and not stays_unread)
             unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -6755,7 +6749,6 @@ _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in (
     *_PRODUCER_UPDATE_FIELDS, *_PRODUCER_MARK_OPTIONS))
 PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field for field in _PRODUCER_SCHEDULE_FIELDS))
-_QUESTION_PRODUCER_FIELDS = frozenset(_PRODUCER_UPDATE_FIELDS) - {"state", "owner", "item_type"}
 
 
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
@@ -7819,9 +7812,19 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
 _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 
 
-def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
-                ) -> list[tuple[int, str, str | dict[str, object], str]]:
+def _staff_field_update(event: LogContent, source: str) -> bool:
+    """Find a field update from an owner or producer."""
+    # Producer entries store the fields and the source.
+    return (isinstance(event, OwnerUpdateChange)
+            or (isinstance(event, FieldChange) and event.action == "Updated"
+                and source != "nate" and not is_page_source(source) and not event.fields.keys() <= {"state"}))
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES, *,
+                include_question_field_updates: bool = False) -> list[tuple[int, str, str | dict[str, object], str]]:
+    ignore_field_updates = not include_question_field_updates and _is_question_type(item)
     log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+                and not (ignore_field_updates and _staff_field_update(entry.what, entry.source))
                 and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
             if not (_own_page_entry(entry) or _is_tell_move(log, index))]
@@ -7829,7 +7832,7 @@ def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHAN
 
 def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
     """Find List updates that the open Question must show on request."""
-    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
+    text = json.dumps(_update_log(item, linked_changes, include_question_field_updates=True), ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -7857,6 +7860,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
     """
     if not isinstance(item.unread_since, datetime):
         return
+    question = _is_question_type(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
@@ -7865,6 +7869,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
+                                or (question and _staff_field_update(content, change.source))
                                 or _is_tell_move(item.log, index)):
             yield change
         if isinstance(content, Reopened) or content == "Reopened":
@@ -7882,14 +7887,6 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
             if identity not in item.legacy_read_replies:
                 yield change
-
-
-def question_reply_revision(item: ListItem) -> QuestionReplyRevision:
-    """Identify the unread replies shown when Studio signs a Question form."""
-    replies = [(change.time.isoformat(), _unread_log_content(change.what), change.source)
-               for change in _unread_question_replies(item)]
-    text = json.dumps(replies, ensure_ascii=False)
-    return QuestionReplyRevision(hashlib.sha256(text.encode()).hexdigest())
 
 
 def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
@@ -7915,20 +7912,14 @@ def _clear_unread(item: ListItem) -> ListItem:
 
 
 NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
-NEW_UPDATE_REFUSAL = "A new update arrived. Read it, then press Mark read again."
 
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
                            shown_linked_answer: bool = False) -> bool:
-    """Allow a read of a question update or reply."""
-    if item.question_kind is NoQuestionItem.ORDINARY:
-        return False
-    return (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer
-            or any(isinstance(change.what, OwnerUpdateChange)
-                   or (isinstance(change.what, FieldChange) and change.what.action == "Updated"
-                       and change.source != "nate" and not is_page_source(change.source)
-                       and not _QUESTION_PRODUCER_FIELDS.isdisjoint(change.what.fields))
-                   for change in _unread_changes(item)))
+    """Allow acknowledgment of a reply in every question state."""
+    answered_update = item.state is ItemState.ANSWERED and isinstance(item.unread_since, datetime)
+    return (item.question_kind is not NoQuestionItem.ORDINARY
+            and (answered_update or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -7940,8 +7931,6 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
-                   shown_replies: QuestionReplyRevision | UnrecordedQuestionReplies =
-                   UnrecordedQuestionReplies.FORM_WITHOUT_REVISION,
                    prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
                    ) -> ListEdit:
     """Return the result and the item read under the write lock.
@@ -7955,8 +7944,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
         if question:
             if changed:
-                new_answer = bool(unread_answer_ids(item)) and shown_replies != question_reply_revision(item)
-                raise ListError(NEW_ANSWER_REFUSAL if new_answer else NEW_UPDATE_REFUSAL)
+                raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
@@ -7965,7 +7953,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
         if question:
             if not question_can_mark_read(item, unread_answers):
-                raise ListError("This question has no update to mark read.")
+                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED

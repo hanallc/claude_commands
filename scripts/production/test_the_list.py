@@ -5875,21 +5875,30 @@ the_list.fire_scheduled(timedelta(minutes=2))
             row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                           owner=RUNNER.id, members=staff.snapshot())
         identity = f"L{row.number}"
-        updates = ((RUNNER, "The layout fits.", ()), (MORTY, "The labels fit.", ("--source", "morty")))
-        for caller, words, source_options in updates:
-            with self.subTest(question_update=caller.name):
-                with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
-                    self.assertEqual(self.command("update", "--id", identity, "--latest-status", words,
-                                                  *source_options), (0, "", ""))
-                item = the_list.load(row.keeper, identity)
-                self.assertIs(item.state, the_list.ItemState.WORKING)
-                self.assertEqual(the_list.unread_answer_ids(item), set())
-                target = the_list.unread_update(item)
-                self.assertIsInstance(target, the_list.UnreadUpdate)
-                saved = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE, update=target)
-                self.assertIs(saved.state, item.state)
-                self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
-                self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
+        updates = (
+            (RUNNER, "--latest-status", "The layout fits.", ()),
+            (MORTY, "--latest-status", "The labels fit.", ("--source", "morty")),
+            (MORTY, "--owner", OWNER.id, ("--source", "morty")),
+        )
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.ANSWERED):
+            # Retain the old Answered state of a record with a read reply.
+            stored = working.replace('state: "Working"\n', f'state: "{state.value}"\n', 1)
+            for caller, option, value, source_options in updates:
+                with self.subTest(state=state.value, caller=caller.name, option=option):
+                    _ = path.write_text(stored)
+                    before = the_list.load(row.keeper, identity)
+                    self.assertIs(before.state, state)
+                    self.assertIs(the_list.unread_update(before), the_list.NoUnreadUpdate.ABSENT)
+                    with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                        self.assertEqual(self.command("update", "--id", identity, option, value, *source_options),
+                                         (0, "", ""))
+                    saved = the_list.load(row.keeper, identity)
+                    self.assertEqual((saved.state, saved.latest_status, saved.owner),
+                                     (state, value if option == "--latest-status" else before.latest_status,
+                                      OWNER.id if option == "--owner" else before.owner))
+                    self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
 
     def test_page_item_actions_save_the_notice_in_the_same_write(self) -> None:
         cases: tuple[tuple[Literal["remove", "park"], the_list.Parking], ...] = (
