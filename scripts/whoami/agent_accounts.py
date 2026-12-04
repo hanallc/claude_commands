@@ -45,6 +45,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib.user_zone import user_zone as setting_zone  # noqa: E402
 from scripts.lib import conf
+from scripts.lib.agent_program import resolve_program
 from scripts.maintenance.schedule import IntervalHistory
 
 if TYPE_CHECKING:
@@ -1020,6 +1021,20 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
                              credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
+def _claude_fable_reset_count(usage: Mapping[str, object]) -> int | None:
+    program = _claude_fields(usage.get("cedar_ember"))
+    grants = program.get("grants")
+    if not isinstance(grants, list) or program.get("ineligible_reason") in ("cli_version", "surface"):
+        return None
+    total = 0
+    for grant in cast(list[object], grants):
+        fields = _claude_fields(grant)
+        count = fields.get("resets_left")
+        if fields.get("gives_back_weekly") is True and type(count) is int:
+            total += count
+    return total
+
+
 def _checked_claude_usage_reset(value: object) -> datetime | None:
     if value is None:
         return None
@@ -1048,6 +1063,39 @@ def _claude_usage_payload(decoded: object) -> dict[str, object]:
         if used is not None and (isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used)):
             raise ValueError("invalid usage percent")
     return usage
+
+
+CLAUDE_USAGE_COMPATIBLE_VERSION = "2.1.334"
+_claude_version_lock = Lock()
+
+
+@lru_cache(maxsize=8)
+def _claude_usage_client_version(program: Path) -> str:
+    try:
+        version = subprocess.run(
+            (str(program), "--version"), stdin=subprocess.DEVNULL, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return CLAUDE_USAGE_COMPATIBLE_VERSION
+    match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?: \(Claude Code\))?", version.stdout.strip())
+    return match[1] if version.returncode == 0 and match is not None else CLAUDE_USAGE_COMPATIBLE_VERSION
+
+
+def _claude_usage_headers(token: str) -> dict[str, str]:
+    version = CLAUDE_USAGE_COMPATIBLE_VERSION
+    try:
+        program = Path(resolve_program("claude", override=os.environ.get("CLAUDE_BIN", ""))).resolve()
+    except (OSError, RuntimeError):
+        pass
+    else:
+        with _claude_version_lock:
+            version = _claude_usage_client_version(program)
+    return {
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": f"claude-cli/{version} (external, cli)",
+    }
 
 
 def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_identity: bool = False) -> Report:
@@ -1121,10 +1169,6 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
             report.usage_read_outcome = UsageReadOutcome.NO_LOGIN_TOKEN
             report.quota_problem = "Weekly quota: not read (no login token; start a Claude session on this account)"
             return report
-        request = urllib.request.Request(
-            "https://api.anthropic.com/api/oauth/usage",
-            headers={"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"},
-        )
         if not report.email:
             raise RuntimeError("usage login unavailable")
         try:
@@ -1137,6 +1181,10 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
                 report.usage_read_outcome = UsageReadOutcome.HELD
                 return report
             report.usage_read_claim = claim
+        request = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage?cedar_ember=1",
+            headers=_claude_usage_headers(token),
+        )
         opened = cast("http.client.HTTPResponse", urllib.request.urlopen(
             request, timeout=conf.read("accounts").whole("claude_usage_timeout_seconds")))
         with opened as response:
@@ -1148,6 +1196,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
         report.claude_credits = claude_credit_usage(usage)
+        report.limit_reset_count = _claude_fable_reset_count(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):
