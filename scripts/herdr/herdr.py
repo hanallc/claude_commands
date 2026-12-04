@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 
 
@@ -497,6 +497,21 @@ def complete_transcript_offset(stream: BinaryIO) -> int:
             return start + newline + 1
         position = start
     return 0
+
+
+def complete_transcript_lines_from_end(stream: BinaryIO) -> Generator[bytes]:
+    """Read complete transcript lines in reverse order."""
+    end = complete_transcript_offset(stream)
+    pending: bytes | None = None
+    while end:
+        start = max(0, end - 65536)
+        _ = stream.seek(start)
+        block = stream.read(end - start)
+        lines = (block[:-1] if pending is None else block + pending).split(b"\n")
+        if start:
+            pending = lines.pop(0)
+        yield from reversed(lines)
+        end = start
 
 
 @dataclass
@@ -5278,6 +5293,23 @@ def codex_resume_thread(pid: int) -> str:
     raise ValueError(launch.reason)
 
 
+_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "-m", "--model",
+                        "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
+                        "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
+_CODEX_SHORT_VALUE_OPTIONS = {"-c", "-m", "-C", "-p", "-s", "-a", "-i"}
+
+
+def codex_option(argument: str, remaining: Iterator[str], *,
+                 extra_value_options: Sequence[str] = ()) -> tuple[str, str]:
+    """Read one Codex argument. Accept separated and attached option values."""
+    name, separator, value = argument.partition("=")
+    if name in _CODEX_VALUE_OPTIONS or name in extra_value_options:
+        return name, value if separator else next(remaining, "")
+    if len(argument) > 2 and argument[:2] in _CODEX_SHORT_VALUE_OPTIONS:
+        return argument[:2], argument[2:].removeprefix("=")
+    return argument, ""
+
+
 def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
     """Classify the launch arguments without requiring a conversation identity."""
     unavailable = f"pid {pid}: Codex launch identity is unavailable"
@@ -5292,18 +5324,9 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
     if is_codex_process(arguments):
         options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
         fresh = True
-        value_options = {"-c", "--config", "--enable", "--disable", "-m", "--model",
-                         "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
-                         "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
-        for option in options:
-            option_name, separator, option_value = option.partition("=")
-            if separator and option_name in value_options:
-                option = option_name
-            elif len(option) > 2 and option[:2] in {"-c", "-m", "-C", "-p", "-s", "-a", "-i"}:
-                option, option_value = option[:2], option[2:].removeprefix("=")
-            elif option in value_options:
-                option_value = next(options, "")
-            if option in value_options:
+        for argument in options:
+            option, option_value = codex_option(argument, options)
+            if option in _CODEX_VALUE_OPTIONS:
                 if not option_value or option_value.startswith("-"):
                     fresh = False
                     unknown = CodexLaunchIdentityUnknown(f"{unavailable}: missing or invalid option value")
