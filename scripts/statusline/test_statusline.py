@@ -923,6 +923,22 @@ class AdhocItemsTests(unittest.TestCase):
                     self.assertEqual(adhoc_items.row("review-session"), "")
             self.assertEqual(adhoc_items.row(""), "")
 
+    def test_zero_removes_the_staff_count_and_its_legacy_file(self) -> None:
+        member = replace(WORKER, current_session=staff.StaffId("review-session"))
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(os.environ, {"HOME": directory, "CLAUDE_CODE_SESSION_ID": member.current_session}),
+              patch.object(staff, "local_by_current_session", return_value=member),
+              patch.object(sys, "argv", ["adhoc_items.py", "0"])):
+            legacy = adhoc_items.count_file(member.current_session)
+            path = adhoc_items.count_file(member.id)
+            path.parent.mkdir(parents=True)
+            _ = legacy.write_text("5", encoding="utf-8")
+            _ = path.write_text("2", encoding="utf-8")
+            adhoc_items.main()
+            self.assertEqual(adhoc_items.row(member.current_session), "")
+            self.assertFalse(legacy.exists())
+            self.assertFalse(path.exists())
+
 
 def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None]) -> dict[str, object]:
     return {"rate_limits": {"five_hour": five_hour, "seven_day": seven_day}}
@@ -1320,11 +1336,19 @@ class RoleTests(ConfiguredShellTests):
                     self.assertNotIn("Review:", "\n".join(other))
 
     def test_a_cleared_session_shows_the_count_kept_under_its_staff_id(self) -> None:
-        cleared = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
-        _ = self.write_staff(OWNER, cleared, WORKER)
+        before = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
+        _ = self.write_staff(OWNER, before, WORKER)
         path = self.home / ".local/state/adhoc_review" / UNIT.id
         path.parent.mkdir(parents=True)
-        _ = path.write_text("3", encoding="utf-8")
+        legacy = path.with_name(before.current_session)
+        _ = legacy.write_text("3", encoding="utf-8")
+        lines = self.command_lines({"session_id": before.current_session})
+        self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
+        self.assertFalse(legacy.exists())
+        self.assertEqual(path.read_text(encoding="utf-8"), "3")
+
+        cleared = replace(before, current_session=staff.StaffId("3b4e6582-7c81-4dd2-bdf4-117fd34d07d0"))
+        _ = self.write_staff(OWNER, cleared, WORKER)
         lines = self.command_lines({"session_id": cleared.current_session})
         self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
 

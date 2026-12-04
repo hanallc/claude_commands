@@ -112,7 +112,7 @@ def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[s
 
 
 def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
-    """The review count of the session, named by the staff id in the record this render already read."""
+    """Read the review count with the staff record for this render."""
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
@@ -120,8 +120,12 @@ def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]
 
         row = members.by_current_session(session_id)
         try:
-            path = adhoc_items.count_file(session_id if row is None else str(row.id))
-        except ValueError:
+            legacy = adhoc_items.count_file(session_id)
+            path = legacy if row is None else adhoc_items.count_file(str(row.id))
+            if legacy != path:
+                sources.watch(legacy)
+                adhoc_items.migrate_count(legacy=legacy, path=path)
+        except (OSError, ValueError):
             sources.complete = False
             return RenderRead(value, sources)
         sources.watch(path)

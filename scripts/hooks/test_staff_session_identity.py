@@ -19,6 +19,7 @@ from scripts.message import review_hold, sessions
 from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
+from scripts.statusline import adhoc_items
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.agents import pane_record
@@ -86,6 +87,30 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             record_start()
+
+    def test_clear_keeps_the_legacy_review_count_and_hold_under_the_staff_id(self) -> None:
+        worker = self.fixture.worker
+        previous = staff.native_id(fixture_runtime_id("before-second-clear"))
+        _ = staff.update_current_session(worker.current_session, previous)
+        legacy_count = adhoc_items.count_file(previous)
+        legacy_count.parent.mkdir(parents=True)
+        _ = legacy_count.write_text("67", encoding="utf-8")
+        reports = write_legacy_hold(Path.home(), previous, 10.0)
+
+        self.record_start()
+
+        current = staff.by_id(worker.id)
+        assert current is not None
+        self.assertEqual(current.current_session, self.fixture.new_id)
+        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
+        self.assertEqual(adhoc_items.count_file(worker.id).read_text(encoding="utf-8"), "67")
+        self.assertFalse(legacy_count.exists())
+        self.assertFalse((legacy_count.parent / ".holds" / f"{previous}.json").exists())
+        key = review_hold.BatchRecipientKey(worker.id)
+        with review_hold.pause_lock(worker.id):
+            batch = review_hold.reserve_producer_batch(key, 15.0)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
     def test_outer_staffed_clear_changes_only_staff_and_keeps_retained_launch_bytes(self) -> None:
         before = self.staff_file.read_bytes()

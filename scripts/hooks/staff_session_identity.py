@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Publish a proved Claude runtime handoff before ordinary launch recording."""
+"""Publish a proved Claude runtime handoff before ordinary launch recording.
+
+Before a clear changes the session ID, move legacy review state to the staff ID.
+Move the count file and import pending review messages into the staff batch.
+"""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -18,6 +22,7 @@ from scripts.agents import pane_record
 from scripts.herdr import pane_launch
 from scripts.message import review_hold, sessions
 from scripts.production import staff
+from scripts.statusline import adhoc_items
 
 
 @dataclass(frozen=True)
@@ -137,6 +142,11 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
     if payload.get("hook_event_name") != "SessionEnd":
         owner = record.by_current_session(proof.old_id)
         if owner is not None and proof.old_id != proof.new_id:
+            try:
+                adhoc_items.migrate_count(legacy=adhoc_items.count_file(proof.old_id),
+                                          path=adhoc_items.count_file(owner.id))
+            except (OSError, ValueError) as error:
+                print(f"staff identity: legacy review count: {error}", file=sys.stderr)
             try:
                 _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
                     str(proof.old_id), release_now=owner.kind != "producer")
