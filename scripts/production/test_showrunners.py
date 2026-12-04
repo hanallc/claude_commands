@@ -845,8 +845,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             delivery = showrunners.tell_others({"self": "skip", "top": "hello", "mid": "hello"}, "notice")
         self.assertEqual(list(delivery.lines), ["told top", "could not tell mid: offline"])
         self.assertEqual(delivery.failed, ("mid",))
-        self.assertEqual(sender.call_args_list, [mock.call("session:top", "notice", "hello", recipient="top", sender="showrunners"),
-                                                 mock.call("session:mid", "notice", "hello", recipient="mid", sender="showrunners")])
+        self.assertEqual(sender.call_args_list, [
+            mock.call("session:top", "notice", "hello", recipient="top", sender="showrunners", once_per_key=False),
+            mock.call("session:mid", "notice", "hello", recipient="mid", sender="showrunners", once_per_key=False),
+        ])
         with self.assertRaises(FrozenInstanceError):
             setattr(delivery, "lines", ())
         with self.assertRaises(FrozenInstanceError):
@@ -861,6 +863,16 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         sent = [json.loads(line) for line in self.sent.read_text().splitlines()]
         self.assertEqual(sent, [["--to", "session:unit-id", "--from", "transfer_unit", "--key", "transfer-key",
                                  "--text", "new production\nkeep running"]])
+
+    def test_once_per_key_tells_the_production_when_the_send_skips_an_accepted_key(self) -> None:
+        skipped = subprocess.CompletedProcess([], 0, "SKIPPED: the earlier copy has durable acceptance\n", "")
+        with (mock.patch.object(showrunners, "current_address", return_value="session:unit-id"),
+              mock.patch.object(subprocess, "run", return_value=skipped) as send):
+            outcome = showrunners.tell("alpha", "notice", "fixture", sender="gate", once_per_key=True)
+        self.assertEqual(outcome, "told alpha")
+        send.assert_called_once()
+        command = cast(list[str], send.call_args.args[0])
+        self.assertIn("--once-per-key", command)
 
     def test_commands_refuse_an_unknown_staff_name(self) -> None:
         self.showrunner("new", running=False)

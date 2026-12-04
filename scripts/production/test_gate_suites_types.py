@@ -1182,7 +1182,7 @@ class MainRedTests(unittest.TestCase):
             self.assertIn("AssertionError: red", text)
             path = self.saved()
             self.assertIn(f"--result {path.stem} --unit UNIT", text)
-            self.assertEqual(notice.call_args.kwargs, {"sender": "gate"})
+            self.assertEqual(notice.call_args.kwargs, {"sender": "gate", "once_per_key": True})
 
             tip = self.commit("tip change", main=False)
             self.run_end(1)

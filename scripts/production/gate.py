@@ -57,7 +57,7 @@ import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPResponse
 import inspect
 from importlib import import_module
 import importlib.util
@@ -3496,11 +3496,19 @@ def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str
     }
 
 
-def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True) -> None:
+def _nightly_outcome(outcome: str, herdr_notice: str) -> str:
+    return f"{outcome}. {herdr_notice}" if herdr_notice else outcome
+
+
+def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True, herdr_notice: str = "") -> None:
     from scripts.production import nightly_run
-    nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
-        "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
-        **nightly_check_values(result, tests_due=tests_due)})
+
+    def values() -> dict[str, str]:
+        checks = nightly_check_values(result, tests_due=tests_due)
+        checks["outcome"] = _nightly_outcome(checks["outcome"], herdr_notice)
+        return {"branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"), **checks}
+
+    nightly_run.send_push(args.merge_branch, "nightly.result", values)
 
 
 @dataclass(frozen=True)
@@ -3557,6 +3565,7 @@ class NightlyRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     delivery: NightlyPushPending | NightlyPushAccepted = NightlyPushPending()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
+    herdr_notice: str = ""
 
 
 @contextmanager
@@ -3634,13 +3643,14 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
+    herdr_notice = saved.get("herdr_notice")
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
         record.assignment(saved),
         NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
         # A result saved before the owner alert existed has no alert table.
-        record.alert(saved.get("alerted", {})))
+        record.alert(saved.get("alerted", {})), herdr_notice if isinstance(herdr_notice, str) else "")
 
 
 def nightly_time(at: str) -> str:
@@ -3654,7 +3664,7 @@ def send_nightly_red(directory: Path, result: NightlyRedResult, assignment: Nigh
     if isinstance(result.delivery, NightlyPushAccepted) or conf.read("gate").text("nightly_result_push") == "off":
         return False
     values = dict(branch=result.branch, time=nightly_time(result.finished),
-                  types=result.types, tests=result.tests, outcome="failed")
+                  types=result.types, tests=result.tests, outcome=_nightly_outcome("failed", result.herdr_notice))
     if isinstance(result.received, NightlyNoticeReceived):
         row = staff.snapshot().by_id(staff.StaffId(assignment.unit))
         rendered = push_texts.render("nightly.assigned", **values, unit=row.name if row is not None else assignment.unit,
@@ -3760,10 +3770,22 @@ class MainRedClosed:
 
 
 @dataclass(frozen=True)
-class MainRedNotice:
+class MainRedNoticeLegacy:
+    """The record has no first notice outcome."""
+
+
+@dataclass(frozen=True)
+class MainRedNoticeNeedsDelivery:
     change: str
-    first_outcome: str = "pending"
-    accepted: bool = False
+    first_failure: str = ""
+
+
+@dataclass(frozen=True)
+class MainRedNoticeAccepted:
+    first_outcome: str
+
+
+type MainRedNotice = MainRedNoticeLegacy | MainRedNoticeNeedsDelivery | MainRedNoticeAccepted
 
 
 @dataclass(frozen=True)
@@ -3781,27 +3803,40 @@ class MainRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     closed: MainRedOpen | MainRedClosed = MainRedOpen()
-    notice: MainRedNotice | None = None
+    notice: MainRedNotice = MainRedNoticeLegacy()
 
 
 def save_main_red(directory: Path, result: MainRedResult) -> None:
     write_text_atomic(directory / f"{result.id}.json", json.dumps(asdict(result)) + "\n")
 
 
+def _read_main_red_notice(record: SavedRedRecord, value: object) -> MainRedNotice:
+    if value is None:
+        return MainRedNoticeLegacy()
+    notice = record.table(value)
+    if not notice:
+        return MainRedNoticeLegacy()
+    if "accepted" in notice:
+        first = record.text(notice, "first_outcome")
+        if notice["accepted"] is True:
+            return MainRedNoticeAccepted(first)
+        return MainRedNoticeNeedsDelivery(record.text(notice, "change"), "" if first == "pending" else first)
+    if "change" in notice:
+        failure = notice.get("first_failure")
+        return MainRedNoticeNeedsDelivery(record.text(notice, "change"), failure if isinstance(failure, str) else "")
+    return MainRedNoticeAccepted(record.text(notice, "first_outcome"))
+
+
 def read_main_red(path: Path) -> MainRedResult:
     record = SavedRedRecord(path, "main red result")
     saved = record.table(cast(object, json.loads(path.read_text())))
     closed = record.table(saved.get("closed"))
-    notice = saved.get("notice")
-    notice_fields = record.table(notice) if notice is not None else {}
     return MainRedResult(record.identity(saved), record.text(saved, "module"), record.text(saved, "commit"),
         record.text(saved, "tree"), record.text(saved, "latest"), record.at(saved, "finished"),
         record.text(saved, "team"), record.lines(saved, "lines"), record.assignment(saved),
         record.alert(saved.get("alerted")),
         MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen(),
-        MainRedNotice(record.text(notice_fields, "change"), record.text(notice_fields, "first_outcome"),
-                      notice_fields.get("accepted") is True)
-        if notice is not None else None)
+        _read_main_red_notice(record, saved.get("notice")))
 
 
 @dataclass(frozen=True)
@@ -3894,19 +3929,20 @@ def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
 def _send_main_red_notice(directory: Path, result: MainRedResult) -> MainRedResult:
     """Send a pending first notice and save its delivery outcome."""
     notice = result.notice
-    if (notice is None or notice.accepted
+    if (not isinstance(notice, MainRedNoticeNeedsDelivery)
             or not isinstance(result.closed, MainRedOpen) or not isinstance(result.assignment, NightlyFixUnassigned)):
         return result
     try:
-        outcome = showrunners.tell(result.team, f"main-red:{result.tree[:12]}:{result.module}",
-            f"Test module {result.module} is red on main at commit {result.commit[:10]}. {notice.change}\n"
-            + "\n".join(result.lines)
-            + f"\nAssign the fix, then run gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
+        text = (f"Test module {result.module} is red on main at commit {result.commit[:10]}. {notice.change}\n"
+                + "\n".join(result.lines)
+                + f"\nAssign the fix, then run gate.py nightly-assigned --result {result.id} --unit UNIT.")
+        key = f"main-red:{result.tree[:12]}:{result.module}"
+        outcome = showrunners.tell(result.team, key, text, sender="gate", once_per_key=True)
     except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         outcome = f"could not tell {result.team}: {error}"
-    first_outcome = outcome if notice.first_outcome == "pending" else notice.first_outcome
-    # showrunners.tell reports "told" for both sent and kept notices.
-    updated = replace(notice, first_outcome=first_outcome, accepted=outcome == f"told {result.team}")
+    first_outcome = notice.first_failure or outcome
+    updated = (MainRedNoticeAccepted(first_outcome) if outcome == f"told {result.team}"
+               else replace(notice, first_failure=first_outcome))
     if updated != notice:
         result = replace(result, notice=updated)
         save_main_red(directory, result)
@@ -3944,7 +3980,7 @@ def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bo
             continue
         identity = hashlib.sha256(f"{item.module}\n{run.tree}\n{now}".encode()).hexdigest()[:24]
         result = MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines,
-                               notice=MainRedNotice(item.change))
+                               notice=MainRedNoticeNeedsDelivery(item.change))
         save_main_red(directory, result)
         _ = _send_main_red_notice(directory, result)
 
@@ -4256,7 +4292,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, result_id: str, type_fail
 
 def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
                      type_failures: Sequence[GateJobResult] = (), result_id: str = "",
-                     author_notices: Sequence[str] = (), types_only: bool = False,
+                     author_notices: Sequence[str] = (), types_only: bool = False, herdr_notice: str = "",
                      ) -> NightlyNoticeReceived | NightlyNoticeUnreceived:
     from scripts.production import change_review
     requires_full = not types_only and (bool(failed) or not type_failures)
@@ -4291,6 +4327,8 @@ def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
                         detail += "\n" + summaries[-1]
                 if author_notices:
                     detail += "\n" + _nightly_diagnostic_excerpt(author_notices, limit)
+        if herdr_notice:
+            detail += "\n" + herdr_notice
         if result_id:
             detail += f"\nAssign the fix, then run gate.py nightly-assigned --result {result_id} --unit UNIT."
         owner = nightly_owner_name(args)
@@ -4315,7 +4353,7 @@ def nightly_failures(run: GateRun) -> tuple[list[GateJobResult], list[str]]:
 
 
 def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, run: GateRun, owner: str, *,
-                       types_only: bool = False) -> None:
+                       types_only: bool = False, herdr_notice: str = "") -> None:
     """Save the red result, send each unit its type errors, tell the owner, and send the push once assigned."""
     type_failures, failed = nightly_failures(run)
     at = datetime.now(UTC).isoformat()
@@ -4323,7 +4361,8 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
     values = nightly_check_values(run, tests_due=not types_only)
     failures = tuple(line for job in run.jobs if job.returncode
                      for line in (f"{job.suite}/{job.module}", *job.output.splitlines()))
-    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, values["types"], values["tests"])
+    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, values["types"], values["tests"],
+                              herdr_notice=herdr_notice)
     with nightly_red_lock(wait=True) as directory:
         save_nightly_red(directory, result)
         notices = _notify_nightly_type_authors(repo, commit, identity, type_failures,
@@ -4332,7 +4371,7 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
         received = tell_nightly_red(args, tree, [*failed, run.time_limit_report] if run.time_limit_report else failed,
                                     type_failures=type_failures, author_notices=notices.details,
                                     result_id=identity if isinstance(assignment, NightlyFixUnassigned) else "",
-                                    types_only=types_only)
+                                    types_only=types_only, herdr_notice=herdr_notice)
         result = replace(result, received=received, assignment=assignment)
         save_nightly_red(directory, result)
         if isinstance(assignment, NightlyFixAssigned):
@@ -4483,22 +4522,24 @@ def launch_nightly(args: GateArguments) -> int:
     return status
 
 
-def report_nightly_herdr_rules(clone: Path) -> None:
-    """Report a change to the saved Herdr rules in the nightly log."""
+def report_nightly_herdr_rules(clone: Path) -> str:
+    """Log the comparison and return a short notice for the result."""
     manifest = Path("scripts/herdr/saved_detection_rules")
     try:
         saved = (clone / manifest).read_bytes()
     except OSError as error:
         print(f"Nightly notice: could not read the saved Herdr detection rules: {error}", flush=True)
-        return
+        return ""
     try:
         with cast(HTTPResponse, request.urlopen("https://herdr.dev/agent-detection/claude.toml", timeout=10)) as response:
             current = response.read()
-    except (OSError, HTTPException) as error:
+    except Exception as error:
         print(f"Nightly notice: could not download the Herdr detection rules: {error}", flush=True)
-        return
+        return "Herdr download failed."
     if current != saved:
         print(f"Nightly notice: Herdr detection rules differ from {manifest}.", flush=True)
+        return "Herdr rules changed."
+    return ""
 
 
 def nightly(args: GateArguments, clone: Path) -> int:
@@ -4511,6 +4552,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
     owns_nightly = False
+    herdr_notice = ""
     try:
         with cancellation.deferred_stops():
             if descriptor := os.environ.pop(_NIGHTLY_START_FD_ENV, ""):
@@ -4532,12 +4574,12 @@ def nightly(args: GateArguments, clone: Path) -> int:
             print(f"Nightly suite runner failed: {error}", flush=True)
             run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
                                         kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
-        report_nightly_herdr_rules(clone)
+        herdr_notice = report_nightly_herdr_rules(clone)
         marker = gate_state_dir() / "full-required"
         if run.passed:
             marker.unlink(missing_ok=True)
             result_sent = True
-            push_nightly_result(args, run)
+            push_nightly_result(args, run, herdr_notice=herdr_notice)
             record_main_red(clone, run)
             return 0
         type_failures, failed = nightly_failures(run)
@@ -4555,12 +4597,12 @@ def nightly(args: GateArguments, clone: Path) -> int:
         else:
             marker.unlink(missing_ok=True)
         result_sent = True
-        report_nightly_red(args, clone, commit, tree, run, owner)
+        report_nightly_red(args, clone, commit, tree, run, owner, herdr_notice=herdr_notice)
         record_main_red(clone, run, owner_told=True)
         return 1
     except (Exception, KeyboardInterrupt) as error:
         if not result_sent and isinstance(run, GateRun) and run.passed:
-            push_nightly_result(args, run)
+            push_nightly_result(args, run, herdr_notice=herdr_notice)
         elif owns_nightly and not result_sent and not isinstance(run, GateRun):
             reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
             nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))

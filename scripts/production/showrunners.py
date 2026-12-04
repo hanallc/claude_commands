@@ -23,8 +23,9 @@ from typing import NamedTuple, TypedDict, cast, override
 from scripts.lib.atomic_file import write_bytes_atomic
 
 from scripts.lib import conf as tunables
+from scripts.lib.process_failure import failure_detail
 from scripts.lib.showrunner_state import state_root
-from scripts.message import session_send
+from scripts.message import send_result, session_send
 
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
 SESSIONS = Path(os.environ.get("SHOWRUNNERS_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
@@ -523,27 +524,32 @@ class NoticeDelivery:
 
 
 def send_to_address(address: str, key: str, text: str, *, recipient: str,
-                    sender: str = "showrunners") -> NoticeDelivery:
+                    sender: str = "showrunners", once_per_key: bool = False) -> NoticeDelivery:
     """Send to a known session address with the same report as production notices."""
+    once = ("--once-per-key",) if once_per_key else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, send_script=SEND), capture_output=True, text=True, check=False)
-    if sent.returncode != 0:
-        return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
-                              failed=(recipient,))
-    return NoticeDelivery((f"told {recipient}",))
+                           *once, "--text", text, send_script=SEND), capture_output=True, text=True, check=False)
+    delivered = sent.returncode == 0
+    if once_per_key:
+        delivered = send_result.delivered_or_kept(sent.returncode, sent.stdout, accept_skipped=True)
+    if delivered:
+        return NoticeDelivery((f"told {recipient}",))
+    detail = failure_detail(sent) if once_per_key else sent.stderr.strip() or f"send.py exited {sent.returncode}"
+    return NoticeDelivery((f"could not tell {recipient}: {detail}",), failed=(recipient,))
 
 
-def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> NoticeDelivery:
+def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners",
+            once_per_key: bool = False) -> NoticeDelivery:
     """Resolve a production's current address and report whether its notice failed."""
     address = current_address(production_name)
     if not address:
         return NoticeDelivery((f"{production_name} is not running: tell it when it starts",))
-    return send_to_address(address, key, text, recipient=production_name, sender=sender)
+    return send_to_address(address, key, text, recipient=production_name, sender=sender, once_per_key=once_per_key)
 
 
-def tell(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> str:
+def tell(production_name: str, key: str, text: str, *, sender: str = "showrunners", once_per_key: bool = False) -> str:
     """Send one line and preserve the existing human-readable delivery report."""
-    return deliver(production_name, key, text, sender=sender).lines[0]
+    return deliver(production_name, key, text, sender=sender, once_per_key=once_per_key).lines[0]
 
 
 def tell_others(texts: dict[str, str], key: str) -> NoticeDelivery:

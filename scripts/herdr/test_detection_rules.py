@@ -215,33 +215,33 @@ class HerdrMatcherTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root),
-            "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_STATE_HOME": str(self.root / "state"),
             "XDG_DATA_HOME": str(self.root / "data"),
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "XDG_RUNTIME_DIR": str(self.root / "runtime"),
         }))
-        remote_file = detection_rules.remote_path()
-        remote_file.parent.mkdir(parents=True)
-        _ = remote_file.write_text(REMOTE, encoding="utf-8")
-        override_file = detection_rules.override_path()
-        override_file.parent.mkdir(parents=True)
-        _ = override_file.write_text(detection_rules.built_rules(REMOTE), encoding="utf-8")
+        for fixed, rules in ((False, REMOTE), (True, detection_rules.built_rules(REMOTE))):
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config_path(fixed))}):
+                override_file = detection_rules.override_path()
+                override_file.parent.mkdir(parents=True)
+                _ = override_file.write_text(rules, encoding="utf-8")
+
+    def config_path(self, fixed: bool) -> Path:
+        return self.root / ("fixed" if fixed else "baseline")
 
     def state(self, screen: list[str], *, fixed: bool) -> str:
         path = self.root / "screen.txt"
         _ = path.write_text("\n".join(screen) + "\n", encoding="utf-8")
-        environment = dict(os.environ)
-        if not fixed:
-            environment["XDG_CONFIG_HOME"] = str(self.root / "empty_config")
-        result = subprocess.run([cast(str, HERDR), "agent", "explain", "--file", str(path), "--agent", "claude"],
-                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env=environment, check=True)
-        manifest = detection_rules.override_path() if fixed else detection_rules.remote_path()
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config_path(fixed))}):
+            manifest = detection_rules.override_path()
+            result = subprocess.run([cast(str, HERDR), "agent", "explain", "--file", str(path), "--agent", "claude"],
+                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=True)
         self.assertIn(f"{manifest} ", result.stdout)
         return next(line for line in result.stdout.splitlines() if line.startswith("state:")).removeprefix("state: ")
 
     def test_a_dialog_under_a_stray_rule_reads_blocked(self) -> None:
         self.assertEqual(self.state(STRAY_RULE_DIALOG, fixed=False), "idle")
+        self.assertFalse(detection_rules.remote_path().exists())
         self.assertEqual(self.state(STRAY_RULE_DIALOG, fixed=True), "blocked")
 
     def test_a_plain_dialog_and_an_idle_box_keep_their_states(self) -> None:
