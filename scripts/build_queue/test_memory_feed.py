@@ -1640,6 +1640,18 @@ document.getElementById("result").textContent =
                 tips, _table = self.render_assignment_table(payload)
                 self.assertIn(because, "\n".join(tips["waiters"][0]))
 
+    def test_a_missing_aws_lane_keeps_its_setting_in_the_hover_details(self) -> None:
+        local, _, aws = gate_candidates(placement.AllowedHost())
+        missing = target_config.MissingLane("lanes.claude-aws.claude_commands")
+        for reason in (missing.reason(), f"/fixture/build_targets.conf: {missing.key}='<missing>': key is missing"):
+            with self.subTest(reason=reason):
+                excluded = replace(aws, eligibility=placement.FixedExclusion(reason))
+                page = self.placement_wait_page("/fixture/claude_commands", (local, excluded))
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                tips, _ = self.render_assignment_table(payload)
+                hover = "\n".join(tips["waiters"][0])
+                self.assertIn(f"AWS: no lane set\nDetails\n{missing.key} in build_targets.conf", hover)
+
     def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
         reason = "held by submitting-session hana run (cleanup)"
         candidate = placement.CandidateEligibility(
@@ -2287,7 +2299,7 @@ document.getElementById("result").textContent =
     def scaler_type_fixture(self, command: tuple[str, ...] = ("gate.py",)
                             ) -> tuple[admission_records.QueueRead, gate_dispatch.GateDispatchRecord]:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-            "instance_types.default=c7a.4xlarge m7a.8xlarge\ninstance_types.allowed_for_testing=c7a.8xlarge\n")
+            "machines=c7a.4xlarge cpu 16, m7a.8xlarge cpu 32, c7a.8xlarge cpu 32\ntest_machines=g6.2xlarge gpu 8\n")
         base = reservation_reading()
         now = base.explanation.now
         folder = "/fixture/claude_commands"
@@ -2512,7 +2524,7 @@ document.getElementById("result").textContent =
 
     def test_gpu_launch_type_does_not_require_the_box_request(self) -> None:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-            'gpu_instance_types=g4dn.2xlarge\nhana_gpu_instance_types=g6.2xlarge\n'
+            'machines=c7a.4xlarge cpu 16\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
             + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n')
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
         now = int(reading.explanation.now)
@@ -2834,7 +2846,7 @@ document.getElementById("result").textContent =
 
     def legacy_gate_fixture(self) -> tuple[wire.CloudQueueRead, ledger.GateWorkerOwner, Path]:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-                                 "log_push_s=5\ninstance_types.default=c7a.8xlarge c7a.4xlarge\n")
+                                 "log_push_s=5\nmachines=c7a.8xlarge cpu 32, c7a.4xlarge cpu 16\ntest_machines=g6.2xlarge gpu 8\n")
         _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\n")
         reading = cloud_reading(captured_reading())
         cloud = reading.cloud[0]
@@ -6292,9 +6304,7 @@ const refresh = createPageRefresh(tick);
         for limited in (True, False):
             with self.subTest(limited=limited), AdmissionFixture() as fixture:
                 if limited:
-                    config = fixture.root / "build_admission.conf"
-                    _ = config.write_text(config.read_text()
-                        + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
+                    _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
                     _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
                     fixture.allow_next_start()
                     expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
@@ -6351,15 +6361,47 @@ const refresh = createPageRefresh(tick);
             with self.subTest(display="caller"):
                 self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
+    def test_verify_wait_with_a_closed_natedev_lane_lists_the_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
+        from scripts.mac_test import eligibility
+
+        with PlacementFixture() as fixture:
+            fixture.configure(slot_gap_seconds=60)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\n")
+            _ = fixture.run_pass()
+            fixture.clock.advance(1)
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            request = replace(step,
+                identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)),
+                constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("repository lane is closed"))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
+            snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots),
+                  mock.patch.object(build_targets, "step_policy",
+                                    return_value=eligibility.KnownRepository("fixture", str(fixture.root)))):
+                page = memory_feed.reading()
+            row, = page["waiters"]
+            self.assertEqual(row["pid"], request.owner.pid)
+            self.assertEqual(row.get("runs_on"), "mac")
+            self.assertEqual(row.get("targets"), ["mac"])
+
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
             fixture.configure(slot_gap_seconds=60)
-            config = fixture.root / "build_admission.conf"
-            _ = config.write_text(config.read_text() + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=0\nmax_runs.exempt_unit=natemerge\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
             _ = fixture.run_pass()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected")))
+            fixture.allow_next_start()
             fixture.clock.advance(1)
             step = placement_request(fixture)
             busy = placement.TemporaryExclusion("busy")
@@ -6382,7 +6424,7 @@ const refresh = createPageRefresh(tick);
             assert isinstance(view, wire.ViewReply)
             waiting, = view.reading.view.waiting
             assert isinstance(waiting.reason, admission_records.HeadAdmissionStatus), waiting.reason
-            limit = admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host)
+            limit = admission_records.RunLimitWait(1, 1, "fixture", fixture.server.host)
             self.assertEqual(waiting.reason.cause, limit)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
             snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
@@ -6941,17 +6983,15 @@ const refresh = createPageRefresh(tick);
         )
 
         with PlacementFixture() as fixture:
-            fixture.configure(cloud_gate_slots=8)
-            path = fixture.root / "build_admission.conf"
-            host = conf.host_key_name(fixture.server.host)
-            with path.open("a") as settings:
-                _ = settings.write(f"\nmax_runs.{host}.claude_commands=1\nmax_runs.exempt_unit=natemerge\n")
+            fixture.configure_cloud_lanes(8)
+            path = fixture.root / "build_targets.conf"
             scaler = register_scaler(fixture)
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf",
-                f"enabled={'off' if mode == 'off' else 'on'}\n# whole: 1..\nslots=1\n")
+            _ = write_config_fixture(path, "lanes.natedev.claude_commands=1\nlanes.exempt_unit=natemerge\n")
             for _slot in range(8):
                 cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
                 _ = only_admitted(fixture.server.handle_request(cloud))
+            if mode == "off":
+                _ = write_config_fixture(path, f"enabled.{scaler.destination.target}=off\n")
             blocker = fixture.request(step="test-affected")
             blocker = replace(blocker, profile=replace(blocker.profile, repo="claude_commands"))
             grant = only_admitted(fixture.server.handle_request(blocker))
@@ -7085,8 +7125,8 @@ const refresh = createPageRefresh(tick);
                 limits = page.get("build_limits")
                 assert limits is not None
                 self.assertEqual(limits.mac.state, "Held")
-                hana = next(row.mac for row in limits.repositories if row.name == "hana")
-                self.assertEqual((hana.used, hana.limit), (0, 1))
+                self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
+                                 [("hana", 0, 1), ("fixture", None, None)])
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
@@ -7158,13 +7198,15 @@ const refresh = createPageRefresh(tick);
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
-    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False) -> memory_feed.MemoryPage:
+    def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
+                         aws_gpu_running: bool = False) -> memory_feed.MemoryPage:
         names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
-        settings = conf.path("build_admission")
-        original = settings.read_text()
-        _ = write_config_fixture(settings, "".join(f"# whole: 1..\nmax_runs.natedev.{name}=1\n" for name in names[:3])
-            + f"# whole: 1..\ngpu_test_slots={gpu_slots}\n# whole: 1..\ncloud_gate_slots=8\n"
-            + "# whole: 1..\nmax_runs.natedev.nateroids.mac=5\n")
+        settings = conf.path("build_targets")
+        original = settings.read_bytes() if settings.exists() else None
+        _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
+            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=unlimited\n"
+            + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
+            + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
         try:
             base = captured_reading()
             policy = replace(base.explanation.policy,
@@ -7187,10 +7229,25 @@ const refresh = createPageRefresh(tick);
                 identity=replace(template.identity, folder=f"/fixture/{name}", session_id=f"cloud-{index}"))
                 for index, name in enumerate(("claude_commands", "cargo-liner")))
             reading = replace(cloud, cloud=cloud_runs, cloud_slots=8, cloud_slots_used=4)
+            if aws_gpu_running:
+                step = admission_records.RunningStep("hana-gpu-session", "Hana GPU tests", "nextest", "/fixture/hana",
+                    0, admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+                    pid=admission_records.PidNotRecorded(), started_at=inputs.now - 60,
+                    assignment_host="hana-gpu", assignment_target="hana-gpu")
+                clippy = replace(step, session_id="hana-clippy-session", session_name="Hana Clippy", step="clippy")
+                steps = (step, clippy)
+                runs = tuple(admission_records.ExplainedRunningStep(work, admission_records.AdmissionTimeNotRecorded(),
+                    0, 0, 0, owner=work.session_id) for work in steps)
+                reading = replace(reading, view=replace(reading.view, running=steps),
+                    explanation=replace(reading.explanation, running=runs))
+            gpu_claims = int(aws_gpu_running)
             background = limits_view.Background(frozenset(origins.values()),
                 limits_view.Metric("money", 2.0, 50.0, "USD"),
-                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),), aws_targets=frozenset({"hana-gpu"}),
-                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}))
+                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),),
+                aws_targets=frozenset({"hana-gpu"}),
+                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}),
+                hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4),
+                    limits_view.HanaGpuClaims(2 * gpu_claims, gpu_claims)))
             mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
             mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
                                          claims_readable=True)
@@ -7204,7 +7261,10 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(target_availability, "read_snapshots", return_value=snapshots)):
                 return memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
         finally:
-            _ = settings.write_text(original)
+            if original is None:
+                settings.unlink(missing_ok=True)
+            else:
+                _ = settings.write_bytes(original)
 
     def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
         page = self.lane_limits_page()
@@ -7213,29 +7273,41 @@ const refresh = createPageRefresh(tick);
         self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
                                     for name, setting in rows.items()}
                           for machine, rows in limits.lane_settings.items()}, {
-            "natedev": {"claude_commands": ("max_runs.natedev.claude_commands", "1", "1", None),
-                        "hana": ("max_runs.natedev.hana", "1", "1", None),
-                        "cargo-liner": ("max_runs.natedev.cargo-liner", "1", "1", None),
-                        "hana GPU tests": ("gpu_test_slots", "4", "1", None)},
-            "aws": {"claude_commands": ("cloud_gate_slots", "8", "1", None)},
+            "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
+                        "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "hana": ("lanes.natedev.hana", "1", "0", None),
+                        "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
+            "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
+                    "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
         })
         self.assertIsNotNone(limits.aws_hana_gpu)
         self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
         self.assertEqual([row.name for row in limits.repositories],
                          ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
 
+    def test_aws_gpu_run_does_not_change_the_cpu_lane(self) -> None:
+        page = self.lane_limits_page(aws_gpu_running=True)
+        limits = page.get("build_limits")
+        assert limits is not None and limits.aws_hana_gpu is not None
+        self.assertEqual(sum(row.get("assignment_target") == "hana-gpu" for row in page["walk"]), 2)
+        cpu = next(row.aws for row in limits.repositories if row.name == "hana")
+        self.assertEqual(limits.aws_hana_gpu.used, 1)
+        self.assertEqual((cpu.used, cpu.limit), (1, 1))
+
     def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
-        path = conf.path(limits_view.ADMISSION_SETTINGS)
-        original = path.read_bytes()
-        self.addCleanup(path.write_bytes, original)
-        _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=4\n")
+        path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
+        if path.exists():
+            self.addCleanup(path.write_bytes, path.read_bytes())
+        else:
+            self.addCleanup(path.unlink, missing_ok=True)
+        _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=4\n")
         with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
             first = memory_feed.read_lane_settings()
             self.assertIs(memory_feed.read_lane_settings(), first)
             make_map.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=3\n")
+            _ = write_config_fixture(path, "lanes.natedev.hana.gpu_tests=3\n")
             second = memory_feed.read_lane_settings()
             self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
             self.assertEqual(make_map.call_count, 2)
@@ -7243,7 +7315,7 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(memory_feed.read_lane_settings(), {})
 
     def test_build_limits_disables_an_invalid_live_value(self) -> None:
-        limits = self.lane_limits_page(gpu_slots=0).get("build_limits")
+        limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
         assert limits is not None
         self.assertNotIn(limits_view.HANA_GPU_TESTS, limits.lane_settings["natedev"])
         hana = next(row for row in limits.repositories if row.name == "hana")
@@ -8166,6 +8238,7 @@ const refresh = createPageRefresh(tick);
                                             (), total=64 * gib, ci_use=2 * gib, agent_swap_demand=2 * gib)
 
     def test_swap_share_tracks_the_configured_policy(self) -> None:
+        _ = write_config_fixture(self.root / 'build_targets.conf', '')
         for share in (20, 65):
             with self.subTest(share=share):
                 _ = write_config_fixture(self.root / "build_admission.conf", f"agent_swap_share_percent={share}\n")
@@ -9636,6 +9709,8 @@ def write_browser_fixture(folder: Path) -> None:
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
         pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
+            fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
         pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
             fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))

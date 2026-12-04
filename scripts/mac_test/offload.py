@@ -4910,6 +4910,8 @@ def claimed_run(
                     break
                 if isinstance(permission.permission, placement.PermissionConsumed):
                     break
+                if isinstance(permission.permission, placement.NoLaunchPermission) and permission.reason == "off":
+                    return declined("off", started)
                 if (not isinstance(permission.state, placement.CurrentAssignment)
                         or not isinstance(permission.permission, placement.PermissionAvailable)):
                     return declined("state", started)
@@ -5666,8 +5668,14 @@ def run_offload(
         if not isinstance(executable, claim_state.MacRepositoryIdentity):
             return declined(claim_state.MAC_HISTORY_KEY_UNAVAILABLE if config.enabled else "off", started)
         mac_repository = policy_repository = executable
+    switch_check = target_config.MacSwitchCheck.BEFORE_CLAIM
+    # An assigned start requires permission from admission after the claim.
+    if (isinstance(request.placement, AssignedOffloadRequest)
+            and request.placement.assignment.destination.provider == "mac"
+            and request.placement.assignment.destination.target == (request.target or "mac")):
+        switch_check = target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
     decision = eligibility.mac_step_eligibility(config, request.repo_root, request.package, request.verb,
-                                               request.target, kind=request.kind, mac_repository=policy_repository)
+        request.target, kind=request.kind, mac_repository=policy_repository, switch_check=switch_check)
     if isinstance(decision, IneligibleMacStep):
         return declined(decision.reason, started)
     repository = decision
@@ -6317,7 +6325,7 @@ def main() -> int:
         return write_result(declined(eligibility.LINUX_SSH_OFFLOAD_REFUSED, time.monotonic()),
                             request.result, request.last_decline, request.verb, request.target, fetch=request.fetch)
     config: OffloadConfig | hana.HanaControlTransport = (transport if isinstance(transport, hana.HanaControlTransport)
-        else eligibility.read_config(Path(settings)) if settings else eligibility.read_config())
+        else eligibility.read_config(Path(settings), target=target.name) if settings else eligibility.read_config())
     if isinstance(request.placement, AssignedOffloadRequest):
         request = replace(request, slot=request.placement.assignment.destination.slot or 1)
     controller = ProcessController()

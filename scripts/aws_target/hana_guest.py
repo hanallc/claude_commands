@@ -37,10 +37,10 @@ class PermitWindow:
     permit_max_seconds: int
 
 
-def read_permit_window(configuration: conf.ConfigRead, *, recover_invalid: bool = True) -> PermitWindow:
+def read_permit_window(configuration: conf.ConfigRead, *, enabled: bool, recover_invalid: bool = True) -> PermitWindow:
     from scripts.lib import conf
 
-    return PermitWindow(configuration.value('enabled', conf.on_off, recover_invalid=recover_invalid),
+    return PermitWindow(enabled,
                         configuration.value('permit_max_seconds', conf.positive_whole, recover_invalid=recover_invalid))
 
 
@@ -70,11 +70,11 @@ def decode_settings(values: Mapping[str, object]) -> SafetySettings:
     return SafetySettings(enabled, **numbers)
 
 
-def read_settings(configuration: conf.ConfigRead, *, recover_invalid: bool = True) -> SafetySettings:
-    """Read Hana settings without reading deployment or credential files."""
+def read_settings(configuration: conf.ConfigRead, *, enabled: bool, recover_invalid: bool = True) -> SafetySettings:
+    """Combine guest safety settings with the resolved target switch."""
     from scripts.lib import conf
 
-    permit = read_permit_window(configuration, recover_invalid=recover_invalid)
+    permit = read_permit_window(configuration, enabled=enabled, recover_invalid=recover_invalid)
     values: dict[str, object] = {'enabled': permit.enabled, 'permit_max_seconds': permit.permit_max_seconds}
     for key in ('guard_grace_seconds', 'watchdog_check_seconds', 'step_cpu_limit',
                 'step_memory_gib', 'mount_timeout_seconds'):

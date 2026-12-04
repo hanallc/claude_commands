@@ -2249,7 +2249,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         run = wire.RunIdentity(owner.pid, owner.start_time)
     if isinstance(profile, InferProfileAtUse):
         profile = records.INFER_FROM_ARGV
-    config = records.read_memory_config()
+    config = records.read_memory_config(registry=records.StepRequestWithoutLocalLanes())
     estimate = step_estimator.step_estimate(argv, cwd, profile, lambda: datetime.fromtimestamp(CLOCK.now(), UTC),
                                   store.root(), config.policy, first_peak_bytes=config.program_first_peaks["cargo"],
                                   build_history_generation=lambda: build_history_generation(config))

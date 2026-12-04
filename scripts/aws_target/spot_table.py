@@ -9,8 +9,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, cast
 
-from scripts.aws_target import ledger, run_cost
-from scripts.aws_target.config import allowed_gate_types
+from scripts.aws_target import ledger, machines, run_cost
 from scripts.aws_target.aws_target import SnapshotFailure, gpu_price_sizes, hours_check_scope, largest_gate_vcpus, read_snapshot, snapshot_failures
 from scripts.aws_target.quota_requests import RegionalQuotaRequests, snapshot_quota_requests
 from scripts.lib import conf
@@ -161,7 +160,7 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
     values = conf.read_or_repository('cloud_gate')
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-    standard = tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'))))
+    standard = machines.listed('cpu', values)
     gpu = tuple(size for size in gpu_price_sizes(values) if size not in standard)
     document = read_snapshot(directory)
     readings = {ledger.text(row, 'region'): row for row in ledger.rows(document, 'regions')} if 'regions' in document else {}
