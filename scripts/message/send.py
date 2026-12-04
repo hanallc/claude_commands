@@ -7058,10 +7058,10 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
         state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
         queued = director_batch_queues(session, owner, batch.receipt)
         if queued:
-            if not isinstance(owner, review_hold.NoDirectorBatchOwner) and staff.authority_snapshot().by_id(owner) is None:
-                return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
             sync_folder(STATE / "queue")
             record_once_locked((batch.receipt,))
+            if not isinstance(owner, review_hold.NoDirectorBatchOwner) and staff.authority_snapshot().by_id(owner) is None:
+                return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
             return RepeatAccepted(ONCE_ACCEPTED)
         if state.get("once_accepted") or state.get("once_confirmed"):
             return RepeatAccepted(ONCE_ACCEPTED)

@@ -3517,7 +3517,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(send.pending(f"session:{session}"), "")
                 self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(member.id))), [])
 
-        for boundary in ("publication", "recovery", "archive"):
+        for boundary in ("publication", "recovery", "archive", "sync", "receipt"):
             with self.subTest(retirement=boundary):
                 session = f"retire-at-{boundary}"
                 sender = f"sender-{boundary}"
@@ -3534,6 +3534,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 key = review_hold.BatchRecipientKey.director(session)
                 batch = review_hold.reserve_producer_batch(key, send.now().timestamp(), force=True)
                 assert isinstance(batch, review_hold.ReservedMessageBatch)
+                receipt = batch.receipt
                 self.session(current, current)
                 self.staff_rows[current] = replace(original_sender, current_session=staff.StaffId(current))
                 self.staff_rows[sender] = replace(original_sender, id=staff.StaffId(f"replacement-{boundary}"),
@@ -3542,17 +3543,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 queue = send.queue_path(send.staff_queue_key(director.id))
                 archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
                 sync = atomic_file.sync_folder
+                write_keys = send.write_key_states
 
                 def retire_at_publication(folder: Path) -> None:
                     sync(folder)
-                    if folder == queue.parent and queue.exists():
+                    if boundary in ("publication", "recovery", "archive") and folder == queue.parent and queue.exists():
                         del self.staff_rows[session]
                         if boundary == "recovery":
                             raise OSError("fixture lost the queue publication result")
 
+                def retire_at_queue_sync(folder: Path) -> None:
+                    sync(folder)
+                    if boundary == "sync" and folder == queue.parent:
+                        _ = self.staff_rows.pop(session, None)
+
+                def retire_at_receipt_write(states: send.KeyStates) -> None:
+                    write_keys(states)
+                    if boundary == "receipt" and states.get(receipt, {"last": {}}).get("once_accepted"):
+                        del self.staff_rows[session]
+
                 initial = len(self.relayed)
                 report = send.report_undeliverable_director_batch
                 with (mock.patch.object(atomic_file, "sync_folder", side_effect=retire_at_publication),
+                      mock.patch.object(send, "sync_folder", side_effect=retire_at_queue_sync),
+                      mock.patch.object(send, "write_key_states", side_effect=retire_at_receipt_write),
                       mock.patch.object(send, "report_undeliverable_director_batch", wraps=report) as notices):
                     if boundary == "archive":
                         notices.return_value = False
@@ -3562,7 +3576,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     entry, = send.read_queue(queue)
                     self.assertEqual(entry["key"], batch.receipt)
                     self.assertFalse(archive.exists())
-                if boundary != "publication":
+                if boundary in ("recovery", "archive"):
                     self.assertEqual(len(self.relayed), initial)
                     send.record_once(batch.receipt)
                     released = send.release_director_batch(session, force=True)
