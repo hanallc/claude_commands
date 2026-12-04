@@ -1786,12 +1786,17 @@ class ReadyListTests(ProducerFixture):
         _ = self.git("worktree", "add", str(checkout), branch)
         return checkout
 
-    def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2026-11-13T12:00:00Z") -> str:
+    def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2026-11-13T12:00:00Z",
+                     inner_subject: str = "") -> str:
         _ = self.git("checkout", "-b", branch)
         environment = {**os.environ, "GIT_AUTHOR_DATE": day, "GIT_COMMITTER_DATE": day}
-        message = pictured_review_lines(f"checkpoint({branch}): visible change\n\n{lines}")
-        for arguments in (("commit", "--allow-empty", "-m", message),
-                          ("checkout", "integration"), ("merge", "--no-ff", branch, "-m", f"Merge {branch} into integration")):
+        subject = inner_subject or f"checkpoint({branch}): visible change"
+        message = pictured_review_lines(f"{subject}\n\n{lines}")
+        commits = [("commit", "--allow-empty", "-m", message)]
+        if inner_subject:
+            commits.append(("commit", "--allow-empty", "-m", "Save the phase"))
+        for arguments in (*commits, ("checkout", "integration"),
+                          ("merge", "--no-ff", branch, "-m", f"Merge {branch} into integration")):
             result = subprocess.run(["git", "-C", str(self.repo), *arguments], env=environment,
                                     capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1882,27 +1887,41 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual((saved.id, saved.reviews), (work.id, work_links))
                 self.assertEqual(other.reviews, separate_links)
 
-        for branch, phase, trailer, cell, expected in (
-            ("upper-phase", work.id, "", "", work.id),
-            ("phase-with-suffix", work.id.lower() + "park2", "", "", work.id),
-            ("bad-cell-use-trailer", separate.id, f"Change-Review-Item: {work.id}\n", " | item L99999", work.id),
-            ("bad-cell-use-phase", work.id.lower(), "", " | item L99999", work.id),
+        for branch, phase, trailer, cell, inner_subject, expected in (
+            ("upper-phase", work.id, "", "", "", work.id),
+            ("phase-with-suffix", work.id.lower() + "park2", "", "", "", work.id),
+            ("bad-cell-use-trailer", separate.id, f"Change-Review-Item: {work.id}\n", " | item L99999", "", work.id),
+            ("bad-cell-use-phase", work.id.lower(), "", " | item L99999", "", work.id),
+            ("inner-phase", work.id, "", "", "checkpoint(panel): Repair the panel", work.id),
+            ("numeric-scope", work.id, "", "", f"feat({separate.number}): Repair the panel", separate.id),
+            ("word-scope", work.id, "", "", f"feat(list): Repair List {separate.number}", work.id),
+            ("missing-scope", work.id, "", "", "feat(99999): Repair the panel", work.id),
+            ("manual-inner", work.id, "", "", "fix(panel): Repair the panel", work.id),
         ):
-            with self.subTest(command="list-ready", source=branch):
-                _ = self.merge_change(f"{trailer}Change-Review: {branch} | Read | Ready{cell}", branch=branch)
+            with self.subTest(command="add" if branch == "manual-inner" else "list-ready", source=branch):
+                merged = self.merge_change(f"{trailer}Change-Review: {branch} | Read | Ready{cell}",
+                                           branch=branch, inner_subject=inner_subject)
                 checkpoint = self.git("rev-parse", "HEAD^2")
                 history = Path(os.environ["UNIT_HISTORY_DIR"]) / "runs" / f"{checkpoint}.jsonl"
                 event = cast(dict[str, object], json.loads(history.read_text()))
                 event["phase_id"] = phase
                 _ = history.write_text(json.dumps(event) + "\n")
                 self.promote()
-                code, output, warning = self.ready()
-                self.assertEqual(code, 0, warning)
-                self.assertIn(branch, output)
+                if branch == "manual-inner":
+                    _ = self.git("fetch", "origin", "main")
+                    code, output, warning = run("add", "--production", "top", "--repo", str(self.repo),
+                                                "--merged", merged, "--change", branch, "--check", "Read",
+                                                "--see", "Ready", "--image", image)
+                    self.assertEqual(code, 0, warning)
+                    self.assertEqual(output.strip(), change_review.pending(self.listing)[-1]["#"])
+                else:
+                    code, output, warning = self.ready()
+                    self.assertEqual(code, 0, warning)
+                    self.assertIn(branch, output)
                 row = change_review.pending(self.listing)[-1]
                 self.assertEqual((row["Change"], row[change_review.ITEM]), (branch, expected))
                 self.assertIn(f"top/{row['#']}", the_list.load(KEEPER_ID, expected).reviews)
-                if cell:
+                if cell or branch == "missing-scope":
                     self.assertIn("L99999", warning)
                 else:
                     self.assertEqual(warning, "")

@@ -40,7 +40,7 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -51,6 +51,7 @@ from functools import cached_property
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -372,8 +373,11 @@ def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWor
     reason_items = _commit_fast_track_items(message)
     ambiguous = (isinstance(reason_items, InvalidFastTrackRange) or len(reason_items) > 1
                  or any("–" in entry for entry in reason_items))
-    defaults = () if ambiguous else tuple(candidate for candidate in (_commit_work_item(message), phase)
-                                          if isinstance(candidate, WorkListItem))
+    scope = re.match(r"[A-Za-z][A-Za-z0-9_-]*\(0*([1-9][0-9]*)\): ", message)
+    scoped_item = WorkListItem(f"L{scope[1]}") if scope else NoWorkListItem.UNNAMED
+    defaults = () if ambiguous else tuple(dict.fromkeys(
+        candidate for candidate in (_commit_work_item(message), scoped_item, phase)
+        if isinstance(candidate, WorkListItem)))
     return replace(item, fallback_items=defaults, reason_items=reason_items if ambiguous else ())
 
 
@@ -1885,9 +1889,14 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                     if isinstance(explicit, WorkListItem) and explicit.identity not in items:
                         warnings.append(f"change review: {key}: item cell {explicit.identity} names no List item.")
                         explicit = NoWorkListItem.UNNAMED
-                    work_item = (explicit if isinstance(explicit, WorkListItem) else next(
-                        (fallback for fallback in binding.fallback_items if fallback.identity in items),
-                        NoWorkListItem.UNNAMED))
+                    work_item = explicit
+                    if isinstance(work_item, NoWorkListItem):
+                        for fallback in binding.fallback_items:
+                            if fallback.identity in items:
+                                work_item = fallback
+                                break
+                            if fallback != binding.work_item:
+                                warnings.append(f"change review: {key}: work item {fallback.identity} names no List item.")
                     holders = destinations.direct_links.get(key, set())
                     if isinstance(work_item, WorkListItem) and holders - {work_item.identity}:
                         raise ChangeReviewError(f"{work_item.identity}: another List item already holds {key}")
@@ -2465,10 +2474,33 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
     return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
+def _checkpoint_work_items(merge: str, ancestry: Mapping[str, tuple[str, ...]],
+                           checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, WorkListItem | NoWorkListItem]:
+    """Find the nearest recorded checkpoint along the parent edges in the merge range."""
+    carried = {sha: checkpoints[sha].work_item for sha in reversed(tuple(ancestry)) if sha in checkpoints}
+    pending = deque(carried)
+    while pending:
+        child = pending.popleft()
+        for parent in ancestry[child]:
+            if parent in ancestry and parent not in carried:
+                carried[parent] = carried[child]
+                pending.append(parent)
+    if merge in checkpoints:
+        carried[merge] = checkpoints[merge].work_item
+        for sha in ancestry:
+            _ = carried.setdefault(sha, carried[merge])
+    return carried
+
+
+_NO_CHECKPOINT_ITEMS: Mapping[str, WorkListItem | NoWorkListItem] = MappingProxyType({})
+
+
 def publication_changes(commits: list[Commit], production: Path, *,
                         record: staff.StaffSnapshot | None = None,
                         known_producer: staff.StaffId | UnknownProducer = UNKNOWN_PRODUCER,
-                        recorded_producers: Mapping[str, tuple[staff.StaffId | UnknownProducer, str]] | None = None) -> list[PublicationChange]:
+                        recorded_producers: Mapping[str, tuple[staff.StaffId | UnknownProducer, str]] | None = None,
+                        checkpoint_items: Mapping[str, WorkListItem | NoWorkListItem] = _NO_CHECKPOINT_ITEMS,
+                        ) -> list[PublicationChange]:
     """Use checkpoint owners first, then the producer recorded for this merge."""
     record = staff.snapshot() if record is None else record
     recorded = checkpoint_producers(record) if recorded_producers is None else recorded_producers
@@ -2489,7 +2521,7 @@ def publication_changes(commits: list[Commit], production: Path, *,
             identity = known_producer
         source = sources.get(identity) if isinstance(identity, str) else None
         name = source.name if source is not None else name
-        item = _with_work_defaults(item, commit.message, NoWorkListItem.UNNAMED)
+        item = _with_work_defaults(item, commit.message, checkpoint_items.get(commit.sha, NoWorkListItem.UNNAMED))
         changes.append(PublicationChange(item, source if source is not None else UnresolvedSource(), identity, commit.sha, name))
     return changes
 
@@ -5419,13 +5451,9 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     producers[checkpoint] = checkpoint_owner
                 parents = ancestry[checkpoint]
                 checkpoint = parents[0] if parents else ""
+        checkpoint_items = _checkpoint_work_items(merge, ancestry, checkpoints)
         for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
-                                          recorded_producers=producers):
-            saved_checkpoint = checkpoints.get(change.checkpoint)
-            if (saved_checkpoint is not None and isinstance(saved_checkpoint.work_item, WorkListItem)
-                    and not change.item.reason_items):
-                change = replace(change, item=replace(
-                    change.item, fallback_items=(*change.item.fallback_items, saved_checkpoint.work_item)))
+                                          recorded_producers=producers, checkpoint_items=checkpoint_items):
             readiness = change.item.readiness
             if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
                 matched_step = True
@@ -5955,7 +5983,19 @@ def _run(options: CommandLine) -> int:
             path = _list(options)
             item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
             work_item = NoWorkListItem.UNNAMED
-            message = _git(repo, "show", "-s", "--format=%B", merged, "--") if merged else ""
+            message = ""
+            phase: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
+            record = staff.snapshot()
+            if merged:
+                sha, message = _git(repo, "show", "-s", "--format=%H%x1f%B", merged, "--").split("\x1f", 1)
+                commits = merge_commits(repo, sha)
+                ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
+                checkpoint_items = _checkpoint_work_items(sha, ancestry, _recorded_checkpoints(record))
+                if item.change not in checkpoint_changes(message) and _WORK_ITEM_LINE.search(message) is None:
+                    matches = [commit for commit in commits if item.change in checkpoint_changes(commit.message)]
+                    if len(matches) == 1:
+                        sha, message = matches[0].sha, matches[0].message
+                phase = checkpoint_items.get(sha, NoWorkListItem.UNNAMED)
             if options.item:
                 work_item = _work_item(options.item.strip(), "--item")
             elif merged:
@@ -5964,9 +6004,7 @@ def _run(options: CommandLine) -> int:
                 if len(named) > 1:
                     raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
                 work_item = next(iter(named)) if named else NoWorkListItem.UNNAMED
-            phase = _recorded_checkpoints(staff.snapshot()).get(_git(repo, "rev-parse", "--verify", f"{merged}^{{commit}}")) if merged else None
-            item = _with_work_defaults(replace(item, work_item=work_item), message,
-                                       phase.work_item if phase is not None else NoWorkListItem.UNNAMED)
+            item = _with_work_defaults(replace(item, work_item=work_item), message, phase)
             automatic_image = ""
             if options.image or options.output:
                 if options.request_id:
@@ -5974,7 +6012,6 @@ def _run(options: CommandLine) -> int:
                 else:
                     identity, automatic_image = _register_automatic_image(options.image, options.output)
                 item = replace(item, image=identity)
-            record = staff.snapshot()
             stamp = now()
             rows = append_rows(path, [item], stamp.date(), merged, production_doc(options.production), rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
