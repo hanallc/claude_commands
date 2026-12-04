@@ -154,6 +154,7 @@ CHIP_BY_MARK = {
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
 PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
+STATE_PILL_HIDING_MARKS = (the_list.ItemMark.BLOCKED, the_list.ItemMark.PAUSED)
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -178,7 +179,7 @@ SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "sta
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
-                                     for state in (*the_list.ItemState, *PRIMARY_MARK_BY_STATE.values())}
+                                     for state in (*the_list.ItemState, *STATE_PILL_HIDING_MARKS)}
 STATE_SEARCH_TEXT.update({chip.label: search_fold.fold(chip.label) for chip in QUESTION_PILLS})
 MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
@@ -279,7 +280,11 @@ def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | 
 
 
 def shown_state(item: the_list.ListItem, pill: ListChip | None) -> str:
-    return pill.label if pill is not None else (primary_mark(item.state, item.marks) or item.state).value
+    mark = primary_mark(item.state, item.marks) or next(
+        (mark for mark in STATE_PILL_HIDING_MARKS if mark in item.marks), None)
+    if mark is not None:
+        return mark.value
+    return pill.label if pill is not None else item.state.value
 
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
@@ -820,15 +825,16 @@ def state_badge(state: the_list.ItemState) -> str:
 
 
 def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *, show_saved_answer: bool = True) -> str:
-    """Show the primary state and the other marks of the item."""
-    if pill is not None:
+    """Show the marks and omit the state pill for a Blocked or Paused item."""
+    hides_state = not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
+    if pill is not None and not hides_state:
         return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
     primary = primary_mark(item.state, item.marks)
+    pills: list[str] = []
     if primary is not None:
-        badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
-    else:
-        badge = state_badge(item.state)
-    pills = [badge]
+        pills.append(f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>')
+    elif not hides_state:
+        pills.append(state_badge(item.state))
     for mark in the_list.ordered_marks(item.marks):
         if mark is primary or (mark is the_list.ItemMark.NEW_ANSWER and not show_saved_answer):
             continue
@@ -2910,7 +2916,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     state = item_state_badges(item, pill, show_saved_answer=False) + waits_html(item, links)
     if reply.chip is ListChip.ANSWERED:
         state += question_path.NEW_ANSWER_HTML
-    if pill is None:
+    if pill is None or not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS):
         state += state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
@@ -4230,7 +4236,8 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = the_list.ordered_marks(item.marks) if pill is None else ()
+            marks = (the_list.ordered_marks(item.marks)
+                     if pill is None or not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS) else ())
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
@@ -5834,6 +5841,7 @@ const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
 const markTones=''' + json.dumps(MARK_TONES) + r''';
 const primaryMarkByState=''' + json.dumps(PRIMARY_MARK_BY_STATE) + r''';
+const statePillHidingMarks=''' + json.dumps(STATE_PILL_HIDING_MARKS) + r''';
 function primaryMark(state,marks){
  const mark=primaryMarkByState[state];
  return marks.includes(mark) ? mark : undefined;
@@ -6405,9 +6413,11 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
- const pill=replyPills[data.replyPill];
- const marks=pill ? [] : itemMarks(data);
- const state=pill?.[0] ?? primaryMark(data.state,marks) ?? data.state;
+ const savedMarks=itemMarks(data);
+ const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
+ const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
+ const marks=pill ? [] : savedMarks;
+ const state=pill?.[0] ?? primaryMark(data.state,marks) ?? hiddenStateMark ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
   field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
@@ -6697,33 +6707,37 @@ function showListState(item,value,marks=item.dataset.marks){
  item.dataset.state=value;
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
- const badge=item.querySelector('.list-row .list-state');
- const pill=replyPills[item.dataset.replyPill];
- const savedMarks=pill ? [] : itemMarks(item.dataset);
+ const cell=item.querySelector('.list-row [data-label="State"]');
+ const savedMarks=itemMarks(item.dataset);
+ const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
+ const visibleReply=hiddenStateMark ? undefined : replyPills[item.dataset.replyPill];
  const primary=primaryMark(value,savedMarks);
- badge.textContent=pill?.[0] ?? primary ?? value;
- badge.className='list-state '+(pill?.[1] ?? markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
- const cell=badge.closest('[data-label="State"]');
- cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
- let previous=badge;
- for(const mark of savedMarks){
+ const pills=document.createDocumentFragment();
+ if(primary || !hiddenStateMark){
+  const pill=document.createElement('span');
+  pill.className='list-state '+(visibleReply?.[1] ?? markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
+  pill.textContent=visibleReply?.[0] ?? primary ?? value;
+  pills.append(pill);
+ }
+ for(const mark of visibleReply ? [] : savedMarks){
   if(mark===primary || mark==='New answer') continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=mark;
   pill.dataset.itemMark='';
-  previous.after(pill);
-  previous=pill;
+  pills.append(pill);
  }
- const note=item.querySelector('.list-row [data-state-note]');
- if(note) note.hidden=!savedMarks.includes(note.dataset.stateNote);
- const waits=cell?.querySelector('[data-list-waits]');
+ cell.querySelectorAll(':scope > .list-state').forEach(pill=>pill.remove());
+ cell.prepend(pills);
+ const note=cell.querySelector('[data-state-note]');
+ if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
+ const waits=cell.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
- sortValues[5]=badge.textContent.toLowerCase();
+ sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
- return badge;
+ return cell;
 }
 
 function openLinkedChanges(scope){
@@ -7563,13 +7577,14 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    syncConfirmed(metadataOnly);
-   const state=showListState(item,confirmed.state,confirmed.marks);
+   const stateCell=showListState(item,confirmed.state,confirmed.marks);
+   const lastPill=Array.from(stateCell.querySelectorAll(':scope > .list-state')).at(-1);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);
    let scheduledNote=item.querySelector('[data-scheduled-note]');
    if(typeof result.scheduled_note==='string'){
-    if(!scheduledNote){scheduledNote=document.createElement('small');scheduledNote.dataset.scheduledNote='';state.after(scheduledNote);}
+    if(!scheduledNote){scheduledNote=document.createElement('small');scheduledNote.dataset.scheduledNote='';lastPill.after(scheduledNote);}
     scheduledNote.textContent=result.scheduled_note;
    }else if(confirmed.state!=='Scheduled') scheduledNote?.remove();
    if(Array.isArray(result.eta_sort)){
@@ -7594,7 +7609,7 @@ function bindFeedbackForm(form,view=tableView){
      parkedDetail.hidden=!parkedDetail.textContent;
     }
     if(result.parked_until){
-     if(!note){note=document.createElement('small');note.dataset.parkedNote='';state.parentElement.append(note);}
+     if(!note){note=document.createElement('small');note.dataset.parkedNote='';stateCell.append(note);}
      note.textContent=text;
     }else note?.remove();
    }
@@ -7604,15 +7619,19 @@ function bindFeedbackForm(form,view=tableView){
    const questionNote=item.querySelector('[data-open-question-note]');
    if(item.dataset.openQuestion==='true'){
     if(!questionNote){
-     const lastMark=Array.from(state.parentElement.querySelectorAll('[data-item-mark]')).at(-1);
-     (lastMark ?? state).after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
+     const notes=stateCell.querySelectorAll('[data-list-waits]:not([hidden]),[data-new-answer],'
+      +'[data-state-note]:not([hidden]),[data-list-state-time]');
+     (Array.from(notes).at(-1) ?? lastPill).after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
     }
    }else questionNote?.remove();
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
     if(check) check.outerHTML=result.check_html;
-    else if(result.check_html)
-     (item.querySelector('[data-open-question-note]') ?? state).insertAdjacentHTML('afterend',result.check_html);
+    else if(result.check_html){
+     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
+      +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
+     (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.check_html);
+    }
    }
    const waiting=result.waiting_for_answer==='true';
    if(typeof result.waiting_for_answer==='string') item.dataset.waitingForAnswer=result.waiting_for_answer;

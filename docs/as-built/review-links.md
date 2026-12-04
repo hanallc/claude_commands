@@ -2076,11 +2076,15 @@ A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
 The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
-A row shows the state pill and a pill for each mark.
-A work item with the Needs me mark shows **You:** and its sentence below the state pills.
+A Blocked or Paused mark hides the state pill on desktop and phone, including when the item is open (List 2338).
+This rule applies to every state that accepts the mark.
+The row still shows its marks, wait line, next check, and Needs me note when present.
+The state pill returns when the item has neither mark.
+A work item with the Needs me mark shows **You:** and its sentence below the pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
-A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
+A Blocked row shows **Waits for item N** below the mark in the Blocked color.
+Two dependencies show as **items N and M**.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 A Closed row shows — as its next step.
@@ -2187,7 +2191,8 @@ A closed item returns to Closed after Mark read clears its replies.
 The closed detail shows each unread List reply and each unread reply from a linked Change.
 Mark read clears its unread List and linked Change replies.
 A parked question item shows under Parked, unless it has an unread answer.
-The row shows one pill for the question item or open ask. State sort and search use that pill.
+The row shows one pill for the question item or open ask when neither Blocked nor Paused applies.
+State sort and search use the reply pill when it appears. They use the visible mark when it hides the reply pill.
 The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.
 Needs me also holds the remaining marked work items.
 Mark read clears New answer and applies the chip for the saved state and remaining marks.
@@ -3389,7 +3394,7 @@ The open question item shows the words of the question one time (List 1029, nate
 The question card shows the question, so the body omits a description with the same words.
 A latest status that repeats the question shows `Answered by <name>.` or nothing.
 The log omits each field whose value is the question or its start.
-The open item body has no State section; the state pill in the row shows the state (List 1030).
+The open item uses the row for the State box (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
 A choice keeps the item number, its words and its log.
 The item becomes an ordinary item in **Working**, and its unread mark clears.

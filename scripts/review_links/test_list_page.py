@@ -938,7 +938,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.assertEqual(linked_rows(parsed), [
             ('#210 Close this check', 'Closed', '—'), ('#406 not found', '', '—'),
             ('#413 Check <this> & that', 'Working', FIXTURE_DATE),
-            ('#414 Check the dependency', 'WorkingBlocked', FIXTURE_DATE),
+            ('#414 Check the dependency', 'Blocked', FIXTURE_DATE),
             ('#464 Ask for a decision', 'WorkingNeeds me', FIXTURE_DATE),
             ('#467 Publish the result', 'Delivered✓ on main', '—'),
         ])
@@ -1598,18 +1598,23 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         self.check_list_browser_actions(r'''
  const detail=()=>recordDetails(row());
  const order=()=>detail().querySelector('[data-link-order="2"]');
- const state=()=>row().querySelector('.list-state')?.textContent;
- const mark=()=>row().querySelector('[data-item-mark]')?.textContent;
+ const stateBox=()=>row().querySelector('.list-row [data-label="State"]');
+ const pills=()=>[...stateBox().querySelectorAll('.list-state')].map(pill=>pill.textContent).join();
  const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
  check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
  choose('after');
- await wait(()=>detail().querySelector('[data-sequence]') && state()==='Working' && mark()==='Blocked' && !order().disabled);
+ await wait(()=>detail().querySelector('[data-sequence]') && stateBox().querySelector('[data-item-mark]') && !order().disabled);
+ check(row().dataset.state==='Working' && pills()==='Blocked',
+  'The Blocked row keeps Working as its saved state and omits its state pill.');
  check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
        order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
- check(row().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
+ check(detail().querySelector('[data-sequence] .sequence-item:not(.here) .list-state')?.textContent==='Working',
+  'The Sequence shows Working for the linked blocker.');
+ check(stateBox().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
  choose('related');
- await wait(()=>!detail().querySelector('[data-sequence]') && state()==='Working' && !mark() && !order().disabled);
- check(order().value==='related' && !row().querySelector('[data-list-waits]'),'Related starts the item again.');
+ await wait(()=>!detail().querySelector('[data-sequence]') && !stateBox().querySelector('[data-item-mark]') && !order().disabled);
+ check(order().value==='related' && pills()==='Working' && !stateBox().querySelector('[data-list-waits]'),
+  'Related clears the wait and restores the Working pill.');
 ''', open_number=source.number)
         saved = the_list.load(MORTY.id, source.id)
         self.assertEqual((saved.state, saved.marks, saved.related_to, saved.blocked_by), (source.state, set(), (2,), ()))
@@ -6268,7 +6273,8 @@ document.body.append(result);
     def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
         working = self.add("Working with a time", number=1)
         _ = self.add("Waits for one item", the_list.ItemState.NEW, number=2)
-        blocked = self.add("Waits for two items", marks=frozenset({the_list.ItemMark.BLOCKED}), number=3)
+        blocked = self.add("Waits for two items", marks=frozenset({the_list.ItemMark.BLOCKED}), number=3,
+                           next_check=NOW - timedelta(hours=1))
         _ = the_list.update(MORTY.id, blocked.id, {"blocked_by": (
             the_list.ItemDependency(1, "Item 1 is delivered."),
             the_list.ItemDependency(2, "Item 2 is delivered."))}, source="morty")
@@ -6276,6 +6282,9 @@ document.body.append(result);
         _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
         needs_me = self.add("Waits for nate", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=5)
         _ = the_list.update(MORTY.id, needs_me.id, {"needs_me_sentence": "Name the tags <you> want"}, source="morty")
+        for number, state, mark in ((6, the_list.ItemState.NEW, the_list.ItemMark.BLOCKED),
+                                    (7, the_list.ItemState.QUEUED, the_list.ItemMark.PAUSED)):
+            _ = self.add(f"Waits in {state.value}", state, marks=frozenset({mark}), number=number)
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
 
@@ -6289,7 +6298,17 @@ document.body.append(result);
         self.assertNotIn('>—</span>', cell(row(page, working.number), "ETA"))
         self.assertIn('<span class="list-eta-text">—</span>', cell(row(page, 2), "ETA"))
         note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
-        self.assertIn(note, cell(row(page, 3), "State"))
+        blocked_state = cell(row(page, 3), "State")
+        self.assertIn('data-item-mark>Blocked</span>', blocked_state)
+        self.assertNotIn('state-working', blocked_state)
+        self.assertIn(note, blocked_state)
+        self.assertIn('<small data-list-check><span class="warning">Check overdue ', blocked_state)
+        for number, state, mark in ((6, "New", "Blocked"), (7, "Queued", "Paused")):
+            with self.subTest(state=state):
+                markup = row(page, number)
+                self.assertIn(f'data-state="{state}"', markup)
+                self.assertEqual(re.findall(r'<span class="list-state [^"]+"[^>]*>([^<]+)</span>',
+                                            cell(markup, "State")), [mark])
         self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
         self.assertIn('<small class="list-state-note state-needs-me" data-state-note="Needs me">'
                       + 'You: Name the tags &lt;you&gt; want</small>', cell(row(page, 5), "State"))
@@ -6341,10 +6360,11 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_paused_item_search_uses_the_displayed_state(self) -> None:
-        item = self.add("Check the cable", number=1, marks=frozenset({the_list.ItemMark.PAUSED}))
+        item = self.add("Check the cable", number=1, marks=frozenset({the_list.ItemMark.PAUSED}),
+                        item_type=the_list.ItemType.QUESTION)
         _ = self.add("Compare the colors", number=2)
         root = self.root / "reviews"
-        for search, hidden in (("Working", True), ("Paused", False)):
+        for search, hidden in (("Working", True), ("Answering", True), ("Paused", False)):
             with self.subTest(search=search):
                 markup = self.render_card_fixture(root, include_counts=False, query=urlencode({"q": search})).decode()
                 row = re.search(rf'<tbody data-list-item data-key="{MORTY.id}/{item.id}"([^>]+)>', markup)
@@ -6352,6 +6372,8 @@ document.body.append(result);
                 self.assertEqual(row[1].endswith(" hidden"), hidden)
         self.browser_row_expansion(r'''
 const paused=rows.find(row=>row.dataset.number==='1'),working=rows.find(row=>row.dataset.number==='2');
+check(paused.dataset.replyChip==='answering' && JSON.parse(paused.dataset.sortValues)[5]==='paused',
+ 'The paused question sorts by Paused and uses the Answering filter.');
 const input=document.querySelector('#list-search');
 const search=async value=>{
  const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
@@ -6360,8 +6382,12 @@ const search=async value=>{
 };
 await search('Working');
 check(paused.hidden && !working.hidden,'Working matches only the Working item.');
+await search('Answering');
+check(paused.hidden,'Answering does not match the paused question.');
 await search('Paused');
-check(!paused.hidden && working.hidden,'Paused matches only the Paused item.');
+check(!paused.hidden && working.hidden,'Paused matches only the paused question.');
+chip('show','answering').click();
+check(!paused.hidden && working.hidden,'Answering shows the paused question.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6372,20 +6398,30 @@ check(!paused.hidden && working.hidden,'Paused matches only the Paused item.');
         self.browser_action_sequence(r'''
 const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
 const sortKey=()=>JSON.parse(row.dataset.sortValues)[5];
+const pills=()=>[...row.querySelectorAll('.list-row [data-label="State"] .list-state')].map(pill=>pill.textContent).join();
 document.querySelector('[data-sort="5"]').click();
 check(order()==='3,2,1','The State sort puts New, Paused and Working in order.');
 submit('read');
 finishPost({item_state:'Working',item_marks:'[]',unread:'true'});
 await flush();
 check(sortKey()==='working','Clearing the mark gives the Working sort key.');
+check(pills()==='Working','Clearing Paused restores the Working pill.');
 submit('read');
-finishPost({item_state:'Working',item_marks:'["Paused"]',open_question:'true',reply_chip:'answering',unread:'false'});
+finishPost({item_state:'Working',item_marks:'["Paused"]',open_followup:'true',unread:'true'});
 await flush();
 check(sortKey()==='paused' && order()==='3,2,1','Restoring Paused gives the Paused sort key.');
-check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Paused',
+check(row.dataset.state==='Working' && pills()==='Paused',
  'The updated pill shows Paused and the saved state stays Working.');
+show('paused');
+check(order()==='2','Paused shows the item with a follow-up.');
 show('answering');
-check(order()==='2','Answering includes the paused item with an open question.');
+check(order()==='2','Answering also shows the item with a follow-up.');
+submit('read');
+finishPost({item_state:'Working',item_marks:'["Paused"]',open_question:'true',
+ reply_chip:'answering',reply_pill:'answering',unread:'false'});
+await flush();
+check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
+ 'The reply keeps the Paused pill and sort key in Answering.');
 ''', add_item=False, open_number=2, reduced_motion=True)
 
     def test_list_publishes_the_first_active_timed_park_deadline(self) -> None:
@@ -7032,23 +7068,23 @@ entries.forEach(([name,shown,counted],index)=>{
   name+' counts and shows its items.');
 });
 const row=number=>document.querySelector('[data-number="'+number+'"]');
+const pills=number=>[...row(number).querySelectorAll('.list-row [data-label="State"] .list-state')]
+ .map(pill=>pill.textContent).join();
 chip('all').click();
-for(const [number,mark] of [[3,'Blocked'],[4,'Needs me']]){
- const state=row(number).querySelector('.list-state');
- check(state?.textContent==='Working' && state.nextElementSibling?.textContent===mark,
-       mark+' shows beside the Working state.');
-}
-check(row(20).querySelector('.list-state')?.textContent==='Working' &&
- row(20).querySelector('.list-row [data-new-answer]')?.textContent==='New answer',
- 'The Answered item shows New answer and keeps its Working state.');
+check(row(3).dataset.state==='Working' && pills(3)==='Blocked',
+ 'The row shows Blocked and keeps its saved state.');
+check(pills(4)==='Working,Needs me','Needs me shows beside the Working state.');
+const answerMarks=[...row(20).querySelectorAll('.list-row [data-label="State"] [data-new-answer]')];
+check(row(20).dataset.state==='Working' && pills(20)==='Blocked' &&
+ answerMarks.length===1 && answerMarks[0].textContent==='New answer',
+ 'The Answered item shows Blocked and one New answer mark. Its saved state stays Working.');
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
 const paused=row(7);
-const pills=()=>[...paused.querySelectorAll('.list-row [data-label="State"] .list-state')].map(pill=>pill.textContent).join();
-check(pills()==='Paused','The paused row shows one Paused pill.');
+check(paused.dataset.state==='Working' && pills(7)==='Paused','The paused row shows one Paused pill.');
 chip('paused').click();
 expand(7);
-check(!paused.hidden && detail(7) && pills()==='Paused','The open item shows one Paused pill.');
+check(!paused.hidden && detail(7) && pills(7)==='Paused','The open item shows one Paused pill.');
 chip('answering').click();
 expand(17);
 check(!row(17).hidden && detail(17)?.querySelector('[data-waiting-note]')?.textContent==='dwight will answer.',
@@ -9108,6 +9144,33 @@ window.fetch=async(_path,options={})=>{
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_unpark_places_the_overdue_check_after_the_wait(self) -> None:
+        item = self.add("Wait for the guard", number=1, next_check=NOW - timedelta(hours=1))
+        guard = self.add("Run the guard", number=2)
+        _ = the_list.update(MORTY.id, item.id, {
+            "marks": frozenset({the_list.ItemMark.BLOCKED}),
+            "blocked_by": (the_list.ItemDependency(guard.number, "The guard passes."),),
+        }, source="morty")
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        _ = the_list.unpark(MORTY.id, item.id, source="nate")
+        saved = json.dumps({**list_page.saved_action_state(MORTY.id, item.id), "unpark_outcome": "cleared"})
+        steps = r'''
+ show('parked');
+ const box=row.querySelector('.list-row [data-label="State"]');
+ check(!box.querySelector('[data-list-check]'),'The parked row omits the check.');
+ submit('unpark');
+ finishPost(SAVED_UNPARK);
+ await flush();
+ show('all');
+ const wait=box.querySelector('[data-state-note="Blocked"]'),checkLine=box.querySelector('[data-list-check]');
+ check(wait?.textContent==='Waits for item 2' && checkLine?.textContent.startsWith('Check overdue ') &&
+       wait.nextElementSibling===checkLine,'Unpark places the overdue check after the wait line.');
+'''
+        self.browser_action_sequence(steps.replace("SAVED_UNPARK", saved), reduced_motion=True,
+                                     add_item=False, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unpark_controls_layout_and_focus(self) -> None:
         parked = self.add("Parked item", number=1, next_check=NOW + timedelta(hours=1))
         unparked = self.add("Unparked item", number=2)
@@ -9764,8 +9827,7 @@ window.fetch=async(_path,options={})=>{
  const current=document.querySelector('[data-number="1"]'),words=recordDetails(current).querySelector('[name="words"]');
  check(current===row && recordIsOpen(row) && pageReads===1,'The refresh keeps the open row node and keeps it open.');
  check(row.querySelector('.list-row')!==summary && row.querySelector('strong').textContent==='Updated title' &&
-  row.querySelector('.list-state').textContent==='Working' &&
-  row.querySelector('.list-state').nextElementSibling?.textContent==='Blocked',
+  [...row.querySelectorAll('.list-row .list-state')].map(pill=>pill.textContent).join()==='Blocked',
   'The open row shows the new summary and mark.');
  check(row.dataset.state==='Working' && row.dataset.detailRevision!==revision,'The open row takes the new data attributes.');
  check(recordDetails(row).textContent.includes('The refreshed status.'),'The open row shows the new detail.');

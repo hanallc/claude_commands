@@ -38,6 +38,46 @@ from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY,
 
 class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_phone_state_box_keeps_marks_and_notes_when_the_state_pill_is_hidden(self) -> None:
+        before = self.add("Complete the first item", number=1)
+        blocked = self.add("Wait for the first item", number=2, next_check=NOW - timedelta(hours=1))
+        _ = the_list.update(MORTY.id, blocked.id, {
+            "marks": frozenset({the_list.ItemMark.BLOCKED, the_list.ItemMark.NEEDS_ME}),
+            "blocked_by": (the_list.ItemDependency(before.number, the_list.AFTER_CONDITION),),
+            "needs_me_sentence": "Confirm the result.",
+        }, source="morty")
+        _ = self.add("Pause the new item", the_list.ItemState.NEW, number=3,
+                     marks=frozenset({the_list.ItemMark.PAUSED}))
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  const row=number=>document.querySelector('[data-number="'+number+'"]');
+  const cell=item=>item.querySelector('.list-row [data-label="State"]');
+  const pills=item=>Array.from(cell(item).querySelectorAll('.list-state'),pill=>pill.textContent).join(',');
+  const shows=(box,selector,text)=>{
+   const note=box.querySelector(selector);
+   return note?.getClientRects().length>0 && note.textContent.includes(text);
+  };
+  const blocked=row(2),paused=row(3),box=cell(blocked);
+  check(innerWidth<=960 && getComputedStyle(box.closest('tr')).display!=='table-row','The phone layout is active.');
+  check(pills(blocked)==='Needs me,Blocked' && blocked.dataset.state==='Working',
+   'The Blocked row keeps both marks and omits Working from the DOM.');
+  check(pills(paused)==='Paused' && paused.dataset.state==='New',
+   'The Paused row omits New from the DOM.');
+  blocked.querySelector('.list-toggle').click();
+  check(recordIsOpen(blocked) && pills(blocked)==='Needs me,Blocked',
+   'The open item shows the same marks in its State box.');
+  check(shows(box,'[data-list-waits]','Waits for item 1') && shows(box,'[data-list-check]','Check overdue') &&
+   shows(box,'[data-state-note="Needs me"]','Confirm the result.'),'The three notes stay visible.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.browser_answer_visibility(markup, "", probe, viewport_width=390)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
         owner = replace(MORTY, name="cargo-liner")
         markup = page_frame.with_owner(self.render_card_fixture(self.root / "reviews", include_counts=False),
