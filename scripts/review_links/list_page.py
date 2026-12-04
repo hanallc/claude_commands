@@ -28,7 +28,6 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
-from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
@@ -2648,9 +2647,10 @@ class LinkedReviewCache:
         self._missing: tuple[set[str], Mapping[Path, record_store.FileStamp]] | None = None
 
     def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = (),
-             sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
+             sources: review_items.LinkedReviewSourceStamps | None = None) -> ReviewRecords:
         """Read the linked reviews; sources gets the notice of each record a disk read could not load."""
         with self._lock:
+            reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
             projection = self.projection
             zone = user_zone()
             if (isinstance(projection, LinkedReviewProjection) and projection.root == root
@@ -2660,7 +2660,7 @@ class LinkedReviewCache:
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
                 self._missing = None
-                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources)
+                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads)
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
 
@@ -2671,43 +2671,31 @@ class LinkedReviewCache:
                 known, stamps = self._missing
                 if missing <= known and review_sources_current(stamps):
                     return reviews
-            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, sources)
+            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads)
             absent = missing - full.keys()
             self._missing = (absent, stamps) if absent and stamps is not None else None
             return {**reviews, **{key: full[key] for key in missing & full.keys()}}
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
-                   failures: review_items.ReviewSourceStamps | None
+                   sources: review_items.LinkedReviewSourceStamps
                    ) -> tuple[ReviewRecords, Mapping[Path, record_store.FileStamp] | None]:
-        sources = review_items.LinkedReviewSourceStamps(failures.failure_filer if failures is not None else None)
         sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
-        try:
-            items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
-        except change_review.ChangeReviewError:
-            raise
-        except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
-            pass
-        else:
-            if failures is not None:
-                failures.notices.update(sources.notices)
-            if not sources.retry_without_stamps:
-                stamps = (sources.before_read
-                          if not sources.notices and review_sources_current(sources.before_read) else None)
-                return {item.key: item for item in items}, stamps
-        items = read_linked_reviews(root, members=members, history_scope=history_scope)
-        return {item.key: item for item in items}, None
+        items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
+        stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
+        return {item.key: item for item in items}, stamps
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None,
-                   sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
+                   sources: review_items.LinkedReviewSourceStamps | None = None) -> ReviewRecords:
     keys = {key for item in items for key in review_detail_keys(item)}
     if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
         return records
     if disk_cache is None:
-        return {review.key: review for review in read_linked_reviews(root, members=members, sources=sources)}
+        reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
+        return {review.key: review for review in read_linked_reviews(root, members=members, sources=reads)}
     return disk_cache.read(root, members, keys=keys, sources=sources)
 
 
@@ -2767,12 +2755,12 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
         return notice
-    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
     reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries), disk_cache=disk_cache,
                              sources=sources)
     today = the_list.now()
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
-                                             members, zone=user_zone())
+                                             members, zone=user_zone(), sources=sources)
     updates: list[str] = []
     for entry in entries:
         incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
@@ -4736,7 +4724,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
     review_links_unavailable = False
-    review_sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
     if any(review_detail_keys(entry.item) for entry in items):
         try:
             reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
