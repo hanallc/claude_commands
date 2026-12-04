@@ -18,7 +18,6 @@ from scripts.notify import review
 Kind = Literal["question", "reply", "change", "proposal", "investigation answer",
                     "efficiency candidate", "list field", "image caption"]
 
-_FAST_ONLY = frozenset(("efficiency candidate", "list field"))
 _URL = re.compile(r"https?://[^\s<>()`]+")
 _PATH_PART = r"[\w.-]+"
 _PATH = re.compile(
@@ -135,7 +134,8 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
         result = _check_rewrite(draft, kind, context, result)
         if isinstance(result, review.QuestionRewriteSuggested):
             # Registration callers display details and quoted findings separately.
-            return replace(result, details=(_format_refusal(result, include_quotes=False),))
+            message = format_console_refusal((result,), include_quotes=False)
+            return replace(result, details=(f"{message}\n\n",))
     return result
 
 
@@ -156,7 +156,7 @@ def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -
 
 def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
                  key: review.QuestionKey | None) -> review.QuestionOutcome:
-    if review.is_approved_console_rewrite(context, draft):
+    if review.accept_approved_console_rewrite(context, draft):
         if key is not None:
             review.save_question_review(key, review.QuestionAccepted(draft.text))
         return review.QuestionAccepted(draft.text)
@@ -166,7 +166,7 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
         if key is not None:
             review.save_question_review(key, outcome)
         return outcome
-    if kind in _FAST_ONLY:
+    if kind in review.FAST_ONLY_CONSOLE_KINDS:
         return review.QuestionAccepted(draft.text)
     words = draft.full_text
     model_key = replace(key or review.QuestionKey(kind, words), console_filing=True)
@@ -186,12 +186,15 @@ def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.Quest
     if isinstance(held, review.QuestionReviewFailed) and not held.failures:
         return held
     rewritten = review.rewrite_console_text(context, draft, held)
-    if rewritten == "no rewrite" or rewritten == draft or _draft_failures(rewritten, kind):
+    if rewritten == "no rewrite":
+        return held
+    if kind == "change" and draft.text.startswith(f"## {draft.title}\n\n"):
+        rewritten = _prepare_change_rewrite(rewritten)
+    if rewritten == draft or _draft_failures(rewritten, kind):
         return held
     if rewritten.has_separate_title != draft.has_separate_title:
         return held
-    if kind not in _FAST_ONLY and not review.console_rewrite_passes(_model_context(context, rewritten),
-                                                                  rewritten.full_text, original=draft):
+    if not review.console_rewrite_passes(_model_context(context, rewritten), rewritten.full_text, original=draft):
         return held
     if not review.save_approved_console_rewrite(context, rewritten):
         return held
@@ -199,15 +202,33 @@ def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.Quest
     return review.QuestionRewriteSuggested(held.question, details, held.failures, checked_rewrite=rewritten)
 
 
-def _format_refusal(held: HeldDraft, *, include_quotes: bool = True) -> str:
-    details = held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details
-    quotes = tuple(f"{failure.rule}: {failure.quote}" for failure in held.failures) if include_quotes else ()
-    message = "; ".join((*details, *quotes))
-    if isinstance(held, review.QuestionRewriteSuggested):
+def _prepare_change_rewrite(rewritten: review.ConsoleDraft) -> review.ConsoleDraft:
+    """Apply the same whole-field trim as the change command before review."""
+    heading, heading_break, body = rewritten.text.partition("\n\n")
+    title = rewritten.title.strip()
+    steps, result_label, result = body.partition("\n\nYou see: ")
+    if not heading_break or not result_label or "\n\nYou see: " in result:
+        return rewritten
+    if not title or not heading.startswith("## ") or heading[3:].strip() != title:
+        return rewritten
+    return review.ConsoleDraft(f"## {title}\n\n{steps.strip()}{result_label}{result.strip()}", title)
+
+
+def format_console_refusal(held_drafts: Sequence[HeldDraft], *, include_quotes: bool = True) -> str:
+    findings: list[str] = []
+    rewrite = ""
+    for held in held_drafts:
+        findings.extend(held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details)
+        if include_quotes:
+            findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures)
+        if isinstance(held, review.QuestionRewriteSuggested):
+            rewrite = held.checked_rewrite.full_text
+    message = "; ".join(findings)
+    if rewrite:
         message += ("\n\nThe Console check rewrote the draft.\n\n"
-                    f"{held.checked_rewrite.full_text}\n\n"
+                    f"{rewrite}\n\n"
                     "Send this text again as written only if it is clear and keeps the same facts. "
-                    "Otherwise, send your own corrected text.\n\n")
+                    "Otherwise, send your own corrected text.")
     return message
 
 
@@ -232,9 +253,9 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
         if held.failures or isinstance(held, review.QuestionAwaitingFacts):
             held_drafts[index] = draft, _check_rewrite(draft, kind, context, held)
             break
-    reasons = [reason for _, held in held_drafts if (reason := _format_refusal(held).rstrip())]
-    if reasons:
-        raise refusal(f"Revise the {kind} draft. " + "; ".join(reasons))
+    message = format_console_refusal(tuple(held for _, held in held_drafts))
+    if message:
+        raise refusal(f"Revise the {kind} draft. {message}")
 
 
 def main(arguments: Sequence[str]) -> int:
