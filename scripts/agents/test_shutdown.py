@@ -7,12 +7,12 @@ import io
 import json
 import math
 import os
-import select
+import resource
+import selectors
 import shlex
 import signal
 import subprocess
 import sys
-import time
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -58,21 +58,23 @@ class StudioRoleOrderTests(StaffTestCase):
         caller = roster.CodexThread("mac-caller")
 
         for startup in (10, 13):
-            with self.subTest(startup=startup), ready.open("rb") as stream:
-                started = time.monotonic()
+            input_read, input_write = os.pipe()
+            with (self.subTest(startup=startup), ready.open("rb") as stream,
+                  os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin):
+                os.set_blocking(input_read, False)
+                started = 100.0
                 now = started
                 clock = SimpleNamespace(monotonic=lambda: now)
-                child = MagicMock(stdout=stream)
+                child = MagicMock(stdin=stdin, stdout=stream)
                 poll = Mock(return_value=None)
                 kill = Mock()
                 apply = Mock(return_value=shutdown.RoleOrderResult(0, ""))
 
-                def select_ready(readers: list[object], writes: list[object], errors: list[object],
-                                 timeout: float) -> tuple[list[object], list[object], list[object]]:
+                def select_ready(timeout: float) -> bool:
                     nonlocal now
                     self.assertEqual(timeout, 10)
                     now = started + startup
-                    return readers, writes, errors
+                    return True
 
                 def owner(payload: bytes) -> tuple[int, bytes]:
                     output = io.StringIO()
@@ -85,9 +87,9 @@ class StudioRoleOrderTests(StaffTestCase):
                     self.assertEqual(ready_line, shutdown.ROLE_ORDER_READY)
                     return code, report.encode()
 
-                def exchange(payload: bytes, *, timeout: float) -> tuple[bytes, bytes]:
+                def exchange(*, timeout: float) -> tuple[bytes, bytes]:
                     self.assertEqual(timeout, 61)
-                    code, output = owner(payload)
+                    code, output = owner(os.read(request.fileno(), 4096))
                     child.returncode = code
                     poll.return_value = code
                     return output, b""
@@ -102,11 +104,14 @@ class StudioRoleOrderTests(StaffTestCase):
                 communicate = Mock(side_effect=exchange)
                 child.configure_mock(**{"__enter__.return_value": child, "poll": poll,
                                         "kill": kill, "communicate": communicate})
+                ready_selector = MagicMock()
+                ready_selector.configure_mock(**{"__enter__.return_value": Mock(select=Mock(side_effect=select_ready))})
                 with (patch.object(shutdown, "time", clock),
                       patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(select, "select", side_effect=select_ready),
-                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child))),
+                      patch.object(selectors, "DefaultSelector", side_effect=[ready_selector, MagicMock()]),
+                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
+                                                               TimeoutExpired=subprocess.TimeoutExpired)),
                       patch.object(shutdown, "run_remote", side_effect=send_before_ready)):
                     result = shutdown.run_role_order("pause", "units", expected="", caller=caller)
                 if startup == 10:
@@ -121,6 +126,86 @@ class StudioRoleOrderTests(StaffTestCase):
                     kill.assert_called_once_with()
                     self.assertEqual(owner(b""), (1, b""))
                     apply.assert_not_called()
+
+    def test_mac_rejects_an_order_write_that_finishes_after_the_startup_deadline(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+                                 + "studio_order_reply_seconds=1\n")
+        started = 100.0
+        now = started
+        clock = SimpleNamespace(monotonic=lambda: now)
+        input_read, input_write = os.pipe()
+        with os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin:
+            os.set_blocking(input_read, False)
+            ready_descriptor = 17
+            child = MagicMock(stdin=stdin, stdout=Mock(fileno=Mock(return_value=ready_descriptor)),
+                              poll=Mock(return_value=None))
+
+            def owner_ready(descriptor: int, deadline: float) -> bool:
+                nonlocal now
+                self.assertEqual(descriptor, ready_descriptor)
+                self.assertEqual(deadline, started + 10)
+                now = started + 9
+                return True
+
+            def slow_write(descriptor: int, payload: bytes | memoryview[int]) -> int:
+                nonlocal now
+                now = started + 11
+                return os.write(descriptor, payload)
+
+            def exchange(payload: bytes, *, timeout: float) -> tuple[bytes, bytes]:
+                self.assertGreater(timeout, 2)
+                _ = slow_write(input_write, payload)
+                return b'{"code": 0, "detail": "", "deliveries": []}', b""
+
+            communicate = Mock(side_effect=exchange)
+            kill = Mock()
+            child.configure_mock(**{"__enter__.return_value": child, "communicate": communicate,
+                                    "returncode": 0, "kill": kill})
+            with (patch.object(shutdown, "time", clock),
+                  patch.object(staff, "is_owner", return_value=False),
+                  patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(shutdown, "_wait_for_role_order_ready", side_effect=owner_ready),
+                  patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=slow_write))),
+                  patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
+                                                           TimeoutExpired=subprocess.TimeoutExpired))):
+                result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+            self.assertEqual(result.code, 1)
+            self.assertIn("The write exceeded the SSH startup allowance", result.detail)
+            received = os.read(request.fileno(), 4096)
+            self.assertTrue(received.startswith(b'["pause", "units",'))
+            self.assertNotIn(b"\n", received)
+            communicate.assert_not_called()
+            kill.assert_called_once_with()
+
+    def test_mac_reads_the_ready_line_above_file_descriptor_1023(self) -> None:
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        soft, hard = limits
+        if hard != resource.RLIM_INFINITY and hard < 1025:
+            self.skipTest("The file descriptor limit is below 1025.")
+        output_read, output_write = os.pipe()
+        input_read, input_write = os.pipe()
+        with (os.fdopen(output_read, "rb") as stream, os.fdopen(output_write, "wb") as ready,
+              os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin):
+            if soft != resource.RLIM_INFINITY and soft < 1025:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (1025, hard))
+            try:
+                descriptor = fcntl.fcntl(stream, fcntl.F_DUPFD_CLOEXEC, 1024)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            with os.fdopen(descriptor, "rb") as high_stream:
+                _ = os.write(ready.fileno(), (shutdown.ROLE_ORDER_READY + "\n").encode())
+                child = MagicMock(stdin=stdin, stdout=high_stream, returncode=0,
+                                  communicate=Mock(return_value=(b'{"code": 0, "detail": "", "deliveries": []}', b"")))
+                child.configure_mock(**{"__enter__.return_value": child})
+                with (patch.object(staff, "is_owner", return_value=False),
+                      patch.object(shutdown, "other_machine", return_value="natedev"),
+                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
+                                                               TimeoutExpired=subprocess.TimeoutExpired))):
+                    result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+                self.assertEqual(result.code, 0, result.detail)
+                os.set_blocking(request.fileno(), False)
+                self.assertTrue(os.read(request.fileno(), 4096).endswith(b"\n"))
 
     def test_pause_covers_staff_and_a_blind_reviewer_with_no_staff_row(self) -> None:
         leader = fixture_member("showrunner", name="fixture")

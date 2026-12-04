@@ -46,7 +46,7 @@ import argparse
 import json
 import os
 import re
-import select
+import selectors
 import shlex
 import signal
 import subprocess
@@ -482,23 +482,42 @@ class StudioOrderNotSent(Exception):
 def _wait_for_role_order_ready(output_fd: int, deadline: float) -> bool:
     ready = (ROLE_ORDER_READY + "\n").encode()
     received = b""
-    while len(received) < len(ready):
-        readable, _, _ = select.select([output_fd], [], [], max(0, deadline - time.monotonic()))
-        if not readable:
-            return False
-        chunk = os.read(output_fd, len(ready) - len(received))
-        if not chunk:
-            return False
-        received += chunk
-        if not ready.startswith(received):
-            return False
+    with selectors.DefaultSelector() as selector:
+        _ = selector.register(output_fd, selectors.EVENT_READ)
+        while len(received) < len(ready):
+            if not selector.select(max(0, deadline - time.monotonic())):
+                return False
+            chunk = os.read(output_fd, len(ready) - len(received))
+            if not chunk:
+                return False
+            received += chunk
+            if not ready.startswith(received):
+                return False
     return True
+
+
+def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
+    os.set_blocking(input_fd, False)
+    with selectors.DefaultSelector() as selector:
+        _ = selector.register(input_fd, selectors.EVENT_WRITE)
+        # The owner only accepts a complete line.
+        for part in (payload, b"\n"):
+            pending = memoryview(part)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining < 0 or not selector.select(remaining) or time.monotonic() > deadline:
+                    return False
+                try:
+                    pending = pending[os.write(input_fd, pending):]
+                except BlockingIOError:
+                    continue
+        return time.monotonic() <= deadline
 
 
 def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
     owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
     command = ["ssh", "-T", "-o", "BatchMode=yes", other_machine(), f"{owner} {shlex.quote(arguments[0])}"]
-    payload = (json.dumps(arguments[1:]) + "\n").encode()
+    payload = json.dumps(arguments[1:]).encode()
     startup_deadline = started + startup_seconds
     try:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -506,16 +525,22 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
         raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
     with child:
         try:
-            assert child.stdout is not None
+            assert child.stdin is not None and child.stdout is not None
             try:
                 ready = _wait_for_role_order_ready(child.stdout.fileno(), startup_deadline)
             except OSError as error:
                 raise StudioOrderNotSent("The studio role order was not sent. Cannot read the SSH reply.") from error
-            now = time.monotonic()
-            if not ready or now > startup_deadline:
+            if not ready or time.monotonic() > startup_deadline:
                 raise StudioOrderNotSent(
                     "The studio role order was not sent. The staff owner did not become ready within the SSH startup allowance.")
-            output, _ = child.communicate(payload, timeout=started + seconds - now)
+            try:
+                sent = _write_role_order(child.stdin.fileno(), payload, startup_deadline)
+            except OSError as error:
+                raise StudioOrderNotSent("The studio role order was not sent. Cannot write to SSH.") from error
+            if not sent:
+                raise StudioOrderNotSent(
+                    "The studio role order was not sent. The write exceeded the SSH startup allowance.")
+            output, _ = child.communicate(timeout=started + seconds - time.monotonic())
             return child.returncode, output.decode("utf-8", errors="replace").rstrip("\n")
         finally:
             if child.poll() is None:

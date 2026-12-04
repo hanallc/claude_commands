@@ -984,8 +984,8 @@ Claude reads pending messages through the ordinary message checks. A stopped wor
 After rollout, set `CODEX_HOME` to each affected home and run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
 The POST returns each known send result. At the time limit it reports unfinished results as `not confirmed`.
 The owner prints a ready line before it reads the order.
-The Mac sends the order only if it receives the ready line within the SSH startup allowance.
-If the ready line is late, the Mac closes SSH and reports that it did not send the order.
+The Mac uses the SSH startup allowance to receive the ready line and write the complete order.
+If either step exceeds the allowance, the Mac closes SSH and reports that it did not send the order.
 The owner starts its order timer when it reads the order.
 The Mac limits its total wait to the startup allowance plus the owner time and the reply reserve.
 Each page refresh supplies the browser timeout for the next order.
