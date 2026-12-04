@@ -64,7 +64,7 @@ from scripts.build_targets import build_targets, targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
-from scripts.build_queue.admission_wire import ReservedCloudSlot
+from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
 from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
@@ -94,7 +94,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import console_theme, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -357,7 +357,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET + '</head>', 1)
 
 
 page_html = page_document
@@ -1151,6 +1151,11 @@ GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": M
 CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
 
 
+def candidate_reason_words(reason: str) -> str:
+    """Give the display words for a placement reason."""
+    return placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+
+
 def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
     return step in GATE_STEPS and (project in CLAUDE_GATE_REPOSITORIES
                                   or Path(folder).name in CLAUDE_GATE_REPOSITORIES)
@@ -1179,7 +1184,7 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = reason or excluded.get(machine, "")
         if not reason and machine in named:
             continue
-        words = placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+        words = candidate_reason_words(reason)
         reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
     return " · ".join(reasons)
 
@@ -1216,13 +1221,8 @@ def step_target_notes(step: admission_records.WaitingStep | admission_records.Ru
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
-    if step.started_at <= 0 or not step.assignment_host:
-        return None
-    for candidate in step.placement_candidates:
-        destination = candidate.destination
-        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
-            return {"target": destination.target}
-    return None
+    target = limits_view.running_scaler_target(step)
+    return {"target": target} if target else None
 
 
 def mac_only_route(route: target_config.StepRoute, routes: target_availability.MacRoutes) -> bool:
@@ -1660,6 +1660,7 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     job_start: NotRequired[str]
@@ -2471,6 +2472,33 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return wait_why(reason.cause)
         case _:
             assert_never(reason)
+
+
+def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
+    """Pair each candidate with the reason from the completed queue pass."""
+    reasons: dict[str, str] = {}
+    mac_assignment_wait = False
+    local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    for candidate in step.placement_candidates:
+        state = candidate.eligibility
+        if isinstance(state, placement.FixedExclusion):
+            continue
+        destination = candidate.destination
+        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
+                                                                       admission_records.BuildSpaceHold)):
+            reason = reason_phrase(local_cause, ())
+        elif isinstance(state, placement.AllowedHost):
+            reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
+        else:
+            reason = candidate_reason_words(state.reason)
+            if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
+                mac_assignment_wait = True
+            if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
+                reason = "busy"
+        _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
+    if len(reasons) > 1 or mac_assignment_wait:
+        return " · ".join(f"{target}: {reason}" for target, reason in reasons.items())
+    return ""
 
 
 def route_reason(reason: str) -> str:
@@ -3318,6 +3346,27 @@ def tool_group_children(path: Path) -> list[Path]:
             return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
+
+
+def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Reuse the cell map until the live file changes."""
+    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    stamp = conf.file_stamp(path)
+    if isinstance(stamp, conf.ConfigurationStamp):
+        try:
+            return configured_lane_settings(path, stamp)
+        except conf.Unusable:
+            pass
+    return {}
+
+
+@lru_cache(maxsize=1)
+def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Build the map from the stamped version of the live file."""
+    config = conf.read(path, load=conf.read_bytes)
+    if config.stamp != stamp or not isinstance(config.settings, dict):
+        raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
+    return limits_view.lane_settings(config)
 
 
 def direct_test_time_limit_seconds() -> float | None:
@@ -4840,6 +4889,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **local_call_notes(waiter),
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
+        if candidate_reasons := waiting_candidate_reasons(waiter):
+            waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
@@ -5086,9 +5137,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
     if limit_source is not None:
+        lane_read_at = time.time()
+        settings = read_lane_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
+            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
