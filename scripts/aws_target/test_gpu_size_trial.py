@@ -2423,8 +2423,6 @@ class FakeGpuAws:
             reply = {'UploadId': 'fixture+/='}
         elif operation == 'head-object':
             key = arguments[arguments.index('--key') + 1]
-            if bucket in self.regional_buckets and region != self.regional_buckets[bucket]:
-                raise AssertionError(f'The request uses {region} for the regional bucket {bucket}')
             if self.fail_head_suffix and key.endswith(self.fail_head_suffix):
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (SlowDown) when calling the HeadObject operation: fixture')
@@ -2798,56 +2796,38 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.expirations[archive.archive_s3_key] = f'expiry-date="{expiry}", rule-id="GateArtifacts"'
         self.fake.modified_at[archive.archive_s3_key] = (midnight - timedelta(hours=12)).isoformat()
         day = datetime.fromtimestamp(bill_start, UTC).date().isoformat()
-        bill = ledger.ChargeRead(day, bill_end, bill_start, bill_end, Decimal('1.00'), Decimal(0), Decimal(0), (
+        bill = ledger.ChargeRead(day, bill_end, bill_start, bill_end, Decimal('.50'), Decimal(0), Decimal(0), (
             ledger.UsageTypeCost('TimedStorage-ByteHrs', Decimal('.30'), Decimal(10), 'GB-Month'),
-            ledger.UsageTypeCost('Requests-Tier2', Decimal('.20'), Decimal(10_000), 'Requests'),
-            ledger.UsageTypeCost('USW2-TimedStorage-ByteHrs', Decimal('.30'), Decimal(10), 'GB-Month'),
-            ledger.UsageTypeCost('USW2-Requests-Tier2', Decimal('.20'), Decimal(10_000), 'Requests')))
+            ledger.UsageTypeCost('Requests-Tier2', Decimal('.20'), Decimal(10_000), 'Requests')))
         bills = self.state / 'charges'
         bills.mkdir(exist_ok=True)
         trial.write_json(bills / (day + '.json'), ledger.charge_record(bill))
         bookings: list[ledger.GateReservation] = []
         self.fake.on_launch = lambda attempt: bookings.extend(
             row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
-        regional_bucket = 'cloud-claude-gate-fixture-deployment-' + other
-        regional_archive = replace(archive, archive_bucket=regional_bucket, archive_region=other)
-        account = conf.read(self.settings)
-        self.fake.regional_buckets[regional_bucket] = other
-        self.fake.regional_objects[regional_bucket] = {archive.archive_s3_key: b'fixture archive'}
-        self.fake.bucket_setup[regional_bucket] = {'put-bucket-tagging': {'TagSet': [
-            {'Key': account.text('cost_explorer_tag_key'), 'Value': account.text('cost_explorer_tag_value')},
-            {'Key': 'GateDeployment', 'Value': self.deployment['deployment_id']},
-            {'Key': 'Workload', 'Value': 'cloud-claude-gate'},
-            {'Key': 'Name', 'Value': 'cloud-claude-gate'},
-        ]}}
-        for stored, stdout, expected_exit, failure in (
-            (archive, NEXTEST_PASSED, 0, ''),
-            (archive, ''.join(NEXTEST_PASSED.splitlines(keepends=True)[:-1]), 1,
+        for stdout, expected_exit, failure in (
+            (NEXTEST_PASSED, 0, ''),
+            (''.join(NEXTEST_PASSED.splitlines(keepends=True)[:-1]), 1,
              'The Hana GPU result does not confirm that all selected tests passed\n'),
-            (regional_archive, NEXTEST_PASSED, 0, ''),
         ):
-            with self.subTest(region=stored.archive_region, exit_code=expected_exit):
+            with self.subTest(exit_code=expected_exit):
                 self.fake.nextest_stdout = stdout
-                code, output, errors = self.archive_run_cli(size, stored)
+                code, output, errors = self.archive_run_cli(size, archive)
                 self.assertEqual(code, expected_exit, errors)
                 self.assertTrue(output, errors)
                 launch, = self.fake.launches
                 self.fake.launches.clear()
                 booking, = bookings
                 bookings.clear()
-                self.assertEqual(booking.region, stored.archive_region)
+                self.assertEqual(booking.region, region)
                 self.assertIsInstance(booking.state, ledger.GateLaunchPending)
-                if stored == archive:
-                    self.assertEqual(round(booking.allowance_usd, 9), Decimal('0.047607407'))
-                else:
-                    self.assertIsInstance(booking.gpu_bundle_transfer, ledger.GpuBundleTransfer)
+                self.assertEqual(round(booking.allowance_usd, 9), Decimal('0.047607407'))
                 self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.put_keys))
                 user_data = ledger.text(launch, 'UserData')
                 command = next(line for line in user_data.splitlines() if line.endswith('> "$root/links.json"'))
                 links = trial.mapping(cast(object, json.loads(shlex.split(command)[2])))
                 url = urlsplit(ledger.text(links, 'archive_get'))
-                self.assertEqual((url.hostname, url.path),
-                    (f'{stored.archive_bucket}.s3.{stored.archive_region}.amazonaws.com', '/' + stored.archive_s3_key))
+                self.assertEqual((url.hostname, url.path), (f'fixture-bucket.s3.{region}.amazonaws.com', '/' + archive.archive_s3_key))
                 self.assertEqual(Decimal(ledger.text(links, 'archive_storage_cost_usd')), Decimal(expected_cost))
                 result = trial.mapping(cast(object, json.loads(output)))
                 self.assertEqual(result, {
@@ -2979,7 +2959,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.quotas[self.fake.region] = 16
         self.fake.lose_nextest_result = True
         self.deployment['instance_types'] = [cpu]
-        override_fixture_settings(conf.path('cloud_gate'), 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":".25"}')
+        override_fixture_settings(conf.path('cloud_gate'),
+            'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":".25"}\n'
+            + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
         trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
         bill_end = int(self.fake.now) // 86400 * 86400
         bill_start = bill_end - 86400
@@ -2994,8 +2976,6 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         archive_key = ''
         attempt = ''
         case = ''
-        archive_bucket = ''
-        archive_region = self.fake.region
         before_upload: list[ledger.GateReservation] = []
         archive_writes: list[str] = []
         upload = self.root / 'multipart-guest'
@@ -3046,10 +3026,8 @@ print('\n200', end='')
             archive_key = f"requests/gpu-size-trial/{self.fake.manifest['trial']}/{attempt}/hana-tests.tar.zst"
             self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/progress.json'] = json.dumps({
                 'step': 'archive multipart', 'at': int(self.fake.now), 'line': str(size)}).encode()
-            build = trial.mapping(cast(object, json.loads(self.fake.archive_result(
-                attempt, size, minutes, 'The archive upload did not finish'))))
-            trial.mapping(trial.mapping(build['nextest'])['archive'])['archive_region'] = archive_region
-            self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = json.dumps(build).encode()
+            self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
+                attempt, size, minutes, 'The archive upload did not finish')
 
         def refuse_plan(path: Path) -> None:
             if path.name == 'upload.json' and 'parts' in trial.read_json(path):
@@ -3058,8 +3036,7 @@ print('\n200', end='')
         def guest_reads_plan(key: str) -> None:
             if key != archive_key + '.upload.json':
                 return
-            objects = self.fake.regional_objects.get(archive_bucket, self.fake.objects)
-            plan = trial.mapping(cast(object, json.loads(objects[key])))
+            plan = trial.mapping(cast(object, json.loads(self.fake.objects[key])))
             if case == 'plan upload refused':
                 self.assertEqual(plan, {'error': 'Prepare the archive multipart upload: AwsUnavailable'})
                 self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = self.fake.archive_result(
@@ -3067,12 +3044,12 @@ print('\n200', end='')
                 return
             parts = trial.string_list(plan['parts'])
             first = urlsplit(parts[0])
-            self.assertEqual(first.netloc, f'{archive_bucket}.s3.{archive_region}.amazonaws.com')
+            self.assertEqual(first.netloc, f'{self.deployment["bucket"]}.s3.{self.fake.region}.amazonaws.com')
             self.assertEqual(first.path, '/' + archive_key)
             self.assertEqual(parse_qs(first.query)['uploadId'], ['fixture+/='])
             self.assertEqual([parse_qs(urlsplit(url).query)['partNumber'] for url in parts],
                              [[str(number)] for number in range(1, 39)])
-            if case in ('Spot reclaimed', 'regional Spot reclaimed'):
+            if case == 'Spot reclaimed':
                 instance = f'i-fixture-{len(self.fake.launches)}'
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
@@ -3103,18 +3080,16 @@ print('\n200', end='')
         self.fake.on_put = guest_reads_plan
         home = self.fake.region
         remote = 'us-west-2'
-        for case, archive_region, expected_status, upload_error in (
+        for case, launch_region, expected_status, upload_error in (
             ('uploaded', home, 0, ''),
             ('Spot reclaimed', home, 1, 'Spot reclaimed: Fixture reclaimed the box'),
             ('plan upload refused', home, 1, 'Prepare the archive multipart upload: AwsUnavailable'),
-            ('regional Spot reclaimed', remote, 1, 'Spot reclaimed: Fixture reclaimed the box'),
+            ('regional upload', remote, 0, ''),
         ):
             with self.subTest(case=case):
-                self.fake.quotas = {archive_region: 16}
-                self.fake.live_prices[archive_region, cpu] = Decimal('.15')
-                self.fake.allow_regional_buckets = archive_region != home
-                archive_bucket = ('fixture-bucket' if archive_region == home else
-                                  'cloud-claude-gate-fixture-deployment-' + archive_region)
+                self.fake.quotas = {launch_region: 16}
+                self.fake.live_prices[launch_region, cpu] = Decimal('.15')
+                self.fake.allow_regional_buckets = launch_region != home
                 self.fake.on_put_path = refuse_plan if case == 'plan upload refused' else None
                 event_start = len(self.fake.events)
                 code, output, errors = self.archive_cli(cpu)
@@ -3123,7 +3098,7 @@ print('\n200', end='')
                 result = trial.mapping(cast(object, json.loads(line)))
                 self.assertEqual(
                     (result['archive_gb'], result['archive_minutes'], result['archive_s3_key'], result['archive_region']),
-                    (5.000000001, minutes, archive_key, archive_region))
+                    (5.000000001, minutes, archive_key, home))
                 self.assertEqual(result['archive_upload_error'], upload_error)
                 self.assertEqual(self.fake.events.count('create-multipart-upload:' + archive_key), 1)
                 self.assertEqual(self.fake.events[event_start:].count('abort-multipart-upload'),
@@ -3133,11 +3108,22 @@ print('\n200', end='')
                 if case == 'Spot reclaimed':
                     self.assertEqual(self.fake.events.count('get-object:archive-build.json'), 1)
                     self.assertEqual(booking.allowance_usd, before_upload[-1].allowance_usd)
-                elif case == 'regional Spot reclaimed':
+                elif case == 'regional upload':
                     self.assertEqual(booking.region, remote)
-                    self.assertIn((remote, archive_bucket, archive_key + '.upload.json'), self.fake.put_locations)
-                    self.assertEqual(self.fake.events[event_start:].count('get-object:archive-build.json'), 1)
-                    self.assertEqual(booking.allowance_usd, before_upload[-1].allowance_usd)
+                    launch = self.fake.launches[-1]
+                    command = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                   if line.endswith('> "$root/links.json"'))
+                    links = trial.mapping(cast(object, json.loads(shlex.split(command)[2])))
+                    for name in ('archive_put', 'archive_head', 'archive_plan', 'archive_build', 'finished'):
+                        self.assertEqual(urlsplit(ledger.text(links, name)).hostname,
+                                         f'fixture-bucket.s3.{home}.amazonaws.com')
+                    bucket = 'cloud-claude-gate-fixture-deployment-' + remote
+                    download = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                    if line.startswith('download payload.tar '))
+                    self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname,
+                                     f'{bucket}.s3.{remote}.amazonaws.com')
+                    self.assertIn((home, 'fixture-bucket', archive_key + '.upload.json'), self.fake.put_locations)
+                    self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.180374'), places=5)
                 elif case == 'uploaded':
                     # The verified 5 GB object costs less than the 100 GiB reserve.
                     self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.080374'), places=5)
@@ -4044,17 +4030,22 @@ print('\n200', end='')
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
         self.add_nextest_zone(first + 'b')
         upload = self.worker.artifacts
-        for size, vcpus, next_zone_price, next_region_price, refusal_event, launch_regions in (
-            ('g6.2xlarge', 8, '.3', '.4', 'run-instances', [first, second]),
-            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second]),
+        for size, vcpus, next_zone_price, next_region_price, refusal_event, launch_regions, inputs in (
+            ('g6.2xlarge', 8, '.3', '.4', 'run-instances', [first, second], 'home'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'home'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'interrupted cleanup'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'regional'),
         ):
-            with self.subTest(refusal=refusal_event):
+            with self.subTest(refusal=refusal_event, inputs=inputs):
+                self.fake.allow_regional_buckets = inputs != 'home'
                 self.fake.quotas = {first: vcpus, second: vcpus}
                 self.fake.zone_prices[first, size] = {first + 'a': Decimal('.2'), first + 'b': Decimal(next_zone_price)}
                 self.fake.live_prices[second, size] = Decimal(next_region_price)
                 self.fake.events.clear()
                 self.fake.launch_requests.clear()
                 self.fake.objects.clear()
+                put_start = len(self.fake.put_locations)
+                self.fake.instance_type_reads.clear()
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 if refusal_event == 'run-instances':
                     self.fake.launch_errors[first, size] = (
@@ -4067,6 +4058,18 @@ print('\n200', end='')
                         if online['region'] == first:
                             self.fake.used_types[first] = ('c5.metal',)
                             self.fake.denied_instance_type_regions.add(first)
+                            if inputs == 'interrupted cleanup':
+                                prepared = trial.validate_prepared(folder)
+                                save = cloud_gate.save
+
+                                def stop_before_receipt(path: Path, row: dict[str, object]) -> None:
+                                    if path.name == 'inputs-removed.json':
+                                        raise KeyboardInterrupt('The inputs are removed')
+                                    save(path, row)
+
+                                with (mock.patch.object(cloud_gate, 'save', new=stop_before_receipt),
+                                      self.assertRaisesRegex(KeyboardInterrupt, 'The inputs are removed')):
+                                    trial.remove_run_inputs(folder, self.fake.now, prepared.identity)
 
                     request = trial.HanaGpuRequest(('--workspace',), (size,), step=trial.CargoStep('check'))
                     with (self.hana_run_fixture(request.instance_types, request.arguments, step=request.step),
@@ -4089,8 +4092,16 @@ print('\n200', end='')
                 self.assertNotEqual(refused.attempt, launched.attempt)
                 self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
-                self.assertEqual(self.fake.events.count('put-object'), 5)
-                self.assertNotIn('put-object', retry_events)
+                if inputs == 'regional':
+                    trial_id = ledger.text(self.fake.manifest, 'trial')
+                    bucket = 'cloud-claude-gate-fixture-deployment-' + second
+                    self.assertIn((second, bucket, f'requests/gpu-size-trial/{trial_id}/payload.tar'),
+                                  self.fake.put_locations[put_start:])
+                    online = trial.read_json(trial.trial_root() / trial_id / 'online.json')
+                    self.assertEqual((online['bucket'], online['bucket_region']), (bucket, second))
+                else:
+                    self.assertEqual(self.fake.events.count('put-object'), 5)
+                    self.assertNotIn('put-object', retry_events)
                 self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
                 if refusal_event != 'run-instances':
@@ -4114,6 +4125,7 @@ print('\n200', end='')
                 self.assertNotIn('get-service-quota:' + first, events[events.index('run-instances') + 1:])
 
         size = 'g6.2xlarge'
+        self.fake.allow_regional_buckets = False
         ohio, frankfurt = second, 'eu-central-1'
         self.fake.quotas = {first: 8, ohio: 8, frankfurt: 8}
         regions = ledger.rows(self.deployment, 'regions')

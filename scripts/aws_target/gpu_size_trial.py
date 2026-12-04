@@ -3756,9 +3756,8 @@ class GpuTrialWorker:
         return GpuInputAvailable(s3_expiration(metadata).timestamp(), metadata)
 
     def archive_retention_days(self, archive: StoredHanaArchive, stop_at: int) -> Decimal:
-        api = self.gates.regional_api(archive.archive_region)
-        metadata = api.call('head-object', '--bucket', archive.archive_bucket,
-                            '--key', archive.archive_s3_key, service='s3api')
+        metadata = self.gates.api.call('head-object', '--bucket', archive.archive_bucket,
+                                       '--key', archive.archive_s3_key, service='s3api')
         expiration = s3_expiration(metadata)
         created = datetime.fromisoformat(ledger.text(metadata, 'LastModified'))
         if created.tzinfo is None or expiration <= created:
@@ -4167,11 +4166,11 @@ class GpuTrialWorker:
             if 'archive_key' in request:
                 key = ledger.text(request, 'archive_key')
                 poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
-                links.update(archive_key=key, archive_region=inputs.region, archive_bucket=inputs.name,
-                             archive_put=url(inputs, 'PUT', key),
-                             archive_head=url(inputs, 'HEAD', key),
+                links.update(archive_key=key, archive_region=results.region, archive_bucket=results.name,
+                             archive_put=url(results, 'PUT', key),
+                             archive_head=url(results, 'HEAD', key),
                              archive_build=url(results, 'PUT', result_prefix + '/' + ARCHIVE_BUILD_REPORT),
-                             archive_plan=url(inputs, 'GET', key + '.upload.json'),
+                             archive_plan=url(results, 'GET', key + '.upload.json'),
                              archive_plan_wait_seconds=str(max(60, 2 * poll_seconds)),
                              archive_stop_at=str(ledger.instant(request, 'stop_at') - GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS))
             elif isinstance(mode.step, ArchiveRunStep):
@@ -4189,7 +4188,7 @@ class GpuTrialWorker:
 
     def offer_archive_multipart(self, box: Path, request: dict[str, object], online: dict[str, object], size: str) -> None:
         key = ledger.text(request, 'archive_key')
-        bucket = gpu_input_bucket(online)
+        bucket = gpu_result_bucket(online)
         location = ('--bucket', bucket.name, '--key', key)
         api = self.gates.regional_api(bucket.region)
         upload_id = ''
@@ -4588,12 +4587,10 @@ class GpuTrialWorker:
             allowed_types = string_list(deployment.get(key, []))
             if isinstance(mode.step, ArchiveRunStep):
                 archive = mode.step.archive
-                if archive.archive_bucket == deployment['bucket']:
-                    if archive.archive_region != self.gates.api.region:
-                        raise HanaArchiveRegionMismatch(self.gates.api.region, archive.archive_region)
-                elif (archive.archive_bucket != gpu_bucket_prefix(ledger.text(deployment, 'deployment_id')) + archive.archive_region
-                      or not is_gpu_bucket_region(archive.archive_region)):
-                    raise ValueError('The Hana archive must be in a bucket for the current gate deployment')
+                if archive.archive_bucket != deployment['bucket']:
+                    raise ValueError('The Hana archive must be in the current gate bucket')
+                if archive.archive_region != self.gates.api.region:
+                    raise HanaArchiveRegionMismatch(self.gates.api.region, archive.archive_region)
                 if not any(row['region'] == archive.archive_region for row in ledger.rows(deployment, 'regions')):
                     raise ValueError('The Hana archive bucket region has no GPU gate deployment')
         path = folder / 'online.json'
@@ -4768,19 +4765,18 @@ class GpuTrialWorker:
             _ = online.setdefault('upload_started', False)
         if 'bucket' not in online or online.get('input_bucket_pending') or saved != home:
             target = region if saved == home or online.get('input_bucket_pending') else saved.region
-            if saved == home and online.get('uploaded') and (folder / 'inputs-removed.json').is_file():
-                # Reuse the home upload if an older worker removed the local inputs.
-                target = home.region
+            local_inputs = ((folder / 'cargo-home').is_dir()
+                            and all((folder / name).is_file() for name in ('closure.export', 'source.tar'))
+                            and (not isinstance(mode, GpuSizeComparison) or (folder / HANA_ARCHIVE_NAME).is_file()))
+            if online.get('uploaded') and not local_inputs:
+                target = saved.region
             bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), target)
             if bucket != saved:
                 for name in ('uploaded', 'shared_inputs_valid_through', 'confirmed_inputs', 'input_refresh_pending'):
                     _ = online.pop(name, None)
             online.update(bucket=bucket.name, bucket_region=bucket.region,
                           result_bucket=home.name, result_bucket_region=home.region)
-            if saved != home and bucket == home and (
-                    not (folder / 'cargo-home').is_dir()
-                    or any(not (folder / name).is_file() for name in ('closure.export', 'source.tar'))
-                    or isinstance(mode, GpuSizeComparison) and not (folder / 'hana-tests.tar.zst').is_file()):
+            if saved != home and bucket == home and not local_inputs:
                 reason = 'The Ohio GPU input fallback needs the local inputs. Start a new GPU trial.'
                 save_online_trial(path, online)
                 cloud_gate.save(folder / 'online-result.json',
@@ -4808,6 +4804,9 @@ class GpuTrialWorker:
             launch_region = ledger.text(regional, 'region')
             if launch_region != archive_region:
                 raise HanaArchiveRegionMismatch(archive_region, launch_region)
+            saved_region = str(online.get('bucket_region', archive_region))
+            if saved_region != archive_region:
+                raise HanaArchiveRegionMismatch(saved_region, launch_region)
         regional_subnets = ledger.rows(regional, 'subnets')
         region = ledger.text(regional, 'region')
         trial_id = ledger.text(online, 'trial')
@@ -4942,9 +4941,15 @@ class GpuTrialWorker:
                     transfer = ledger.GpuBundleTransfer(size_bytes, money(ledger.text(regional_copy, 'usd')))
                 regional_copy['attempt'] = attempt
                 save_online_trial(path, online)
-            if isinstance(transfer, ledger.NoGpuBundleTransfer) and (size_bytes or region != bucket.region):
+            result_region = gpu_result_bucket(online).region
+            remote_archive = (isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveStep)
+                              and region != result_region)
+            unpriced_transfer = isinstance(transfer, ledger.NoGpuBundleTransfer) and (
+                size_bytes > 0 or region != bucket.region)
+            if unpriced_transfer or remote_archive:
                 values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
                 transfer_rate = values.value('gpu_size_trial.transfer_usd_per_gb', money)
+            if unpriced_transfer:
                 transfer = ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * transfer_rate / 10**9)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
@@ -4957,14 +4962,15 @@ class GpuTrialWorker:
                 poll_window_seconds=poll_window_seconds, poll_seconds=poll_seconds, keys_per_check=keys_per_check)
             if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, (ArchiveStep, ArchiveRunStep)):
                 bills = self.gates.book.read_bills()
-                archive_region = bucket.region if isinstance(mode.step, ArchiveStep) else mode.step.archive.archive_region
+                archive_region = result_region if isinstance(mode.step, ArchiveStep) else mode.step.archive.archive_region
                 # Use the S3 Standard rates when the bucket region has no usable bill.
                 # https://aws.amazon.com/s3/pricing/
                 storage_rate = archive_s3_rate(bills, now, archive_region, 'TimedStorage-ByteHrs', 'GB-Month',
                                                Decimal('0.023'))
                 retention = (gate_settings.whole('artifact_days') if isinstance(mode.step, ArchiveStep)
                              else self.archive_retention_days(mode.step.archive, stop_at))
-                allowance = ArchiveAllowance(extra_cost, storage_rate * retention / 30, transfer_rate,
+                allowance = ArchiveAllowance(extra_cost, storage_rate * retention / 30,
+                    transfer_rate if remote_archive else Decimal(0),
                     money(gate_settings.text('gpu_size_trial_s3_list_usd_per_1000')) / 1000)
                 if isinstance(mode.step, ArchiveStep):
                     request.update(archive_key=hana_archive_key(trial_id, attempt), archive_region=archive_region,
