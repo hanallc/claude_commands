@@ -64,7 +64,7 @@ from scripts.for_you.action import ActionStore, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome, shared_firefox
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -83,7 +83,7 @@ from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -1751,7 +1751,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
     def test_settings_saves_the_studio_closed_items_switch(self) -> None:
-        switch = rb'name="studio-closed" value="%s" class="mac-switch" role="switch" aria-checked="%s"'
+        switch = (b'<button type="submit" class="setting-switch" role="switch" aria-checked="%s" '
+                  b'aria-label="Show closed items in The Studio" name="studio-closed" value="%s"')
         form = {"Content-Type": "application/x-www-form-urlencoded"}
 
         def post(value: str, token: str) -> tuple[int, object]:
@@ -1761,11 +1762,11 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             # Item 1009: the switch is off until the user turns it on.
-            self.assertIn(switch % (b"on", b"false"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"false", b"on"), self.request(settings_page.PAGE_PATH).body)
             self.assertIn(b'data-show-closed="false"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("on", self.server.new_item_token), (200, {"show_closed": True}))
             self.assertTrue(settings_page.studio_shows_closed(self.root))
-            self.assertIn(switch % (b"off", b"true"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"true", b"off"), self.request(settings_page.PAGE_PATH).body)
             # The saved switch reaches the cached Studio page at once.
             self.assertIn(b'data-show-closed="true"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("maybe", self.server.new_item_token)[0], 400)
@@ -17326,7 +17327,7 @@ addEventListener('DOMContentLoaded', async () => {
                 for _attempt in range(2):
                     status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
-            arguments = ["batch", "--target", "claude2", "--user-command", "--", str(row.id)]
+            arguments = ["batch", "--target", "claude2", "--user-command", "--why", "retry account move", "--", str(row.id)]
             self.assertEqual(detach.call_args_list, [call(arguments, "move", initiator=moves.MoveInitiator.CONSOLE)] * 2)
             up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude2",
                                      start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -17361,6 +17362,220 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
+
+    def test_accounts_post_saves_the_displayed_context_plus_reserve(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nproducer=300000\nunit=283800\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+        form = "context_role=unit&context_tokens=251000"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, _ = self.post(accounts_page.PAGE_PATH, form)
+            self.assertEqual(status, 403)
+            for invalid in ("context_role=spare&context_tokens=251000", "context_role=unit&context_tokens=250800",
+                            "context_role=unit&context_tokens=975000", form + "&context_tokens=275000"):
+                with self.subTest(form=invalid):
+                    status, _ = self.post(accounts_page.PAGE_PATH, invalid, origin=origin)
+                    self.assertEqual(status, 400)
+            self.assertEqual(registry.read_text(encoding="utf-8"), original)
+
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 284000, "notice": ""}))
+            self.assertIs(self.server.accounts_cache, cache)
+            saved_text = registry.read_text(encoding="utf-8")
+            self.assertEqual(models_registry.parse_registry(saved_text)["compact_windows"],
+                             {"producer": "300000", "unit": "284000"})
+            self.assertEqual(models_registry.compact_window_arguments("unit"), ["--autocompact", "284000"])
+
+            with patch.object(models_registry, "write_text_atomic", side_effect=OSError("Fixture disk error.")):
+                status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000", origin=origin)
+            self.assertEqual((status, json.loads(content)), (503, {"reason": "Max context could not be saved. Fixture disk error."}))
+            self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
+            self.assertIs(self.server.accounts_cache, cache)
+
+    def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nunit=283800\nworker=broken\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(status, 503)
+        self.assertEqual(registry.read_text(encoding="utf-8"), original)
+        self.assertIn(b"worker", content)
+
+    def test_accounts_context_save_returns_and_caches_the_reconciled_window(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        def reconcile(path: Path, before: str, after: str, description: str, *,
+                      edit_latest: Callable[[str], str] | None = None,
+                      read_after_failed_publish: bool = False) -> models_registry.SavedRegistry:
+            del description, edit_latest, read_after_failed_publish
+            self.assertEqual((path, before, after), (registry, "[compact_windows]\nunit=308000\n",
+                                                    "[compact_windows]\nunit=308000\n"))
+            text = "[compact_windows]\nunit=333k\n"
+            _ = path.write_text(text, encoding="utf-8")
+            return models_registry.SavedRegistry(text, False, models_registry.RegistryPublication.SHARED)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(models_registry, "save_registry", side_effect=reconcile)):
+            cache = self.server.accounts_cache
+            self.assertIn(b'data-context-value="308000"', cache.get())
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 333000, "notice": ""}))
+            self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def post_context_after_failed_publication(self, publish: Callable[..., bool]) -> tuple[int, bytes]:
+        from scripts.accounts import accounts
+        from scripts.lib import main_push_lock, waiting_rows
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1"}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(models_registry, "DEFAULT_PATH", registry),
+              patch.object(models_registry, "_publish_repository", return_value=models_registry.SharedRegistry(self.root, self.root)),
+              patch.object(models_registry, "_on_main", return_value=False),
+              patch.object(main_push_lock, "merge_running", return_value=False),
+              patch.object(waiting_rows, "locked_journal"),
+              patch.object(models_registry, "_publish", side_effect=publish)):
+            self.assertIn(b'data-context-value="283800"', self.server.accounts_cache.get())
+            return self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                             origin=f"http://127.0.0.1:{self.port}")
+
+    def test_accounts_context_save_uses_the_registry_after_publication_fails(self) -> None:
+        def advance_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            self.assertEqual(models_registry.checked_compact_windows(path.read_text(encoding="utf-8"))["unit"], "308000")
+            _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        self.assertEqual((status, json.loads(content)), (200, {
+            "state": "saved", "window": 333000,
+            "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {"unit": 333000})
+        self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def test_accounts_context_save_confirms_no_window_if_the_registry_read_fails(self) -> None:
+        def remove_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            path.unlink()
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(remove_then_fail)
+        registry = self.root / "models.conf"
+        reason = "Max context could not be saved. Cannot read the registry after publication failed. "
+        self.assertEqual((status, json.loads(content)), (503, {
+            "reason": reason + f"[Errno 2] No such file or directory: '{registry}'",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {})
+        self.assertIn(b'data-context-value="283800"', cache.page)
+
+    def test_accounts_keeps_a_confirmed_context_save_when_the_next_render_fails(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
+            cache = self.server.accounts_cache
+            self.assertIn(b'data-context-value="283800"', cache.get())
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 308000, "notice": ""}))
+            registry.unlink()
+            failed = cache.get()
+        self.assertIn(b'data-read-error="The Accounts render failed."', failed)
+        self.assertIn(b'data-context-value="308000"', failed)
+        self.assertNotIn(b'data-context-value="283800"', failed)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_accounts_second_tab_gets_the_confirmed_context_when_a_read_fails(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
+        window_value = "return document.querySelector('#context-value-units')?.dataset.contextValue;"
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
+            browser = shared_firefox()
+            with browser.single_origin_page(url, 1366, 768):
+                browser.wait_for_load(url)
+                first = cast(dict[str, str], browser.command("WebDriver:GetWindowHandle"))["value"]
+                second = cast(dict[str, str], browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+                try:
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    _ = browser.command("WebDriver:Navigate", {"url": url})
+                    browser.wait_for_load(url)
+                    self.assertEqual(browser.script(window_value, []), "283800")
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
+                    self.assertEqual(browser.script(window_value, []), "283800")
+                    saved = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0];
+fetch(location.pathname,{method:'POST',body:new URLSearchParams({context_role:'unit',context_tokens:'275000'})})
+ .then(response=>response.json()).then(done,error=>done(String(error)));
+"""}))
+                    self.assertEqual(saved["value"], {"state": "saved", "window": 308000, "notice": ""})
+                    registry.unlink()
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    refreshed = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], view=document.querySelector('[data-accounts]');
+const observer=new MutationObserver(()=>{
+ if(view.isConnected) return;
+ observer.disconnect();clearTimeout(deadline);
+ done(document.querySelector('#context-value-units')?.dataset.contextValue);
+});
+const deadline=setTimeout(()=>{observer.disconnect();done('No Accounts refresh.');},5000);
+observer.observe(view.parentElement,{childList:true});
+dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+"""}))
+                    self.assertEqual(refreshed["value"], "308000")
+                finally:
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    _ = browser.command("WebDriver:CloseWindow")
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
