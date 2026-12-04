@@ -9417,6 +9417,7 @@ class RoomAndSlotTests(unittest.TestCase):
     def held_gpu_claim(self, fixture: AdmissionFixture, step: wire.AdmitRequest, state: placement.AssignmentState) -> str:
         """Save the hana-gpu assignment that the step's own process holds, and return its key."""
         from scripts.build_queue.placement_test_support import placement_request
+        from scripts.mac_test import claim_state, mac_test
 
         request = placement_request(fixture)
         scope = request.constraints.candidates[0].destination.scope
@@ -9428,6 +9429,21 @@ class RoomAndSlotTests(unittest.TestCase):
         holder = placement.ClaimHolderIdentity(fixture.server.host, step.owner.pid, step.owner.start_time)
         fixture.server.assignments[key] = records.SavedPlacementAssignment(assignment, state,
             placement.PermissionConsumed(fixture.clock.now()), claim, holder)
+        fixture.server.current_assignments[assignment.episode] = key
+        assert isinstance(scope, claim_state.RepositoryScope)
+        paths = claim_state.state_paths(destination.target)
+        path = mac_test.claim_path(paths, scope)
+        if path.exists():
+            path = path.with_name(f"{path.stem}.{claim.claim_id}.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mac_test.write_json(path, {
+            "claim_id": claim.claim_id, "episode": assignment.episode, "attempt": assignment.attempt,
+            "pid": holder.pid, "proc_start": holder.start_time, "what": "Hana GPU fixture",
+            "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(), "worktree": str(fixture.root),
+            "submitting_session": claim_state.session_id(assignment.session), "repo_name": scope.name,
+            "repo_key": scope.key, "slot": destination.slot, "remote_host": destination.host,
+            "instance_generation": "fixture",
+        })
         return key
 
     def head_waiting_for_room(self, fixture: AdmissionFixture) -> wire.AdmitRequest:
@@ -9456,6 +9472,221 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual([row.pid for row in reply.reading.view.waiting], [head.owner.pid])
             running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
             self.assertEqual(running.step, "build")
+
+            fixture.free(16 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(head.episode, fixture.server.waiters)
+            self.assertEqual(service.read_state(fixture.state_dir).reservations[prep.episode].need, 9 * GIB)
+
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertIn(head.episode, fixture.server.reservations)
+
+    def test_a_gpu_claim_holder_waits_for_the_memory_safety_floor(self) -> None:
+        with AdmissionFixture() as fixture:
+            head = self.head_waiting_for_room(fixture)
+            fixture.free(11 * GIB)
+            prep = fixture.request(need=9 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+
+            waiting, = fixture.server.handle_request(prep)
+            self.assertIsInstance(waiting, wire.Wait)
+            assert isinstance(waiting, wire.Wait)
+            self.assertIsInstance(waiting.reason, records.NeedsMemory)
+            with redirect_stderr(io.StringIO()) as output:
+                client.WaitOutput()(waiting)
+            self.assertIn("memory safety floor (3.0 GiB)", output.getvalue())
+            self.assertEqual(waiting.position, 0)
+            self.assertNotIn(" in line", output.getvalue())
+            self.assertNotIn("queue head", output.getvalue())
+            self.assertNotIn("head ", output.getvalue())
+            self.assertNotIn(prep.episode, fixture.server.reservations)
+
+            fixture.free(12 * GIB)
+            _ = fixture.run_pass()
+            self.assertIn(prep.episode, fixture.server.reservations)
+            self.assertIn(head.episode, fixture.server.waiters)
+
+    def test_gpu_claim_reserves_count_against_the_floor_on_the_next_pass(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            first = fixture.request(need=30 * GIB, step="build", owner=fixture.proc.spawn(used=0))
+            _ = self.held_gpu_claim(fixture, first, placement.CurrentAssignment())
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            second = fixture.request(need=30 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, second, placement.CurrentAssignment())
+
+            waiting, = fixture.server.handle_request(second)
+            assert isinstance(waiting, wire.Wait), waiting
+            cause = waiting.reason.cause if isinstance(waiting.reason, records.HeadAdmissionStatus) else waiting.reason
+            self.assertIsInstance(cause, records.NeedsMemory)
+            self.assertEqual(set(fixture.server.reservations), {first.episode})
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertIn(second.episode, fixture.server.reservations)
+
+    def test_lint_keeps_its_cargo_folder_after_the_gpu_claim_ends(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            argv = ("cargo", "mend", "--target-dir", str(fixture.root / "target"))
+            first = replace(fixture.request(need=GIB, step="mend"), argv=argv)
+            _ = self.held_gpu_claim(fixture, first, placement.CurrentAssignment())
+            grant = only_admitted(fixture.server.handle_request(first))
+            second = replace(fixture.request(need=GIB, step="mend"), argv=argv)
+            key = self.held_gpu_claim(fixture, second, placement.CurrentAssignment())
+            waiting, = fixture.server.handle_request(second)
+            assert isinstance(waiting, wire.Wait), waiting
+            self.assertIn("same Cargo folder", waiting.text)
+
+            saved = fixture.server.assignments[key]
+            fixture.server.assignments[key] = replace(saved, state=placement.ClosedAssignment("fixture ended"))
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertNotIn(second.episode, fixture.server.reservations)
+            waiting = fixture.server.waiters[second.episode].last_reply
+            assert isinstance(waiting, wire.Wait), waiting
+            self.assertIn("same Cargo folder", waiting.text)
+
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.reservations[second.episode].cargo_folder,
+                             placement.CargoFolder(fixture.root / "target"))
+
+    def test_invalid_cargo_folder_refuses_the_request_before_the_pass(self) -> None:
+        with AdmissionFixture() as fixture:
+            step = fixture.request(need=GIB, step="mend")
+            bad = replace(step, argv=("cargo", "mend", "--target-dir", str(fixture.root / ".." / "target")))
+            _ = self.held_gpu_claim(fixture, bad, placement.CurrentAssignment())
+
+            refused, = fixture.server.handle_request(bad)
+            self.assertEqual(refused, wire.Refused("the Cargo folder must be an absolute, resolved path"))
+            self.assertNotIn(bad.episode, fixture.server.waiters)
+            self.assertNotIn(bad.episode, fixture.server.reservations)
+            fixture.free(60 * GIB)
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+
+    def test_direct_cargo_alias_blocks_placement_for_the_same_folder(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        with PlacementFixture() as fixture:
+            folder = fixture.root / "target"
+            folder.mkdir()
+            alias = fixture.root / "alias"
+            alias.symlink_to(folder, target_is_directory=True)
+            direct = replace(fixture.request(need=GIB), argv=("cargo", "nextest", "--target-dir", str(alias)))
+            granted = only_admitted(fixture.server.handle_request(direct))
+            fixture.allow_next_start()
+
+            request = local_cargo_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, cargo_folder=placement.CargoFolder(folder)))
+            peer = fixture.connect(request)
+            waiting, = peer.replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            assert isinstance(waiting.wait, wire.Wait), waiting.wait
+            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON)
+            self.assertEqual(fixture.server.reservations[direct.episode].cargo_folder, placement.CargoFolder(folder))
+
+            fixture.release(granted)
+            _ = fixture.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+
+    def test_a_cargo_folder_symlink_loop_refuses_only_the_request(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        with PlacementFixture() as fixture:
+            alias = fixture.root / "loop"
+            alias.symlink_to(alias, target_is_directory=True)
+            direct = replace(fixture.request(need=GIB), argv=("cargo", "nextest", "--target-dir", str(alias)))
+            placed = local_cargo_request(fixture)
+            placed = replace(placed, constraints=replace(placed.constraints, cargo_folder=placement.CargoFolder(alias)))
+
+            for request in (direct, placed):
+                with self.subTest(request=type(request).__name__):
+                    refused, = fixture.connect(request).replies()
+                    assert isinstance(refused, wire.Refused), refused
+                    self.assertIn("cannot resolve the Cargo folder", refused.reason)
+                    self.assertNotIn(request.episode, fixture.server.waiters)
+                    self.assertNotIn(request.episode, fixture.server.reservations)
+
+            valid = replace(direct, episode="valid-folder", argv=(
+                "cargo", "nextest", "--target-dir", str(fixture.root / "new-target")))
+            _ = only_admitted(fixture.server.handle_request(valid))
+
+    def test_gpu_floor_wait_never_takes_the_head_or_a_line_place(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.free(3 * GIB)
+            fixture.allow_next_start()
+            prep = fixture.request(need=9 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+            waiting, = fixture.server.handle_request(prep)
+            assert isinstance(waiting, wire.Wait), waiting
+            explain, = fixture.server.handle_request(wire.ExplainRequest())
+            assert isinstance(explain, wire.ExplainReply), explain
+            self.assertIsInstance(explain.explanation.head, records.NoWaiter)
+
+            ordinary = fixture.request(need=9 * GIB)
+            follower, = fixture.server.handle_request(ordinary)
+            assert isinstance(follower, wire.Wait), follower
+            self.assertEqual(follower.position, 1)
+            explain, = fixture.server.handle_request(wire.ExplainRequest())
+            assert isinstance(explain, wire.ExplainReply), explain
+            head = explain.explanation.head
+            assert isinstance(head, records.HeadExplanation), head
+            self.assertEqual(head.waiter.pid, ordinary.owner.pid)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply), view
+            move_line = view.reading.view.move_line
+            assert isinstance(move_line, records.QueueMoveLine), move_line
+            move_id = fixture.server.waiters[ordinary.episode].row.get("move_id")
+            self.assertTrue(move_id)
+            self.assertEqual([member.row_id for member in move_line.members], [move_id])
+            captured = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(captured, queue_snapshot.QueueSnapshot), captured
+            self.assertEqual([row["pid"] for _, row in captured.inputs.ordered], [ordinary.owner.pid])
+            following, = fixture.server.handle_request(fixture.request(need=GIB))
+            assert isinstance(following, wire.Wait), following
+            self.assertEqual((following.position, following.text), (2, "behind #1"))
+
+    def test_aws_off_refuses_local_lint_already_waiting_for_the_floor(self) -> None:
+        with AdmissionFixture() as fixture:
+            settings = fixture.root / "cloud_gate.conf"
+            _ = write_config_fixture(settings, "enabled=on\nexecution_transport=hana-gpu\n")
+            fixture.free(3 * GIB)
+            lint = fixture.request(need=8 * GIB, step="mend")
+            _ = self.held_gpu_claim(fixture, lint, placement.CurrentAssignment())
+            peer = fixture.connect(lint)
+            waiting, = peer.replies()
+            assert isinstance(waiting, wire.Wait), waiting
+            cause = waiting.reason.cause if isinstance(waiting.reason, records.HeadAdmissionStatus) else waiting.reason
+            self.assertIsInstance(cause, records.NeedsMemory)
+
+            _ = write_config_fixture(settings, "enabled=off\nexecution_transport=hana-gpu\n")
+            _ = fixture.run_pass()
+            self.assertNotIn(lint.episode, fixture.server.waiters)
+            self.assertIn(wire.Refused(placement.CLOUD_GATE_OFF_REASON), peer.replies())
+            self.assertNotIn(lint.episode, fixture.server.reservations)
+
+    def test_only_the_live_gpu_claim_holder_can_start_local_lint_before_the_head(self) -> None:
+        from scripts.mac_test import claim_state
+
+        with AdmissionFixture() as fixture:
+            head = self.head_waiting_for_room(fixture)
+            mend = fixture.request(need=9 * GIB, step="mend")
+            _ = self.held_gpu_claim(fixture, mend, placement.CurrentAssignment())
+            stranger = fixture.request(need=9 * GIB, step="mend")
+            self.assertIsInstance(fixture.server.handle_request(stranger)[0], wire.Wait)
+            grant = only_admitted(fixture.server.handle_request(mend))
+            fixture.release(grant)
+
+            claim, = claim_state.read_claims(claim_state.state_paths("hana-gpu"))
+            claim.path.unlink()
+            later = fixture.request(owner=mend.owner, need=9 * GIB, step="clippy", episode="repair-after-claim-loss")
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.Wait)
+            self.assertIn(head.episode, fixture.server.waiters)
 
     def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
         from scripts.build_queue import kill_action, remote_use
