@@ -4283,7 +4283,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         repair_hold = ""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 100000:
+            if not 0 < length <= the_list.LIST_POST_MAX_BYTES:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
             if commit is not None:
@@ -4810,7 +4810,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         original = body
 
         def list_body() -> str:
-            if size > 100000:
+            if size > the_list.LIST_POST_MAX_BYTES:
                 raise ValueError("invalid List request size")
             return original.decode("utf-8")
 
