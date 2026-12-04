@@ -40,7 +40,8 @@
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
     "max_gate_minutes": 37,
-    "regions": 95
+    "regions": 95,
+    "spot_candidate_regions": 96
   },
   "console": {
     "page.accounts.owner": 7,
