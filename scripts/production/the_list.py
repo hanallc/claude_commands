@@ -1157,15 +1157,6 @@ class ListItem:
             entered = moment
         return entered
 
-    @property
-    def last_delivery_time(self) -> Timestamp:
-        """Read the last transition into Delivered."""
-        delivered: Timestamp = NoTimestamp.UNSET
-        for state, entered in self._state_transitions():
-            if state is ItemState.DELIVERED:
-                delivered = entered
-        return delivered
-
     def _state_transitions(self) -> Iterator[tuple[ItemState | LegacyWaitState, datetime]]:
         state: ItemState | LegacyWaitState = ItemState.NEW
         for entry in self.log:
@@ -3723,15 +3714,18 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     return found
 
 
-def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None
-                      ) -> tuple[ScannedListRow, ...]:
-    """Read List rows. Raise an error for unreadable rows unless the caller can skip them."""
+def scan_list_records(*, require_root: bool = False,
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None) -> tuple[ScannedListRow, ...]:
+    """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    A missing root is an incomplete scan when the caller requires the root.
+    """
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
     location = str(path)
     try:
-        if not record_store.saved_path_exists(path):
+        if not require_root and not record_store.saved_path_exists(path):
             return ()
         for owner in sorted(path.iterdir()):
             location = str(owner)

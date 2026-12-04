@@ -116,6 +116,21 @@ class GitHubUnlockTests(unittest.TestCase):
         })
         self.assertEqual(list(self.notes.iterdir()), [])
 
+    def test_warm_observation_must_be_newer_than_the_supplied_time(self) -> None:
+        _ = self.publish(cached=False, peer=peer_reply())
+        before = AT - timedelta(microseconds=1)
+        after = AT + timedelta(microseconds=1)
+        stale = AT + 3 * PEER_INTERVAL + timedelta(microseconds=1)
+        for machine, checked_after, now, expected in (
+            ("MAC", before, AT, True),
+            ("mac", AT, AT, False),
+            ("mac", after, after, False),
+            ("natedev", before, AT, False),
+            ("mac", before, stale, False),
+        ):
+            with self.subTest(machine=machine, checked_after=checked_after, now=now):
+                self.assertIs(github_unlock.has_warm_observation_after(machine, checked_after, now=now), expected)
+
     def test_cold_ssh_cache_locks_an_unlock_before_its_end(self) -> None:
         _ = self.publish(cached=False, peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
         self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked()), MAC_UNKNOWN))

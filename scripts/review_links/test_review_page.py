@@ -6370,7 +6370,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_for_you_notifier_copy_done_and_rebuild_keep_the_review_draft(self) -> None:
+    def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
@@ -6465,21 +6465,20 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const badge=[...document.querySelectorAll('[data-for-you-toggle]')].find(button=>button.getClientRects().length);
-  badge.click();
-  const cardLink=()=>document.querySelector('[data-for-you-entries] [data-key="'+KEY+'"] a');
-  await until(cardLink,'the notifier card link');
-  check(badge.querySelector('[data-for-you-count]').textContent==='2' && badge.dataset.state==='stale',
+  const entry=nav('for-you');
+  await until(()=>entry && !entry.hidden,'the For you entry');
+  check(entry.querySelector('[data-for-you-count]').textContent==='2' && entry.hasAttribute('data-stale'),
         'The badge shows the known count when a source fails.');
-  check(document.querySelector('[data-for-you-failure]').textContent==='Unavailable sources · action bad.json.' &&
-        !document.querySelector('[data-for-you-retry]').hidden,'The panel names the failed source and offers Retry.');
-  cardLink().click();
-  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
-  check(review()===original,'The notifier keeps the Review document.');
+  entry.click();
+  check(frame.hidden && document.querySelector('[data-console-page=for-you]'),'For you opens its own frame.');
+  nav('review').click();
+  check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
   check(chips[0].dataset.filterValue==='all' && chips[1].dataset.filterValue==='for-you','For you follows All.');
-  check(chips[1].getAttribute('aria-pressed')==='true' && chips[1].querySelector('b').textContent==='2',
-        'The notifier selects For you with two open rows.');
+  check(chips[1].querySelector('b').textContent==='2','Review counts two open actions.');
+  chips[1].click();
+  row(KEY).querySelector('.list-toggle').click();
+  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
   detail(KEY).querySelector('[data-copy-code]').click();
   check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
         'Copy keeps the action open.');
