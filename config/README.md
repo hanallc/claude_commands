@@ -1071,7 +1071,7 @@ A GPU test counts in both lanes.
 The cap and kind use the `cap` and `needs` keys beside each lane.
 `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` set caps for individual types.
 When a map is present, the lane uses only types in the map and applies the lower cap.
-The config retains `hana_gpu_instance_types` with the previous route settings. The lane reads `test_machines`.
+The Hana GPU test lane reads `test_machines` for its machine types.
 
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.

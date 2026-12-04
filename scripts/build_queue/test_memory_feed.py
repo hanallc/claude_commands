@@ -2566,7 +2566,7 @@ document.getElementById("result").textContent =
 
     def test_reported_hana_types_share_one_configuration_read(self) -> None:
         _ = write_config_fixture(self.root / "cloud_gate.conf",
-            'gpu_instance_types=g4dn.2xlarge\nhana_gpu_instance_types=g6.2xlarge\n'
+            'gpu_instance_types=g4dn.2xlarge\n'
             + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n')
         prices = memory_feed.RunningAwsPrices(store.root() / "admission", ADMISSION_NOW, ADMISSION_NOW)
         with mock.patch.object(conf, "read_or_repository", wraps=conf.read_or_repository) as read:

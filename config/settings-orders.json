@@ -17,8 +17,6 @@
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
-    "cloud_gate_slots": 49,
-    "gpu_test_slots": 75,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51
@@ -53,7 +51,6 @@
     "gpu_size_trial_box_extra_usd": 73,
     "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,
     "gpu_size_trial_spot_max_usd_per_hour": 80,
-    "hana_gpu_instance_types": 93,
     "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
