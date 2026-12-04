@@ -1545,6 +1545,7 @@ class AnswerSourceTests(unittest.TestCase):
         states = the_list.ItemState
         kinds = the_list.QuestionItemKind
         wrong_caller = "Only the asker or the item's producer can close this New question."
+        unit_close_roles = "Only the asker, the item's producer or the asker's parent showrunner"
         parent = member(4, "showrunner", "parent-showrunner")
         other_showrunner = member(5, "showrunner", "other-showrunner")
         unit = replace(member(6, "unit", "asking-unit"), parent=staff.ReportsTo(parent.id),
@@ -1607,6 +1608,7 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy type edit"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy producer retry"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy producer pending retry"),
+            (kinds.TO_NATE, states.NEW, unit, OWNER, parent, "Keep the old decision.", "", "parent pending retry"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy source details"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", "caller name in log"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Close it.", "", "Needs me mark"),
@@ -1621,6 +1623,7 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Question closed.", "", "Working receipt sync"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", "restored pending"),
             (kinds.TO_NATE, states.NEW, unit, OWNER, parent, "Close it.", "", "unit showrunner"),
+            (kinds.TO_NATE, states.WORKING, unit, OWNER, parent, "Close it.", "", "unit transfer"),
             *((kinds.TO_NATE, states.NEW, ASKER, OWNER, closer, "Close it.", "", case)
               for case, (_, closer, _) in invalid_sources.items()),
         )
@@ -1628,26 +1631,28 @@ class AnswerSourceTests(unittest.TestCase):
             with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
                 legacy = failure.startswith("legacy ")
                 legacy_receipt_failure = failure in ("legacy type edit", "legacy producer retry")
-                legacy_pending_failure = failure == "legacy producer pending retry"
-                unit_showrunner = failure == "unit showrunner"
+                pending_retry = failure in ("legacy producer pending retry", "parent pending retry")
+                retry_closer = producer if legacy else asker
+                unit_showrunner = failure in ("unit showrunner", "parent pending retry", "unit transfer")
                 missing_initial = failure == "missing initial"
                 legacy_added = failure == "closed source with legacy Added"
                 working_receipt_sync = failure == "Working receipt sync"
-                closed_source = legacy_added or failure in (
-                    "closed source", "closed source notice failure", "closed source receipt sync", "Working receipt sync")
+                working_closed_prompt = working_receipt_sync or failure == "unit transfer"
+                closed_source = legacy_added or working_closed_prompt or failure in (
+                    "closed source", "closed source notice failure", "closed source receipt sync")
                 checks_notice_conversion = legacy_added or failure in (
                     "type edit after notice failure", "closed source notice failure")
                 title = f"Choose plan {index}"
                 source_path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
-                if state is states.NEW or working_receipt_sync:
+                members = unit_members if unit_showrunner else MEMBERS
+                if state is states.NEW or working_closed_prompt:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                       asker=asker.id)
-                    if checks_notice_conversion or failure in (
+                    if checks_notice_conversion or unit_showrunner or failure in (
                             "producer type edit", "withdraw receipt recovery", "notice after pending",
                             "closed source receipt sync", "notice receipt sync", "Working receipt sync",
-                            "restored pending", "journal removal sync", "type edit after journal removal sync",
-                            "unit showrunner") or failure in invalid_sources:
-                        members = unit_members if unit_showrunner else MEMBERS
+                            "restored pending", "journal removal sync", "type edit after journal removal sync"
+                    ) or failure in invalid_sources:
                         answer_sources.file_saved_question(update_registration.read_question_record(source_path), members)
                     else:
                         with patch.object(the_list, "_send_assignment_notice", side_effect=AssertionError(
@@ -1660,7 +1665,7 @@ class AnswerSourceTests(unittest.TestCase):
                     if closed_source:
                         native_fields: update_registration.OutstandingItem = {"since": FILED, "text": title,
                                                                               "question": "Which plan?"}
-                        if not refusal and not working_receipt_sync:
+                        if not refusal and not working_closed_prompt:
                             native_fields["followups"] = [{"followup": "How long?", "reply": "Two minutes.",
                                                            "replied_at": READ.isoformat()}]
                         _ = self.native(f"close-{index}", native_fields, asker=asker.id, status="closed")
@@ -1683,12 +1688,12 @@ class AnswerSourceTests(unittest.TestCase):
                                         + f'Added; title: {json.dumps(item.title)} — {first.source}\n{remaining_log}')
                             store.write(item.id, row_fields, body)
                         item = the_list.load(row.keeper, item.id)
-                        if failure == "closed source receipt sync" or working_receipt_sync:
-                            answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                        if failure == "closed source receipt sync" or working_closed_prompt:
+                            answer_sources.file_saved_question(update_registration.read_question_record(source_path), members)
                             item = the_list.load(row.keeper, item.id)
                             self.assertEqual(the_list.confirmed_exchanges(key, row, item.filed_exchanges),
                                              frozenset(item.filed_exchanges))
-                        if working_receipt_sync:
+                        if working_closed_prompt:
                             with store.locked():
                                 row_fields, body = store.read(item.id)
                                 row_fields["state"] = states.WORKING.value
@@ -1731,7 +1736,7 @@ class AnswerSourceTests(unittest.TestCase):
                     item = the_list.load(row.keeper, f"L{row.number}")
                 self.assertIs(item.state, state)
                 self.assertEqual(item.producer, producer.id)
-                if closed_source and not working_receipt_sync:
+                if closed_source and not working_closed_prompt:
                     self.assertNotIn(the_list.ItemMark.NEEDS_ME, item.marks)
                     self.assertEqual(item.unread_since, FIRST_REPLY)
                 elif state is states.NEW:
@@ -1806,7 +1811,7 @@ class AnswerSourceTests(unittest.TestCase):
                         (path.suffix == ".pending" and failure in (
                             "answer filing", "ordinary recovery", "withdraw filing recovery", "Studio conversion",
                             "producer type edit", "ordinary withdrawal", "notice after pending",
-                            "legacy producer pending retry"))):
+                            "legacy producer pending retry", "parent pending retry"))):
                         raise OSError("The exchange write failed.")
                     if isinstance(content, bytes):
                         atomic_file.write_bytes_atomic(path, content, mode=mode)
@@ -1861,15 +1866,35 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(errors.getvalue(), "the_list: Clear the Needs me mark before you close this question.\n")
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
                         item = the_list.update(row.keeper, item.id, {"marks": frozenset()}, source=KEEPER.name)
-                    if unit_showrunner:
+                    if failure == "unit showrunner":
                         before = source_path.read_bytes()
                         with (patch.object(staff, "caller_identity", return_value=other_showrunner.id),
                               redirect_stderr(io.StringIO()) as unrelated_error):
                             self.assertEqual(the_list.main(argv), 1)
-                        self.assertEqual(unrelated_error.getvalue(), f"the_list: {wrong_caller}\n")
+                        self.assertEqual(unrelated_error.getvalue(), f"the_list: {unit_close_roles} can close this New question.\n")
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
                         self.assertEqual(source_path.read_bytes(), before)
                         self.assertEqual(notices, [])
+                    if failure == "unit transfer":
+                        before = source_path.read_bytes()
+                        lock_source = the_list.lock_exchange_source
+
+                        @contextmanager
+                        def transfer_under_source_lock(source_key: str) -> Generator[the_list.LockedExchangeSource]:
+                            with lock_source(source_key) as locked:
+                                transferred_unit = replace(unit, parent=staff.ReportsTo(other_showrunner.id))
+                                transferred_members = staff.StaffSnapshot((*MEMBERS.rows, parent, other_showrunner,
+                                                                           transferred_unit))
+                                _ = staff_file.write_text(transferred_members.encode(), encoding="utf-8")
+                                yield locked
+
+                        with patch.object(the_list, "lock_exchange_source", transfer_under_source_lock):
+                            self.assertEqual(the_list.main(argv), 1)
+                        self.assertEqual(errors.getvalue(), f"the_list: {unit_close_roles} can close this question.\n")
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        self.assertEqual(source_path.read_bytes(), before)
+                        self.assertEqual(notices, [])
+                        continue
                     if failure == "answer filing":
                         with block_exchange_write(), redirect_stderr(io.StringIO()):
                             self.assertEqual(the_list.main(argv), 1)
@@ -1937,7 +1962,7 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual((closed.state, closed.closing_words), (states.CLOSED, words))
                         answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
                         self.assertEqual(the_list.load(row.keeper, item.id).closing_words, "Question closed.")
-                    if legacy_pending_failure:
+                    if pending_retry:
                         with block_exchange_write():
                             self.assertEqual(the_list.main(argv), 1)
                         self.assertIn("The exchange write failed.", errors.getvalue())
@@ -1947,10 +1972,10 @@ class AnswerSourceTests(unittest.TestCase):
                             update_registration.read_question_record(source_path))
                         self.assertIsInstance(withdrawal, update_registration.ListQuestionWithdrawal)
                         assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
-                        self.assertEqual((withdrawal.caller, withdrawal.words), (asker.id, words))
-                        with (patch.object(staff, "caller_identity", return_value=producer.id),
+                        self.assertEqual((withdrawal.caller, withdrawal.words), (closer.id, words))
+                        with (patch.object(staff, "caller_identity", return_value=retry_closer.id),
                               redirect_stdout(io.StringIO()) as retry_output):
-                            retry = [*argv[:4], "Use plan B.", "--source", producer.name]
+                            retry = [*argv[:4], "Use plan B.", "--source", retry_closer.name]
                             self.assertEqual(the_list.main(retry), 0, errors.getvalue())
                         self.assertEqual(retry_output.getvalue(), f"{item.id} closed with saved words:\n{words}\n")
                         self.assertEqual(source_path.read_bytes(), saved_source)
@@ -2199,10 +2224,10 @@ class AnswerSourceTests(unittest.TestCase):
                     close_entries = [(entry.source, entry.what.fields.get("closing_words")) for entry in closed.log
                                      if isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"]
                     self.assertEqual(close_entries, [(source, words)])
-                    if failure == "caller name in log" or unit_showrunner or legacy_pending_failure:
+                    if failure == "caller name in log" or unit_showrunner or pending_retry:
                         caller_names = [entry.what.fields.get("closer_name") for entry in closed.log
                                         if isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"]
-                        self.assertEqual(caller_names, [producer.name if legacy_pending_failure else closer.name])
+                        self.assertEqual(caller_names, [retry_closer.name if pending_retry else closer.name])
                     if closed_source:
                         reply, = (exchange for exchange in the_list.question_item_exchanges(closed)
                                   if exchange.exchange_id == "followup:1")
@@ -2262,6 +2287,23 @@ class AnswerSourceTests(unittest.TestCase):
                         converted = the_list.load(row.keeper, item.id)
                         self.assertEqual((converted.item_type, converted.state, converted.closing_words),
                                          (the_list.ItemType.ENHANCEMENT, states.CLOSED, words))
+                        if failure == "type edit after notice failure":
+                            _ = the_list.reopen(row.keeper, item.id, source=producer.name)
+                            record = update_registration.read_question_record(source_path)
+                            _ = self.native(f"close-{index}", {**record.item, "followups": [
+                                {"followup": "How long?", "reply": "Two minutes.", "replied_at": SECOND_REPLY.isoformat()}
+                            ]}, asker=asker.id, status="closed")
+                            with redirect_stderr(io.StringIO()) as filing_errors:
+                                answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                            self.assertEqual(filing_errors.getvalue(), "")
+                            reopened = the_list.load(row.keeper, item.id)
+                            self.assertEqual((reopened.state, reopened.closing_words), (states.NEW, ""))
+                            close_entries = [entry for entry in reopened.log
+                                             if isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"]
+                            self.assertEqual(len(close_entries), 1)
+                            followup, = (exchange for exchange in reopened.filed_exchanges
+                                         if exchange.exchange_id == "followup:1")
+                            self.assertEqual(the_list.confirmed_exchanges(key, row, (followup,)), {followup})
                     if legacy_receipt_failure:
                         with (patch.object(staff, "caller_identity", return_value=producer.id),
                               patch.object(console_text, "require"), redirect_stdout(io.StringIO())):

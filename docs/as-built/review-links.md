@@ -3320,7 +3320,7 @@ After the source write, ordinary filing or a retry saves the closed exchange and
 The **Closed** log entry credits `--source` for the closing words.
 The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
 If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
-The log names the producer when they finish an open row after another caller saved the withdrawal.
+The log names the caller who closes the row after another caller saves the withdrawal.
 If ordinary filing saved the closed row before the receipt failed, the retry keeps the row's closing words.
 A retry keeps the saved words while the close needs a List write, receipt sync, or notice receipt.
 If you supply different words during recovery, the command shows the saved words when recovery completes.

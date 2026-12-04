@@ -4658,7 +4658,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     changed = row
     if isinstance(row, ExistingExchangeRow):
         before_filing = row.item
-        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        if (before_filing.question_kind is QuestionItemKind.TO_NATE
+                and isinstance(withdrawal, update_registration.ListQuestionWithdrawal)):
             before_filing = _apply_withdrawn_question_close(store.owner, before_filing, candidate, withdrawal)
         changed = ExistingExchangeRow(_with_filed_exchanges(before_filing, candidate, question_filing, submission_question))
     elif isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -7605,15 +7606,23 @@ def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, cal
                              members: staff.StaffSnapshot,
                              *, producer_may_close: bool = False) -> None:
     member = caller.member
-    if prompt.asker == member.id or (member.kind == "producer" and item.producer == member.id
-                                    and producer_may_close):
+    if prompt.asker == member.id:
         return
-    if member.kind == "showrunner" and not isinstance(prompt.asker, list_exchange.Nate):
-        asker = members.by_id(prompt.asker)
-        if asker is not None and asker.kind == "unit" and asker.reports_to(member.id):
+    roles = ["the asker"]
+    if producer_may_close:
+        if member.kind == "producer" and item.producer == member.id:
             return
-    raise ListError("Only the asker or the item's producer can close this New question."
-                    if producer_may_close and item.state is ItemState.NEW else _QUESTION_CLOSE_REFUSAL)
+        roles.append("the item's producer")
+    asker = None if isinstance(prompt.asker, list_exchange.Nate) else members.by_id(prompt.asker)
+    if asker is not None and asker.kind == "unit" and isinstance(asker.parent, staff.ReportsTo):
+        parent = members.by_id(asker.parent.id)
+        if parent is not None and parent.kind == "showrunner":
+            if parent.id == member.id:
+                return
+            roles.append("the asker's parent showrunner")
+    closers = ", ".join(roles[:-1]) + " or " + roles[-1] if len(roles) > 1 else roles[0]
+    question = "New question" if producer_may_close and item.state is ItemState.NEW else "question"
+    raise ListError(f"Only {closers} can close this {question}.")
 
 
 def _closed_item(item: ListItem, moment: datetime, words: str, source: str, schedule: Schedule) -> ListItem:
@@ -7737,10 +7746,10 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                     import_module("scripts.review_links.answer_sources").ExchangeVerifier)
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
-    members = staff.snapshot()
     store = _store(keeper)
     with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
         with store.locked():
+            members = staff.snapshot()
             item = load(keeper, identity)
             native = question_item_exchanges(item)
             if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
@@ -7791,7 +7800,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
                 or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
                     and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
-                    and _withdrawal_allows_producer_retry(item, withdrawal, caller.member.id)))
+                    and _withdrawal_allows_producer_retry(item, withdrawal, item.producer)))
             _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
             if isinstance(answer, list_exchange.ExchangeAnswer):
                 if item.state is ItemState.CLOSED:
@@ -7812,8 +7821,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
                 filing_close = withdrawal
-                if (item.state is not ItemState.CLOSED and caller.member.kind == "producer"
-                        and caller.member.id != withdrawal.caller):
+                if item.state is not ItemState.CLOSED and caller.member.id != withdrawal.caller:
                     filing_close = replace(withdrawal, closer_name=caller.member.name)
             elif (unanswered or legacy_withdrawn and not ordinary_close) and not skip_run:
                 moment = now()
