@@ -23,7 +23,7 @@ from scripts.aws_target import hana_box, hana_placement
 from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
-from scripts.buildlog import cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
+from scripts.buildlog import ci, cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
@@ -93,6 +93,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
             _ = write_config_fixture(config / f"{stem}.conf")
         (self.root / "mac-state").mkdir()
         self.paths = machine_watch.watch_paths()
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
         _ = self.enterContext(mock.patch.object(hana_placement, "controller_for", side_effect=self.controller))
