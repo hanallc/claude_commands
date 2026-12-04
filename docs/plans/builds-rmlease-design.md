@@ -331,6 +331,18 @@ Keep the legacy Mac group order on paths that start to take prefix holds in this
 4. In `test_build_folders.py`, test `test_case_variants_share_existing_ancestor_lock` on a case-insensitive volume.
 5. Test `test_case_variants_contend_before_leaf_creation` on that volume.
 
+### P2 audit additions (Dec 4, review7 audit /tmp/claude/unit/20523639-3e08-48d6-9277-73e052bca297/phases/leasep2a/review7_reply_1.txt)
+
+The audit found seven gaps. Each is decided here. The showrunner can overrule any of them.
+
+1. The checkout sweep is in P2. Fence `sweep.py` and `finished_worktrees.py` with the same reservation as the output sweep. Test adoption between the final read and `git worktree remove`.
+2. P2 changes each publisher at its caller, before the caller changes a checkout or link: Cargo repair, Verify restore, producer adoption and clone, director role changes, shutdown retirement and production wrap. A check only in `write_record` or `_staff_transaction` is too late.
+3. Every staff-published location protects its managed output: unit homes, producer worktrees and root-session launch folders. Publication and removal use the same rule. Reason: fail closed; a kept folder costs disk, a removed one costs work.
+4. A `set-worktree` across two hosts needs a verified reservation on both hosts. Without both, it refuses.
+5. `staff.authority_snapshot()` returns a completeness result. An unknown row kind makes it incomplete, and removal then keeps the original and the stage. Test both.
+6. A full-record rewrite (Cargo-liner retarget and its reversal, `worktrees.py:248–256`) checks the record revision under the publication hold.
+7. Lock order: the prefix hold comes first, then the staff row lock, then allocation and output locks. A nested writer borrows the outer hold and never takes a second one. The record transaction takes no lease.
+
 ### P3. Mover coverage
 
 Change `worktrees.py`, `unit_move.py`, `build_folders.py`, `removal_guard.py`, `sweep.py`, and `tmp_sweep.py`.
