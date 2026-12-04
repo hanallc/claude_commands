@@ -1042,7 +1042,7 @@ With `enabled=off`, gate jobs and targeted tests without a placement assignment 
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
 `hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
-`cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
 The list can include other regions that the account policy permits.
