@@ -173,7 +173,7 @@ They do not consume memory room, CI room, head protection, start spacing, or pro
 Local waits and cloud waits have separate admission orders.
 Cloud gates wait in arrival order when all cloud slots are in use.
 The wait text includes the used slots and the slot limit.
-`cloud_gate_slots=16` sets the limit in `config/build_admission.conf`.
+`lanes.claude-aws.claude_commands=8` sets the limit in `config/build_targets.conf`.
 The used slots count cloud reservations and current scaler assignments.
 The view publishes that count as `cloud_slots_used`, and the AWS limit of the Builds page shows it.
 The service reads the limit through its configuration check before each pass.
@@ -750,14 +750,14 @@ The box shows the lane limit beside marks for runs, kept places, and waits.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
 The card omits Money today, Places, and Memory for builds.
 
-`BuildLimits.lane_settings` maps cells to existing settings in `build_admission.conf`.
+`BuildLimits.lane_settings` maps cells to existing settings in `build_targets.conf`.
 The editable cells are:
 
-- natedev repository limits with an existing `max_runs.natedev.<repo>` setting.
-- natedev and AWS Hana GPU tests with `gpu_test_slots`.
-- AWS repositories that use the shared `cloud_gate_slots` limit.
+- natedev repository limits with a whole number in `lanes.natedev.<repo>`.
+- Hana GPU tests with `lanes.natedev.hana.gpu_tests` on natedev and `lanes.hana-gpu.hana.gpu_tests` on AWS.
+- AWS repositories that use the shared `lanes.claude-aws.claude_commands` limit.
 
-Cells without a valid live setting have disabled controls.
+The controls require a valid live whole number and a setting without host overrides.
 The box shows — when the feed cannot read the limit.
 The box shows 0 when the lane is off or the target has no rule for it.
 The shared AWS gate limit covers scaler assignments and direct cloud reservations.
@@ -766,11 +766,16 @@ The feed also marks repositories with eligible scaler candidates, scaler assignm
 Each shared cell shows its repository's run marks.
 A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
-The AWS Hana GPU tests cell shows the total GPU route limit and its run marks.
-AWS also applies `hana_gpu_runs_per_region` to each region.
+The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
+The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
+The AWS GPU tests cell shows zero when the target switch is off or the total Hana lane is zero.
+The shared AWS gate cells show zero when their target switch is off.
+These closures disable the Save controls until the target switch or total lane permits new work.
+The total Hana lane and the GPU test lane each default to four across all regions.
+AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
 The natedev Hana GPU tests cell shows the local GPU slot waits.
 The feed rebuilds the cell map when the configuration file stamp changes.
-The minus button stops at the minimum in the setting's bounds.
+The minus button stops at zero or at a higher minimum in the setting's bounds.
 Builds and Settings use the same browser function to send requests to `/console/tune`.
 Each Builds request includes the displayed limit and the requested value.
 The console checks the displayed limit under the settings journal lock before it writes the new value.
@@ -962,9 +967,9 @@ A different placement answer clears the deadline.
 The service also clears deadlines for episodes that are no longer active.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
-The Mac allows one claim per repository.
-Native Mac and mac-linux runs share that claim across all checkouts of the repository.
-New claims use unnumbered files. Adoption and cleanup can still use saved numbered claim files.
+Native Mac and mac-linux each allow one claim per repository across all its checkouts.
+Mac Linux claims use a separate file in the Mac claim directory.
+Adoption and cleanup can still use saved numbered claim files.
 The Mac resolves the repository before it takes the claim lock.
 The key follows local clone origins to the upstream repository. Git alternates supply objects only.
 The Mac runner reads the step history key from the submitting checkout. This read includes Git worktree URL rewrites.
@@ -2006,7 +2011,7 @@ A gate that only waits, under no taken run, is not kept. It waits for the releas
 Work under no taken run is kept by its own identity.
 Unreadable claims or admission state keep every outermost gate.
 With unreadable admission state, the drain reads each run from `BUILDLOG_RUN` (`pid:start`) of the working process or an ancestor, and keeps it when that run is a live ancestor.
-The unit in `max_runs.exempt_unit` gets no verify run slot, so the drain keeps its run only while a step has a local reservation.
+The unit in `lanes.exempt_unit` gets no verify run slot, so the drain keeps its run only while a step has a local reservation.
 Between its steps the drain does not keep it. A slot for exempt runs is a queue change.
 It publishes the hold with the first keep list and records a boot-relative start-tick bound immediately before publication.
 A second scan adds only identities that started before that bound.
@@ -2042,9 +2047,11 @@ The CI client that nixos pins (bbc8803f4) does not know `HomeHeld`.
 `snapshot_codec` writes it as `BehindHead` with a `_home_hold` field, and current readers restore it.
 Current readers also read records written before List 846: the `_natedev_hold` field and the `NatedevHeld` kind.
 GPU slot waits use the same shape with a `_gpu_slot` field.
-Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
-An absent key sets no repository run limit.
-A value of zero holds new runs on that machine.
+Repository run limits use `lanes.<target>.<repository>` in `build_targets.conf`.
+A missing key or a value of zero closes the lane to new runs.
+Use `unlimited` to admit runs without a repository limit.
+`lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
+`lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 A run limit holds only candidates on that machine.
 A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
 The head keeps its place for natedev.
@@ -2052,8 +2059,6 @@ A local run limit lets the head check its other candidates while the local token
 The wait reply shows a known Mac resource wait before the natedev run limit.
 It also shows that Mac wait when the capped local candidate needs a reading.
 If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
-`max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
-`max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
@@ -2080,9 +2085,9 @@ The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
 Local `gate` and `test-affected` runs count while they hold a reservation.
-`max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
+`lanes.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
-The unit in `max_runs.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
+The unit in `lanes.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
 The Builds page shows the count, limit, repository, and machine for a run-limit wait, and each machine the run can use.
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.

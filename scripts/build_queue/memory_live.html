@@ -2222,19 +2222,31 @@ function stepTitle(row, value) {
   }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
+function valueRows(label, value, valueParts) {
+  return value.length <= 30 ? [{...field(label, value), valueParts}]
+    : [field(label, ''), {...field('', value, 'long'), valueParts}];
+}
 function detailRows(label, value, parts) {
   const phrase = value?.trim().replace(/[.!?]+$/, '');
-  if (!phrase) return [];
-  const valueParts = phrase === value ? parts : undefined;
-  return phrase.length <= 30 ? [{...field(label, phrase), valueParts}]
-    : [field(label, ''), {...field('', phrase, 'long'), valueParts}];
+  return phrase ? valueRows(label, phrase, phrase === value ? parts : undefined) : [];
+}
+function routeReasonFields(row) {
+  const aws = row.because?.match(/(^| · )aws: (.+?)(?= · |$)/);
+  if (aws) {
+    const reason = aws[2];
+    const missing = reason.match(/^The lane is missing\. Set (lanes\.[\w-]+\.claude_commands) in build_targets\.conf\.?$/)
+      || reason.match(/build_targets\.conf: (lanes\.[\w-]+\.claude_commands)='<missing>': key is missing$/);
+    if (missing) return [...detailRows('Because', row.because.replace(aws[0], `${aws[1]}AWS: no lane set`)),
+      ...detailRows('Details', `${missing[1]} in build_targets.conf`)];
+  }
+  return detailRows('Because', row.because, row.because_parts);
 }
 function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2286,7 +2298,7 @@ function stepTooltip(key, data, machineWaits = []) {
   const targetNames = row.runs_on || row.targets?.join(' or ');
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
-    ? detailRows('Because', row.because, row.because_parts) : [];
+    ? routeReasonFields(row) : [];
   const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits, machineKinds:row.target_machine_kinds,
     placesPending:data.machinePlacesPending && row.kind !== "cloud"}] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
@@ -2330,7 +2342,7 @@ function stepTooltip(key, data, machineWaits = []) {
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
       rows.push(...(candidateReasons.length ? candidateReasons
-        : [field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')]), ...routeFields(row));
+        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
       if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));
@@ -3135,8 +3147,11 @@ function laneUseMark(kind, count, label) {
   return `<span class="build-limit-chip" data-lane-mark="${kind}" aria-label="${count} ${label}">
     ${limitMarks(kind)}${count > 1 ? `<span>${count}</span>` : ""}</span>`;
 }
-function laneValue(cell, setting = null, saved = null) {
-  return saved?.value ?? setting?.value ?? cell.limit ?? (cell.policy === "no_limit" ? "∞" : "—");
+function configuredLaneValue(cell, setting, saved) {
+  return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
+}
+function laneValue(cell, setting, saved) {
+  return configuredLaneValue(cell, setting, saved) ?? (cell.policy === "no_limit" ? "∞" : "—");
 }
 function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
   const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
@@ -3146,7 +3161,8 @@ function limitCell(cell, words, machine, label = words[machine] ?? machine, sett
   const marks = show_marks ? laneUseMark("run", running, "running") + laneUseMark("kept", kept, "kept")
     + laneUseMark("merge", merge_above.length, "merge runs above the limit") : "";
   const waiting = limitWaitCount(waits);
-  return `<span class="build-limit-cell num${String(value) === "0" ? " lanes-off" : ""}">${laneControl(value, setting, label)}
+  const control = laneControl(value, cell.parent_lane_closed ? null : setting, label);
+  return `<span class="build-limit-cell num${String(value) === "0" ? " lanes-off" : ""}">${control}
     ${route ? `<span class="build-limit-note">${esc(route)}</span>` : ""}
     ${marks ? `<span class="build-limit-marks">${marks}</span>` : ""}
     ${waiting ? limitWaitChip(waiting) : ""}
@@ -3169,15 +3185,10 @@ function laneCell(limits, identity, machine, cell) {
   }
   return cell;
 }
-function sharesGpuLimit(limits, machine, identity) {
-  return identity === "hana GPU tests" && (machine === "natedev" || machine === "aws")
-    && limits.aws_hana_gpu?.limit > 0;
-}
 function laneReading(limits, machine, identity) {
   const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
-  const source = sharesGpuLimit(limits, machine, identity) ? "natedev" : machine;
-  const id = source + ":" + scope;
-  const setting = limits.lane_settings?.[source]?.[scope];
+  const id = machine + ":" + scope;
+  const setting = limits.lane_settings?.[machine]?.[scope];
   return {id, setting, saved:laneSaves.get(id)};
 }
 function gpuLimitCell(limits, machine) {
@@ -3219,7 +3230,7 @@ function limitTooltipRows(key, limits) {
   const cell = laneCell(limits, identity, machine, rowCell);
   const {setting, saved} = laneReading(limits, machine, identity);
   const {used, runs, merge_above, other, other_used, waits, note, verify_used, kept = 0} = cell;
-  const limit = saved?.value ?? setting?.value ?? cell.limit;
+  const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
   const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
     : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
@@ -3276,7 +3287,7 @@ function renderBuildLimits(limits) {
         const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
         const {id, setting, saved} = laneReading(limits, key, row.name);
         const label = `${row.name} on ${name}`;
-        const shared = sharesAwsGate(limits, key, row.name) || sharesGpuLimit(limits, key, row.name);
+        const shared = sharesAwsGate(limits, key, row.name);
         const route = shared ? "Shared" : "";
         return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
@@ -3310,7 +3321,7 @@ function renderBuildLimits(limits) {
 
 async function saveLane(cell, key, value, shownValue) {
   const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
-  if (typeof result.live_value === "string" && /^[+-]?[0-9]+$/.test(result.live_value)
+  if (typeof result.live_value === "string" && /^[0-9]+$/.test(result.live_value)
       && Number.isFinite(result.live_read_at)) {
     laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
   }

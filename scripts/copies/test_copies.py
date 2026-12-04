@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -131,6 +131,11 @@ class DetachRunTests(unittest.TestCase):
 
 
 class CopyRemoverTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        logs = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": logs}))
+
     def remove_as(self, path: Path, owner: str) -> tuple[int, str, str]:
         with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
@@ -419,6 +424,29 @@ class CopyRemoverTests(unittest.TestCase):
         self.assertFalse(sole.parent.exists())
         self.assertTrue(sole.parent.parent.is_dir())
 
+    def test_second_prune_keeps_a_replacement_unit_directory(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        topic = build_folders.build_root() / "test-runs/claude/queue/topic"
+        topic.mkdir(parents=True)
+        unit = topic.parent
+        moved = unit.with_name("moved")
+        replacement = root / "replacement"
+        replacement.mkdir()
+        identity = replacement.stat()
+        prune = cast(Callable[..., None], getattr(build_folders, "_rmdir_with_current_parent"))
+
+        def replace_unit(path: Path, *arguments: object, **options: object) -> None:
+            if path == unit:
+                _ = unit.rename(moved)
+                _ = replacement.rename(unit)
+            prune(path, *arguments, **options)
+
+        with mock.patch.object(build_folders, "_rmdir_with_current_parent", replace_unit):
+            self.assertEqual(self.remove_as(topic, "queue"), (0, f"pruned {topic}\n", ""))
+        self.assertTrue(os.path.samestat(identity, unit.stat()))
+        self.assertTrue(moved.is_dir())
+
     def test_remove_copy_prunes_only_empty_named_gate_parents(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
@@ -469,6 +497,15 @@ class CopyRemoverTests(unittest.TestCase):
         lease = build_folders.lease_path(path)
         ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True, timeout=5)
         parent = path.parent
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def check_row(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            [log] = store.root().glob("*/*.jsonl")
+            row = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+            self.assertEqual((row["folder"], row["outcome"]), (str(path), "intent"))
+            delete(tree, repair_access=repair_access)
+
+        _ = self.enterContext(mock.patch.object(build_folders.CheckedRemovalTree, "remove", check_row))
         removal = f"removed {path}: test run folder of an ended process"
         for output_exists, outcome in ((True, f"Kept {parent}: its worktree output exists"),
                                        (False, f"Pruned {parent}, {parent.parent}")):
@@ -505,6 +542,75 @@ class CopyRemoverTests(unittest.TestCase):
         self.assertEqual(self.remove_as(unit, "queue"), (0, f"removed {unit}: empty build unit folder\n", ""))
         self.assertFalse(unit.exists())
         self.assertTrue(unit.parent.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux identifies binds by mount ID.")
+    def test_remove_copy_keeps_a_parent_beneath_a_unit_bind(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        parent = build_folders.build_root() / "test-runs/claude/queue/topic"
+        parent.mkdir(parents=True)
+        unit = parent.parent.stat()
+        mount_id = removal_guard.mount_id
+
+        def unit_mount(descriptor: int) -> str:
+            return "bound unit" if os.path.samestat(unit, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with mock.patch.object(removal_guard, "mount_id", side_effect=unit_mount):
+            self.assertNotEqual(self.remove_as(parent, "queue")[0], 0)
+        self.assertTrue(parent.is_dir())
+
+    def test_remove_copy_records_a_failed_empty_parent_prune(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        unit = build_folders.build_root() / "claude/queue"
+        unit.mkdir(parents=True)
+        rmdir = os.rmdir
+
+        def fail(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                 dir_fd: int | None = None) -> None:
+            if path == unit.name and dir_fd is not None:
+                raise OSError("prune refused")
+            rmdir(path, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "rmdir", side_effect=fail):
+            self.assertNotEqual(self.remove_as(unit, "queue")[0], 0)
+        [log] = store.root().glob("*/*.jsonl")
+        rows = [cast(dict[str, object], json.loads(line)) for line in log.read_text().splitlines()]
+        self.assertEqual([(row["folder"], row["bytes_freed"], row["outcome"]) for row in rows],
+                         [(str(unit), 0, "intent"), (str(unit), 0, "failed")])
+        self.assertTrue(unit.is_dir())
+
+    def test_remove_copy_syncs_a_prune_row_before_rmdir(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        parent = build_folders.build_root() / "test-runs/claude/queue/topic"
+        parent.mkdir(parents=True)
+        rmdir = os.rmdir
+        fsync = os.fsync
+        synced: list[Path] = []
+
+        def sync(descriptor: int) -> None:
+            fsync(descriptor)
+            for path in store.root().glob("*/*.jsonl"):
+                if os.path.samestat(os.fstat(descriptor), path.stat()):
+                    synced.append(path)
+
+        def check_row(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                      dir_fd: int | None = None) -> None:
+            if path in (parent.name, parent.parent.name) and dir_fd is not None:
+                assert isinstance(path, str)
+                checked = parent if path == parent.name else parent.parent
+                self.assertTrue(synced)
+                row = cast(dict[str, object], json.loads(synced[-1].read_text().splitlines()[-1]))
+                self.assertEqual((row["kind"], row["folder"], row["extent"], row["cause"]),
+                                 ("sweep_trim", str(checked), "whole", "copy release"))
+            rmdir(path, dir_fd=dir_fd)
+
+        with (mock.patch.object(os, "fsync", side_effect=sync),
+              mock.patch.object(os, "rmdir", side_effect=check_row)):
+            self.assertEqual(self.remove_as(parent, "queue"), (0, f"pruned {parent}, {parent.parent}\n", ""))
+        self.assertEqual(len(synced), 2)
+        self.assertFalse(parent.parent.exists())
 
     def test_remove_copy_releases_an_ended_direct_test_run_and_its_leftover_pair(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -652,6 +758,23 @@ class GoneUnitLockTests(unittest.TestCase):
         self.assertIn("expected a regular lock file or directory", errors)
         self.assertEqual(outside.read_text(), "keep this")
         self.assertTrue(link.is_symlink())
+        self.assert_locks_stay()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_remove_copy_keeps_gone_unit_locks_under_a_bound_repository(self) -> None:
+        self.record_unit()
+        bound = self.claim_tree.parent
+        identity = bound.stat()
+        read_mount = removal_guard.mount_id
+
+        def mount_id(descriptor: int) -> str:
+            return "bound repository" if os.path.samestat(identity, os.fstat(descriptor)) else read_mount(descriptor)
+
+        with (mock.patch.object(build_folders, "_linux_mount_points", return_value={Path("/"), bound}),
+              mock.patch.object(removal_guard, "mount_id", side_effect=mount_id)):
+            status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("crosses a mount", errors)
         self.assert_locks_stay()
 
     def test_remove_copy_keeps_all_locks_when_a_new_entry_appears(self) -> None:
@@ -1023,6 +1146,176 @@ class LeaseMaker:
 
 
 class RemoteMirrorLeaseTests(unittest.TestCase):
+    def test_receive_recreates_the_mirror_and_clears_intent_in_the_checked_parent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        parent = root / "mirror-parent"
+        mirror = parent / "repo"
+        mirror.mkdir(parents=True)
+        copies.mark_mirror(mirror, "alpha", "repo", "old")
+        _ = (mirror / "old-output").write_text("remove")
+        authority = floor_claims.removal_authority_path(mirror)
+        _ = authority.write_bytes((mirror / floor_claims.MIRROR_RECORD).read_bytes())
+        moved = root / "moved"
+        replacement = root / "replacement"
+        replacement.mkdir()
+        canary = replacement / authority.name
+        _ = canary.write_text("keep")
+        rename = cast(Callable[[int, str, str], None], getattr(build_folders, "_rename_without_replacing"))
+
+        def swap_after_staging(directory: int, source: str, target: str) -> None:
+            rename(directory, source, target)
+            if source == mirror.name:
+                _ = parent.rename(moved)
+                parent.symlink_to(replacement, target_is_directory=True)
+
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(root)}),
+              mock.patch.object(build_folders, "_rename_without_replacing", swap_after_staging)):
+            copies.receive_metadata(mirror, copies.CopyArguments(owner="alpha", repository="repo", session="new"))
+        self.assertEqual((moved / mirror.name / floor_claims.MIRROR_SESSION).read_text(), "new\n")
+        self.assertFalse((moved / mirror.name / "old-output").exists())
+        self.assertFalse((moved / authority.name).exists())
+        self.assertEqual(canary.read_text(), "keep")
+        self.assertFalse((replacement / mirror.name).exists())
+
+    def test_task_mirror_removal_uses_the_parent_held_during_the_owner_read(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        parent = root / "scratch"
+        mirror = parent / "repo"
+        mirror.mkdir(parents=True)
+        copies.mark_mirror(mirror, "alpha", "repo", "owner")
+        scratch.atomic_record(mirror / copy_record.RECORD, {
+            "task": "gate:mirror", "test_hana_clone": True, "clone_path": str(mirror),
+        })
+        moved = root / "moved"
+        replacement = root / "replacement"
+        canary = replacement / mirror.name / "canary"
+        canary.parent.mkdir(parents=True)
+        _ = canary.write_text("keep")
+        read = cast(Callable[[build_folders.AuthorizedRemovalParent, str], dict[str, object]],
+                    getattr(copies, "_read_checked_mirror_record"))
+
+        def swap(folder: build_folders.AuthorizedRemovalParent, name: str) -> dict[str, object]:
+            record = read(folder, name)
+            if not moved.exists():
+                _ = parent.rename(moved)
+                parent.symlink_to(replacement, target_is_directory=True)
+            return record
+
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(parent)}),
+              mock.patch.object(copy_record, "root", return_value=parent),
+              mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())),
+              mock.patch.object(copies, "_read_checked_mirror_record", swap),
+              mock.patch.object(copies, "record_mirror_removal"),
+              mock.patch.object(copies, "_remove_mirror_tree", side_effect=AssertionError("expected task removal"))):
+            self.assertEqual(copies.remove_leased_mirror(mirror, copies.CopyArguments(
+                owner="alpha", repository="repo", session="owner")), 0)
+        self.assertFalse((moved / mirror.name).exists())
+        self.assertEqual(canary.read_text(), "keep")
+
+    def test_mirror_removal_checks_the_original_lease_after_a_parent_swap(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        parent = root / "mirrors"
+        tree = parent / "repo"
+        tree.mkdir(parents=True)
+        copies.mark_mirror(tree, "alpha", "repo", "owner")
+        replacement = root / "replacement"
+        canary = replacement / tree.name / "canary"
+        canary.parent.mkdir(parents=True)
+        copies.mark_mirror(canary.parent, "alpha", "repo", "owner")
+        _ = canary.write_text("keep")
+        moved = root / "moved"
+        acquire = cast(Callable[..., AbstractContextManager[TextIO]], getattr(copies, "_open_checked_mirror_lock"))
+
+        def swap(held: build_folders.AuthorizedRemovalParent, name: str) -> AbstractContextManager[TextIO]:
+            if name == floor_claims.mirror_lock_path(tree).name:
+                _ = parent.rename(moved)
+                _ = replacement.rename(parent)
+            return acquire(held, name)
+
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(root)}),
+              floor_claims.mirror_lock_path(tree).open("a+") as lock,
+              mock.patch.object(copies, "_open_checked_mirror_lock", side_effect=swap)):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(copies.CopyError, "busy.*mirror lease"):
+                _ = copies.remove_leased_mirror(tree, copies.CopyArguments(
+                    owner="alpha", repository="repo", session="owner"))
+        self.assertEqual((tree / canary.name).read_text(), "keep")
+        self.assertTrue((moved / tree.name).is_dir())
+        self.assertFalse(floor_claims.mirror_lock_path(tree).exists())
+
+    def test_mirror_removal_checks_the_original_repository_claim_after_a_root_swap(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = private_copy_config(root)
+        _ = write_config_fixture(root / "config/mac_test.conf", "mirror_root=~/mirrors")
+        parent = root / "mirrors"
+        tree = parent / "folder"
+        tree.mkdir(parents=True)
+        copies.mark_mirror(tree, "alpha", "protected", "owner")
+        replacement = root / "replacement"
+        other = replacement / tree.name
+        other.mkdir(parents=True)
+        copies.mark_mirror(other, "alpha", "other", "owner")
+        moved = root / "moved"
+        reads: list[Path] = []
+
+        def swap(_timeout: float) -> floor_claims.ClaimSnapshot:
+            reads.append(parent.rename(moved))
+            _ = replacement.rename(parent)
+            with (self.assertRaises(BlockingIOError),
+                  build_folders.mac_mirror_hold(moved / tree.name, build_folders.MacMirrorHold.EXCLUSIVE, root=moved)):
+                self.fail("the floor lease is free on the original mirror root")
+            return floor_claims.ClaimSnapshot(frozenset({"protected"}))
+
+        with (mock.patch.dict(os.environ, {**config.environment, "HOME": str(root), "TMPDIR": str(root)}),
+              mock.patch.object(floor_claims, "read_claims", side_effect=swap)):
+            with self.assertRaisesRegex(copies.CopyError, "busy; held by session"):
+                _ = copies.remove_leased_mirror(tree, copies.CopyArguments(
+                    owner="alpha", repository="protected", session="owner"))
+        self.assertEqual(reads, [moved])
+        self.assertEqual(list(parent.iterdir()), [tree])
+        self.assertTrue((moved / tree.name).is_dir())
+
+    def test_mirror_removal_checks_the_held_root_when_the_mirror_record_is_missing(self) -> None:
+        for claim_source, relative in (("ancestor record", Path("ancestor/folder")),
+                                       ("directory layout", Path("protected")),
+                                       ("symbolic link", Path("folder"))):
+            with self.subTest(claim_source=claim_source):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+                config = private_copy_config(root)
+                _ = write_config_fixture(root / "config/mac_test.conf", "mirror_root=~/mirrors")
+                parent = root / "mirrors"
+                tree = parent / relative
+                tree.mkdir(parents=True)
+                if claim_source == "ancestor record":
+                    copies.mark_mirror(tree.parent, "alpha", "protected", "claim-owner")
+                if claim_source == "symbolic link":
+                    (parent / "protected").symlink_to(tree, target_is_directory=True)
+                authority = floor_claims.removal_authority_path(tree)
+                _ = authority.write_text(json.dumps({"owner": "alpha", "repo": "other", "session": "owner"}))
+                replacement = root / "replacement"
+                other = replacement / relative
+                other.mkdir(parents=True)
+                copies.mark_mirror(other, "alpha", "other", "owner")
+                moved = root / "moved"
+
+                def swap(_timeout: float) -> floor_claims.ClaimSnapshot:
+                    _ = parent.rename(moved)
+                    _ = replacement.rename(parent)
+                    return floor_claims.ClaimSnapshot(frozenset({"protected"}), repository_holders={
+                        "protected": floor_claims.RepositoryClaimHolder("claim-owner", "tests"),
+                    })
+
+                with (mock.patch.dict(os.environ, {**config.environment, "HOME": str(root), "TMPDIR": str(root)}),
+                      mock.patch.object(floor_claims, "read_claims", side_effect=swap),
+                      mock.patch.object(copies, "record_mirror_removal")):
+                    refusal = "busy" if claim_source == "symbolic link" else r"session claim-owner \(tests\)"
+                    with self.assertRaisesRegex(copies.MirrorClaimRefused, refusal):
+                        _ = copies.remove_leased_mirror(tree, copies.CopyArguments(
+                            owner="alpha", repository="other", session="owner"))
+                self.assertTrue((moved / relative).is_dir())
+                self.assertTrue((moved / authority.relative_to(parent)).is_file())
+                self.assertTrue((tree / floor_claims.MIRROR_RECORD).is_file())
+
     @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
     def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
         registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1130,9 +1423,8 @@ patterns.target={purpose}
 patterns.tool={purpose}{suffix}
 prefixes.admit-sock=admit-sock-
 prefixes.copies-index=copies-index-
-roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-""" + f"roots.scratch={base / 'scratch'}\n"
+""" + f"roots.system={base}\nroots.scratch={base / 'scratch'}\n"
             + f"roots.scratch.{conf.local_host_key_name()}={base / 'scratch'}\n")
         _ = write_config_fixture(configuration / "scratch.conf", f"""\
 default_life_seconds=86400
@@ -1151,11 +1443,9 @@ folder_state_dir={home / '.local/state/folder-sweep'}
 sweep_max_tree_depth=3
 """)
         _ = write_config_fixture(configuration / "build_steps.conf", "names.integrate=integrate\n")
+        _ = write_config_fixture(configuration / "build_targets.conf",
+            "lanes.claude-aws.claude_commands=16\nlanes.natedev.hana.gpu_tests=2\n")
         _ = (configuration / "build_admission.conf").write_text("""\
-# whole: 1..
-cloud_gate_slots=16
-# whole: 1..
-gpu_test_slots=2
 # whole: 0..100
 agent_swap_share_percent=20
 # whole: 0..50
@@ -2526,7 +2816,7 @@ with patch.object(subprocess, 'run', pause_clone):
     def test_mirror_removal_writes_one_row_with_the_size_removed(self) -> None:
         checkout = copies.clone(self.source, "gate:remove-record")
         copies.mark_mirror(checkout, "clone-owner", "hana", "fixture")
-        size = copies.mirror_blocks(checkout)
+        size = int(subprocess.check_output(["du", "-sk", str(checkout)], text=True).split()[0]) * 1024
         processes = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
         with (mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
               mock.patch.object(copies, "mirror_metadata_locks",
@@ -4225,7 +4515,10 @@ with patch.object(subprocess, 'run', pause_clone):
             pass
         with mock.patch.object(record, "sweep_trim") as sweep_trim, redirect_stdout(io.StringIO()) as output:
             copies.release_unit_copies(tree.parent.name, self.source)
-        sweep_trim.assert_called_once_with(str(tree), mock.ANY, "whole", "copy release", mock.ANY)
+        self.assertEqual(sweep_trim.call_args_list, [
+            mock.call(str(tree), 0, "whole", "copy release", mock.ANY, outcome="intent"),
+            mock.call(str(tree), mock.ANY, "whole", "copy release", mock.ANY),
+        ])
         self.assertEqual(output.getvalue(), f"removed {tree}\n")
         self.assertFalse(tree.exists())
 

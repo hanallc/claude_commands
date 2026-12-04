@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
@@ -443,6 +443,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 from time import sleep
 from unittest.mock import patch
 
@@ -500,6 +501,32 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
         assert probe.returncode == 128, probe
         parent_stat = parent.stat()
         (parent / 'mount-proof').write_text(f'{parent_stat.st_dev} {parent_stat.st_ino}')
+    if 'FIXTURE_REMOVAL_MODULE_PROOF' in os.environ:
+        assert Path(os.environ['GUEST_REMOVAL_ROOT']) == parent
+        module = parent / 'module.py'
+        module.write_text('import unittest\\nclass Proof(unittest.TestCase):\\n    def test_probe(self): pass\\n')
+        allocation = parent / 'module-output'
+        allocation.mkdir()
+        source = os.environ['FIXTURE_SOURCE_TREE']
+        program = ('import runpy, sys\\nfrom pathlib import Path\\n'
+                   'sys.path.insert(0, sys.argv.pop(1))\\n'
+                   'sys.path.insert(0, sys.argv[2])\\n'
+                   'from scripts.lib import build_folders\\n'
+                   'with build_folders.use_build_root(Path(sys.argv[2]).parent):\\n'
+                   '    sys.argv.pop(0)\\n'
+                   '    runpy.run_path(sys.argv[0], run_name="__main__")\\n')
+        runner = Path(source) / 'scripts/test_times/module_run.py'
+        command = [sys.executable, '-I', '-S', '-c', program, source, str(runner), str(parent), module.name]
+        environment = {**os.environ, 'MERGE_GATE_MODULE_DIR': str(allocation), 'PYTHONPATH': str(parent)}
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode == 0, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        identity = environment['GUEST_REMOVAL_IDENTITY'].rsplit(':', 1)[0]
+        environment['GUEST_REMOVAL_IDENTITY'] = identity + ':0'
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode != 0 and 'the guest gate parent changed' in answer.stderr, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        (parent / 'module-proof').write_text('checked')
     if 'FIXTURE_DIRECT_TEST_PARENT' in os.environ:
         parent = build_folders.test_runs_parent(repo)
         assert parent == Path(os.environ['FIXTURE_DIRECT_TEST_PARENT']), parent
@@ -901,6 +928,7 @@ class GuestEntryTests(unittest.TestCase):
     def test_sandboxed_gate_forwards_the_reply_pipe_and_keeps_the_exit_status(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         parent = root / 'gate'
+        parent.mkdir()
 
         def fixture_command(_jobs: int, _runner: Path, _request: Path, fd: int) -> list[str]:
             code = (f'import os, stat; assert stat.S_ISFIFO(os.fstat({fd}).st_mode); '
@@ -1641,6 +1669,11 @@ fi
         _ = self.registry.write_text('enabled.mac-linux=off\n'
                                      + "# whole: 1..2147483647\nstall_timeout_seconds=120\n", encoding='utf-8')
         self.assertEqual(self.route(), 'mac-linux is off (build_targets.conf enabled.mac-linux=off)')
+        self.assert_guest_clean()
+
+    def test_missing_lane_names_the_lane_without_ssh(self) -> None:
+        _ = self.registry.write_text('enabled.mac-linux=on\n', encoding='utf-8')
+        self.assertEqual(self.route(), 'mac-linux has no open lane (build_targets.conf lanes.mac-linux.claude_commands)')
         self.assert_guest_clean()
 
     def test_guest_end_proof_is_durable_before_the_report_send_fails(self) -> None:
@@ -3530,6 +3563,10 @@ with (patch.object(conf, 'read', read_config),
               patch.object(conf, '_repository_path', return_value=fallback)):
             _ = os.environ.pop('CONF_DIR', None)
             self.assertEqual(mac_test.free_now(paths, configuration, self.repo), 'free')
+            gate_settings = mac_linux.new_run_settings()
+            assert isinstance(gate_settings, str), gate_settings
+            self.assertIn('enabled.mac-linux', gate_settings)
+            self.assertIsInstance(admission_service.mac_linux_backoff(time.time()), admission_service.MacLinuxReadyForProbe)
 
     def test_free_now_reads_the_probe_backoff_for_a_registered_guest(self) -> None:
         _ = write_config_fixture(self.registry, 'pinned_targets=hana-gpu,mac-linux\n')
@@ -5533,6 +5570,18 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual((parent / 'mount-proof').read_text(), f'{parent_stat.st_dev} {parent_stat.st_ino}')
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_launch_passes_the_verified_gate_mount_to_module_subprocesses(self) -> None:
+        fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
+        real_bwrap = shutil.which('bwrap', path=fixture_path)
+        if real_bwrap is None:
+            self.fail('The guest gate mount test requires Bubblewrap.')
+        with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap, 'FIXTURE_REMOVAL_MODULE_PROOF': '1'}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        parent = self.gate_root / 'test-runs/claude/mac-linux'
+        self.assertEqual((parent / 'module-proof').read_text(), 'checked')
+
     def test_guest_copy_uses_the_account_build_root_with_a_different_checkout_setting(self) -> None:
         root = self.guest_home / 'configured-output'
         settings = self.repo / 'config/build_folders.conf'
@@ -6763,6 +6812,7 @@ with (patch.object(conf, 'read', read_config),
     def test_selected_guest_uses_the_candidate_rerun_limit(self) -> None:
         _ = write_config_fixture(conf.path('gate'), 'rerun.max_failed_modules=1\n')
         _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(
@@ -6813,6 +6863,7 @@ with (patch.object(conf, 'read', read_config),
                     self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
 
     def use_real_gate_report(self) -> None:
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(REPORT_MODULE_RUNNER, encoding='utf-8')

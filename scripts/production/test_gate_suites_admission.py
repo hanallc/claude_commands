@@ -178,6 +178,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_gate_reservation_refuses_unusable_config_before_default_sizing_admission(self) -> None:
         config = self.root / "invalid-config" / "build_admission.conf"
         _ = write_config_fixture(config, "safety_gib=invalid")
+        _ = write_config_fixture(config.with_name("build_targets.conf"))
         diagnostics = io.StringIO()
         with mock.patch.dict(os.environ, {**self.environment, "CONF_DIR": str(config.parent)}), \
              mock.patch.object(step_estimator, "memory_config", wraps=step_estimator.memory_config) as read_config, \

@@ -34,7 +34,7 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
         ('s3api', 'get-object'), ('s3api', 'head-bucket'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
         ('s3api', 'put-bucket-encryption'), ('s3api', 'put-bucket-lifecycle-configuration'),
         ('s3api', 'put-bucket-policy'), ('s3api', 'put-bucket-tagging'), ('s3api', 'put-object'),
-        ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'), ('service-quotas', 'get-service-quota'),
+        ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'),
         ('sts', 'get-caller-identity'),
     }),
     'hana_provider.py': frozenset({('configure', 'export-credentials')}),
