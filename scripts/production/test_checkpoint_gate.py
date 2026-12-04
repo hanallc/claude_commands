@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 from textwrap import dedent
 from typing import cast, final
@@ -38,7 +39,7 @@ from scripts.lib.process_group import signal_descendant
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
-from scripts.production import checkpoint_gate, merge_checkpoint
+from scripts.production import checkpoint_gate, gate, merge_checkpoint
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -133,12 +134,33 @@ class CheckpointGateTests(unittest.TestCase):
             ]) as run:
                 result = checkpoint_gate.run_test_steps(production, [step], frozenset(), frozenset({"known_flake"}),
                                                         log, merge_head="merged-tip")
-            options = {"cwd": folder, "capture_output": True, "text": True, "check": False, "pass_fds": ()}
+            options = {"cwd": folder, "capture_output": True, "text": True, "check": False, "pass_fds": (),
+                       "env": {**os.environ, gate.CHECKPOINT_GATE_ENV: "1"}}
             self.assertEqual(run.call_args_list, [mock.call(expected, **options), mock.call(retry, **options)])
             self.assertEqual(result, "merge test 1")
             self.assertIn("merge_test_1_EXIT=1", log.read_text())
             self.assertIn("merge_test_1_RERUN_EXIT=0", log.read_text())
             self.assertIn("known flaky tests known_flake", production.log.read_text())
+
+    def test_checkpoint_steps_pass_the_main_run_marker_to_the_gate(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        production = ProductionDocument(folder / "production.md", "fixture", "main", folder,
+                                        folder / "production.log", ZoneInfo("UTC"))
+        script = folder / "gate.py"
+        _ = script.write_text(f"import os\nprint(os.environ.get({gate.CHECKPOINT_GATE_ENV!r}, 'absent'))\n")
+        command = (sys.executable, str(script), "--tests-only")
+
+        for targets in ((), ("natedev",)):
+            with (self.subTest(targets=targets), mock.patch.dict(os.environ), redirect_stdout(io.StringIO()),
+                  mock.patch.object(checkpoint_gate, "checkpoint_gate_targets", return_value=targets),
+                  mock.patch.object(checkpoint_gate, "gate_step_command", return_value=list(command))):
+                _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
+                log = folder / "gate.log"
+                _ = log.write_text("")
+                _ = checkpoint_gate.run_checkpoint_test_steps(production, (), (command,), frozenset(), frozenset(), log)
+                self.assertEqual(log.read_text(), "1\nmerge_test_1_EXIT=0\n")
+                other = checkpoint_gate.run_test_command(list(command), folder)
+                self.assertEqual(other.stdout, "absent\n")
 
     def test_named_gate_uses_a_supervisor_with_the_gate_command(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as lease:

@@ -4003,17 +4003,23 @@ def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
     print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
 
 
-def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> None:
-    """Tell the team of each test module that stays red on main.
+CHECKPOINT_GATE_ENV = "CLAUDE_CHECKPOINT_GATE"
 
-    A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
-    first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
-    it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
-    and a pass on a later main commit closes it. With owner_told, the production owner already has
-    the notice, so a red without a team gets no second one.
+
+class MainRedRunKind(Enum):
+    MAIN = auto()
+    OTHER = auto()
+
+
+def record_main_red(repo: Path, run: GateRun, *, kind: MainRedRunKind, owner_told: bool = False) -> None:
+    """Record a finished nightly or checkpoint gate result for main.
+
+    Other runs leave the main red records untouched. A run counts on an origin/main first-parent commit.
+    Keep a run whose first parent is on main as a candidate until record_pushed_main confirms its push.
+    Skip runs that hit their time limit or received SIGTERM. A newer red joins the open result for its module.
+    A pass on a later main commit closes it. With owner_told, skip notices that the production owner already has.
     """
-    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
+    if kind is MainRedRunKind.OTHER or run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
         return
     try:
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
@@ -4580,7 +4586,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             marker.unlink(missing_ok=True)
             result_sent = True
             push_nightly_result(args, run, herdr_notice=herdr_notice)
-            record_main_red(clone, run)
+            record_main_red(clone, run, kind=MainRedRunKind.MAIN)
             return 0
         type_failures, failed = nightly_failures(run)
         if failed or not type_failures:
@@ -4598,7 +4604,7 @@ def nightly(args: GateArguments, clone: Path) -> int:
             marker.unlink(missing_ok=True)
         result_sent = True
         report_nightly_red(args, clone, commit, tree, run, owner, herdr_notice=herdr_notice)
-        record_main_red(clone, run, owner_told=True)
+        record_main_red(clone, run, kind=MainRedRunKind.MAIN, owner_told=True)
         return 1
     except (Exception, KeyboardInterrupt) as error:
         if not result_sent and isinstance(run, GateRun) and run.passed:
@@ -5204,6 +5210,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
+    kind = MainRedRunKind.MAIN if os.environ.pop(CHECKPOINT_GATE_ENV, "") == "1" else MainRedRunKind.OTHER
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
@@ -5221,7 +5228,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
                                      pin=gate_pin(args.box_type_pin, args.region_pin))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
-            record_main_red(repo, result)
+            record_main_red(repo, result, kind=kind)
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise

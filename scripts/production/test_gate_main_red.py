@@ -141,7 +141,7 @@ class MainRedNoticeTests(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(self.output))
 
     def record_main_run(self) -> Path:
-        gate.record_main_red(self.root, self.run_result)
+        gate.record_main_red(self.root, self.run_result, kind=gate.MainRedRunKind.MAIN)
         path, = (self.root / "main-red").glob("*.json")
         return path
 

@@ -21,9 +21,10 @@ from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 from datetime import UTC, datetime, timedelta, tzinfo
 from scripts.agents import remote
+from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history
-from scripts.lib import build_folders
+from scripts.lib import build_folders, scratch
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_unit_saved_name
@@ -1160,13 +1161,38 @@ class MainRedTests(unittest.TestCase):
             _ = self.git("update-ref", gate.MAIN_REF, commit)
         return commit
 
-    def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
+    def module_run(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> gate.GateRun:
         job = gate.GateJobResult("message", "test_send.py", returncode, 0, output)
-        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report))
+        return gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report)
+
+    def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
+        run = self.module_run(returncode, output, time_limit_report=time_limit_report)
+        gate.record_main_red(self.repo, run, kind=gate.MainRedRunKind.MAIN)
 
     def saved(self) -> Path:
         path, = (self.root / "state/main-red").glob("*.json")
         return path
+
+    def test_tests_only_on_main_counts_only_when_the_checkpoint_marks_it(self) -> None:
+        commit = self.commit("fast-track(fixes): add the send test", main=True)
+        args = gate.GateArguments(repo=str(self.repo), tests_only=True)
+        caller = admission_records.QueueCaller("", "fixture", "")
+        with (mock.patch.dict(os.environ), redirect_stdout(io.StringIO()),
+              mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
+              mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
+              mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
+              mock.patch.object(admission_records, "request_owner", return_value=caller),
+              mock.patch.object(gate, "run_gate_suites", return_value=self.module_run(1)),
+              mock.patch.object(showrunners, "tell", return_value="told builds") as notice):
+            _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
+            self.assertEqual(gate.run_gate_command(args, "natedev"), 1)
+            notice.assert_not_called()
+            self.assertFalse((self.root / "state/main-red").exists())
+
+            os.environ[gate.CHECKPOINT_GATE_ENV] = "1"
+            self.assertEqual(gate.run_gate_command(args, "natedev"), 1)
+            notice.assert_called_once()
+            self.assertEqual(gate.read_main_red(self.saved()).commit, commit)
 
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)
