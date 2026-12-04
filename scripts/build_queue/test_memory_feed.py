@@ -1913,7 +1913,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
             page = memory_feed.reading()
 
-        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
+        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"),
+            assignment_target="hana-gpu", remote_use=RemoteUse(8, 6 * admission_records.GIB, PidNotReported(), now - 5),
+            counter=progress_profile.ProgressCounter("test:1", 770, 1395))
         with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
             explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
         reply = wire.encode_reply(wire.ViewReply(with_job))
@@ -1940,6 +1942,10 @@ process.stdout.write($("leftover-rows").innerHTML);
 
         page = with_job
         row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        self.assertEqual(row.get("used"), 6.0)
+        self.assertEqual(row.get("read_at"), page["read_at"] - 5)
+        self.assertEqual(row.get("progress"), {"kind": "RowProgress", "phase": "testing", "unit": "tests",
+                                               "done": 770, "total": 1395, "percent": 77000 / 1395})
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)

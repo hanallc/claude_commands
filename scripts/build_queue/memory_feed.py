@@ -2423,7 +2423,8 @@ def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -
     if isinstance(counter, progress.NoCounter):
         return {"kind": "NoProgress", "reason": counter.reason}
     return {"kind": "RowProgress", "phase": "testing", "done": counter.done,
-            "total": counter.total, "percent": counter.percent, "unit": "modules"}
+            "total": counter.total, "percent": counter.percent,
+            "unit": "tests" if counter.phase.startswith("test:") else "modules"}
 
 
 def need_in_next_part(steps: Sequence[admission_records.RunningStep]) -> bool:
@@ -4592,6 +4593,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
+            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
             key = f"{MAC_LINUX_TARGET}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -4632,7 +4634,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                           or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
                 "pid": remote_pid(step), "detail": owner.labels.unit, "used": row_used,
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None or hana_gpu
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
@@ -4646,6 +4648,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["aws_region"] = step.remote_use.region
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
                 remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
+            if ((hana_gpu or scaler is not None) and isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.used, int)):
+                remote_row["read_at"] = step.remote_use.at
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
@@ -4664,8 +4669,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
                 remote_row = {**remote_row, **aws_prices.scaler(step, scaler["target"])}
-                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
-                    remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
                     remote_row["cpu_share"] = box_cpu_share(box_cpu)

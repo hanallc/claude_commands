@@ -39,7 +39,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, placement, progress_profile, remote_use, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
@@ -252,8 +252,7 @@ elif name == 'cargo':
         trial.write_json(folder / 'setup.json', {'boot': 2, 'import_start': 3, 'import_end': 4, 'reboot': 5})
         finished = self.root / 'finished.json'
         progress = self.root / 'progress-uploads.jsonl'
-        trial.write_json(folder / 'links.json', {'started': '1', 'attempt': 'fixture-attempt', 'finished': str(finished),
-                                                'progress': str(progress), 'progress_seconds': '1'})
+        links = {'started': '1', 'attempt': 'fixture-attempt', 'finished': str(finished), 'progress': str(progress)}
         tools = self.root / 'guest-tools'
         tools.mkdir()
         fake = r"""import json, os, shutil, sys, time
@@ -301,7 +300,11 @@ elif name == 'cargo':
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
             print('warning: no tests to run', file=sys.stderr)
             sys.exit(0 if policy == 'warn' else 4)
-        if progress_mode in ('record', 'split start'):
+        if progress_mode == 'final count':
+            print(os.environ['FIXTURE_COUNT_LINES'], file=sys.stderr)
+            print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
+            sys.exit(0)
+        if progress_mode in ('record', 'split start', 'test count', 'retry count'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
             wait_for_progress('build start', compile_line)
@@ -316,6 +319,13 @@ elif name == 'cargo':
             else:
                 print(plan, end='', file=sys.stderr, flush=True)
                 wait_for_progress('test start', plan.strip())
+            if progress_mode in ('test count', 'retry count'):
+                for counted in os.environ['FIXTURE_COUNT_LINES'].splitlines():
+                    print(counted, file=sys.stderr, flush=True)
+                    wait_for_progress('test start', counted)
+                slow = os.environ['FIXTURE_SLOW_LINE']
+                print(slow, file=sys.stderr, flush=True)
+                wait_for_progress('test start', slow)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         print('fixture stdout')
@@ -327,15 +337,23 @@ elif name == 'cargo':
             _ = executable.write_text('#!' + sys.executable + '\n' + fake)
             executable.chmod(0o700)
         guest = folder / 'guest.py'
+        meminfo = folder / 'meminfo'
+        _ = meminfo.write_text('MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n')
         _ = guest.write_text(trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1).replace(
+            "Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1))
         compile_line = 'Compiling fixture v0.1.0'
         test_line = 'Running the fixture test'
+        counted = 'PASS [   0.500s] (770/1395) fixture::shader_variants draws'
+        retry_pass = 'TRY 2 PASS [   0.500s] (771/1395) fixture::shader_variants retries'
+        retry_fail = 'TRY 3 FAIL [   0.500s] (772/1395) fixture::shader_variants fails'
+        slow = 'SLOW [   5.000s] fixture::shader_variants loads'
         stderr_burst = 'Fixture test output\n' * 250 + test_line + '\n'
         environment = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ.get('PATH', ''),
                        'GPU_TRIAL_CARGO': str(tools / 'cargo'), 'FIXTURE_COMPILE_LINE': compile_line,
                        'FIXTURE_PROGRESS_LOG': str(progress), 'FIXTURE_STDERR_BURST': stderr_burst,
-                       'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED}
+                       'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED,
+                       'FIXTURE_SLOW_LINE': slow}
         hardware = 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
         for version, device, failure, progress_mode in (
                 ('0.9.142', hardware, 'does not match the Hana CI pin', 'ordinary'),
@@ -343,6 +361,9 @@ elif name == 'cargo':
                 ('0.9.143', hardware, '', 'ordinary'),
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
+                ('0.9.143', hardware, '', 'test count'),
+                ('0.9.143', hardware, '', 'retry count'),
+                ('0.9.143', hardware, '', 'final count'),
                 ('0.9.143', hardware, '', 'fail'),
                 ('0.9.143', hardware, '', 'empty package'),
                 ('0.9.143', hardware, '', 'empty target')):
@@ -354,10 +375,15 @@ elif name == 'cargo':
                              if progress_mode == 'empty package' else arguments)
                 manifest['hana_nextest'] = {'arguments': selection, 'instance_types': ['g6.2xlarge']}
                 trial.write_json(folder / 'manifest.json', manifest)
+                # The final count fixture exits before a progress interval can elapse.
+                interval = TEST_HANG_GUARD_SECS + 1 if progress_mode == 'final count' else 1
+                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': str(interval)})
+                count_lines = (retry_pass, retry_fail) if progress_mode == 'retry count' else (counted,)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
                                         env={**environment, 'FIXTURE_VULKAN': device,
                                              'FIXTURE_PROGRESS_MODE': progress_mode,
+                                             'FIXTURE_COUNT_LINES': '\n'.join(count_lines),
                                              'FIXTURE_NEXTEST_VERSION': manifest['nextest']})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 document = trial.read_json(finished)
@@ -372,7 +398,8 @@ elif name == 'cargo':
                 shutil.rmtree(folder / 'source')
                 shutil.rmtree(folder / 'target')
                 calls.unlink()
-                records_progress = progress_mode in ('record', 'split start')
+                records_counts = progress_mode in ('test count', 'retry count')
+                records_progress = progress_mode in ('record', 'split start') or records_counts
                 if progress_mode == 'empty target':
                     with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
                         _ = trial.nextest_result(document, 'fixture-attempt', manifest)
@@ -380,13 +407,17 @@ elif name == 'cargo':
                     actual = trial.nextest_result(document, 'fixture-attempt', manifest)
                     if progress_mode == 'empty package':
                         expected = (0, '', 'warning: no tests to run\n')
+                    elif progress_mode == 'final count':
+                        expected = (0, NEXTEST_PASSED, counted + '\n')
                     elif records_progress:
                         extra_stderr = stderr_burst if progress_mode == 'split start' else ''
+                        if records_counts:
+                            extra_stderr = '\n'.join((*count_lines, slow)) + '\n'
                         expected = (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr)
                     else:
                         expected = (100, 'fixture stdout\n', 'fixture stderr\n')
                     self.assertEqual((actual.exit_code, actual.stdout, actual.stderr), expected)
-                if records_progress or progress_mode == 'fail':
+                if records_progress or progress_mode in ('fail', 'final count'):
                     records = [trial.mapping(cast(object, json.loads(line))) for line in progress.read_text().splitlines()]
                     self.assertEqual([row['step'] for row in records[:2]], ['runner start', 'build start'])
                     if records_progress:
@@ -396,6 +427,14 @@ elif name == 'cargo':
                         self.assertEqual(records[compiling]['step'], 'build start')
                         last_line = test_line if progress_mode == 'split start' else NEXTEST_PLAN.strip()
                         self.assertEqual(ledger.text(records[testing], 'line').strip(), last_line)
+                    if records_counts:
+                        done_counts = (771, 772, 772) if progress_mode == 'retry count' else (770, 770)
+                        for line, done in zip((*count_lines, slow), done_counts, strict=True):
+                            row = next(record for record in records if record['line'] == line)
+                            self.assertEqual((row['tests_done'], row['tests_total']), (done, 1395))
+                            self.assertEqual(ledger.instant(row, 'ram_used_bytes'), 7_516_192_768)
+                    if progress_mode == 'final count':
+                        self.assertEqual([row['step'] for row in records], ['runner start', 'build start'])
                 if progress_mode == 'empty package':
                     self.assertIn('--no-tests=warn', trial.string_list(cast(object, json.loads(call))))
                 else:
@@ -3426,6 +3465,65 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
         self.assertEqual(code, 0, errors)
         self.assertEqual(pause.call_args_list, [mock.call(10), mock.call(10)])
+
+    def test_nextest_publishes_the_samples_the_box_reports(self) -> None:
+        instance = 'i-fixture'
+        self.fake.instances[instance] = 'running'
+        self.worker.gates.size_vcpus = 8
+        samples = {'ram_used_bytes': 7_539_507_200, 'tests_done': 770, 'tests_total': 1395}
+        for name, fields, authorized, guest_delay, blocked_sample in (
+            ('legacy boot', {}, True, 0, ''),
+            ('samples', samples, True, 0, ''),
+            ('no sidecar', samples, False, 0, ''),
+            ('guest clock behind', samples, True, 30, ''),
+            ('retry memory write', samples, True, 0, 'memory'),
+            ('retry counter write', samples, True, 0, 'counter'),
+        ):
+            with self.subTest(name=name):
+                started = int(self.fake.now)
+                box = self.root / name
+                box.mkdir()
+                sidecar = box / 'placement.json'
+                self.worker.progress_sidecar = sidecar if authorized else trial.NO_GPU_PROGRESS_SIDECAR
+                prefix = trial.GPU_TRIAL_ARTIFACT_PREFIX + 'fixture-attempt'
+                self.fake.objects[prefix + '/progress.json'] = json.dumps({
+                    'step': 'test start' if fields else 'boot', 'at': started - guest_delay, 'line': '', **fields,
+                }).encode()
+                finished_key = prefix + '/finished.json'
+                result = b'{"status":"complete"}'
+                memory_path = remote_use.use_path(sidecar)
+                counter_path = progress_profile.progress_path(sidecar, 'json')
+                if blocked_sample:
+                    _ = self.fake.objects.pop(finished_key, None)
+                    blocked_path = memory_path if blocked_sample == 'memory' else counter_path
+                    blocked_path.mkdir()
+                else:
+                    self.fake.objects[finished_key] = result
+
+                def finish_next_poll(seconds: float) -> None:
+                    if blocked_sample == 'memory':
+                        self.assertTrue(counter_path.is_file())
+                        memory_path.rmdir()
+                    else:
+                        self.assertTrue(memory_path.is_file())
+                        counter_path.rmdir()
+                    self.fake.objects[finished_key] = result
+                    self.fake.pause(seconds)
+
+                with mock.patch.object(self.worker.gates, 'pause', side_effect=finish_next_poll) as pause:
+                    self.worker.collect_nextest(box,
+                        {'attempt': 'fixture-attempt', 'started': started, 'stop_at': started + 60},
+                        {'region': self.fake.region, 'bucket': 'fixture-bucket'}, 10, instance=instance)
+                self.assertEqual(pause.call_count, int(bool(blocked_sample)))
+                use = remote_use.read(sidecar)
+                counter = progress_profile.read_counter(sidecar)
+                if fields and authorized:
+                    self.assertEqual(use, remote_use.RemoteUse(8, samples['ram_used_bytes'],
+                        remote_use.PidNotReported(), self.fake.clock(), region=self.fake.region))
+                    self.assertEqual(counter, progress_profile.ProgressCounter('test:1', 770, 1395))
+                else:
+                    self.assertIsInstance(use, remote_use.NoRemoteUse)
+                    self.assertIsInstance(counter, progress_profile.NoCounter)
 
     def test_nextest_returns_a_result_published_during_the_progress_download(self) -> None:
         size = 'g6.2xlarge'
