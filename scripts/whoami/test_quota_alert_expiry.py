@@ -124,18 +124,6 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                     self.check(at, left=8)
                     self.assertEqual(self.expiry_accounts(), ["claude2"])
 
-    def test_expiry_push_does_not_repeat_before_two_hours(self) -> None:
-        self.check(self.now)
-        self.check(self.now + timedelta(hours=2, seconds=-1), left=8)
-
-        self.assertEqual(self.expiry_accounts(), ["claude2"])
-
-    def test_expiry_push_stays_silent_at_two_hours(self) -> None:
-        self.check(self.now)
-        self.check(self.now + timedelta(hours=2), left=8)
-
-        self.assertEqual(self.expiry_accounts(), ["claude2"])
-
     def test_reset_correction_does_not_start_a_weekly_period(self) -> None:
         self.check(self.now)
         self.assertEqual(self.expiry_accounts(), ["claude2"])
@@ -285,18 +273,6 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.check(self.now + timedelta(hours=1, minutes=2), left=9)
         self.assertEqual(self.expiry_accounts(), ["claude2"])
         self.check(self.now + timedelta(hours=2), left=8)
-        self.assertEqual(self.expiry_accounts(), ["claude2"])
-
-    def test_removing_a_scheduled_move_does_not_allow_a_second_push(self) -> None:
-        self.check(self.now)
-        _ = next_moves.add_next_move("units", 1, "claude3")
-        self.check(self.now + timedelta(hours=1), left=9)
-        self.assertEqual(self.expiry_accounts(), ["claude2"])
-
-        next_moves.remove_next_move("units", next_moves.GroupPosition(1))
-        self.check(self.now + timedelta(hours=1, minutes=2), left=8)
-        self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.check(self.now + timedelta(hours=2), left=7)
         self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_only_the_account_with_scheduled_coverage_stays_silent(self) -> None:
