@@ -1790,6 +1790,13 @@ Then it deletes copied images and their snapshots.
 `remove-images` changes the home image and keeps regional stacks and copied images.
 Copied image records permit cleanup after an interrupted deployment.
 
+`deploy.py retire-gate-regions` lists the saved regional stacks outside the configured gate regions.
+With `--approve-destroy`, it takes the account stack lock and prompts once for the administrator passphrase.
+It checks the account, saved StackIds, regional gate resources, instances, and pending Spot requests before any deletion.
+It refuses if the gate manifest still lists a region to retire.
+It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
+It prints storage counts before and after deletion and removes verified entries from both regional stack records.
+
 ## GPU size trial
 
 `gpu_size_trial.py` provides local preparation, a transient scaler service, cleanup, and local comparison.
