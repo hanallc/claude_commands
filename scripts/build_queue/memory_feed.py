@@ -5127,7 +5127,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
             facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
-            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
             settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from urllib.parse import urlsplit
 
-from scripts.aws_target import config as aws_config, hana_box, hana_placement, spend
+from scripts.aws_target import config as aws_config, hana_box, hana_placement, hana_placement_adapter, spend
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -230,6 +230,7 @@ class Cell:
     show_marks: bool = True
     verify_used: int = 0
     gpu: Metric | None = None
+    parent_lane_closed: bool = False
 
 
 @dataclass
@@ -442,16 +443,31 @@ class HanaCapacity:
 
 
 @dataclass(frozen=True)
+class HanaGpuClaims:
+    total: int
+    gpu_tests: int
+
+
+@dataclass(frozen=True)
 class HanaGpuCapacity:
     limit: target_config.LaneLimit
-    claims: int | ReadingState
+    claims: HanaGpuClaims | ReadingState
+    parent_lane_closed: bool = False
+
+
+@dataclass(frozen=True)
+class CloudGateDisabled:
+    """The AWS target switch closes the shared gate lane."""
+
+
+type CloudGateLimit = int | None | CloudGateDisabled
 
 
 @dataclass(frozen=True)
 class Background:
     history: frozenset[str] | ReadingState
     aws_money: Metric
-    cloud_slots: int | None | ReadingState = ReadingState.OMITTED
+    cloud_slots: CloudGateLimit | ReadingState = ReadingState.OMITTED
     hana: tuple[HanaCapacity, ...] | ReadingState = ReadingState.OMITTED
     aws_targets: frozenset[str] = field(default_factory=frozenset[str])
     origins: Origins = field(default_factory=Origins)
@@ -539,15 +555,18 @@ def aws_routes() -> AwsRoutes | ReadingState:
                     hana.append(HanaRoute(target.name, transport, workload.text("repository_identity"), 0))
             if isinstance(transport, HanaGpuNextestTransport):
                 total = target_config.enabled_lane_limit(settings, target.name, "hana")
-                limit = (total if isinstance(total, target_config.ClosedLane) else
+                parent_lane_closed = isinstance(total, target_config.ClosedLane)
+                limit = (total if parent_lane_closed else
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    claims = len(claim_state.read_claims(paths))
+                    claims = claim_state.read_claims(paths)
                 except (OSError, claim_state.StateReadError):
-                    gpu = HanaGpuCapacity(limit, ReadingState.UNAVAILABLE)
+                    occupancy = ReadingState.UNAVAILABLE
                 else:
-                    gpu = HanaGpuCapacity(limit, claims)
+                    occupancy = HanaGpuClaims(len(claims), sum(
+                        hana_placement_adapter.is_hana_gpu_test_claim(claim.record["what"]) for claim in claims))
+                gpu = HanaGpuCapacity(limit, occupancy, parent_lane_closed=parent_lane_closed)
         except (OSError, ValueError, KeyError):
             route_read_failed = True
     return AwsRoutes(ReadingState.UNAVAILABLE if route_read_failed else tuple(hana), frozenset(aws), gpu)
@@ -578,8 +597,11 @@ def spending(now: float) -> Metric:
     return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable)
 
 
-def read_cloud_slots() -> int | None:
-    return target_config.lane_count(target_config.enabled_lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands"))
+def read_cloud_slots() -> CloudGateLimit:
+    registry = conf.read("build_targets")
+    if not target_config.target_enabled(registry, "claude-aws"):
+        return CloudGateDisabled()
+    return target_config.lane_count(target_config.lane_limit(registry, "claude-aws", "claude_commands"))
 
 
 def read_guest_lanes() -> int:
@@ -596,7 +618,7 @@ def safe_read[T](read: Callable[[], T]) -> T | ReadingState:
 
 
 def background(history: frozenset[str] | ReadingState, money: Metric | ReadingState,
-               cloud_slots: int | None | ReadingState, routes: AwsRoutes | ReadingState,
+               cloud_slots: CloudGateLimit | ReadingState, routes: AwsRoutes | ReadingState,
                occupancy: Mapping[HanaRoute, int | ReadingState] | ReadingState,
                origins: Origins | ReadingState, guest_lanes: int | ReadingState = ReadingState.OMITTED) -> Background:
     """Keep the facts available from each independent source."""
@@ -670,7 +692,7 @@ class LimitsRefresh:
         self.token_interval = token_interval
         self.history = SourceCache[frozenset[str]]()
         self.money = SourceCache[Metric]()
-        self.cloud_slots = SourceCache[int | None]()
+        self.cloud_slots = SourceCache[CloudGateLimit]()
         self.guest_lanes = SourceCache[int]()
         self.routes = SourceCache[AwsRoutes]()
         self.hana_occupancy = SourceCache[dict[HanaRoute, int | ReadingState]]()
@@ -1016,7 +1038,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  names: Mapping[str, str], saved: Background, zone: tzinfo, *,
                  mac: MacReading | None = None,
                  facts: machine_facts.SavedFacts | machine_facts.FactsUnread = machine_facts.FactsUnread.VALUE,
-                 cap_bytes: int | None = None, hana_gpu_runs: int = 0,
+                 cap_bytes: int | None = None, hana_gpu_running: bool = False,
                  settings: Mapping[str, Mapping[str, LaneSetting]] | None = None,
                  lane_read_at: float = 0.0) -> BuildLimits:
     explanation = reading.explanation
@@ -1083,15 +1105,17 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     for cells in settings.values():
         for name in cells:
             _ = row("hana" if name == HANA_GPU_TESTS else name)
+    gpu_claims = saved.hana_gpu.claims if isinstance(saved.hana_gpu, HanaGpuCapacity) else ReadingState.OMITTED
     aws_hana_gpu = Cell(limit=0, used=0, policy=CellPolicy.CONFIGURED) if isinstance(saved.hana, tuple) else None
     if isinstance(saved.hana_gpu, HanaGpuCapacity):
         _ = row("hana")
         limit = target_config.lane_count(saved.hana_gpu.limit)
-        aws_hana_gpu = Cell(limit=limit, used=hana_gpu_runs,
-                            policy=CellPolicy.NO_LIMIT if limit is None else CellPolicy.CONFIGURED)
-    elif hana_gpu_runs or "hana-gpu" in saved.aws_targets:
+        aws_hana_gpu = Cell(limit=limit, used=gpu_claims.gpu_tests if isinstance(gpu_claims, HanaGpuClaims) else None,
+                            policy=CellPolicy.NO_LIMIT if limit is None else CellPolicy.CONFIGURED,
+                            parent_lane_closed=saved.hana_gpu.parent_lane_closed)
+    elif hana_gpu_running or "hana-gpu" in saved.aws_targets:
         _ = row("hana")
-        aws_hana_gpu = Cell(used=hana_gpu_runs)
+        aws_hana_gpu = Cell()
 
     for key in local_limits:
         origin = recorded_origin(key)
@@ -1214,7 +1238,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         destination = row(name).natedev.waits if name and not unresolved_policy else local_waits
         record_wait(destination, waiting.reason, waiting.name)
 
-    cloud_slots = saved.cloud_slots
+    cloud_gate_disabled = isinstance(saved.cloud_slots, CloudGateDisabled)
+    cloud_slots = 0 if isinstance(saved.cloud_slots, CloudGateDisabled) else saved.cloud_slots
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
 
@@ -1241,7 +1266,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         if name := short_name(origins.resolve(step.project, step.folder)):
             record_cloud_run(name, clean_label(names.get(step.session_id, ""), step.unit, step.session_name, name))
     if isinstance(reading, wire.CloudQueueRead):
-        cloud_slots = reading.cloud_slots
+        if not cloud_gate_disabled:
+            cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
             name = short_name(origins.resolve("", cloud.identity.folder))
             if name:
@@ -1309,6 +1335,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         row("hana").natedev.gpu = Metric("gpu", None, None, waits=hana_gpu_waits)
 
     for name, item in rows.items():
+        if cloud_gate_disabled and name in shared_gate_rows:
+            item.aws.parent_lane_closed = True
         if (isinstance(saved.hana, tuple) and name not in shared_gate_rows
                 and item.aws.policy is CellPolicy.UNRESOLVED and not item.aws.waits
                 and name not in hana_cpu_rows):
@@ -1364,8 +1392,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         limits.append(Metric("disk", disk.free_gib, disk.floor_gib, "GiB", "minimum", disk_waits))
     elif disk_waits:
         limits.append(Metric("disk", None, None, waits=disk_waits))
-    gpu_claims = saved.hana_gpu.claims if isinstance(saved.hana_gpu, HanaGpuCapacity) else ReadingState.OMITTED
-    aws_active = (cloud_used or hana_gpu_runs or (isinstance(gpu_claims, int) and gpu_claims)
+    aws_active = (cloud_used or hana_gpu_running or (isinstance(gpu_claims, HanaGpuClaims) and gpu_claims.total)
                   or any(isinstance(capacity.used, int) and capacity.used for capacity in hana))
     aws_state = (PAGE_WORDS["in_use"] if aws_active else
                  PAGE_WORDS["not_available"] if saved.hana is ReadingState.UNAVAILABLE else "")

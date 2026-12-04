@@ -27,6 +27,7 @@ from scripts.build_queue.cloud_progress import NoCloudProgress
 from scripts.build_queue.progress_profile import NoCounter
 from scripts.build_queue.queue_fixture import fixture_reservation, head_reading, write_process
 from scripts.build_queue.scope_activity import LiveBuildRun
+from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import HanaControlTransport
 from scripts.buildlog import machine_facts, repository, store
@@ -136,6 +137,72 @@ class BuildLimitsTests(unittest.TestCase):
                     assert gpu is not None
                     self.assertEqual(gpu.limit, limit)
                     self.assertEqual(gpu.policy, policy)
+
+    def test_aws_gpu_lane_counts_only_gpu_test_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            root = Path(directory)
+            _ = write_config_fixture(root / "cloud_gate.conf")
+            _ = write_config_fixture(root / "build_targets.conf",
+                "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
+                + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=4\n")
+            claims: list[claim_state.HeldClaim] = []
+            for index, job in enumerate(("Hana GPU clippy", "Hana GPU standard Spot test", "Hana GPU test",
+                                         "Hana GPU final")):
+                record: claim_state.RemoteJobClaim = {"claim_id": str(index), "episode": str(index),
+                    "attempt": str(index), "remote_host": "fixture-host", "submitting_session": "", "pid": 5,
+                    "proc_start": "start", "what": job, "since": "", "worktree": directory}
+                claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, root / f"{index}.json", record))
+            for current, expected in ((claims, 2), (claims[:2], 0)):
+                with self.subTest(expected=expected), mock.patch.object(claim_state, "read_claims", return_value=current):
+                    routes = limits_view.aws_routes()
+                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None), 0,
+                        routes, {}, limits_view.Origins())
+                    shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
+                    assert shown.aws_hana_gpu is not None
+                    self.assertEqual(shown.aws_hana_gpu.used, expected)
+                    self.assertEqual(shown.aws.state, limits_view.PAGE_WORDS["in_use"])
+
+    def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            root = Path(directory)
+            _ = write_config_fixture(root / "cloud_gate.conf")
+            for enabled, total in (("off", 7), ("on", 0)):
+                with self.subTest(enabled=enabled, total=total):
+                    _ = write_config_fixture(root / "build_targets.conf",
+                        "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.claude-aws=off\n"
+                        + f"enabled.hana-gpu={enabled}\nlanes.hana-gpu.hana={total}\n"
+                        + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.claude-aws.claude_commands=8\n")
+                    with mock.patch.object(claim_state, "read_claims", return_value=()):
+                        routes = limits_view.aws_routes()
+                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                        limits_view.read_cloud_slots(), routes, {}, limits_view.Origins())
+                    reading = replace(cloud_reading(head_reading()), cloud_slots=8)
+                    shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC,
+                        settings=limits_view.lane_settings(conf.read("build_targets")))
+                    cloud = next(metric for metric in shown.aws.shared if metric.label == "cloud")
+                    self.assertEqual(cloud.limit, 0)
+                    configured, cached, tips = cast(tuple[str, str, list[str]],
+                        test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+                            const limits = data.build_limits;
+                            renderBuildLimits(limits);
+                            const configured = $('build-limits-content').innerHTML;
+                            laneSaves.set('aws:hana GPU tests', {value:'6', at:1});
+                            laneSaves.set('aws:claude_commands', {value:'9', at:1});
+                            renderBuildLimits(limits);
+                            const tips = [['limit:gpu:aws:hana GPU tests', 'Limit'],
+                              ['limit:cell:aws:claude_commands', 'Shared AWS gate limit']]
+                              .map(([key, label]) => limitTooltipRows(key, limits).find(row => row.label === label).value);
+                            return [configured, $('build-limits-content').innerHTML, tips];
+                        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True))
+                    for html in (configured, cached):
+                        table = ElementTree.fromstring(f"<root>{html}</root>")
+                        for key in ("limit:gpu:aws:hana GPU tests", "limit:cell:aws:claude_commands"):
+                            cell = table.find(f".//td[@data-tip='{key}']")
+                            assert cell is not None
+                            with self.subTest(key=key, cached=html == cached):
+                                self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "0")
+                                self.assertEqual(len(cell.findall(".//button[@disabled]")), 2)
+                    self.assertEqual(tips, ["0", "0"])
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         _ = write_config_fixture(fixture.root / "build_targets.conf",

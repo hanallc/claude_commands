@@ -1649,7 +1649,7 @@ try {
           assert.match(fixtureCard.gpuTip, /all GPU test places are in use/);
           assert.deepEqual(fixtureCard.editable,
             ['lanes.natedev.claude_commands','lanes.claude-aws.claude_commands',
-              'lanes.natedev.hana.gpu_tests','lanes.hana-gpu.hana.gpu_tests',
+              'lanes.natedev.hana','lanes.natedev.hana.gpu_tests','lanes.hana-gpu.hana.gpu_tests',
               'lanes.natedev.cargo-liner','lanes.claude-aws.claude_commands']);
           if (comparison) {
             const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:fixtureCard.clip});

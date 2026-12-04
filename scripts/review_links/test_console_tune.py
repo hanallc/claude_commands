@@ -14,20 +14,30 @@ from scripts.review_links import console_tune
 
 
 class BuildLimitSaveTests(unittest.TestCase):
-    def test_saves_each_gpu_limit_to_its_own_lane(self) -> None:
+    def test_saves_hana_and_its_gpu_limits_to_their_own_lanes(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = fixture_git_environment(directory)
         _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         local_key = "lanes.natedev.hana.gpu_tests"
         aws_key = "lanes.hana-gpu.hana.gpu_tests"
-        _ = (directory / "build_targets.conf").write_text(f"{local_key}=2\n{aws_key}=4\n", encoding="utf-8")
+        hana_key = "lanes.natedev.hana"
+        _ = (directory / "build_targets.conf").write_text(
+            f"{hana_key}=1\n{local_key}=2\n{aws_key}=4\n", encoding="utf-8")
         legacy = directory / "build_admission.conf"
         _ = legacy.write_text("# whole: 1..\ngpu_test_slots=7\n", encoding="utf-8")
         with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
                                              "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
               mock.patch.object(live_settings, "start_readers"), mock.patch.object(live_settings, "write_mac"),
               mock.patch.object(console_tune, "publish_build_limit", side_effect=publish_fixture_limit)):
+            outcome = console_tune.save("builds", hana_key, "5", shown_value="1")
+            self.assertIsInstance(outcome.result, console_tune.Saved)
+            registry = conf.read("build_targets")
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana"), target_config.CappedLane(5))
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
+                             target_config.CappedLane(2))
+            self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),
+                             target_config.CappedLane(4))
             refused = console_tune.save("builds", aws_key, "-1", shown_value="4")
             self.assertIsInstance(refused.result, console_tune.Refused)
             outcome = console_tune.save("builds", aws_key, "0", shown_value="4")
@@ -41,6 +51,7 @@ class BuildLimitSaveTests(unittest.TestCase):
             outcome = console_tune.save("builds", local_key, "3", shown_value="2")
             self.assertIsInstance(outcome.result, console_tune.Saved)
             registry = conf.read("build_targets")
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana"), target_config.CappedLane(5))
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True),
                              target_config.CappedLane(3))
             self.assertEqual(target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=True),

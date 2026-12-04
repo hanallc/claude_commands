@@ -6563,16 +6563,20 @@ const refresh = createPageRefresh(tick);
                     0, admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
                     pid=admission_records.PidNotRecorded(), started_at=inputs.now - 60,
                     assignment_host="hana-gpu", assignment_target="hana-gpu")
-                run = admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
-                    0, 0, 0, owner="hana-gpu-run")
-                reading = replace(reading, view=replace(reading.view, running=(step,)),
-                    explanation=replace(reading.explanation, running=(run,)))
+                clippy = replace(step, session_id="hana-clippy-session", session_name="Hana Clippy", step="clippy")
+                steps = (step, clippy)
+                runs = tuple(admission_records.ExplainedRunningStep(work, admission_records.AdmissionTimeNotRecorded(),
+                    0, 0, 0, owner=work.session_id) for work in steps)
+                reading = replace(reading, view=replace(reading.view, running=steps),
+                    explanation=replace(reading.explanation, running=runs))
+            gpu_claims = int(aws_gpu_running)
             background = limits_view.Background(frozenset(origins.values()),
                 limits_view.Metric("money", 2.0, 50.0, "USD"),
                 hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),),
                 aws_targets=frozenset({"hana-gpu"}),
                 origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}),
-                hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4), int(aws_gpu_running)))
+                hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4),
+                    limits_view.HanaGpuClaims(2 * gpu_claims, gpu_claims)))
             mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
             mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
                                          claims_readable=True)
@@ -6600,6 +6604,7 @@ const refresh = createPageRefresh(tick);
                           for machine, rows in limits.lane_settings.items()}, {
             "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
                         "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
                     "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
@@ -6610,8 +6615,10 @@ const refresh = createPageRefresh(tick);
                          ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
 
     def test_aws_gpu_run_does_not_change_the_cpu_lane(self) -> None:
-        limits = self.lane_limits_page(aws_gpu_running=True).get("build_limits")
+        page = self.lane_limits_page(aws_gpu_running=True)
+        limits = page.get("build_limits")
         assert limits is not None and limits.aws_hana_gpu is not None
+        self.assertEqual(sum(row.get("assignment_target") == "hana-gpu" for row in page["walk"]), 2)
         cpu = next(row.aws for row in limits.repositories if row.name == "hana")
         self.assertEqual(limits.aws_hana_gpu.used, 1)
         self.assertEqual((cpu.used, cpu.limit), (1, 1))

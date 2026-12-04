@@ -1062,6 +1062,20 @@ conf_reads.record('disabled')
                     with self.assertRaisesRegex(conf.Unusable, "has host override"):
                         _ = conf.editable_line(stem, key)
 
+    def test_editable_hana_lanes_keep_their_own_host_override_checks(self) -> None:
+        source = self.directory / "build_targets.conf"
+        key = "lanes.natedev.hana"
+        gpu_key = f"{key}.gpu_tests"
+        lanes = f"{key}=1\n{gpu_key}=4\n"
+        _ = source.write_text(lanes, encoding="utf-8")
+        self.assertEqual(conf.editable_line("build_targets", key), (0, "1"))
+        self.assertEqual(conf.editable_line(source, gpu_key), (1, "4"))
+        for lane in (key, gpu_key):
+            with self.subTest(lane=lane):
+                _ = source.write_text(lanes + f"{lane}.remote=2\n", encoding="utf-8")
+                with self.assertRaisesRegex(conf.Unusable, rf"has host override {re.escape(lane)}\.remote"):
+                    _ = conf.editable_line(source, lane)
+
     def test_editable_line_keeps_each_dotted_model_key_independent(self) -> None:
         source = self.directory / "statusline.conf"
         keys = ("model.gpt-6", "model.gpt-6.2-sol", "model.gpt-6.2-sol.preview")

@@ -727,7 +727,10 @@ Each shared cell shows its repository's run marks.
 A Save in one shared cell updates all shared cells.
 The AWS Hana row shows the CPU route limit.
 The AWS Hana GPU tests cell reads its limit from `lanes.hana-gpu.hana.gpu_tests`.
-The feed counts runs on `hana-gpu` in the AWS GPU tests cell only.
+The AWS GPU tests cell counts only the provider claims that use the GPU test lane.
+The AWS GPU tests cell shows zero when the target switch is off or the total Hana lane is zero.
+The shared AWS gate cells show zero when their target switch is off.
+These closures disable the Save controls until the target switch or total lane permits new work.
 The total Hana lane and the GPU test lane each default to four across all regions.
 AWS also applies `hana_gpu_runs_per_region`, which defaults to one, in each region.
 The natedev Hana GPU tests cell shows the local GPU slot waits.
