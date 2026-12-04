@@ -153,14 +153,20 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Render the refused reads and the link to the console."""
-    # The verify offload tree imports this module without review_links.
-    from scripts.review_links import review_link
+    """Render the refused reads and include a console link when available."""
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
-    host = review_link.link_host()
-    port = conf.read('review_links').whole('server_port')
-    for_you_url = f'http://{host}:{port}/console/?page=for-you'
-    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads), for_you_url=for_you_url)
+    values = {'failures': json.dumps(reads)}
+    try:
+        # The verify offload tree imports this module without review_links.
+        from scripts.review_links import review_link
+
+        host = review_link.link_host()
+        port = conf.read('review_links').whole('server_port')
+        if host:
+            values['for_you_url'] = f'http://{host}:{port}/console/?page=for-you'
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return push_texts.render('aws.snapshot_failed', **values)
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:

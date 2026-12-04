@@ -229,22 +229,33 @@ class PushTextTests(unittest.TestCase):
                 _ = push_texts.render("aws.snapshot_failed", failures=failures,
                                       for_you_url="http://console.test:8769/console/?page=for-you")
 
-    def test_aws_snapshot_requires_both_template_values(self) -> None:
+    def test_aws_snapshot_requires_failures_and_accepts_an_optional_url(self) -> None:
         failures = '[{"region": "us-east-2", "read": "price"}]'
-        for values in ({"failures": failures}, {"for_you_url": "http://console.test:8769/console/?page=for-you"},
-                       {"failures": failures, "for_you_url": ""}):
-            with self.subTest(values=values), self.assertRaisesRegex(ValueError, "supply failures and the For you URL"):
-                _ = push_texts.render("aws.snapshot_failed", **values)
+        for values in ({}, {"for_you_url": ""}):
+            with self.subTest(values=values):
+                push = push_texts.render("aws.snapshot_failed", failures=failures, **values)
+                self.assertNotIn("For you:", push.phone_message)
+                self.assertIn("us-east-2", push.phone_message)
+        with self.assertRaisesRegex(ValueError, "supply failures"):
+            _ = push_texts.render("aws.snapshot_failed", for_you_url="http://console.test:8769/console/?page=for-you")
 
     def test_aws_snapshot_push_uses_the_supplied_for_you_url(self) -> None:
         url = "http://console.test:8769/console/?page=for-you"
-        push = pushover.parse([
-            "--text-id", "aws.snapshot_failed",
-            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
-            "--value", f"for_you_url={url}",
-        ])
-        assert push is not None
-        self.assertEqual(push["message"].splitlines()[-1], f"For you: {url}")
+        for link in (url, ""):
+            with self.subTest(link=link):
+                command = [
+                    "--text-id", "aws.snapshot_failed",
+                    "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+                ]
+                if link:
+                    command.extend(("--value", f"for_you_url={link}"))
+                push = pushover.parse(command)
+                assert push is not None
+                if link:
+                    self.assertEqual(push["message"].splitlines()[-1], f"For you: {link}")
+                else:
+                    self.assertNotIn("For you:", push["message"])
+                    self.assertTrue(push["message"].endswith("test runs on AWS can pick a region that costs more."))
 
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():

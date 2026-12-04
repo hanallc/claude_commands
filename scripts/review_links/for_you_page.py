@@ -78,9 +78,13 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
+    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
+    source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
     empty_hidden = "" if show_empty else " hidden"
     partial_hidden = "" if show_partial else " hidden"
-    unavailable_hidden = " hidden" if count_attr else ""
+    read_error_hidden = " hidden" if count_attr else ""
+    sources_hidden = "" if source_notice else " hidden"
+    unavailable_hidden = " hidden" if count_attr and not (source_notice or show_partial) else ""
     body = (STYLE + heading
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
             + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
@@ -88,7 +92,9 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + f'data-request-timeout-seconds="{request_timeout_seconds}"{count_attr}>'
             + f'<p data-for-you-empty role="status"{empty_hidden}>Nothing needs you now.</p>'
             + f'<p data-for-you-partial role="status"{partial_hidden}>{PARTIAL_READ}</p>'
-            + f'<div data-for-you-unavailable{unavailable_hidden}><p role="status">{READ_ERROR}</p>'
+            + f'<div data-for-you-unavailable{unavailable_hidden}>'
+            + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
+            + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
             + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
             + cards + '</div>'
             + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT + SCRIPT + '</script>')
@@ -121,6 +127,8 @@ SCRIPT = r'''(() => {
  const empty=cards.querySelector('[data-for-you-empty]');
  const partial=cards.querySelector('[data-for-you-partial]');
  const unavailable=cards.querySelector('[data-for-you-unavailable]');
+ const readError=unavailable.querySelector('[data-for-you-read-error]');
+ const sources=unavailable.querySelector('[data-for-you-sources]');
  const notice=document.querySelector('[data-for-you-notice]');
  const pending=new Set(),cleared=new Set();
  function drawCards(){
@@ -131,7 +139,9 @@ SCRIPT = r'''(() => {
   }
   cards.dataset.hiddenCount=String(hidden);
   empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
-  window.frameElement?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
+  const frame=window.frameElement;
+  frame?.toggleAttribute('data-clear-pending',pending.size>0);
+  frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
  }
  function apply(fresh){
   const button=document.activeElement;
@@ -157,7 +167,10 @@ SCRIPT = r'''(() => {
   }
   partial.hidden=fresh?.querySelector('[data-for-you-partial]')?.hidden!==false;
   cards.dataset.clearToken=fresh?.dataset.clearToken ?? '';
-  unavailable.hidden=cards.hasAttribute('data-count');
+  readError.hidden=cards.hasAttribute('data-count');
+  sources.textContent=fresh?.querySelector('[data-for-you-sources]')?.textContent ?? '';
+  sources.hidden=!sources.textContent;
+  unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
   if(focused && !button.isConnected){
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }

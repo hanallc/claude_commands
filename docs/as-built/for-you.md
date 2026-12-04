@@ -2,7 +2,7 @@
 
 The action store holds steps that only the user can perform now.
 Questions and changes remain ordinary Review items.
-The console shell shows the global action notifier on each page.
+The console navigation shows **For you** when the open count is positive.
 
 `UserAction` is the typed record in `scripts/for_you/action.py`.
 Each action uses `~/.local/state/for-you/actions/<uuid>.json` on the console host.
@@ -30,8 +30,9 @@ Older actions without the three sentences show their reason.
 
 The filer prints the action key and the For you page URL.
 The filer never executes the stored command.
-An open action with the same requester and dedupe key keeps its key and creation time.
-The filer saves any changes to its card and records the update time.
+The filer uses the requester and dedupe key to find an open action.
+A requester alias can match a stored requester.
+The filer updates a changed card and keeps its key, requester, and creation time.
 An identical request keeps the existing record.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
@@ -44,8 +45,10 @@ scripts/lib/py -m scripts.for_you.action withdraw \
 
 Withdrawal checks the supplied requester against the stored requester.
 This local command uses the same trust boundary as other local filers.
-`ActionStore.mark_done(key, evidence=...)` records manual completion.
-The later signed page route must authorize the user before it calls this method.
+The Clear route checks Tailscale access and validates the signed request.
+Clear rejects an action if its saved revision differs from the card the user saw.
+An update to the decision or tab gives the card a new revision.
+The Clear route returns its result in JSON.
 The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
@@ -64,6 +67,8 @@ Staff names replace known staff IDs for display.
 The reader preserves `~/` for expansion on the target machine.
 `rebuild.repo` remains the evaluation repository.
 The reader creates no second rebuild store.
+Clear hides a rebuild card for its current expected system path.
+A change to that path can show a new card.
 
 A stale comparison or failed machine probe cannot prove completion.
 The cache records each machine's probe outcome, last running path, and last evaluated path.
@@ -76,49 +81,28 @@ The card says `The running revision is unknown.` when it cannot identify the run
 `UnavailableOpenCount` has no count.
 If the action store read fails and there is no saved action count, the server returns `available: false` and omits the count.
 
-
 The shell reads `/console/for-you.json` through the shared reader.
 The response contains the complete count and at most two open action entries.
-The desktop button uses the approved amber style.
-The collapsed rail keeps the icon and badge.
-The phone header keeps the button visible.
-
+The desktop rail and phone header show the open count.
+The collapsed desktop rail keeps the icon and badge.
 The navigation link and the response entries open the For you page with `?page=for-you`.
+The phone header link opens the same page.
 The navigation link keeps the saved locations of other pages.
-Copy writes the command to the clipboard.
-Copy does not complete the action.
+The For you page shows each open card.
+Copy writes the command to the clipboard and leaves the action open.
+The page names unavailable sources and shows Retry.
+The shell keeps the For you frame until a pending Clear resolves.
 
 The shell uses `page_refresh_seconds` for timed reads.
 It pauses the timer while the tab is hidden.
-It also reads on visibility, window focus, and panel opening.
-A same-origin framed page can send `for-you-completed` after a successful completion.
-The shell accepts that message only from one of its page frames.
+It reads when the tab becomes visible or the window gains focus.
+A same-origin page frame can send `for-you-completed` after completion.
+The shell accepts that message from its page frames.
 If a read is in progress, the shell reads again when it ends.
-A refresh keeps focused commands and text selections until the user releases them.
+A refresh preserves focused commands and text selections.
 
 Before the first count, the badge shows no number.
-When a probe fails and the machine has no usable comparison, the count uses the other comparisons and the readable requests.
-A comparison-only result shows the count without a state word or outline.
-The panel shows the entries without stale text.
-A transport failure keeps the newest complete count and entries and marks them stale.
-For a transport failure, the phone badge shows a dotted outline in both navigation states.
-A response without a count also keeps the newest complete count, including with HTTP 503.
-A partial count shows only until the next read result.
-A confirmed or comparison-only zero uses the quiet `For you 0` button.
-The panel says `No actions required.`
-
-The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
-With no adhoc item, the row is absent.
-A separate `For you:` row names each waiting rebuild and counts the other open actions.
-On Linux, the shell checks the source stamps and deadline before it passes saved session fields to jq.
-These fields include the assignment, branch, adhoc count, and For you row.
-On a miss, `assignment.py` reads the current sources.
-It saves the session fields only after a complete read with unchanged sources and a valid deadline.
-The Mac requests the rebuild machines and counts from the console host without command text.
-The Mac resolves the peer in `console.conf` setting `for_you.host` with `tailscale --socket=/var/run/tailscaled.socket ip -4` (`scripts/lib/tailscale.py`).
-The status line omits a known zero count.
-When only the needs scan is incomplete, the status line keeps the valid rebuild names and shows a count such as `1+ actions`.
-For other incomplete reads, it shows `Unavailable`.
-It keeps the known rebuild names when the count is unavailable.
-The status line no longer inserts rebuild text into review counts.
-The Rebuilds page remains available at `?page=rebuilds` for commit details.
+An unknown comparison leaves each readable request and usable comparison in the count.
+A transport failure keeps the latest complete count and marks it stale.
+A confirmed zero hides the For you entry.
+An open For you page shows **Nothing needs you now.**

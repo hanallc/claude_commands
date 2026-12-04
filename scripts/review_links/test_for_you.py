@@ -21,7 +21,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, WordDecision
+from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
@@ -83,10 +83,11 @@ class ForYouTests(unittest.TestCase):
 
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,
-                         probes: dict[str, bool] | None = None) -> None:
+                         probes: dict[str, bool] | None = None, revision: str = "a" * 40) -> None:
+        suffix = "" if revision == "a" * 40 else f"-{revision[:7]}"
         expected = rebuild_row.ExpectedSystems(
-            "a" * 40, (str(self.root / "nixos"), "main", "natedev", "MacBook-Pro"),
-            "/nix/store/expected-linux", "/nix/store/expected-mac")
+            revision, (str(self.root / "nixos"), "main", "natedev", "MacBook-Pro"),
+            f"/nix/store/expected-linux{suffix}", f"/nix/store/expected-mac{suffix}")
         outcomes = rebuild_row.RunningSystemProbes(True, True) if probes is None else rebuild_row.RunningSystemProbes.decode(probes)
         observed = {
             machine: f"/nix/store/older-{machine}" if f"rebuild {machine}" in machines else expected.path_for(machine)
@@ -107,9 +108,9 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("darwinConfigurations.", expression)
         return json.dumps(mac)
 
-    def add_action(self, dedupe: str = "access") -> str:
+    def add_action(self, dedupe: str = "access", *, reason: str = "The login requires the user.") -> str:
         return self.store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture/repo",
-                              requested_by="staff-a", reason="The login requires the user.", waits="Release",
+                              requested_by="staff-a", reason=reason, waits="Release",
                               concerns="console", dedupe_key=dedupe).key
 
     def github_observation_folder(self) -> Path:
@@ -156,7 +157,7 @@ class ForYouTests(unittest.TestCase):
         after = for_you.read_for_console()
         self.assertEqual((after.open_rows, after.open_count), ((), for_you.KnownOpenCount(0)))
         self.assertEqual(len(need.read_needs()), 1)
-        self.assertEqual([row.clear_id for row in self.read().open_rows], [before.clear_id])
+        self.assertEqual(self.read().open_rows, ())
 
         need.add_need("natedev", "c" * 40, "Apply the next change.", "console", "release")
         next_card, = for_you.read_for_console().open_rows
@@ -170,7 +171,8 @@ class ForYouTests(unittest.TestCase):
         for_you.clear_card(before.clear_id)
 
         self.cache.unlink()
-        self.assertEqual([row.clear_id for row in self.read().open_rows], [before.clear_id])
+        self.assertEqual(self.read().open_rows, ())
+        self.assertEqual(len(need.read_needs()), 1)
         after = for_you.read_for_console()
         self.assertEqual(after.open_rows, ())
         self.assertEqual(after.count_with_current_stores(), for_you.KnownOpenCount(0))
@@ -194,6 +196,70 @@ class ForYouTests(unittest.TestCase):
         self.assertNotEqual(after.clear_id, before.clear_id)
         for_you.clear_card(before.clear_id)
         self.assertEqual(for_you.read_for_console().open_rows, (after,))
+
+    def test_cleared_comparison_card_returns_when_the_expected_path_changes(self) -> None:
+        for machine, rebuilt in (("mac", False), ("natedev", True)):
+            with self.subTest(machine=machine, rebuilt=rebuilt):
+                old_need = f"rebuild {machine}"
+                self.write_comparison(old_need)
+                before, = for_you.read_for_console().open_rows
+                for_you.clear_card(before.clear_id)
+
+                running_paths: dict[str, str] = {}
+                if rebuilt:
+                    self.write_comparison()
+                    running_paths[machine] = "/nix/store/expected-linux"
+                self.write_comparison(old_need, running_paths=running_paths, revision="b" * 40)
+                after, = for_you.read_for_console().open_rows
+                self.assertEqual(after.key, before.key)
+                self.assertNotEqual(after.clear_id, before.clear_id)
+
+    def test_clear_rejects_the_card_seen_before_a_request_changed(self) -> None:
+        initial_reason = "The login requires the user."
+        initial_decision = WordDecision("The team can verify access.", "The team checks access.", "The release waits.")
+        initial_tab = "Release"
+
+        def file_action(reason: str, decision: WordDecision, tab: str) -> str:
+            return self.store.add(title="Restore access", command="go", machine="mac", cwd="/fixture/repo",
+                                  requested_by="staff-a", reason=reason, waits="Release",
+                                  concerns="console", dedupe_key="access", decision=decision, tab=tab).key
+
+        for field, reason, decision, tab in (
+            ("reason", "The login now blocks another step.", initial_decision, initial_tab),
+            ("decision", initial_reason, replace(initial_decision, if_nothing="The release checks wait."), initial_tab),
+            ("tab", initial_reason, initial_decision, "Hana"),
+        ):
+            with self.subTest(field=field):
+                key = file_action(initial_reason, initial_decision, initial_tab)
+                before, = for_you.read_for_console().open_rows
+                self.assertEqual(file_action(reason, decision, tab), key)
+                after, = for_you.read_for_console().open_rows
+                for clear_id in (before.clear_id, before.key):
+                    with self.subTest(clear_id=clear_id), self.assertRaisesRegex(ActionStoreError, "card changed"):
+                        for_you.clear_card(clear_id)
+                self.assertEqual(for_you.read_for_console().open_rows, (after,))
+                self.assertEqual((after.reason, after.decision, after.tab), (reason, decision, tab))
+                for_you.clear_card(after.clear_id)
+                self.assertEqual(self.store.get(key).status, "done")
+
+    def test_shared_reader_hides_and_excludes_a_cleared_rebuild(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the change.", "console", "release")
+        row, = self.read().open_rows
+        for_you.clear_card(row.clear_id)
+        snapshot = self.read()
+        self.assertEqual(snapshot.rows, ())
+        self.assertEqual(snapshot.status_line_actions().rebuild_machines, ())
+        self.assertEqual(for_you_count.global_action_count(self.config), "0")
+        self.assertEqual(len(need.read_needs()), 1)
+
+    def test_word_card_names_the_tab_where_the_user_types(self) -> None:
+        record = self.store.add(title="Hana waits for your word", command="yes (type in the hana tab)",
+                                machine="natedev", cwd="/fixture/repo", requested_by="staff-a",
+                                reason="The user must answer.", waits="Release", concerns="hana",
+                                dedupe_key="hana-word-release")
+        row = for_you.action_row(record, "Alice")
+        self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
+        self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:

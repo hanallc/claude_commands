@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.for_you.action import WordDecision
+from scripts.for_you.action import ActionStore, WordDecision
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import for_you, for_you_page
 from scripts.review_links.test_page_frame import window_probe_results
@@ -20,14 +20,21 @@ class ForYouPageTests(unittest.TestCase):
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
         auto = for_you_page.card(replace(row, card_kind=for_you.GITHUB_ACCESS_CARD))
-        manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go",
-                                          card_kind=for_you.RELEASE_GO_CARD))
+        store = ActionStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        word = store.add(title="Hana waits for your word", command="yes (type in the hana tab)",
+                         machine="natedev", cwd="/fixture/repo", requested_by="fixture",
+                         reason="The user must answer.", waits="Release", concerns="hana",
+                         dedupe_key="hana-word-release")
+        legacy = for_you_page.card(for_you.action_row(word, "fixture"))
+        manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
         for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
+                                (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
             self.assertIn(f"{message}</span><button", markup)
             self.assertIn("data-for-you-clear>Clear</button>", markup)
-        self.assertIn("Type in the Release tab.", manual)
+        self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
+        self.assertIn("Type in the hana tab.", legacy)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_word_card_shows_the_decision_and_only_the_words_to_type(self) -> None:

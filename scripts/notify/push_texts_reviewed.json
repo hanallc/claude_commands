@@ -106,10 +106,6 @@
     "permission": {
       "objections": [
         {
-          "quote": "AWS refused the us-east-2 price read",
-          "rule": "reader-starts-cold"
-        },
-        {
           "quote": "AWS refused a price read",
           "rule": "title-names-the-stake"
         },
@@ -118,9 +114,9 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: nate: text approved on the Images page (image 96ba073cc79b), 2026-11-24; For you line: morty for nate, 2026-12-03 15:40 EST; reviewer: claude-opus-5-5",
-      "sha256": "27fa25b959f6deef9c48f8b30fe8c4e5fd245aeb6ca6a3df331dbcfef24311c2",
-      "time": "2026-12-03T15:49:03.052720-05:00"
+      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
+      "time": "2026-12-03T21:27:57.959194-05:00"
     },
     "regional_permissions": {
       "objections": [
@@ -135,15 +131,11 @@
         {
           "quote": "The step adds the permission. After 2 hours without the reads, test runs on AWS can pick a region that costs more.",
           "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "AWS refused the price read in us-east-2",
-          "rule": "reader-starts-cold"
         }
       ],
-      "reviewer": "user-spec: nate: text approved on the Images page (image 96ba073cc79b), 2026-11-24; For you line: morty for nate, 2026-12-03 15:40 EST; reviewer: claude-opus-5-5",
-      "sha256": "27fa25b959f6deef9c48f8b30fe8c4e5fd245aeb6ca6a3df331dbcfef24311c2",
-      "time": "2026-12-03T15:49:12.125516-05:00"
+      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
+      "time": "2026-12-03T21:28:07.339746-05:00"
     }
   },
   "build_hold.blocking": {

@@ -661,9 +661,11 @@ A GitHub access card closes after the saved unlock check reports access on its m
 The Clear button hides the card and decreases the badge count at once.
 Undo restores the card and count until the hold time in Settings ends.
 After the hold, Clear records completion for an action or saves a receipt for the rebuild occurrence.
-A rebuild receipt applies to the revision and open requests on that card.
+A Clear checks which version of the action the user saw.
+A rebuild receipt applies to the open requests on a request card.
+For a comparison card, the receipt applies to the expected system path and the observed occurrence.
+A changed expected system path gives the card a new ID.
 Clear leaves the rebuild needs in their native store.
-A new occurrence has a new ID and appears on the page.
 A failed clear restores the card and shows a notice with its title.
 A confirmed zero hides the entry and removes the cards from an open page.
 The empty page says **Nothing needs you now.**
@@ -843,6 +845,7 @@ The question cards show at the top of the open item, above the fields (List 1087
 
 The For you Type chip follows All.
 It uses the same action reader as the For you page.
+That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.

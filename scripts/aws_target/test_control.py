@@ -1281,7 +1281,7 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertEqual(self.snapshot(), 1)
         self.assertEqual(len(self.notices), 2)
 
-    def test_notice_retries_after_the_for_you_host_lookup_fails(self) -> None:
+    def test_notice_sends_once_when_the_for_you_host_lookup_fails(self) -> None:
         self.failure = 'describe-spot-price-history'
         since = int(self.clock.now)
         interval = conf.read(self.settings).whole('price_refresh_seconds')
@@ -1289,15 +1289,15 @@ region_transfer_usd={"us-west-1":0.00015}
               redirect_stderr(StringIO())):
             self.assertEqual(self.snapshot(), 1)
         saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
-        self.assertIs(saved['notice_claimed'], False)
-        self.assertEqual(self.notices, [])
+        self.assertIs(saved['notice_claimed'], True)
+        (key, push, _), = self.notices
+        self.assertEqual(key, f'aws-spot-snapshot:{since}')
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
 
         self.clock.advance(interval)
         with redirect_stderr(StringIO()):
             self.assertEqual(self.snapshot(), 1)
-        (key, push, _), = self.notices
-        self.assertEqual(key, f'aws-spot-snapshot:{since}')
-        self.assertEqual(push.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
+        self.assertEqual(len(self.notices), 1)
         saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
         self.assertIs(saved['notice_claimed'], True)
 
@@ -1305,6 +1305,18 @@ region_transfer_usd={"us-west-1":0.00015}
         with redirect_stderr(StringIO()):
             self.assertEqual(self.snapshot(), 1)
         self.assertEqual(len(self.notices), 1)
+
+    def test_notice_sends_without_a_link_when_the_console_host_is_unavailable(self) -> None:
+        self.failure = 'describe-spot-price-history'
+        with (mock.patch.object(review_link, 'link_host', side_effect=OSError('Fixture host unavailable.')),
+              redirect_stderr(StringIO())):
+            self.assertEqual(self.snapshot(), 1)
+        (key, push, _), = self.notices
+        self.assertEqual(key, f'aws-spot-snapshot:{int(self.clock.now)}')
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
+        self.assertNotIn('for_you_url', push.values)
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], True)
 
     def test_other_failures_preserve_the_streak_without_claiming_a_notice(self) -> None:
         interval = conf.read(self.settings).whole('price_refresh_seconds')
