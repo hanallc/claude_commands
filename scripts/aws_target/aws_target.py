@@ -603,14 +603,20 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 streak = replace(streak, action_created=True)
                 save_snapshot()
             if not streak.notice_claimed:
-                # Save the claim before delivery because note keys alone do not suppress repeats.
-                streak = replace(streak, notice_claimed=True)
-                save_snapshot()
-                if not notify(f'aws-spot-snapshot:{streak.since}', snapshot_failure_push(access_failures),
-                              configuration.number('snapshot_notification_timeout_s')):
-                    streak = replace(streak, notice_claimed=False)
+                try:
+                    push = snapshot_failure_push(access_failures)
+                    timeout = configuration.number('snapshot_notification_timeout_s')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = ' '.join(str(error).split())
+                    print(f'aws_target: snapshot user notice remains pending: {detail}', file=sys.stderr)
+                else:
+                    # Save the claim before delivery because note keys alone do not suppress repeats.
+                    streak = replace(streak, notice_claimed=True)
                     save_snapshot()
-                    print('aws_target: snapshot user notice remains pending', file=sys.stderr)
+                    if not notify(f'aws-spot-snapshot:{streak.since}', push, timeout):
+                        streak = replace(streak, notice_claimed=False)
+                        save_snapshot()
+                        print('aws_target: snapshot user notice remains pending', file=sys.stderr)
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)

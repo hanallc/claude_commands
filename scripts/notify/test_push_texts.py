@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import importlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -17,9 +18,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from scripts.notify import gpu_xid
-from scripts.notify import push_texts
 from scripts.message import session_send
+from scripts.notify import gpu_xid, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
 from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, SessionLine
 from scripts.production import nightly_schedule
@@ -218,6 +218,7 @@ class PushTextTests(unittest.TestCase):
         for example in entry.examples:
             with self.subTest(example=example.name):
                 title, body = cases[example.name]
+                body += "\nFor you: http://console.example:8765/console/?page=for-you"
                 push = push_texts.render_entry(entry, example.values)
                 self.assertEqual(push.posted_title, title)
                 self.assertEqual(push.message, f"{action}\n{body}")
@@ -227,6 +228,18 @@ class PushTextTests(unittest.TestCase):
         for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
             with self.subTest(failures=failures), self.assertRaises(ValueError):
                 _ = push_texts.render("aws.snapshot_failed", failures=failures)
+
+    def test_aws_snapshot_push_links_to_the_configured_for_you_page(self) -> None:
+        with tempfile.TemporaryDirectory() as config_dir:
+            _ = (Path(config_dir) / "review_links.conf").write_text(
+                "# whole: 1..65535\nserver_port=8769\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CONF_DIR": config_dir, "REVIEW_LINKS_HOST": "console.test."}):
+                push = pushover.parse([
+                    "--text-id", "aws.snapshot_failed",
+                    "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+                ])
+        assert push is not None
+        self.assertEqual(push["message"].splitlines()[-1], "For you: http://console.test:8769/console/?page=for-you")
 
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():

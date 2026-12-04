@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
@@ -415,16 +415,18 @@ def item_type_symbols() -> str:
 
 
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
-          frozen_controls: str = "") -> str:
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
     """Build the title, refresh status, and optional frozen controls."""
-    settings = conf.read_or_repository("console")
-    status_page = "list" if page == "studio" else page
-    options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
-               "renderLimit": settings.number("status.render_limit_seconds"),
-               "readingDelay": settings.number("status.reading_delay_seconds"),
-               "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
-    if status_page in {"list", "review", "accounts", "images"}:
-        options["typingQuietSeconds"] = typing_quiet_seconds()
+    options = dict(status_options) if status_options is not None else {}
+    if status_options is None:
+        settings = conf.read_or_repository("console")
+        status_page = "list" if page == "studio" else page
+        options.update(roundTripLimit=settings.number("status.round_trip_limit_seconds"),
+                       renderLimit=settings.number("status.render_limit_seconds"),
+                       readingDelay=settings.number("status.reading_delay_seconds"),
+                       ageLimit=settings.number(f"status.{status_page}.age_limit_seconds"), zone=str(user_zone()))
+        if status_page in {"list", "review", "accounts", "images"}:
+            options["typingQuietSeconds"] = typing_quiet_seconds()
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
@@ -613,6 +615,12 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
  const held=()=>pageHidden() ? 'This page is hidden.' : hold();
+ function setStatusLimits(value){
+  if(!line || !value || value===line.dataset.statusOptions) return;
+  const {roundTripLimit,renderLimit,readingDelay,ageLimit}=JSON.parse(value);
+  Object.assign(options,{roundTripLimit,renderLimit,readingDelay,ageLimit});
+  line.dataset.statusOptions=value;
+ }
  function draw(){
   if(!line) return;
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
@@ -707,7 +715,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
 }
 '''
 

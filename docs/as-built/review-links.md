@@ -649,22 +649,39 @@ It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 5
 Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
 
-The bottom-left `For you` button shows the global action count.
-The collapsed rail keeps an icon and badge.
-The phone header keeps a compact button.
-The nonmodal panel shows two action entries with machine names, copy buttons, and card links.
-The panel footer opens Review with `type=for-you` and `show=open`.
-Each card link adds its stable action key as `item` and expands that card.
-Notifier links preserve the console query entries for other pages.
-Escape closes the panel and focuses the visible For you button.
+The console shows a **For you** navigation entry when the open count is positive.
+The desktop rail and phone navigation show the count beside the icon.
+The entry opens `/console/?page=for-you`.
+The console loads `/console/for-you.html` in its page frame.
+Each open card shows the title, reason, machine, working directory, and command.
+The Copy button copies the command and leaves the action open.
+The card kind defines the close line below the reason.
+The close line names the check or says the user clears the card when it is done.
+A GitHub access card closes after the saved unlock check reports access on its machine.
+The Clear button hides the card and decreases the badge count at once.
+Undo restores the card and count until the hold time in Settings ends.
+After the hold, Clear records completion for an action or saves a receipt for the rebuild occurrence.
+A rebuild receipt applies to the revision and open requests on that card.
+Clear leaves the rebuild needs in their native store.
+A new occurrence has a new ID and appears on the page.
+A failed clear restores the card and shows a notice with its title.
+A confirmed zero hides the entry and removes the cards from an open page.
+The empty page says **Nothing needs you now.**
 
-`/console/for-you.json` reads the shared action reader and uses `Cache-Control: no-store`.
-The shell reads at each `page_refresh_seconds` interval while the tab is visible.
-It also reads on visibility, focus, panel opening, and a framed `for-you-completed` message.
-A completion message during a read schedules a second read.
-A hidden tab stops the timer.
-A refresh preserves focused commands and text selections.
-Review and the notifier use the same comparison results for rebuild cards.
+Each open page response supplies both the cards and the navigation count.
+The shell reads the count from `/console/for-you.json` when another page is open.
+The frame marks a count from an incomplete action or request read as stale until a complete read.
+While For you is open, the shell can request the Accounts and Alerts badges separately.
+The page and shell refresh at `page_refresh_seconds` while visible and on focus.
+The shell also refreshes when a page frame sends `for-you-completed`.
+A completion message during a shell read schedules a second read.
+Leaving For you releases its frame. Opening it again reads a fresh snapshot.
+A failed read removes the cards and shows **Retry**. The frame also keeps its timed refresh.
+If page settings fail, the error frame uses built-in timing values until the next successful read.
+Refresh keeps the selection and Copy confirmation on each unchanged card.
+If a selection delays a script reload, refresh still applies the new cards and count.
+The JSON response uses `Cache-Control: no-store`.
+Review and For you use the same comparison results for rebuild cards.
 Each count reads the rebuild comparison from disk.
 The rebuild cache keeps each machine’s last successful running path and expected path, with a separate time for each.
 The cache records the revision for each expected path.
@@ -691,8 +708,9 @@ The reader logs the failure and keeps the count from the facts it can read.
 A refresh publishes the comparison cache before it reads or updates any observation file.
 A failed observation update leaves the published comparison available and the refresh continues with the other machine.
 Each card uses its machine’s current comparison and matching changes record for the running revision.
-A partial request read counts the readable requests and shows their cards.
-A folder read failure can use the request records from the last complete read.
+A partial request read counts the readable requests for the status views and For you.
+A folder read failure can use the request records from the last complete read for those views.
+For you requires current data from both stores. It skips unreadable records and shows a warning.
 The reader keeps the last complete action count if the action read fails.
 The count includes each machine once, even when it has an open request and a comparison shows a rebuild.
 The server marks the count stale and identifies the affected parts in `kept_parts`.
@@ -700,21 +718,17 @@ The server marks a count from an incomplete source read with `partial: true`.
 Each comparison says the machine needs a rebuild, needs no rebuild, or has an unknown result.
 An unknown comparison adds no count or card. Open rebuild requests still count.
 When only the rebuild comparison is stale or incomplete, the badge shows the count without a state word or outline.
-The panel shows the open entries without stale text.
 The cache distinguishes successful, failed, and skipped probes. A skipped probe keeps the last comparison facts.
 The background refresh writes one system log entry when a probe or evaluation fails.
 A cache path failure leaves the comparison unknown and logs one entry until the path can be read again.
-If the staff read fails, Review and the notifier still show the action rows.
+If the staff read fails, Review and For you still show the action rows.
 Review shows the staff failure in its action notices.
 The server sends no new count if the action or request store has no usable count.
-If the request fails or the response gives no count, the page shows its newest complete count as stale.
-A complete count can include earlier observations.
+If a request fails or gives no count, the navigation entry uses the latest complete count.
+The entry marks a retained count as stale.
 A partial count stays visible only until the next read result.
 The browser saves only confirmed counts for this console origin.
-The button and panel show the first server count when the browser has no saved count.
-For a transport failure, the phone badge shows a dotted outline in both navigation states.
-An explicit incomplete response clears the panel entries.
-A confirmed or comparison-only zero uses a quiet button and shows `No actions required.` in the panel.
+A zero count hides the entry even if the count is stale.
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -828,7 +842,7 @@ A refresh, a detail load, or a save result keeps the log's first visible entry a
 The question cards show at the top of the open item, above the fields (List 1087).
 
 The For you Type chip follows All.
-It uses the same action reader as the console notifier.
+It uses the same action reader as the For you page.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
@@ -839,12 +853,10 @@ Done uses the signed Review form to complete the action through the action store
 The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
-The notifier opens the selected action in a live Review document and keeps its drafts.
 If the frame shows an error, the console reloads Review at the requested place.
 Rebuild cards show automatic completion and link to the Rebuilds details.
 Review shows source read failures in the For you view.
-The console badge keeps the count and entries from readable sources.
-The panel names the unavailable sources and offers **Retry**.
+The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 

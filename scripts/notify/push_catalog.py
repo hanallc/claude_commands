@@ -5,10 +5,12 @@ import shlex
 from functools import partial
 from typing import cast
 
+from scripts.lib import conf
 from scripts.notify.gpu_xid import XID_MEANINGS
 from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
                                        TemplateValues, decision_values, display_values)
 from scripts.production import nightly_schedule
+from scripts.review_links import review_link
 
 # Codex usage destination: https://learn.chatgpt.com/docs/pricing (read 2026-10-14).
 # Real quota case: notify/review.jsonl, 2026-10-13T22:30:22.569264-04:00.
@@ -50,9 +52,9 @@ def regional_read_refusal(read: str, regions: list[str]) -> str:
 
 
 def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
-    """Group the refused regions by read name."""
-    if given.keys() != {"failures"}:
-        raise ValueError("aws.snapshot_failed: supply only failures")
+    """Group the refused reads and add the For you URL."""
+    if "failures" not in given or given.keys() - {"failures", "for_you_url"}:
+        raise ValueError("aws.snapshot_failed: supply failures and an optional For you URL")
     records = cast(object, json.loads(given["failures"]))
     if not isinstance(records, list) or not records:
         raise ValueError("aws.snapshot_failed: supply at least one refused read")
@@ -75,8 +77,13 @@ def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
         read_summary = f"{len(reads)} reads"
         sentences = " ".join(regional_read_refusal(read, regions) for read, regions in regions_by_read.items())
         consequence = "After 2 hours without the reads, test runs on AWS can pick a region that costs more."
-    return TemplateValues({"read_summary": read_summary, "refusals": sentences, "consequence": consequence},
-                          dict(given))
+    url = given.get("for_you_url")
+    if url is None:
+        host = review_link.link_host()
+        port = conf.read("review_links").whole("server_port")
+        url = f"http://{host}:{port}/console/?page=for-you"
+    return TemplateValues({"read_summary": read_summary, "refusals": sentences,
+                           "consequence": consequence, "for_you_url": url}, dict(given))
 
 
 RESTART_FAILED_TEXT_ID = "shutdown.restart_failed"
@@ -314,12 +321,14 @@ ENTRIES = (
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
     PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
         ActionTemplate("Do the step under For you on the console."),
-        "{refusals} The step adds the permission. {consequence}",
+        "{refusals} The step adds the permission. {consequence}\nFor you: {for_you_url}",
         (PushExample("permission", {
-            "failures": json.dumps([{"region": "us-east-2", "read": "price"}])}),
+            "failures": json.dumps([{"region": "us-east-2", "read": "price"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"}),
          PushExample("regional_permissions", {
             "failures": json.dumps([{"region": "us-east-2", "read": "price"},
-                                    {"region": "us-west-2", "read": "Standard quota"}])})),
+                                    {"region": "us-west-2", "read": "Standard quota"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"})),
         purpose="AWS denied a regional read that the gate deployment can repair.",
         expand_values=snapshot_failure_values),
     PushText("nightly.assigned", "sdlc", "note", "Nightly check {outcome}", NoActionNeeded(),

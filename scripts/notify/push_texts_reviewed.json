@@ -104,10 +104,23 @@
   },
   "aws.snapshot_failed": {
     "permission": {
-      "objections": [],
-      "reviewer": "user-spec: nate: Approved on the Images page (image 96ba073cc79b), 2026-11-24 21:44 PST; reviewer: claude-opus-5-5",
-      "sha256": "d4f7f63d31d1c0666cc9e1a9c1ea83ea080b00689e4324743e961b44b77cf3a5",
-      "time": "2026-11-25T02:58:21.508867-05:00"
+      "objections": [
+        {
+          "quote": "AWS refused the us-east-2 price read",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "AWS refused a price read",
+          "rule": "title-names-the-stake"
+        },
+        {
+          "quote": "The step adds the permission. After 2 hours without the read, test runs on AWS can pick a region that costs more.",
+          "rule": "what-happened-why-what-you-do"
+        }
+      ],
+      "reviewer": "user-spec: nate: text approved on the Images page (image 96ba073cc79b), 2026-11-24; For you line: morty for nate, 2026-12-03 15:40 EST; reviewer: claude-opus-5-5",
+      "sha256": "27fa25b959f6deef9c48f8b30fe8c4e5fd245aeb6ca6a3df331dbcfef24311c2",
+      "time": "2026-12-03T15:49:03.052720-05:00"
     },
     "regional_permissions": {
       "objections": [
@@ -122,11 +135,15 @@
         {
           "quote": "The step adds the permission. After 2 hours without the reads, test runs on AWS can pick a region that costs more.",
           "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "AWS refused the price read in us-east-2",
+          "rule": "reader-starts-cold"
         }
       ],
-      "reviewer": "user-spec: nate: Approved on the Images page (image 96ba073cc79b), 2026-11-24 21:44 PST; reviewer: claude-opus-5-5",
-      "sha256": "d4f7f63d31d1c0666cc9e1a9c1ea83ea080b00689e4324743e961b44b77cf3a5",
-      "time": "2026-11-25T02:58:30.463923-05:00"
+      "reviewer": "user-spec: nate: text approved on the Images page (image 96ba073cc79b), 2026-11-24; For you line: morty for nate, 2026-12-03 15:40 EST; reviewer: claude-opus-5-5",
+      "sha256": "27fa25b959f6deef9c48f8b30fe8c4e5fd245aeb6ca6a3df331dbcfef24311c2",
+      "time": "2026-12-03T15:49:12.125516-05:00"
     }
   },
   "build_hold.blocking": {
