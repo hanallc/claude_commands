@@ -23,6 +23,7 @@ import hashlib
 import hmac
 from io import BytesIO
 import json
+import linecache
 import math
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ import tarfile
 from tempfile import mkstemp, TemporaryDirectory
 from threading import Event, Thread
 import time
+import tokenize
 import tomllib
 from typing import BinaryIO, cast, final, Literal, Protocol, TypedDict, Unpack
 from urllib.parse import quote
@@ -67,6 +69,17 @@ from scripts.lib.process_group import _send_checked_group  # pyright: ignore[rep
 from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
+
+
+def _pin_guest_source(filename: str) -> None:
+    with tokenize.open(filename) as source:
+        lines = source.readlines()
+    # A checkout update must not invalidate the source of imported code.
+    linecache.cache[filename] = (sum(map(len, lines)), None, lines, filename)
+
+
+_pin_guest_source(__file__)
+_pin_guest_source(check_process_group.__code__.co_filename)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2062,6 +2075,7 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         if timeout > 0:
             _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
                                 check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
+            (root / 'progress-sent').touch()
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
@@ -2238,6 +2252,8 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
     progress = path.with_name('progress.json')
     write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
     _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
+    with suppress(OSError):
+        progress.with_name('progress-sent').touch()
     # Leave time to publish the measurements if the worker cannot supply the links.
     plan_deadline = min(deadline, time.monotonic() + int(str(links['archive_plan_wait_seconds'])))
     plan_json = archive_transfer('Read multipart links', plan_deadline, '--retry', '30', '--retry-delay', '2',
@@ -2603,6 +2619,14 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
+def _check_guest_program(guest: str | bytes) -> None:
+    try:
+        _ = compile(guest, 'guest.py', 'exec')
+    except SyntaxError as error:
+        location = f'Line {error.lineno}: {error.msg}'
+        raise ValueError(f'GpuGuestCompileError: The GPU guest program does not compile. {location}') from error
+
+
 def gpu_user_data(links: dict[str, str], system: str, toolchain: str, expires: int, stop_at: int) -> str:
     """Return the bootstrap script as UserData for the AWS CLI to base64-encode once."""
     if not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', system) or not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', toolchain):
@@ -2649,6 +2673,7 @@ mkdir -p "$root"
 exec >> "$root/boot.log" 2>&1
 token_query={shlex.quote(token_query)}
 progress_url={shell_value(links['progress'])}
+cat > "$root/progress.sh" <<'GPU_PROGRESS'
 progress() {{
     line=$(printf '%s' "${{2-}}" | tr '\\n' ' ' | LC_ALL=C tr -cd '[:print:]' |
         cut -c "1-${{3:-200}}" | sed 's/[\\\\"]/\\\\&/g') || line=
@@ -2660,6 +2685,8 @@ progress() {{
     printf '{{"step":"%s","at":%s,"line":"%s"%s}}\\n' "$1" "$(date +%s)" "$line" "$memory" > "$root/progress.json" || return 0
     curl --fail --silent {retries} --max-time {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS} -T "$root/progress.json" "$progress_url" || true
 }}
+GPU_PROGRESS
+. "$root/progress.sh"
 report_start_failure() {{
     status=$1
     if [ "$status" -ne 0 ]; then
@@ -2705,11 +2732,13 @@ nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
 progress reboot
 printf '%s\\n' {shell_value(json.dumps(guest_links))} > "$root/links.json"
+(umask 077; printf '%s\\n' "$progress_url" > "$root/progress-url")
 printf '{{"boot":%s,"import_start":%s,"import_end":%s,"reboot":%s}}\\n' "$boot" "$import_start" "$import_end" "$(date +%s)" > "$root/setup.json"
 cat > "$root/run" <<'GPU_RUN'
 #!/run/current-system/sw/bin/bash
 set -euo pipefail
-cd /var/lib/gpu-size-trial
+root=/var/lib/gpu-size-trial
+cd "$root"
 . ./runtime.env
 export PATH={shlex.quote(toolchain + '/bin')}:/run/current-system/sw/bin:$PATH
 export HOME=/home/gpu-trial CARGO_HOME=/var/lib/gpu-size-trial/cargo-home
@@ -2718,7 +2747,17 @@ export XDG_CACHE_HOME=/var/lib/gpu-size-trial/cache XDG_RUNTIME_DIR=/var/lib/gpu
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
 export RUSTC={shlex.quote(toolchain + '/bin/rustc')} RUSTDOC={shlex.quote(toolchain + '/bin/rustdoc')}
 export GPU_TRIAL_CARGO={shlex.quote(toolchain + '/bin/cargo')}
-exec /run/current-system/sw/bin/python3 ./guest.py
+rm -f progress-sent
+status=0
+/run/current-system/sw/bin/python3 ./guest.py 2>guest.stderr || status=$?
+cat guest.stderr >&2 || true
+if [ "$status" -ne 0 ] && [ ! -e progress-sent ]; then
+    . ./progress.sh
+    progress_url=$(cat progress-url) || exit "$status"
+    last=$(awk '/[^[:space:]]/ {{line=$0}} END {{print line}}' guest.stderr) || last=
+    progress 'start failed' "${{last:-GPU guest exited with status $status}}"
+fi
+exit "$status"
 GPU_RUN
 chmod 700 "$root/run"
 {shlex.quote(system + '/bin/switch-to-configuration')} boot
@@ -4000,6 +4039,7 @@ class GpuTrialWorker:
         comparison = isinstance(mode, GpuSizeComparison)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         guest = guest_program(require_hardware_vulkan=not standard_spot)
+        _check_guest_program(guest)
         guest_hash = hashlib.sha256(guest.encode()).hexdigest()
         with (open_regular_input(folder / 'closure.json') as descriptor,
               os.fdopen(descriptor, 'rb', closefd=False) as record):
@@ -4152,8 +4192,15 @@ class GpuTrialWorker:
                     raise ValueError('The GPU closure differs from the saved payload manifest')
                 hashes['closure.json'] = closure_hash
                 for member in saved:
-                    if member.name not in ('manifest.json', 'public-paths'):
-                        updated.addfile(member, saved.extractfile(member) if member.isfile() else None)
+                    if member.name in ('manifest.json', 'public-paths'):
+                        continue
+                    contents = saved.extractfile(member) if member.isfile() else None
+                    if member.name == 'guest.py':
+                        if contents is None:
+                            raise ValueError('The saved GPU guest program is not a regular file')
+                        _check_guest_program(contents.read())
+                        _ = contents.seek(0)
+                    updated.addfile(member, contents)
                 write_json(manifest_path, manifest)
                 add_payload_member(updated, 'manifest.json', manifest_path.read_bytes())
                 if public_bytes:

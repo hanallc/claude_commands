@@ -11,8 +11,10 @@ from decimal import Decimal
 from email.utils import format_datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.util import module_from_spec, spec_from_file_location
 import tarfile
 import json
+import linecache
 import os
 from pathlib import Path
 import shlex
@@ -5777,6 +5779,32 @@ sys.exit(status)
                          f'/artifacts/gpu-size-trial/{attempt}/progress.json')
         self.assertEqual(int(str(links['progress_seconds'])), progress_seconds)
 
+        run = (root / 'run').read_text()
+        self.assertIn('/run/current-system/sw/bin/python3 ./guest.py', run)
+        self.assertIn("progress 'start failed'", run)
+        run = run.replace('/run/current-system/sw/bin/python3', shlex.quote(sys.executable))
+        run = run.replace('/run/current-system/sw/bin:$PATH', shlex.quote(str(tools)) + ':$PATH')
+        _ = (root / 'runtime.env').write_text('')
+        for guest, status, failure_line in (
+                ('  pass\n', 1, 'IndentationError: unexpected indent'),
+                ("from pathlib import Path\nPath('progress-sent').touch()\nraise SystemExit(7)\n", 7, ''),
+                ('pass\n', 0, '')):
+            with self.subTest(guest_exit=status):
+                _ = (root / 'guest.py').write_text(guest)
+                recorded = commands.read_text().splitlines()
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True,
+                                        timeout=5, env=environment)
+                self.assertEqual(result.returncode, status, result.stderr)
+                events = commands.read_text().splitlines()[len(recorded):]
+                if failure_line:
+                    self.assertEqual(events, ['progress start failed'], result.stderr)
+                    progress = trial.read_json(root / 'progress.json')
+                    self.assertEqual((progress['step'], progress['line']), ('start failed', failure_line))
+                    args = cast(list[str], json.loads(curl_calls.read_text().splitlines()[-1]))
+                    self.assertEqual(args[-1], links['progress'])
+                else:
+                    self.assertEqual(events, [])
+
         checksum_failure = 'Checksum "payload" failed at \\fixture'
         substitute_output = (f'copying {public_paths[0]}', f'error: substitute for {public_paths[-1]} is unavailable')
         for failure, status, step, line in (('payload', 1, 'start failed', 'Download GPU payload failed'),
@@ -7332,6 +7360,39 @@ sys.exit(status)
         self.assertNotIn('scripts.aws_target', guest)
         self.assertNotIn('signal.signal', guest)
         self.assertIn('publish(run)', guest)
+
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            path = Path(directory) / 'gpu_size_trial.py'
+            _ = path.write_bytes(Path(trial.__file__).read_bytes())
+            spec = spec_from_file_location('scripts.aws_target.fixture_gpu_size_trial', path)
+            assert spec is not None and spec.loader is not None
+            fixture = module_from_spec(spec)
+            try:
+                with mock.patch.dict(sys.modules, {spec.name: fixture}):
+                    spec.loader.exec_module(fixture)
+                    stamp = path.stat()
+                    _ = path.write_text('raise RuntimeError("The checkout changed")\n')
+                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+                    generate = cast(Callable[[], str], fixture.__dict__['guest_program'])
+                    generated = generate()
+                _ = compile(generated, 'guest.py', 'exec')
+                self.assertEqual(generated, guest)
+            finally:
+                _ = linecache.cache.pop(str(path), None)
+
+    def test_guest_compile_error_refuses_the_trial_before_upload(self) -> None:
+        _ = self.prepare_assigned_trial()
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        arguments = ['--worker', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(trial, 'GUEST', trial.GUEST + '\n  pass\n'),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(arguments), 1)
+        self.assertIn('GpuGuestCompileError: The GPU guest program does not compile', errors.getvalue())
+        self.assertEqual(self.fake.put_keys, [])
+        self.assertEqual(self.fake.launch_requests, [])
 
     def prepare_assigned_trial(self) -> str:
         claim = self.folder.name
