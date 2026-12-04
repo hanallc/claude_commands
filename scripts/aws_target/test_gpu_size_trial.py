@@ -42,7 +42,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, placement, progress_profile, remote_use, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
@@ -274,6 +274,7 @@ elif name == 'cargo':
         trial.write_json(folder / 'setup.json', {'boot': 2, 'import_start': 3, 'import_end': 4, 'reboot': 5})
         finished = self.root / 'finished.json'
         progress = self.root / 'progress-uploads.jsonl'
+        final_progress = self.root / 'final-progress-uploads.jsonl'
         sizes = self.root / 'sizes.json'
         child_ack = self.root / 'stderr-child-ack'
         links = {'started': '1', 'attempt': 'fixture-attempt', 'finished': str(finished), 'progress': str(progress),
@@ -343,7 +344,8 @@ elif name == 'curl':
             assert uploaded_result.exists()
         if source.name == 'progress.json':
             record = json.loads(source.read_text())
-            with Path(args[-1]).open('a') as log:
+            log_path = Path(os.environ['FIXTURE_FINAL_PROGRESS']) if uploaded_result.exists() else Path(args[-1])
+            with log_path.open('a') as log:
                 print(json.dumps(record), file=log)
             if progress_mode == 'fail':
                 sys.exit(1)
@@ -387,6 +389,7 @@ elif name == 'cargo':
     if args == ['nextest', '--version']:
         print(os.environ['FIXTURE_NEXTEST_VERSION'])
     else:
+        assert 'CARGO_BUILD_JOBS' not in os.environ
         target = Path(os.environ['CARGO_TARGET_DIR'])
         with (target.parent / 'cargo-invocations').open('a') as log:
             print(json.dumps(args), file=log)
@@ -433,11 +436,15 @@ elif name == 'cargo':
                 wait_for_progress('test start', 'Waiting for the test deadline')
                 time.sleep(4)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
+            if archive_mode == 'test counts':
+                retry, final = os.environ['FIXTURE_COUNT_LINES'].splitlines()
+                print(retry, file=sys.stderr, flush=True)
+                wait_for_progress('test start', retry)
+                print(final, file=sys.stderr)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         assert target.is_dir() and not list(target.iterdir())
         (target / 'fixture-build').write_bytes(b'fixture build output')
-        assert os.environ['CARGO_BUILD_JOBS'] == '8'
         assert os.environ['CARGO_NET_OFFLINE'] == 'true'
         if args[:2] == ['nextest', 'archive']:
             if archive_mode == 'build fails':
@@ -464,6 +471,11 @@ elif name == 'cargo':
             policy = 'warn' if '--no-tests=warn' in args else args[args.index('--no-tests') + 1]
             print('warning: no tests to run', file=sys.stderr)
             sys.exit(0 if policy == 'warn' else 4)
+        if progress_mode == 'final count':
+            print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
+            print(os.environ['FIXTURE_COUNT_LINES'], file=sys.stderr)
+            print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
+            sys.exit(0)
         if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr'):
             report_test_start()
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr, flush=True)
@@ -481,7 +493,7 @@ while time.monotonic() < deadline:
             Path('test-end').write_text(str(time.time()))
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
-        if progress_mode in ('record', 'split start'):
+        if progress_mode in ('record', 'split start', 'test count', 'retry count'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
             wait_for_progress('build start', compile_line)
@@ -497,6 +509,13 @@ while time.monotonic() < deadline:
             else:
                 print(plan, end='', file=sys.stderr, flush=True)
                 wait_for_progress('test start', plan.strip())
+            if progress_mode in ('test count', 'retry count'):
+                for counted in os.environ['FIXTURE_COUNT_LINES'].splitlines():
+                    print(counted, file=sys.stderr, flush=True)
+                    wait_for_progress('test start', counted)
+                slow = os.environ['FIXTURE_SLOW_LINE']
+                print(slow, file=sys.stderr, flush=True)
+                wait_for_progress('test start', slow)
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         print('fixture stdout')
@@ -508,6 +527,8 @@ while time.monotonic() < deadline:
             _ = executable.write_text('#!' + sys.executable + '\n' + fake)
             executable.chmod(0o700)
         guest = folder / 'guest.py'
+        meminfo = folder / 'meminfo'
+        _ = meminfo.write_text('MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n')
         generated = trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
         generated = generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
@@ -515,15 +536,23 @@ while time.monotonic() < deadline:
             + "    if os.environ['FIXTURE_PROGRESS_MODE'] == 'slow sizes':\n"
             + "        assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
             + "        time.sleep(30)\n", 1)
+        generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
         _ = guest.write_text(generated)
         compile_line = 'Compiling fixture v0.1.0'
         test_line = 'Running the fixture test'
+        counted = 'PASS [   0.500s] (770/1395) fixture::shader_variants draws'
+        retry_pass = 'TRY 2 PASS [   0.500s] (771/1395) fixture::shader_variants retries'
+        retry_fail = 'TRY 3 FAIL [   0.500s] (772/1395) fixture::shader_variants fails'
+        slow = 'SLOW [   5.000s] fixture::shader_variants loads'
         stderr_burst = 'Fixture test output\n' * 250 + test_line + '\n'
         environment = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ.get('PATH', ''),
-                       'GPU_TRIAL_CARGO': str(tools / 'cargo'), 'FIXTURE_COMPILE_LINE': compile_line,
+                       'GPU_TRIAL_CARGO': str(tools / 'cargo'), 'CARGO_BUILD_JOBS': '8',
+                       'FIXTURE_COMPILE_LINE': compile_line,
                        'FIXTURE_PROGRESS_LOG': str(progress), 'FIXTURE_STDERR_BURST': stderr_burst,
+                       'FIXTURE_FINAL_PROGRESS': str(final_progress),
                        'FIXTURE_FINISHED': str(finished), 'FIXTURE_CHILD_ACK': str(child_ack),
-                       'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED}
+                       'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED,
+                       'FIXTURE_SLOW_LINE': slow}
         hardware = 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
         for version, device, failure, progress_mode in (
                 ('0.9.142', hardware, 'does not match the Hana CI pin', 'ordinary'),
@@ -531,6 +560,9 @@ while time.monotonic() < deadline:
                 ('0.9.143', hardware, '', 'ordinary'),
                 ('0.9.143', hardware, '', 'record'),
                 ('0.9.143', hardware, '', 'split start'),
+                ('0.9.143', hardware, '', 'test count'),
+                ('0.9.143', hardware, '', 'retry count'),
+                ('0.9.143', hardware, '', 'final count'),
                 ('0.9.143', hardware, '', 'short test'),
                 ('0.9.143', hardware, '', 'invalid JUnit time'),
                 ('0.9.143', hardware, '', 'lingering stderr'),
@@ -543,6 +575,7 @@ while time.monotonic() < deadline:
             with self.subTest(version=version, device=device, progress=progress_mode):
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
+                final_progress.unlink(missing_ok=True)
                 sizes.unlink(missing_ok=True)
                 manifest['nextest'] = 'cargo-nextest ' + version
                 selection = (['--workspace', '-E', 'package(hana_mimesis_tools)', '--no-tests=warn']
@@ -555,7 +588,11 @@ while time.monotonic() < deadline:
                     {'arguments': selection, 'instance_types': ['g6.2xlarge']})
                 trial.write_json(folder / 'manifest.json', manifest)
                 short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
-                trial.write_json(folder / 'links.json', dict(links, progress_seconds='30' if short_run else '1'))
+                interval = 30 if short_run else 1
+                if progress_mode == 'final count':
+                    interval = TEST_HANG_GUARD_SECS + 1
+                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': str(interval)})
+                count_lines = (retry_pass, retry_fail) if progress_mode == 'retry count' else (counted,)
                 if standard:
                     _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
                         "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
@@ -563,6 +600,7 @@ while time.monotonic() < deadline:
                     timeout=TEST_HANG_GUARD_SECS,
                                         env={**environment, 'FIXTURE_VULKAN': device,
                                              'FIXTURE_PROGRESS_MODE': progress_mode,
+                                             'FIXTURE_COUNT_LINES': '\n'.join(count_lines),
                                              'FIXTURE_NEXTEST_VERSION': ledger.text(manifest, 'nextest')})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 document = trial.read_json(finished)
@@ -597,7 +635,8 @@ while time.monotonic() < deadline:
                 shutil.rmtree(folder / 'source')
                 shutil.rmtree(folder / 'target')
                 calls.unlink()
-                records_progress = progress_mode in ('record', 'split start')
+                records_counts = progress_mode in ('test count', 'retry count')
+                records_progress = progress_mode in ('record', 'split start') or records_counts
                 if progress_mode == 'empty target':
                     with self.assertRaisesRegex(ValueError, 'Cargo nextest selected no tests'):
                         _ = trial.nextest_result(document, 'fixture-attempt', manifest)
@@ -608,17 +647,21 @@ while time.monotonic() < deadline:
                     actual = trial.nextest_result(document, 'fixture-attempt', manifest)
                     if progress_mode == 'empty package':
                         expected = (0, '', 'warning: no tests to run\n')
+                    elif progress_mode == 'final count':
+                        expected = (0, NEXTEST_PASSED, NEXTEST_PLAN + counted + '\n')
                     elif progress_mode == 'cpu pass':
                         expected = (0, NEXTEST_PASSED, NEXTEST_PLAN)
                     elif records_progress:
                         extra_stderr = stderr_burst if progress_mode == 'split start' else ''
+                        if records_counts:
+                            extra_stderr = '\n'.join((*count_lines, slow)) + '\n'
                         expected = (0, NEXTEST_PASSED, compile_line + '\n' + NEXTEST_PLAN + extra_stderr)
                     elif short_run:
                         expected = (0, NEXTEST_PASSED, NEXTEST_PLAN)
                     else:
                         expected = (100, 'fixture stdout\n', 'fixture stderr\n')
                     self.assertEqual((actual.exit_code, actual.stdout, actual.stderr), expected)
-                if records_progress or progress_mode == 'fail':
+                if records_progress or progress_mode in ('fail', 'final count'):
                     records = [trial.mapping(cast(object, json.loads(line))) for line in progress.read_text().splitlines()]
                     self.assertEqual([row['step'] for row in records[:2]], ['runner start', 'build start'])
                     if records_progress:
@@ -632,6 +675,17 @@ while time.monotonic() < deadline:
                         self.assertGreaterEqual(cast(float, steps['build start']), ledger.instant(records[1], 'at'))
                         self.assertLessEqual(cast(float, steps['build start']), ledger.instant(records[compiling], 'at') + 1)
                         self.assertLessEqual(cast(float, steps['test start']), ledger.instant(records[testing], 'at') + 1)
+                    if records_counts:
+                        done_counts = (771, 772, 772) if progress_mode == 'retry count' else (770, 770)
+                        for line, done in zip((*count_lines, slow), done_counts, strict=True):
+                            row = next(record for record in records if record['line'] == line)
+                            self.assertEqual((row['tests_done'], row['tests_total']), (done, 1395))
+                            self.assertEqual(ledger.instant(row, 'ram_used_bytes'), 7_516_192_768)
+                    if progress_mode == 'final count':
+                        self.assertEqual([row['step'] for row in records], ['runner start', 'build start'])
+                        final = trial.read_json(final_progress)
+                        self.assertEqual((final['step'], final['line'], final['tests_done'], final['tests_total']),
+                                         ('test start', counted, 770, 1395))
                 if progress_mode == 'empty package':
                     self.assertIn('--no-tests=warn', trial.string_list(cast(object, json.loads(call))))
                 else:
@@ -689,6 +743,7 @@ while time.monotonic() < deadline:
                 upload.unlink(missing_ok=True)
                 report.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
+                finished.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
                 trial.write_json(folder / 'links.json', {**links, 'attempt': archive_attempt, 'archive_put': str(upload),
                     'archive_key': key, 'archive_bucket': 'fixture-bucket',
@@ -738,10 +793,12 @@ while time.monotonic() < deadline:
         stored = trial.StoredHanaArchive.from_fields(asdict(published))
         run_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
             ('--profile', 'ci', '-E', '(group(gpu) | group(gpu-render))'), ('g6.2xlarge',),
-            step=trial.ArchiveRunStep(stored), test_environment=(('FIXTURE_TEST_SETTING', 'enabled'),)).fields()}
+            step=trial.ArchiveRunStep(stored),
+            test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
         archive_guest = trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
+        archive_guest = archive_guest.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
         archive_guest = archive_guest.replace(
             f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
             'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
@@ -764,6 +821,7 @@ hashlib.file_digest = slow_archive_checksum
 ''')
         for mode, payload, code, reason in (
             ('verified download', b'fixture archive', 0, ''),
+            ('test counts', b'fixture archive', 0, ''),
             ('truncated download', b'truncated', 1, 'wrong size'),
             ('bad checksum', b'fixture archive'.upper(), 1, 'wrong checksum'),
             ('test deadline', b'fixture archive', 124, 'The Hana archive run reached its test deadline'),
@@ -780,6 +838,7 @@ hashlib.file_digest = slow_archive_checksum
                 cleanup.enter_context(fixture_process_lifeline(lifeline))
                 progress.unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
+                final_progress.unlink(missing_ok=True)
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
                 deadline_case = mode.endswith(' deadline')
@@ -791,6 +850,7 @@ hashlib.file_digest = slow_archive_checksum
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS, env={**environment, **slow_checksum, 'FIXTURE_VULKAN': hardware,
                         'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143', 'FIXTURE_ARCHIVE_MODE': mode,
+                        'FIXTURE_COUNT_LINES': '\n'.join((retry_pass, retry_fail)),
                         'FIXTURE_ARCHIVE_LIFELINE': str(lifeline)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
@@ -809,7 +869,19 @@ hashlib.file_digest = slow_archive_checksum
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
                 else:
-                    if code == 0:
+                    if mode == 'test counts':
+                        self.assertEqual((actual.stdout, actual.stderr),
+                                         (NEXTEST_PASSED, '\n'.join((NEXTEST_PLAN.rstrip(), retry_pass, retry_fail, ''))))
+                        records = [trial.mapping(cast(object, json.loads(line)))
+                                   for line in progress.read_text().splitlines()]
+                        live = next(record for record in records if record['line'] == retry_pass)
+                        final = trial.read_json(final_progress)
+                        for sample, done in ((live, 771), (final, 772)):
+                            self.assertEqual((sample['step'], sample['tests_done'], sample['tests_total']),
+                                             ('test start', done, 1395))
+                            self.assertEqual(ledger.instant(sample, 'ram_used_bytes'), 7_516_192_768)
+                        self.assertEqual(final['line'], retry_fail)
+                    elif code == 0:
                         self.assertEqual((actual.stdout, actual.stderr), (NEXTEST_PASSED, NEXTEST_PLAN))
                     else:
                         self.assertIn('Waiting for the test deadline', progress.read_text())
@@ -829,6 +901,26 @@ hashlib.file_digest = slow_archive_checksum
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
                     with exclusive_within(folder / 'archive-child.lock', 1) as status:
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
+
+    def test_hana_nextest_uses_cargo_default_jobs(self) -> None:
+        cargo = self.root / 'cargo'
+        _ = cargo.write_text('#!/bin/sh\nprintf "%s" "${CARGO_BUILD_JOBS+set=$CARGO_BUILD_JOBS}"\n')
+        cargo.chmod(0o700)
+        links: dict[str, object] = {'attempt': 'fixture-attempt', 'progress_seconds': '1'}
+        for name, box, request in (
+            ('box', {'CARGO_BUILD_JOBS': '8'}, {}),
+            ('box-and-request', {'CARGO_BUILD_JOBS': '8'}, {'CARGO_BUILD_JOBS': '3'}),
+        ):
+            with self.subTest(name=name):
+                folder = self.root / name
+                folder.mkdir()
+                manifest: dict[str, object] = {'commit': 'a' * 40, 'tree': 'b' * 40,
+                    'hana_nextest': {'arguments': [], trial.HANA_TEST_ENVIRONMENT: request}}
+                environment = {'GPU_TRIAL_CARGO': str(cargo), **box}
+                result = trial.run_hana_nextest(folder, folder, manifest, links, environment, {},
+                                                require_hardware_vulkan=False)
+                self.assertEqual(result['exit_code'], 0)
+                self.assertEqual(result['stdout'], '')
 
     def test_a_cargo_step_passes_on_its_exit_status_alone(self) -> None:
         cargo = trial.HanaGpuRequest(('--workspace',), ('g6.2xlarge',), step=trial.CargoStep('check'))
@@ -5117,6 +5209,65 @@ print('\n200', end='')
                 self.assertEqual(trial.read_json(box / 'steps.json'),
                                  {'launch': launch_at, 'import': launch_at + 60, 'build start': launch_at + 120,
                                   'test start': launch_at + 360, 'end': launch_at + 540})
+
+    def test_nextest_publishes_the_samples_the_box_reports(self) -> None:
+        instance = 'i-fixture'
+        self.fake.instances[instance] = 'running'
+        self.worker.gates.size_vcpus = 8
+        samples = {'ram_used_bytes': 7_539_507_200, 'tests_done': 770, 'tests_total': 1395}
+        for name, fields, authorized, guest_delay, blocked_sample in (
+            ('legacy boot', {}, True, 0, ''),
+            ('samples', samples, True, 0, ''),
+            ('no sidecar', samples, False, 0, ''),
+            ('guest clock behind', samples, True, 30, ''),
+            ('retry memory write', samples, True, 0, 'memory'),
+            ('retry counter write', samples, True, 0, 'counter'),
+        ):
+            with self.subTest(name=name):
+                started = int(self.fake.now)
+                box = self.root / name
+                box.mkdir()
+                sidecar = box / 'placement.json'
+                self.worker.progress_sidecar = sidecar if authorized else trial.NO_GPU_PROGRESS_SIDECAR
+                prefix = trial.GPU_TRIAL_ARTIFACT_PREFIX + 'fixture-attempt'
+                self.fake.objects[prefix + '/progress.json'] = json.dumps({
+                    'step': 'test start' if fields else 'boot', 'at': started - guest_delay, 'line': '', **fields,
+                }).encode()
+                finished_key = prefix + '/finished.json'
+                result = b'{"status":"complete"}'
+                memory_path = remote_use.use_path(sidecar)
+                counter_path = progress_profile.progress_path(sidecar, 'json')
+                if blocked_sample:
+                    _ = self.fake.objects.pop(finished_key, None)
+                    blocked_path = memory_path if blocked_sample == 'memory' else counter_path
+                    blocked_path.mkdir()
+                else:
+                    self.fake.objects[finished_key] = result
+
+                def finish_next_poll(seconds: float) -> None:
+                    if blocked_sample == 'memory':
+                        self.assertTrue(counter_path.is_file())
+                        memory_path.rmdir()
+                    else:
+                        self.assertTrue(memory_path.is_file())
+                        counter_path.rmdir()
+                    self.fake.objects[finished_key] = result
+                    self.fake.pause(seconds)
+
+                with mock.patch.object(self.worker.gates, 'pause', side_effect=finish_next_poll) as pause:
+                    self.worker.collect_nextest(box,
+                        {'attempt': 'fixture-attempt', 'started': started, 'stop_at': started + 60},
+                        {'region': self.fake.region, 'bucket': 'fixture-bucket'}, 10, instance=instance)
+                self.assertEqual(pause.call_count, int(bool(blocked_sample)))
+                use = remote_use.read(sidecar)
+                counter = progress_profile.read_counter(sidecar)
+                if fields and authorized:
+                    self.assertEqual(use, remote_use.RemoteUse(8, samples['ram_used_bytes'],
+                        remote_use.PidNotReported(), self.fake.clock(), region=self.fake.region))
+                    self.assertEqual(counter, progress_profile.ProgressCounter('test:1', 770, 1395))
+                else:
+                    self.assertIsInstance(use, remote_use.NoRemoteUse)
+                    self.assertIsInstance(counter, progress_profile.NoCounter)
 
     def test_nextest_returns_a_result_published_during_the_progress_download(self) -> None:
         size = 'g6.2xlarge'

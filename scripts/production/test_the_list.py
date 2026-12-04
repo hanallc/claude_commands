@@ -670,8 +670,8 @@ class TheListTests(unittest.TestCase):
 
     def previous_list_reader(self, commit: str = "9f48ce4ef2") -> PreviousListReader:
         revision = f"{commit}:scripts/production/the_list.py"
-        old_source = subprocess.check_output(
-            ["git", "show", revision], cwd=Path(__file__).resolve().parents[2], text=True)
+        old_sources = Path(__file__).with_name("fixtures") / "old_commits" / commit
+        old_source = (old_sources / "the_list.py.fixture").read_text(encoding="utf-8")
         module = ModuleType("scripts.production.previous_the_list")
         module.__file__ = str(Path(the_list.__file__).with_name("previous_the_list.py"))
         self.enterContext(patch.dict(sys.modules, {module.__name__: module}))

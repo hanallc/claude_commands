@@ -146,7 +146,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  await openChange(1);
- const words=button(1,'not works').form.elements.feedback;
+ const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  thumb(1,'not works').click();
