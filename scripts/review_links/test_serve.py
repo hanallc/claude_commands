@@ -17759,7 +17759,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         for startup, exit_status_delayed in ((0, False), (ssh_start_seconds, False), (ssh_start_seconds, True)):
             with self.subTest(startup=startup, exit_status_delayed=exit_status_delayed):
-                def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
+                def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
                     self.assertEqual(arguments[:4], ["_role-order-confirm", "pause", "units", ""])
                     self.assertEqual(arguments[5:], [str(owner_seconds), "codex:mac-caller"])
                     self.assertGreater(seconds, owner_seconds + startup)
@@ -17787,7 +17787,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
                     if exit_status_delayed:
                         raise subprocess.TimeoutExpired("ssh", seconds, output=output.encode())
-                    return code, output
+                    return output.encode()
 
                 with (patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "_role_order_path", return_value=self.root / f"order-{startup}-{exit_status_delayed}.json"),
@@ -17835,7 +17835,7 @@ addEventListener('DOMContentLoaded', async () => {
                 result = {"Self": {"UserID": 52}}
             return subprocess.CompletedProcess(args, 0, json.dumps(result))
 
-        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
+        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
             nonlocal elapsed
             self.assertEqual(checks, ["whois", "status"])
             self.assertEqual(started, request_started + elapsed)
@@ -17843,8 +17843,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(startup_seconds, 3)
             elapsed += seconds
             order = shutdown.RoleOrder("pause", "units", arguments[4], "2026-12-03T16:00:00+00:00")
-            return 0, json.dumps({"code": 0, "detail": "", "order": order.fields(),
-                                  "deliveries": [row._asdict() for row in deliveries]})
+            report = json.dumps({"code": 0, "detail": "", "order": order.fields(),
+                                 "deliveries": [row._asdict() for row in deliveries]})
+            return (report + "\n").encode()
 
         body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
         with (patch.object(staff, "is_owner", return_value=False),

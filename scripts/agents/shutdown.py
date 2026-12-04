@@ -460,8 +460,12 @@ def _remote_role_workers(key: str, identities: list[str]) -> int:
     return 0
 
 
-def _decode_role_order_reply(output: str) -> RoleOrderResult:
-    decoded = cast(object, json.loads(output))
+def _decode_role_order_reply(output: bytes | str) -> RoleOrderResult:
+    text = output.decode("utf-8") if isinstance(output, bytes) else output
+    line, newline, remainder = text.partition("\n")
+    if not newline or remainder:
+        raise ValueError("The studio role order reply must be one complete line.")
+    decoded = cast(object, json.loads(line))
     if not isinstance(decoded, dict):
         raise ValueError("The studio role order reply is invalid.")
     result = cast(dict[str, object], decoded)
@@ -521,7 +525,7 @@ def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
     return True
 
 
-def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
+def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
     owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
     command = ["ssh", "-T", "-o", "BatchMode=yes", other_machine(), f"{owner} {shlex.quote(arguments[0])}"]
     payload = json.dumps(arguments[1:]).encode()
@@ -551,7 +555,7 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
                 output, _ = child.communicate(timeout=started + seconds - time.monotonic())
             except OSError as error:
                 raise StudioOrderUnconfirmed() from error
-            return child.returncode, output.decode("utf-8", errors="replace").rstrip("\n")
+            return output
         finally:
             if child.poll() is None:
                 child.kill()
@@ -569,22 +573,17 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
     arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
                  str(owner_seconds), roster.sender_address(caller)]
     try:
-        code, output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds)
+        output: bytes | str = _role_order_ssh(arguments, started=started, seconds=seconds,
+                                              startup_seconds=budget.ssh_start_seconds)
     except StudioOrderNotSent as error:
         return RoleOrderResult(1, str(error))
     except subprocess.TimeoutExpired as error:
-        stdout = error.stdout
-        output = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout or ""
-        code = 255
-    if code in (0, 255):
-        # A complete report can arrive before SSH finishes returning the exit status.
-        try:
-            return _decode_role_order_reply(output)
-        except (ValueError, TypeError, KeyError) as error:
-            raise StudioOrderUnconfirmed() from error
-    if not output:
-        raise StudioOrderUnconfirmed()
-    return RoleOrderResult(code, output)
+        # A complete report can arrive before SSH returns the exit status.
+        output = error.stdout or b""
+    try:
+        return _decode_role_order_reply(output)
+    except (ValueError, TypeError, KeyError) as error:
+        raise StudioOrderUnconfirmed() from error
 
 
 def _confirm_role_order() -> int:
@@ -593,6 +592,7 @@ def _confirm_role_order() -> int:
     started = time.monotonic()
     if not request.endswith("\n"):
         return 1
+    exit_code = 0
     try:
         action, role, expected, key, duration, sender = _order_strings(cast(object, json.loads(request)))
         seconds = float(duration)
@@ -603,16 +603,14 @@ def _confirm_role_order() -> int:
             operation_deadline.check()
             result = run_role_order(action, role, expected=None if expected == "-" else expected,
                                     key=key or None, caller=identity)
-        print(json.dumps({"code": result.code, "detail": result.detail,
-                          "order": result.order.fields() if result.order is not None else None,
-                          "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
-        return 0
-    except TimeoutError:
-        print("The studio role order expired.")
-        return 1
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
-        print(error)
-        return 1
+        detail = "The studio role order expired." if isinstance(error, TimeoutError) else str(error)
+        result = RoleOrderResult(1, detail)
+        exit_code = 1
+    print(json.dumps({"code": result.code, "detail": result.detail,
+                      "order": result.order.fields() if result.order is not None else None,
+                      "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
+    return exit_code
 
 
 def run_role_order(action: str, role: str, *, expected: str | None = None, key: str | None = None,
