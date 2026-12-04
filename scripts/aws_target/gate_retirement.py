@@ -6,12 +6,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from typing import cast
 
 from scripts.aws_target import ledger, remote, spot_end, teardown
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.config import gate_regions
 from scripts.lib.atomic_file import write_text_atomic
+
+
+STACK_NAMES = 'regional-stacks.json'
+STACK_DIGESTS = 'regional-stack-digests.json'
 
 
 class RetirementRefused(ValueError):
@@ -35,19 +38,18 @@ class StackDeletion(StrEnum):
 class GateRetirement:
     directory: Path
     names: dict[str, object]
+    digests: dict[str, object]
     regions: tuple[str, ...]
 
     @classmethod
     def read(cls, directory: Path, home: str) -> 'GateRetirement':
         kept = gate_regions(home)
-        try:
-            names = remote.read_record(directory / 'regional-stacks.json')
-        except FileNotFoundError:
-            names = {}
-        regions = tuple(sorted(set(names).difference(kept)))
+        names = _read_saved_record(directory / STACK_NAMES)
+        digests = _read_saved_record(directory / STACK_DIGESTS)
+        regions = tuple(sorted((names.keys() | digests.keys()).difference(kept)))
         if any(not re.fullmatch(r'[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+', region) for region in regions):
             raise RetirementRefused('The saved regional stack record has an invalid region.')
-        return cls(directory, names, regions)
+        return cls(directory, names, digests, regions)
 
     def run(self, api: AwsCli, home_name: str, home_stack_id: str, template: dict[str, object],
             wait_s: float) -> None:
@@ -61,21 +63,23 @@ class GateRetirement:
         if any(ledger.text(row, 'region') in self.regions for row in ledger.rows(manifest, 'regions')):
             raise RetirementRefused('The gate manifest still lists a retire region. Deploy the kept regions first.')
 
-        digest_path = self.directory / 'regional-stack-digests.json'
-        digests = remote.read_record(digest_path)
         allowed = _resource_types(template)
         verified: list[tuple[SavedGateStack, StackDeletion]] = []
         for region in self.regions:
             try:
-                name = ledger.text(self.names, region)
-                if name != f'{home_name}-gates-{region}':
+                name = f'{home_name}-gates-{region}'
+                has_name = region in self.names
+                if has_name and ledger.text(self.names, region) != name:
                     raise RetirementRefused('The saved name does not identify a regional gate stack.')
-                stack_id = ledger.text(ledger.mapping(digests[region]), 'StackId') if region in digests else ''
+                stack_id = ledger.text(ledger.mapping(self.digests[region]), 'StackId') if region in self.digests else ''
                 prefix = f'arn:{partition}:cloudformation:{region}:{caller}:stack/{name}/'
                 if not re.fullmatch(re.escape(prefix) + r'[a-zA-Z0-9-]+', stack_id):
                     raise RetirementRefused('The saved regional StackId is missing or does not match.')
                 stack = SavedGateStack(region, name, stack_id)
-                verified.append((stack, _preflight(api.in_region(region), stack, allowed)))
+                stage = _preflight(api.in_region(region), stack, allowed)
+                if not has_name and stage is not StackDeletion.COMPLETE:
+                    raise RetirementRefused('A stack without a saved name requires DELETE_COMPLETE.')
+                verified.append((stack, stage))
             except ValueError as error:
                 raise RetirementRefused(f'{region}: {error}') from None
 
@@ -98,13 +102,20 @@ class GateRetirement:
                 done.append(region)
                 print(f'{region}: DELETE_COMPLETE', flush=True)
                 _report_storage(target, 'after delete')
-                _prune_records(self.directory, self.names, digest_path, digests, region)
+                _prune_records(self.directory, self.names, self.directory / STACK_DIGESTS, self.digests, region)
             except (OSError, ValueError, KeyboardInterrupt) as error:
                 pending = [name for name in self.regions if name not in done]
                 print('Retired regions done: ' + (', '.join(done) or 'none'), flush=True)
                 print('Retired regions not done: ' + (', '.join(pending) or 'none'), flush=True)
                 reason = 'interrupted' if isinstance(error, KeyboardInterrupt) else str(error)
                 raise RetirementRefused(f'{region}: {reason}') from None
+
+
+def _read_saved_record(path: Path) -> dict[str, object]:
+    try:
+        return remote.read_record(path)
+    except FileNotFoundError:
+        return {}
 
 
 def _read(api: AwsCli, service: str, operation: str, *arguments: str) -> dict[str, object]:
@@ -143,8 +154,10 @@ def _preflight(api: AwsCli, stack: SavedGateStack, allowed: dict[str, str]) -> S
         raise RetirementRefused('The stack status does not permit retirement.')
     if status != StackDeletion.COMPLETE:
         template = _read(api, 'cloudformation', 'get-template', '--stack-name', stack.stack_id)
-        body = ledger.mapping(cast(object, json.loads(ledger.text(template, 'TemplateBody'))))
-        if not _resource_types(body).items() <= allowed.items():
+        body = template.get('TemplateBody')
+        if isinstance(body, str):
+            raise RetirementRefused('The stack template must be a JSON object.')
+        if not _resource_types(ledger.mapping(body)).items() <= allowed.items():
             raise RetirementRefused('The stack template contains a resource outside the regional gate template.')
     resources = ledger.rows(_read(api, 'cloudformation', 'list-stack-resources',
                                   '--stack-name', stack.stack_id), 'StackResourceSummaries')
@@ -189,13 +202,17 @@ def _report_storage(api: AwsCli, phase: str) -> None:
         logs = ledger.rows(_read(api, 'logs', 'describe-log-groups'), 'logGroups')
         buckets = ledger.rows(_read(api, 's3api', 'list-buckets', '--bucket-region', api.region,
                                     '--page-size', '100'), 'Buckets')
-        capacity: Counter[str] = Counter()
+        volume_counts: Counter[str] = Counter()
+        volume_gib: Counter[str] = Counter()
         for volume in volumes:
-            capacity[ledger.text(volume, 'VolumeType')] += ledger.nonnegative_integer(volume, 'Size')
+            volume_type = ledger.text(volume, 'VolumeType')
+            volume_counts[volume_type] += 1
+            volume_gib[volume_type] += ledger.nonnegative_integer(volume, 'Size')
         counts = {
             'snapshots_by_tier': Counter(ledger.text(row, 'StorageTier') for row in snapshots),
             'volumes': len(volumes),
-            'volume_gib_by_type': capacity,
+            'volume_count_by_type': volume_counts,
+            'volume_gib_by_type': volume_gib,
             'log_groups': len(logs),
             'log_stored_bytes': sum(ledger.nonnegative_integer(row, 'storedBytes') for row in logs),
             'general_purpose_buckets': len(buckets),
@@ -207,14 +224,8 @@ def _report_storage(api: AwsCli, phase: str) -> None:
 
 def _prune_records(directory: Path, names: dict[str, object], digest_path: Path,
                    digests: dict[str, object], region: str) -> None:
-    stack_path = directory / 'regional-stacks.json'
-    remaining_names = {name: value for name, value in names.items() if name != region}
-    remaining_digests = {name: value for name, value in digests.items() if name != region}
-    write_text_atomic(stack_path, json.dumps(remaining_names, sort_keys=True) + '\n', new_file_mode=0o600)
-    try:
-        write_text_atomic(digest_path, json.dumps(remaining_digests, sort_keys=True) + '\n', new_file_mode=0o600)
-    except (OSError, KeyboardInterrupt):
-        write_text_atomic(stack_path, json.dumps(names, sort_keys=True) + '\n', new_file_mode=0o600)
-        raise
-    del names[region]
-    del digests[region]
+    # Keep StackId until the name removal is durable, including on retry.
+    for path, entries in ((directory / STACK_NAMES, names), (digest_path, digests)):
+        remaining = {key: value for key, value in entries.items() if key != region}
+        write_text_atomic(path, json.dumps(remaining, sort_keys=True) + '\n', new_file_mode=0o600)
+        _ = entries.pop(region, None)

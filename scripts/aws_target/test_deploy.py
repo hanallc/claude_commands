@@ -28,6 +28,7 @@ from unittest import mock
 
 
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gate_source, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import gate_retirement
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, numeric_settings, text_setting, write_hana_config
@@ -36,7 +37,7 @@ from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
 from scripts.aws_target.test_spot_end import Disk, FakeEc2, TAG as HANA_TAG
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.mac_test import mac_test
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -394,7 +395,9 @@ class RegionalRetirementAws:
             resources = {'GateSecurityGroup': {'Type': 'AWS::EC2::SecurityGroup'}}
             if second and self.fault == 'template':
                 resources['OtherBucket'] = {'Type': 'AWS::S3::Bucket'}
-            return {'TemplateBody': json.dumps({'Resources': resources})}
+            if second and self.fault == 'template-text':
+                return {'TemplateBody': 'Resources:\n  GateSecurityGroup:\n    Type: AWS::EC2::SecurityGroup\n'}
+            return {'TemplateBody': {'Resources': resources}}
         if operation == 'list-stack-resources':
             summaries = [{'LogicalResourceId': 'GateSecurityGroup', 'ResourceType': 'AWS::EC2::SecurityGroup',
                           'PhysicalResourceId': 'sg-fixture-retired'}]
@@ -410,7 +413,10 @@ class RegionalRetirementAws:
                 return {'failure': 'An error occurred (AccessDenied) when calling the DescribeSnapshots operation'}
             return {'Snapshots': [{'StorageTier': 'archive'}, {'StorageTier': 'standard'}]}
         if operation == 'describe-volumes':
-            return {'Volumes': [{'VolumeType': 'gp3', 'Size': 24}]}
+            volumes = [{'VolumeType': 'gp3', 'Size': 24}]
+            if second:
+                volumes.extend([{'VolumeType': 'gp3', 'Size': 40}, {'VolumeType': 'io2', 'Size': 128}])
+            return {'Volumes': volumes}
         if operation == 'describe-log-groups':
             return {'logGroups': [] if status == 'DELETE_COMPLETE' else [{'storedBytes': 123}]}
         if operation == 'list-buckets':
@@ -4540,6 +4546,10 @@ sys.exit(7)
             names[retired[-1]] = 'fixture-build'
         digests = {region: {'StackId': RegionalRetirementAws.stack_id(region),
                             'digest': 'b' * 64, 'LastUpdatedTime': None} for region in names}
+        if fault == 'digest-only':
+            del names[retired[-1]]
+        if fault == 'missing-digest':
+            del digests[retired[-1]]
         manifest = {'regions': [{'region': region} for region in ('us-east-1', *kept)]}
         home = {'stack_id': 'arn:aws:cloudformation:us-east-1:123456789012:stack/fixture-build/fixture'}
         for file, record in (('regional-stacks.json', names), ('regional-stack-digests.json', digests),
@@ -4569,15 +4579,17 @@ sys.exit(7)
         self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
         self.assertEqual(cloud.deletes, cloud.waits)
         first_delete = next(index for index, call in enumerate(cloud.calls) if call[1] == 'delete-stack')
-        for region in retired:
+        storage = (('ap-northeast-1', 1, {'gp3': 1}, {'gp3': 24}),
+                   ('sa-east-1', 3, {'gp3': 2, 'io2': 1}, {'gp3': 64, 'io2': 128}))
+        for region, total, counts, gib in storage:
             self.assertIn((region, 'list-stack-resources'), cloud.calls[:first_delete])
             self.assertIn((region, 'list-buckets'), cloud.calls[:first_delete])
             for phase, logs in (('before delete', 1), ('after delete', 0)):
                 prefix = f'{region}: {phase} '
                 line = next(line for line in output.splitlines() if line.startswith(prefix))
                 self.assertEqual(cast(object, json.loads(line.removeprefix(prefix))), {
-                    'snapshots_by_tier': {'archive': 1, 'standard': 1}, 'volumes': 1,
-                    'volume_gib_by_type': {'gp3': 24}, 'log_groups': logs,
+                    'snapshots_by_tier': {'archive': 1, 'standard': 1}, 'volumes': total,
+                    'volume_count_by_type': counts, 'volume_gib_by_type': gib, 'log_groups': logs,
                     'log_stored_bytes': 123 if logs else 0, 'general_purpose_buckets': 1,
                 })
             self.assertIn(f'{region}: DELETE_COMPLETE', output)
@@ -4587,7 +4599,9 @@ sys.exit(7)
 
     def test_retire_gate_regions_refuses_all_deletes_when_preflight_fails(self) -> None:
         for fault, reason in (('resource', 'resource outside'), ('template', 'resource outside'),
+                              ('template-text', 'must be a JSON object'),
                               ('home', 'regional gate stack'), ('account', 'saved build account'),
+                              ('digest-only', 'requires DELETE_COMPLETE'), ('missing-digest', 'StackId is missing'),
                               ('replaced', 'different StackId'), ('instance', 'gate instance'),
                               ('spot', 'Spot request'), ('storage', 'AccessDenied')):
             with self.subTest(fault=fault):
@@ -4604,23 +4618,53 @@ sys.exit(7)
 
     def test_retire_gate_regions_resumes_when_deletion_or_storage_read_is_incomplete(self) -> None:
         retired = ('ap-northeast-1', 'sa-east-1')
-        for fault, pending, reason in (('unconfirmed', 'sa-east-1', 'did not confirm DELETE_COMPLETE'),
-                                       ('after-storage', 'none', 'after delete storage read failed')):
-            with self.subTest(fault=fault):
+        names, digests = 'regional-stacks.json', 'regional-stack-digests.json'
+        kept = {'us-west-2'}
+        pending_records = kept | {'sa-east-1'}
+        cases = (
+            ('unconfirmed', '', 'did not confirm DELETE_COMPLETE', pending_records, pending_records),
+            ('after-storage', '', 'after delete storage read failed', pending_records, pending_records),
+            ('before-publish', names, 'interrupted', pending_records, pending_records),
+            ('after-publish', names, 'durability unconfirmed', kept, pending_records),
+            ('before-publish', digests, 'interrupted', kept, pending_records),
+            ('after-publish', digests, 'durability unconfirmed', kept, kept),
+        )
+        for fault, record, reason, saved_names, saved_digests in cases:
+            with self.subTest(fault=fault, record=record):
                 cloud = self.retirement_fixture(*retired, fault=fault)
-                result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+
+                def stop_before_publish() -> None:
+                    raise KeyboardInterrupt
+
+                def fail_sync(folder: Path) -> None:
+                    raise OSError(f'Fixture could not sync {folder.name}')
+
+                def write(path: Path, data: str, *, new_file_mode: int) -> None:
+                    if path.name != record or retired[-1] in ledger.mapping(cast(object, json.loads(data))):
+                        write_text_atomic(path, data, new_file_mode=new_file_mode)
+                    elif fault == 'before-publish':
+                        write_text_atomic(path, data, new_file_mode=new_file_mode, before_replace=stop_before_publish)
+                    else:
+                        with mock.patch.object(atomic_file, 'sync_folder', fail_sync):
+                            write_text_atomic(path, data, new_file_mode=new_file_mode)
+
+                with mock.patch.object(gate_retirement, 'write_text_atomic', write):
+                    result, output, errors = self.run_retirement(cloud, '--approve-destroy')
                 self.assertEqual(result, 1)
                 self.assertIn('Retired regions done: ap-northeast-1', output)
+                pending = 'sa-east-1' if fault == 'unconfirmed' else 'none'
                 self.assertIn(f'Retired regions not done: {pending}', output)
                 self.assertIn(reason, errors)
-                for name in ('regional-stacks.json', 'regional-stack-digests.json'):
-                    self.assertEqual(set(remote.read_record(self.state / name)), {'us-west-2', 'sa-east-1'})
+                self.assertEqual(set(remote.read_record(self.state / names)), saved_names)
+                self.assertEqual(set(remote.read_record(self.state / digests)), saved_digests)
                 cloud.fault = ''
                 result, output, errors = self.run_retirement(cloud, '--approve-destroy')
                 self.assertEqual(result, 0, output + errors)
                 self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
                 waits = (*retired, 'sa-east-1') if fault == 'unconfirmed' else retired
                 self.assertEqual(cloud.waits, [cloud.stack_id(region) for region in waits])
+                for name in (names, digests):
+                    self.assertEqual(set(remote.read_record(self.state / name)), kept)
 
     def test_retire_gate_regions_requires_destroy_approval_and_skips_an_empty_set(self) -> None:
         cloud = self.retirement_fixture('ap-northeast-1')
