@@ -5575,6 +5575,69 @@ window.fetch=()=>new Promise(resolve=>{
         exchange, = the_list.load(MORTY.id, item.id).filed_exchanges
         self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_question_refusals_stay_on_their_own_cards(self) -> None:
+        item = self.studio_team_question()
+        first, = the_list.question_item_exchanges(item)
+        assert isinstance(first.asked_at, datetime)
+        asked_at = first.asked_at + timedelta(minutes=1)
+        parts = update_registration.QuestionParts(ask="Which label fits?", context="The card has room for one label.",
+                                                   items=[], choices=[], recommend="")
+        words = update_registration.question_text(parts)
+        question = update_registration.OutstandingItem(since=asked_at.astimezone(user_zone()).strftime("%Y-%m-%dT%H:%M"),
+                                                       text=parts["ask"], question=words, asked_by=OTHER.id, parts=parts)
+        path = record_store.default_question_folder(MORTY.id) / f"question-{OTHER.id}-label.md"
+        record = update_registration.QuestionRecord(path, MORTY.id, OTHER.id, question, "open")
+        update_registration.write_question_record(record)
+        key = review_items.question_record_key(record)
+        exchange = replace(first, source_key=key, question=words, asked_at=asked_at, asker=OTHER.id)
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                linked=investigation.ListDestination(MORTY.id, item.number), owner=OTHER.id, members=staff.snapshot())
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        with (patch.object(review_page.ReviewSnapshotCache, "save",
+                           side_effect=[ValueError("Keep the second answer."), ValueError("Keep the first answer.")]) as save,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(r"""
+ const item=row(1);
+ const cards=()=>[...recordDetails(item).querySelectorAll('[data-studio-question-card]')];
+ const forms=()=>cards().map(card=>card.querySelector('[data-review-form]'));
+ const notice=index=>cards()[index]?.querySelector('[data-send-status]');
+ await openRow(item);
+ check(cards().length===2,'The item has two Question cards.');
+ await until(()=>forms().length===2 && forms().every(Boolean));
+ const send=(index,words)=>{
+  const form=forms()[index];
+  form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.querySelector('[value="answer"]').click();
+ };
+ const second='Not saved: Keep the second answer.';
+ send(1,'Use the short label.');
+ await until(()=>notice(1)?.textContent===second && !forms()[1]?.dataset.sending);
+ check(notice(0).hidden && !notice(1).hidden,'The refusal appears only on the second card.');
+ send(0,'Use the wide layout.');
+ await until(()=>notice(0)?.textContent==='Not saved: Keep the first answer.' && !forms()[0]?.dataset.sending);
+ check(notice(1).textContent===second && !notice(1).hidden,'An action on the first card keeps the second refusal.');
+ window.previousQuestionForms=forms();
+ document.activeElement.blur();
+""")
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "The labels are ready."}, source="fixture")
+            self.studio_review_check(r"""
+ const cards=()=>[...recordDetails(row(1)).querySelectorAll('[data-studio-question-card]')];
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>cards().length===2 && cards().every((card,index)=>{
+  const form=card.querySelector('[data-review-form]');
+  return form && form!==window.previousQuestionForms[index];
+ }));
+ const messages=cards().map(card=>card.querySelector('[data-send-status]').textContent);
+ check(messages.join('|')==='Not saved: Keep the first answer.|Not saved: Keep the second answer.',
+  'The refreshed cards show their own refusal.');
+""")
+        self.assertEqual(save.call_count, 2)
+
     def test_open_item_shows_the_newest_question_and_each_waiting_question(self) -> None:
         """Item 1087: the log holds each older question that waits for nobody."""
         times = [NOW + timedelta(hours=hours) for hours in range(4)]

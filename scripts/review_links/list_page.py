@@ -6975,16 +6975,17 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  }
 }
 
-async function refreshRefusedListOverlay(item,view,{changeKey,reason,focus}={}){
+async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason,focus}={}){
  try{await refreshListOverlay(item,view,{focusButton:focus,changeKey,reason});}
  catch(_){
   if(view.openItem!==item) return;
-  const message=(reason ?? view.actionNotice(item))+' The item could not refresh.';
+  const resultView=questionKey===undefined ? view : tableView;
+  const message=(reason ?? resultView.actionNotice(item,questionKey))+' The item could not refresh.';
   if(changeKey){
    const card=recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
    const notice=card?.querySelector('[data-change-notice]');
    if(notice) showActionFailure(notice,message);
-  }else view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
+  }else resultView.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
  }
 }
 
@@ -7148,15 +7149,16 @@ async function loadStudioQuestion(item,card,view){
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
  }catch(error){
-  if(current()) showActionFailure(notice,view.actionNotice(item) || error.message);
+  if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
  }finally{
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
 const studioLaterRequests=new Map();
 function bindStudioQuestion(item,card,form,view){
+ const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
- showNotice(view.actionNotice(item));
+ showNotice(tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
@@ -7181,17 +7183,18 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const closes=action==='answer' || action==='later';
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
-  const resultItem=view===tableView ? item : rowIn(content,key);
-  if(resultItem) tableView.startAction(resultItem);
-  if(view!==tableView) view.startAction(item);
+  const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
+  tableView.startAction(resultItem,{questionKey});
   let saved=false;
   startListSave();
   showNotice('');
   const refuse=async reason=>{
    const message='Not saved: '+reason;
-   view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
-   showNotice(message);
-   if(view!==tableView) await refreshRefusedListOverlay(item,view);
+   tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
+   if(view!==tableView){
+    showNotice(message);
+    await refreshRefusedListOverlay(item,view,{questionKey});
+   }
   };
   await saveReviewAction(data,{
    url:reviewPagePath,form,hold,button,saveOnly:true,undoText:'Saving.',
@@ -9524,7 +9527,7 @@ function listOverlayView(item,source){
  const notice=message=>{
   actionMessage=message;
   const detail=recordDetails(item);
-  const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? detail.querySelector('[data-send-status]');
+  const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? actionNoticeStatus(item);
   if(status) showActionFailure(status,message);
  };
  const update=change=>{
