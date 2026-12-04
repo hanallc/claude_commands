@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
@@ -531,15 +531,29 @@ class GpuCargoCommand:
     """A cargo judgment for a Hana GPU box: the subcommand and the words after it."""
     verb: str
     arguments: tuple[str, ...]
+    gpu_test_mode: Literal['all', 'only', 'none'] = 'all'
+
+    @property
+    def standard_spot(self) -> bool:
+        return self.verb != 'nextest' or self.gpu_test_mode == 'none'
 
 
 def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | HanaStepRefused:
     """Accept the cargo command for the requested Hana GPU step."""
+    mode: Literal['all', 'only', 'none'] = 'all'
+    if command[:1] == ('env',) and len(command) > 1 and command[1].startswith('HANA_GPU_TEST_MODE='):
+        value = command[1].split('=', 1)[1]
+        if value != 'only' and value != 'none':
+            return HanaStepRefused('The Hana GPU test mode must be only or none')
+        mode = value
+        command = command[2:]
     if kind == 'final':
         kind = 'test' if command[1:3] == ('nextest', 'run') else 'check'
     verb = GPU_CARGO_KINDS.get(kind)
     if verb is None:
         return HanaStepRefused(GPU_COMMAND_REQUIRED)
+    if mode != 'all' and verb != 'nextest':
+        return HanaStepRefused('The Hana GPU test mode requires a nextest command')
     if any(Path(program).name == 'cargo' and word == 'mend' for program, word in zip(command[:3], command[1:4])):
         return HanaStepRefused(GPU_MEND_REFUSED)
     words = command[len(GPU_DOC_PREFIX):] if verb == 'doc' and command[:len(GPU_DOC_PREFIX)] == GPU_DOC_PREFIX else command
@@ -555,7 +569,7 @@ def gpu_cargo_command(kind: str, command: tuple[str, ...]) -> GpuCargoCommand | 
             refuse_gpu_command_overrides(arguments)
     except ValueError as error:
         return HanaStepRefused(str(error))
-    return GpuCargoCommand(verb, arguments)
+    return GpuCargoCommand(verb, arguments, mode)
 
 
 def price_caps(text: str) -> dict[str, Decimal]:
@@ -643,7 +657,7 @@ def _gpu_step_types(transport: HanaGpuNextestTransport, repository: str, package
         cargo = gpu_cargo_command(kind, command)
         if isinstance(cargo, HanaStepRefused):
             return cargo
-        standard_spot = cargo.verb != 'nextest'
+        standard_spot = cargo.standard_spot
     else:
         standard_spot = kind not in ('test', 'final')
     return gpu_setup(transport, standard_spot=standard_spot, configuration=settings)
@@ -804,7 +818,8 @@ def gpu_request(kind: str, command: tuple[str, ...], sizes: tuple[str, ...], pin
     cargo = gpu_cargo_command(kind, command)
     if isinstance(cargo, HanaStepRefused):
         raise ValueError(cargo.reason)
-    step = gpu_size_trial.NEXTEST_STEP if cargo.verb == 'nextest' else gpu_size_trial.CargoStep(cargo.verb)
+    step = (gpu_size_trial.NextestStep(cargo.gpu_test_mode) if cargo.verb == 'nextest'
+            else gpu_size_trial.CargoStep(cargo.verb))
     return gpu_size_trial.HanaGpuRequest(cargo.arguments, sizes, pin.region, daily_limit, step)
 
 
@@ -883,7 +898,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     source_changed = False
     try:
         if isinstance(pin.box_type, Pinned) and 'final' in (kind, os.environ.get('BUILDLOG_VERIFY_VERB')):
-            raise ValueError(f'Hana final cannot use {BOX_TYPE_FLAG} because check and nextest need different box types')
+            raise ValueError(f'Hana final cannot use {BOX_TYPE_FLAG} because it runs two steps')
         sizes = pinned_gpu_types(check_step(), pin)
         request = gpu_request(kind, command, sizes, pin, daily_limit)
         if isinstance(request.step, gpu_size_trial.NextestStep):

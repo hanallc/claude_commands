@@ -887,6 +887,43 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertIn('Hana final cannot use --box-type', stderr)
                 self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
                 self.assertEqual(report.path, placement.DispatchPathSettled())
+        cpu_command = ('env', 'HANA_GPU_TEST_MODE=none', *self.command, '-E', 'not (group(=gpu) | group(/^gpu-/))')
+        requests.clear()
+        status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', ''),
+                                                          command=cpu_command, requests=requests)
+        self.assertEqual((status, stdout, requests), (75, '', []))
+        self.assertIn('--box-type g6.2xlarge is not a granted Hana GPU type (c7a.4xlarge)', stderr)
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+        self.assertEqual(report.path, placement.DispatchPathSettled())
+
+    def test_nextest_mode_selects_the_granted_spot_types(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        for mode, types in (('none', ('c7a.4xlarge',)), ('only', ('g4dn.2xlarge', 'g6.2xlarge'))):
+            with self.subTest(mode=mode):
+                exclusion = ('-E', 'not (group(=gpu) | group(/^gpu-/))') if mode == 'none' else ()
+                command = ('env', f'HANA_GPU_TEST_MODE={mode}', *self.command, *exclusion)
+                grants = self.grants.read_text()
+                key = 'instance_types' if mode == 'none' else 'gpu_instance_types'
+                _ = self.grants.write_text(json.dumps({key: list(types)}))
+                self.assertEqual(self.candidate(command=command).eligibility, placement.AllowedHost())
+                requests: list[object] = []
+                pin = gate_pin('c7a.4xlarge', '') if mode == 'none' else NO_PIN
+                status, _, stderr, _ = self.run_fake_gpu(0, requests=requests, command=command, pin=pin)
+                self.assertEqual(status, 0, stderr)
+                request, = requests
+                self.assertIsInstance(request, gpu_size_trial.HanaGpuRequest)
+                assert isinstance(request, gpu_size_trial.HanaGpuRequest)
+                self.assertEqual(request.instance_types, types)
+                self.assertEqual(request.fields()['gpu_test_mode'], mode)
+                self.assertEqual(request.arguments, (*self.command[3:], *exclusion))
+                self.assertEqual(gpu_size_trial.nextest_request({'hana_nextest': request.fields()}), request)
+                claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
+                with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
+                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim)
+                    receipt.unlink()
+                    receipt.parent.rmdir()
+                _ = self.grants.write_text(grants)
 
     def test_a_cargo_kind_sends_its_judgment_to_a_standard_spot_box(self) -> None:
         from scripts.aws_target import gpu_size_trial
