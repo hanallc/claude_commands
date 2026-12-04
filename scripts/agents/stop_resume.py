@@ -62,6 +62,7 @@ from scripts.lib.resume_message import (
     ResumeWorkers as ResumeWorkers,
     NO_WORKERS as NO_WORKERS,
     resume_message as resume_message,
+    paused_message,
     resume_worker_command as resume_worker_command,
 )
 from scripts.agents.stop_results import (
@@ -188,6 +189,8 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
     text = (f"{opening}\nTake over session {row.current_session}. Transcript {switch.transcript}. Run folder {run}. "
             "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+    if isinstance(row.paused, staff.Paused) and isinstance(_move_resume.get(), ResumeOutsideMove):
+        text += "\n" + paused_message(row.paused)
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -1663,11 +1666,12 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
     command = [program, *trust_arguments(kind, entry["cwd"], arguments)]
-    if message and kind == "claude":
-        command.append(message)
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
     row = record.by_member_reference(entry["session_id"])
+    if message and (kind == "claude" or (
+            row is not None and row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused))):
+        command.append(message)
     if row is not None and isinstance(row.exited, staff.Exited):
         _ = staff.resume(str(row.id))
     selected_home = (staff.SessionHome(implicit.config_dir) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
@@ -2203,8 +2207,8 @@ def _takeover_pending(row: StaffRow | None) -> bool:
 
 def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_launch.NativePaneLaunch | None,
                             client: herdr.Herdr, kind: Literal["claude", "codex"], *,
-                            to: str, configuration: models_registry.LaunchModelConfiguration | None,
-                            keep_workers: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
+                            to: str, why: str, configuration: models_registry.LaunchModelConfiguration | None,
+                            keep_workers: bool, paused_director: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
     if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
@@ -2221,6 +2225,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
 
     start_row = (restart.start_row if configuration is None
                  else partial(restart.start_row, configuration=configuration))
+    if paused_director:
+        start_row = partial(start_row, opening=herdr.OpeningPrompt(resume_message(why, pause=row.paused, backend=kind)))
     if isinstance(switch, code_mode.CodeModeSwitch):
         start_row = partial(start_row, source_switch=switch)
     if keep_workers:
@@ -2254,8 +2260,12 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         row = names.tab_record.by_current_session(identity)
         pause = row.paused if row is not None else staff.Active()
+        paused_director = (row is not None and row.kind in ("unit", "showrunner") and isinstance(pause, staff.Paused)
+                           and isinstance(_move_resume.get(), ResumeOutsideMove))
+        keep_workers = keep_workers or paused_director
         exit_continuation = row.resume_pending if row is not None and isinstance(row.exited, staff.Exited) else staff.NoPendingResume()
-        if ((isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending))
+        if ((isinstance(pause, staff.Paused) and not paused_director
+             or isinstance(exit_continuation, staff.ResumePending))
                 and isinstance(tab, herdr.TabSession)
                 and os.environ.get("HERDR_PANE_ID") == tab.pane_id):
             return ResumeFailed(identity, "Resume the director from another pane to deliver its continuation.")
@@ -2350,7 +2360,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 _ = accounts.claude_account_dir(to)
                 moves.pin_member(row.id, moves.member_group(row), to)
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
-                configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
+                why=why, configuration=configuration, keep_workers=keep_workers, paused_director=paused_director,
+                pending=pending, began=began)
             if not isinstance(result, ResumeInPane):
                 return result
         assert entry is not None
@@ -2454,7 +2465,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 workers = worker.resume_workers(row.id, names.tab_record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
-        if keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
+        if paused_director:
+            message = resume_message(why, pause=pause, backend=kind)
+        elif keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
             message = ""
         elif isinstance(own, worker.UnsubmittedAssignment):
             message = launcher_prompt(row.id, own.dispatch_id, own.command) if row is not None else ""
