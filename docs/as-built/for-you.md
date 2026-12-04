@@ -2,7 +2,7 @@
 
 The action store holds steps that only the user can perform now.
 Questions and changes remain ordinary Review items.
-The console shell shows the global action notifier on each page.
+The console navigation shows **For you** when the open count is positive.
 
 `UserAction` is the typed record in `scripts/for_you/action.py`.
 Each action uses `~/.local/state/for-you/actions/<uuid>.json` on the console host.
@@ -23,7 +23,8 @@ scripts/lib/py -m scripts.for_you.action add \
 The filer prints the action key and its Review URL.
 The URL selects `type=for-you`, `show=open`, and `item=<key>`.
 The filer never executes the stored command.
-A repeated requester and dedupe key returns the existing open action.
+A repeated requester and dedupe key reuse the open action key.
+A changed request from the same stored requester updates the action.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
@@ -69,52 +70,21 @@ If the action store read fails and there is no saved action count, the server re
 
 
 The shell reads `/console/for-you.json` through the shared reader.
-The response contains the complete count and at most two open action entries.
-The desktop button uses the approved amber style.
-The collapsed rail keeps the icon and badge.
-The phone header keeps the button visible.
-
-The button opens a nonmodal panel with machine names, copy buttons, and card links.
-Each entry line names the machine and its requester; an entry with no requester names the machine alone.
-Each card link selects Review with `type=for-you`, `show=open`, and the action key.
-The footer opens Review with the reserved parameters and no action key.
-Both links keep other pages’ saved locations.
-The foryou-page phase adds the For you filter and card expansion.
-Escape closes the panel and focuses the visible For you button.
-Copy writes the command to the clipboard.
-Copy does not complete the action.
+The desktop rail and phone navigation show the open count beside the For you icon.
+The entry opens the For you page.
+The For you page shows each open card.
+Copy writes the command to the clipboard and leaves the action open.
 
 The shell uses `page_refresh_seconds` for timed reads.
 It pauses the timer while the tab is hidden.
-It also reads on visibility, window focus, and panel opening.
-A same-origin framed page can send `for-you-completed` after a successful completion.
-The shell accepts that message only from one of its page frames.
+It reads when the tab becomes visible or the window gains focus.
+A same-origin page frame can send `for-you-completed` after completion.
+The shell accepts that message from its page frames.
 If a read is in progress, the shell reads again when it ends.
-A refresh keeps focused commands and text selections until the user releases them.
+A refresh preserves focused commands and text selections.
 
 Before the first count, the badge shows no number.
-When a probe fails and the machine has no usable comparison, the count uses the other comparisons and the readable requests.
-A comparison-only result shows the count without a state word or outline.
-The panel shows the entries without stale text.
-A transport failure keeps the newest complete count and entries and marks them stale.
-For a transport failure, the phone badge shows a dotted outline in both navigation states.
-A response without a count also keeps the newest complete count, including with HTTP 503.
-A partial count shows only until the next read result.
-A confirmed or comparison-only zero uses the quiet `For you 0` button.
-The panel says `No actions required.`
-
-The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
-With no adhoc item, the row is absent.
-A separate `For you:` row names each waiting rebuild and counts the other open actions.
-On Linux, the shell checks the source stamps and deadline before it passes saved session fields to jq.
-These fields include the assignment, branch, adhoc count, and For you row.
-On a miss, `assignment.py` reads the current sources.
-It saves the session fields only after a complete read with unchanged sources and a valid deadline.
-The Mac requests the rebuild machines and counts from the console host without command text.
-The Mac resolves the peer in `console.conf` setting `for_you.host` with `tailscale --socket=/var/run/tailscaled.socket ip -4` (`scripts/lib/tailscale.py`).
-The status line omits a known zero count.
-When only the needs scan is incomplete, the status line keeps the valid rebuild names and shows a count such as `1+ actions`.
-For other incomplete reads, it shows `Unavailable`.
-It keeps the known rebuild names when the count is unavailable.
-The status line no longer inserts rebuild text into review counts.
-The Rebuilds page remains available at `?page=rebuilds` for commit details.
+An unknown comparison leaves each readable request and usable comparison in the count.
+A transport failure keeps the latest complete count and marks it stale.
+A confirmed zero hides the For you entry.
+An open For you page shows **Nothing needs you now.**

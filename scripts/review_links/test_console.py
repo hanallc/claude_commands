@@ -817,9 +817,13 @@ try{
  await flush();
  const entry=document.querySelector('[data-page=for-you]'),shell=document.querySelector('.shell');
  const badge=entry.querySelector('b');
+ const header=document.querySelector('.mobile-header [data-mobile-page=for-you]');
  check(entry.hidden,'A failed first read leaves For you hidden.');
+ check(header?.hidden,'A failed first read leaves the header control hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
  check(!entry.hidden && badge.textContent==='2','The entry shows two actions.');
+ check(!header?.hidden && header?.querySelector('b').textContent==='2','The header control shows two actions.');
+ check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
  check(!document.querySelector('#action-popover') && !document.querySelector('.for-you-slot'),'The old panel is absent.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
  if(innerWidth<=680) document.getElementById('mobile-nav-toggle').click();
@@ -840,6 +844,7 @@ try{
  check(reads===queued+1,'Completion does not start a concurrent read.');
  mode='zero';finishRead();await flush();
  check(reads===queued+2 && entry.hidden,'Completion queues one read and zero hides the entry.');
+ check(header?.hidden,'Zero hides the phone header control.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
  entry.click();
  const actionFrame=document.querySelector('[data-console-page=for-you]');
@@ -858,6 +863,14 @@ try{
  publish(0);
  check(entry.hidden && !actionFrame.hidden,'Zero hides the entry while the For you page stays open.');
  mode='good';publish(2);dispatchEvent(new Event('focus'));await flush();
+ if(innerWidth<=680 && header){
+  document.querySelector('[data-page=studio]').click();
+  await flush();
+  header.click();
+  const reopened=document.querySelector('[data-console-page=for-you]');
+  check(reopened && !reopened.hidden && header.getAttribute('aria-current')==='page',
+   'The phone header opens For you in the console.');
+ }
  if(innerWidth>680){
   document.getElementById('nav-toggle').click();await flush();
   check(badge.getBoundingClientRect().width>0,'The collapsed rail keeps the badge.');

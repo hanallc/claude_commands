@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlencode
@@ -25,6 +27,11 @@ _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 
 class ActionStoreError(ValueError):
     """An action cannot be read or changed safely."""
+
+
+class ActionClearCheck(Enum):
+    UNCHANGED_SINCE_CREATION = "unchanged since creation"
+    CURRENT_ACTION = "current action"
 
 
 class _RequesterMismatch(ActionStoreError):
@@ -98,6 +105,10 @@ class UserAction:
             raise ActionStoreError("Only a done action can hold completion evidence.")
         if (self.status == "withdrawn") != bool(self.withdraw_reason.strip()):
             raise ActionStoreError("Only a withdrawn action requires a withdrawal reason.")
+
+    def clear_revision(self) -> str:
+        """Identify the saved action that the user saw."""
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
 
     @staticmethod
     def _time(value: str) -> datetime:
@@ -191,7 +202,15 @@ class ActionStore:
             for existing in records:
                 if (existing.status == "open" and existing.requested_by in requester_keys
                         and existing.dedupe_key == dedupe_key):
-                    return existing
+                    if existing.requested_by != requested_by:
+                        return existing
+                    updated = replace(record, key=existing.key, created_at=existing.created_at,
+                                      updated_at=existing.updated_at)
+                    if updated == existing:
+                        return existing
+                    previous = datetime.fromisoformat(existing.updated_at)
+                    now = max(datetime.now(timezone.utc), previous + timedelta(microseconds=1))
+                    return self._write(replace(updated, updated_at=now.isoformat()))
             return self._write(record)
 
     def get(self, key: str) -> UserAction:
@@ -223,7 +242,8 @@ class ActionStore:
             return self._write(replace(record, status="withdrawn", withdraw_reason=reason,
                                        updated_at=datetime.now(timezone.utc).isoformat()))
 
-    def mark_done(self, key: str, *, evidence: str) -> UserAction:
+    def mark_done(self, key: str, *, evidence: str,
+                  clear_revision: str | ActionClearCheck = ActionClearCheck.CURRENT_ACTION) -> UserAction:
         """Record manual completion after the signed route authorizes the user."""
         if not evidence.strip():
             raise ActionStoreError("Provide completion evidence.")
@@ -234,6 +254,10 @@ class ActionStore:
                 return record
             if record.status != "open":
                 raise ActionStoreError("Only an open action can be completed.")
+            if (isinstance(clear_revision, str) and clear_revision != record.clear_revision()
+                    or clear_revision is ActionClearCheck.UNCHANGED_SINCE_CREATION
+                    and record.created_at != record.updated_at):
+                raise ActionStoreError("This action card changed. Refresh For you.")
             now = datetime.now(timezone.utc).isoformat()
             return self._write(replace(record, status="done", updated_at=now, completed_at=now, evidence=evidence))
 

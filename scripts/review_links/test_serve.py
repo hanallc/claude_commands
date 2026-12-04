@@ -1499,6 +1499,7 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
+        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -14367,7 +14368,7 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
                            waits="The release check", concerns="admin-console", dedupe_key="github-access")
         need.add_need("natedev", "a" * 40, "Apply the settings.", "devtools", "release")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
-            for folder in (store.folder, need.needs_folder()):
+            for folder, source in ((store.folder, b"action bad.json"), (need.needs_folder(), b"rebuild needs")):
                 with self.subTest(folder=folder.name):
                     damaged = folder / "bad.json"
                     _ = damaged.write_text("{", encoding="utf-8")
@@ -14381,11 +14382,14 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
                     self.assertIn(b'data-action="rebuild/natedev"', reply.body)
                     self.assertIn(b'data-count="2" data-count-partial', reply.body)
                     self.assertIn(b'data-for-you-partial role="status">At least one record could not be read.', reply.body)
+                    self.assertIn(b"Unavailable sources", reply.body)
+                    self.assertIn(source, reply.body)
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed_store = self.request(for_you_page.PAGE_PATH)
             self.assertIn(b'data-for-you-unavailable><p', failed_store.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', failed_store.body)
+            self.assertIn(b"rebuild needs", failed_store.body)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_for_you_applies_completion_while_selection_defers_script_reload(self) -> None:
@@ -14641,6 +14645,9 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
 check(previousBadgeLabel==='For you: 1, stale','The shell marks the partial count stale.');
 check(page().querySelector('[data-for-you-partial]:not([hidden])'),'The frame reports the partial read.');
 check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps the partial count stale.');
+check(page().querySelector('[data-for-you-sources]')?.textContent.includes('action bad.json'),
+      'The warning names the damaged action record.');
+check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
 """)
             damaged.unlink()
             evaluate(r"""
@@ -14648,6 +14655,9 @@ check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps th
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
  await until(()=>page().querySelector('[data-count-confirmed]'));
  check(entry.getAttribute('aria-label')==='For you: 1','A complete read clears the stale marker.');
+ check(!page().querySelector('[data-for-you-sources]').textContent &&
+       !page().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
+       'A complete read removes the source warning and Retry.');
 })();
 """)
 
@@ -14674,11 +14684,16 @@ check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps th
  clearCard();
  check(!visibleCard() && entry.hidden && badgeCount()==='0','Clear hides the card and updates the badge at once.');
  await until(undoClear);
+ document.querySelector('[data-page=settings]').click();
+ check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the frame when Settings opens.');
+ check(undoClear(),'Undo stays available on Settings.');
 })();
 """)
         self.assertEqual(store.get(first).status, "open")
         evaluate(r"""
 (async()=>{
+ entry.click();
+ check(!actionFrame.hidden && undoClear(),'For you reopens the frame with its held Clear.');
  undoClear().click();
  await until(visibleCard);
  check(!entry.hidden && badgeCount()==='1','Undo restores the card and badge.');
@@ -14695,8 +14710,17 @@ check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps th
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
  await until(visibleCard);
  check(page().querySelectorAll('[data-clear-id]').length===1 && badgeCount()==='1','Only the new occurrence shows.');
+ const settings=document.querySelector('[data-page=settings]');
+ clearCard();
+ settings.click();
+ check(actionFrame.isConnected && actionFrame.hidden,'Navigation keeps the frame before the hold response.');
+ await until(undoClear);
+ undoClear().click();
+ await until(()=>!actionFrame.isConnected && !entry.hidden && badgeCount()==='1');
+ check(settings.getAttribute('aria-current')==='page','Undo restores the count while Settings stays open.');
 })();
 """)
+        self.assertEqual(store.get(second).status, "open")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_for_you_clear_restores_the_card_when_the_save_fails(self) -> None:
@@ -14728,6 +14752,13 @@ check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps th
                            waits="Release", concerns="console", dedupe_key="release-go")
         origin = f"http://127.0.0.1:{self.port}"
         form = urlencode({"token": self.server.new_item_token, "card": action.key})
+        with patch.object(self.server, "request_tailscale_address", return_value="127.0.0.2"):
+            for headers in ({}, {send_hold.HOLD_HEADER: "1"}):
+                with self.subTest(headers=headers):
+                    status, body = self.post(for_you_page.CLEAR_PATH, form, origin=origin, headers=headers)
+                    self.assertEqual(status, 403)
+                    self.assertEqual(json.loads(body), {"reason": "Open this page through this machine's Tailscale address."})
+                    self.assertEqual(store.get(action.key).status, "open")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             self.assertEqual(self.post(for_you_page.CLEAR_PATH, form)[0], 403)
             wrong_token = urlencode({"token": "invalid", "card": action.key})

@@ -501,10 +501,9 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
 
 NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
- const entry=document.querySelector('[data-page=for-you]');
- const badge=entry.querySelector('[data-for-you-count]');
+ const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
  const countKey='console.for-you.count';
- const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:not([hidden])');
+ const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
  let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
  let source=0;
  try{
@@ -512,10 +511,12 @@ function createNavBadges(showNavLabel){
   if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;stale=true;}
  }catch(_){}
  function draw(){
-  entry.hidden=count===0;
-  badge.textContent=String(count);
-  entry.toggleAttribute('data-stale',stale);
-  entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
+  for(const entry of entries){
+   entry.hidden=count===0;
+   entry.querySelector('[data-for-you-count]').textContent=String(count);
+   entry.toggleAttribute('data-stale',stale);
+   entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
+  }
   showNavLabel();
  }
  function rememberCount(){
@@ -525,8 +526,8 @@ function createNavBadges(showNavLabel){
   count=fallbackCount;stale=true;
  }
  function updateFromFrame(event){
-  const frame=actionFrame();
-  if(!frame || event.target!==frame) return;
+  const frame=event.target;
+  if(!frame.matches?.('iframe[data-console-page=for-you]')) return;
   const cards=frame.contentDocument?.querySelector('[data-for-you-cards]');
   if(cards?.hasAttribute('data-count')){
    const hidden=Number(cards.dataset.hiddenCount || 0);
@@ -558,7 +559,7 @@ function createNavBadges(showNavLabel){
  }
  async function refresh(){
   if(reading || document.visibilityState!=='visible') return;
-  // The visible frame supplies its count. A response from an earlier source cannot replace it.
+  // The open page or its held Clear supplies the count.
   const readCount=!actionFrame(), own=source;
   if(!readCount && !quota && !alertMark) return;
   const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
@@ -677,6 +678,10 @@ border-radius:9px;background:var(--notice-text);color:var(--notice);font-size:11
 @media /* Phone query */{.shell,.shell.collapsed{display:flex;flex-direction:column}
 .mobile-header{height:56px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px;
 background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
+.mobile-for-you{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
+border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
+.mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
+.collapsed .mobile-for-you [data-for-you-count]{position:static}
 .sidebar{position:fixed;inset:56px auto 0 0;width:244px;box-shadow:10px 0 32px #0002;overflow-y:auto}
 .sidebar .brand,.collapsed .sidebar{display:none}
 .workspace{flex:1;width:100%}
@@ -695,7 +700,9 @@ background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
-aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1></header>
+aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
+<a class="mobile-for-you" href="?page=for-you" data-mobile-page="for-you" aria-label="For you" hidden>
+<span>For you</span><b data-for-you-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
@@ -721,6 +728,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const phone = matchMedia('/* Phone query */');
   const entries = [...document.querySelectorAll('.nav-entry')];
   const sidebar = document.querySelector('.sidebar');
+  const mobileForYou = document.querySelector('[data-mobile-page=for-you]');
   const tooltip = document.getElementById('nav-tooltip');
   let hoveredEntry, keyboardEntry;
   function showNavLabel() {
@@ -754,6 +762,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
   const pages = [...entries, rebuildLink];
+  const pageLinks = [...pages, mobileForYou];
+  const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
   const unavailable = document.getElementById('page-unavailable');
   const unavailableOwners = unavailable.querySelectorAll('[data-unavailable-owner]');
@@ -951,8 +961,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     }
     const selected = pages.find(entry => entry.dataset.page === identity) || entries.find(entry => !entry.hidden);
     if (!selected) return;
-    pages.forEach(entry => {
-      if (entry === selected) entry.setAttribute('aria-current', 'page');
+    pageLinks.forEach(entry => {
+      if (linkPage(entry) === selected.dataset.page) entry.setAttribute('aria-current', 'page');
       else entry.removeAttribute('aria-current');
     });
     const title = selected.dataset.title;
@@ -961,11 +971,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     url.searchParams.set('page', selected.dataset.page);
     history.replaceState(history.state, '', url);
     const path = selected.dataset.url;
-    const hasActionFrame = frames.has('for-you');
-    if (hasActionFrame && selected.dataset.page !== 'for-you') {
-      // A new frame must read the current cards before it can show them again.
-      frames.get('for-you').remove();
-      frames.delete('for-you');
+    const actionFrame = frames.get('for-you');
+    if (actionFrame && selected.dataset.page !== 'for-you' && !actionFrame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(actionFrame);
     }
     frames.forEach((frame, page) => { if (page !== selected.dataset.page) frame.hidden = true; });
     unavailable.hidden = Boolean(path);
@@ -980,11 +988,15 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         if (opened) frame.contentWindow.postMessage('console-shown', location.origin);
       }
     }
-    if (hasActionFrame !== frames.has('for-you')) badges.sourceChanged();
+    if (Boolean(actionFrame) !== frames.has('for-you')) badges.sourceChanged();
     // Opening a page clears its mark at once; the server records the open page.
     showNews();
     loadNews();
     if (navigate && phone.matches) collapse(true);
+  }
+  function releaseForYouFrame(frame) {
+    frame.remove();
+    frames.delete('for-you');
   }
   function openConsolePlace(entry, destination, navigate = true) {
     const identity = entry.dataset.page;
@@ -1018,9 +1030,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     openConsolePlace(entry, url);
   }
   collapse(collapsed);
-  pages.forEach(entry => entry.addEventListener('click', event => {
+  pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault(); select(entry.dataset.page, true);
+    event.preventDefault(); select(linkPage(entry), true);
   }));
   toggle.addEventListener('click', () => collapse(!collapsed, true));
   mobileToggle.addEventListener('click', () => {
@@ -1059,6 +1071,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     } catch (_) {}
   }
   const badges = createNavBadges(showNavLabel);
+  document.addEventListener('for-you-snapshot', event => {
+    const frame = frames.get('for-you');
+    if (frame === event.target && frame.hidden && !frame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(frame);
+      badges.sourceChanged();
+    }
+  });
   const start = new URL(location.href);
   if (studioPlace(start)) history.replaceState(history.state, '', start);
   select(start.searchParams.get('page'));

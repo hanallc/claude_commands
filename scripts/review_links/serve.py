@@ -142,7 +142,7 @@ CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
-    delivered_page.PAGE_PATH: "delivered",
+    delivered_page.PAGE_PATH: "delivered", for_you_page.PAGE_PATH: "review",
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -1840,7 +1840,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links For you: {error}", file=sys.stderr)
                 self.html_response(503, for_you_page.unavailable())
             else:
-                self.html_response(200, content)
+                self.html_response(200, owned_document(content, CONSOLE_DOCUMENTS[route.path]))
             return None
         if route.path == "/console/for-you.json":
             extra: dict[str, object] = {}
@@ -2262,9 +2262,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                      or not self.same_origin(required=True) or self.tailscale_refusal())):
             self.version_notice_request(route.query)
             return
+        if route.path == for_you_page.CLEAR_PATH and self.headers.get(send_hold.HOLD_HEADER) != "1":
+            self.for_you_clear_post(route.query)
+            return
         refusal = self.tailscale_refusal()
         if refusal:
-            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH)
+            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH, for_you_page.CLEAR_PATH)
                     or route.path.startswith(send_hold.HOLD_PATH + "/")):
                 self.json_response(403, {"reason": refusal})
             elif route.path == review_page.NEW_ITEM_PATH:
@@ -2600,8 +2603,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def for_you_clear_post(self, query: str) -> None:
         """Record a Clear after its hold or when Settings disables Undo."""
-        if query or not self.same_origin(required=True):
-            self.json_response(403, {"reason": "Clear the card from For you."})
+        refusal = self.tailscale_refusal()
+        if refusal or query or not self.same_origin(required=True):
+            self.json_response(403, {"reason": refusal or "Clear the card from For you."})
             return
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"

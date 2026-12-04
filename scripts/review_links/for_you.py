@@ -17,7 +17,9 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, cast
 
-from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, UserAction, action_id
+from scripts.for_you.action import (
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError, UserAction, action_id,
+)
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.production import staff
@@ -56,7 +58,6 @@ MANUAL_CARD = CardKind()
 GITHUB_ACCESS_CARD = CardKind("GitHub access works {where}")
 AWS_PRICE_CARD = CardKind("AWS price reads work {where}")
 REBUILD_CARD = CardKind("the new build runs {where}")
-RELEASE_GO_CARD = CardKind(direction="Type in the Release tab.")
 
 
 def machine_location(machine: str) -> str:
@@ -290,20 +291,20 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
     return ForYouRow(record.key, "action", record.title, record.command, record.machine, record.cwd,
                      requester, record.reason, record.waits, record.created_at, record.status, record.completion,
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
-                     requester_reference=record.requested_by, card_kind=action_card_kind(record))
+                     requester_reference=record.requested_by, card_kind=action_card_kind(record),
+                     occurrence=f"{record.key}/{record.clear_revision()}")
 
 
 def action_card_kind(record: UserAction) -> CardKind:
     """Use the stored action identity to select its kind."""
     if record.requested_by == PRICE_READ_REQUESTER and record.dedupe_key == "aws-price-read":
         return AWS_PRICE_CARD
-    match record.dedupe_key:
-        case "github-access":
-            return GITHUB_ACCESS_CARD
-        case "release-go":
-            return RELEASE_GO_CARD
-        case _:
-            return MANUAL_CARD
+    if record.dedupe_key == "github-access":
+        return GITHUB_ACCESS_CARD
+    words = re.search(r" \(type in the ([^()\n]+) tab\)$", record.command)
+    if words is not None and record.dedupe_key.startswith(f"{words[1]}-word-"):
+        return CardKind(direction=f"Type in the {words[1]} tab.")
+    return MANUAL_CARD
 
 
 def rebuild_clear_path(card_id: str) -> Path | None:
@@ -314,9 +315,17 @@ def rebuild_clear_path(card_id: str) -> Path | None:
     return None
 
 
+def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
+    """Read the action key and the revision supplied by the Clear form."""
+    identifier, separator, revision = card_id.removeprefix("action/").partition("/")
+    if separator and re.fullmatch(r"[a-f0-9]{64}", revision) is None:
+        raise ValueError("Choose a For you card to clear.")
+    return action_id(identifier), revision if separator else ActionClearCheck.UNCHANGED_SINCE_CREATION
+
+
 def validate_clear_id(card_id: str) -> None:
     if card_id.startswith("action/"):
-        _ = action_id(card_id)
+        _ = action_clear_parts(card_id)
     elif rebuild_clear_path(card_id) is None:
         raise ValueError("Choose a For you card to clear.")
 
@@ -325,12 +334,13 @@ def clear_card(card_id: str) -> None:
     """Record a clear for one occurrence."""
     validate_clear_id(card_id)
     if card_id.startswith("action/"):
+        key, revision = action_clear_parts(card_id)
         store = ActionStore()
         try:
-            _ = store.mark_done(card_id, evidence="Cleared in For you.")
+            _ = store.mark_done(key, evidence="Cleared in For you.", clear_revision=revision)
         except (OSError, ActionStoreError) as error:
             try:
-                if store.get(card_id).status != "open":
+                if store.get(key).status != "open":
                     return
             except ActionStoreError:
                 pass
@@ -355,7 +365,8 @@ def action_source_paths() -> tuple[Path, Path, Path]:
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     """Watch the native action sources and the rebuild comparison."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
-    paths = (*action_source_paths(), config)
+    actions, needs, completed = action_source_paths()
+    paths = (actions, actions / "cleared-rebuilds", needs, completed, config)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -508,7 +519,8 @@ def rebuild_occurrence(machine: str, records: tuple[need.NeedRecord, ...]) -> st
     return f"rebuild/{machine}/{hashlib.sha256(facts.encode()).hexdigest()}"
 
 
-def comparison_occurrence(machine: str, *, closed: bool) -> str:
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool,
+                          watch: need.SourceWatch | None = None) -> str:
     """Keep the comparison card ID until a probe confirms closure."""
     initial = rebuild_occurrence(machine, ())
     folder = ActionStore().folder / "cleared-rebuilds"
@@ -520,13 +532,16 @@ def comparison_occurrence(machine: str, *, closed: bool) -> str:
         except FileNotFoundError:
             return initial
 
-    card_id = current()
+    if watch is not None:
+        watch.watch(generation)
+    stamp = current()
+    digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
+    card_id = f"rebuild/{machine}/{digest}"
     receipt = rebuild_clear_path(card_id)
     if closed and receipt is not None and receipt.is_file():
         with file_lock.exclusive(generation.with_suffix(".lock")):
-            if current() == card_id:
-                digest = hashlib.sha256(card_id.encode()).hexdigest()
-                atomic_file.write_text_atomic(generation, f"rebuild/{machine}/{digest}\n", new_file_mode=0o600)
+            if current() == stamp:
+                atomic_file.write_text_atomic(generation, card_id + "\n", new_file_mode=0o600)
     return card_id
 
 
@@ -534,8 +549,7 @@ def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
          watch: need.SourceWatch | None = None,
-         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False,
-         observe_rebuild_closure: bool = False
+         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -607,18 +621,37 @@ def read(config: Path | None = None, *,
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
     occurrences: dict[str, str] = {}
+    cleared: set[str] = set()
     for machine in rebuild_row.MACHINES:
         if machine in records_by_machine:
             occurrences[machine] = rebuild_occurrence(machine, records_by_machine[machine])
-            continue
-        comparison = rebuild_row.machine_rebuild_need(answer, machine)
-        closed = (observe_rebuild_closure and isinstance(requests_count, CurrentCountPart)
-                  and comparison.evidence is rebuild_row.ComparisonEvidence.CURRENT and not comparison.needed)
-        if machine in machines or closed:
+        else:
+            comparison = rebuild_row.machine_rebuild_need(answer, machine)
+            closed = (isinstance(requests_count, CurrentCountPart)
+                      and comparison.evidence is rebuild_row.ComparisonEvidence.CURRENT and not comparison.needed)
+            if machine not in machines and not closed:
+                continue
+            expected_path = answer.current_expected_path(machine)
+            if not expected_path and (saved := answer.evaluated_system_paths.get(machine)) is not None:
+                expected_path = saved.path
             try:
-                occurrences[machine] = comparison_occurrence(machine, closed=closed)
+                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed, watch=watch)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
+                continue
+        try:
+            receipt = rebuild_clear_path(occurrences[machine])
+        except (OSError, ValueError) as error:
+            unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
+            continue
+        if receipt is not None:
+            if watch is not None:
+                watch.watch(receipt)
+            if receipt.is_file():
+                cleared.add(machine)
+    cleared &= machines
+    machines -= cleared
+    compared = compared - cleared
     changes: dict[str, rebuild_row.ComparedChanges] = {}
     if (include_running_revision and machines) or (include_status_reasons and compared):
         try:
@@ -627,7 +660,8 @@ def read(config: Path | None = None, *,
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
     visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
-    visible_answer = replace(answer, compared=compared_machines, needs=needs)
+    visible_needs = tuple(summary for summary in needs if summary.newest["machine"] in machines)
+    visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
     rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
         active = tuple(sorted((request for request in pending if request.machine == machine),
@@ -648,24 +682,18 @@ def read(config: Path | None = None, *,
             running_revision=running_revision, card_kind=REBUILD_CARD,
             occurrence=occurrences.get(machine, "")))
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
+    count = _open_count(actions_count, requests_count, compared_count)
+    if not isinstance(count, UnavailableOpenCount):
+        count = replace(count, value=count.value - len(cleared))
     return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
-                          answer.comparison_deadline, rebuild_reasons,
-                          _open_count(actions_count, requests_count, compared_count), members=members,
+                          answer.comparison_deadline, rebuild_reasons, count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
 
 
 def read_for_console(*, include_running_revision: bool = False) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
-    snapshot = read(include_running_revision=include_running_revision, skipped_action=lambda _path, _error: None,
-                    check_github=True, observe_rebuild_closure=True)
-    cleared = {row.clear_id for row in snapshot.open_rows
-               if row.kind == "rebuild" and (receipt := rebuild_clear_path(row.clear_id)) is not None and receipt.is_file()}
-    if not cleared:
-        return snapshot
-    count = snapshot.open_count
-    if not isinstance(count, UnavailableOpenCount):
-        count = replace(count, value=count.value - len(cleared))
-    return replace(snapshot, rows=tuple(row for row in snapshot.rows if row.clear_id not in cleared), count=count)
+    return read(include_running_revision=include_running_revision, skipped_action=lambda _path, _error: None,
+                check_github=True)
 
 
 def read_for_status_line(config: Path | None = None, *,
