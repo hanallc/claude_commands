@@ -7110,7 +7110,8 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
         try:
-            _ = review_hold.import_legacy_review(key, *membership.legacy_review_sessions(row), release_now=row.kind != "producer")
+            _ = review_hold.import_legacy_review(key, *membership.review_session_ids(row),
+                                                 membership=membership, release_now=row.kind != "producer")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             print(f"saved review messages: {error}", file=sys.stderr)
         return release_saved_batch(key, FixedStaffLookup(identity, row.kind),
@@ -7433,14 +7434,12 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False,
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot) -> Result:
-    row = membership.by_review_session(session)
-    key = review_hold.BatchRecipientKey(session if row is None else str(row.id))
+    owner = membership.review_session_owner(session)
+    row = None if owner is None else membership.rows_by_id.get(owner)
+    key = review_hold.BatchRecipientKey(session if row is None else row.id)
     producer = row is not None and row.kind == "producer"
-    if row is not None:
-        sources = membership.legacy_review_sessions(row)
-    else:
-        sources = (session,) if membership.legacy_review_owner(session) == session else ()
-    if not review_hold.import_legacy_review(key, *sources, release_now=not producer) or producer:
+    sources = (session,) if row is None else membership.review_session_ids(row)
+    if not review_hold.import_legacy_review(key, *sources, membership=membership, release_now=not producer) or producer:
         return Result("skipped", "no old review messages are due")
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):

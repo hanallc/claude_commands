@@ -15,6 +15,7 @@ except FileNotFoundError:
 import os
 import sys
 from pathlib import Path
+from time import time_ns
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
@@ -32,20 +33,44 @@ def count_file(identity: str) -> Path:
 
 def count_paths(session: str, record: staff.StaffSnapshot) -> tuple[Path, tuple[Path, ...]]:
     """Return the count path and the legacy paths in read order."""
-    member = record.by_review_session(session)
-    if member is None:
-        path = count_file(session)
-        if record.legacy_review_owner(session) != session:
-            path = path.with_name(f".session-{session}")
-        return path, ()
+    identity = record.review_session_owner(session)
+    member = None if identity is None else record.rows_by_id.get(identity)
+    if member is not None:
+        return member_count_paths(member, record)
+    path = count_file(session)
+    return (path if identity is None else _unassigned_path(path)), ()
+
+
+def _unassigned_path(path: Path) -> Path:
+    return path.with_name(f".session-{path.name}")
+
+
+def _written_at(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return time_ns()
+
+
+def member_count_paths(member: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[Path, tuple[Path, ...]]:
     path = staff_count_file(member.id, record)
-    old_paths = tuple(count_file(legacy) for legacy in record.legacy_review_sessions(member) if legacy != path.name)
-    return path, old_paths
+    sources: list[Path] = []
+    for session in record.review_session_ids(member):
+        raw = count_file(session)
+        unassigned = _unassigned_path(raw)
+        written = _written_at(unassigned)
+        # An unassigned count belongs to the first admission after its write.
+        claim = next((start for start, _ in record.review_sessions.get(session, ()) if start >= written), None)
+        if claim is not None and record.review_session_owner(session, claim) == member.id:
+            sources.append(unassigned)
+        if raw != path and record.review_session_owner(session, _written_at(raw)) == member.id:
+            sources.append(raw)
+    return path, tuple(sources)
 
 
 def staff_count_file(identity: staff.StaffId, record: staff.StaffSnapshot) -> Path:
     path = count_file(identity)
-    if record.legacy_review_owner(identity) != identity:
+    if record.review_session_owner(identity, 0) not in (None, identity):
         return path.with_name(f".staff-{identity}")
     return path
 

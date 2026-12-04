@@ -3753,7 +3753,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.send_producer(ready).outcome, "kept")
         producer = self.staff_rows["recipient"]
         old, other = staff.StaffId("unreadable-hold"), staff.StaffId("readable-hold")
-        record = replace(staff.snapshot(), review_sessions={producer.id: (old, other)})
+        record = replace(staff.snapshot(), review_sessions={old: ((0, producer.id),), other: ((0, producer.id),)})
         _ = write_legacy_hold(self.root, old, at.timestamp())
         reports = write_legacy_hold(self.root, other, at.timestamp())
         unreadable = self.root / ".local/state/adhoc_review/.holds" / f"{old}.json"
@@ -3769,6 +3769,34 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.release_producer_batch(at + timedelta(seconds=60))
         self.assertIn("legacy hold is unreadable", errors.getvalue())
         self.assertTrue(unreadable.exists())
+        delivered, = self.relayed
+        for report in (ready, *reports):
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+
+    def test_a_legacy_hold_with_an_invalid_timestamp_does_not_block_a_ready_batch(self) -> None:
+        at = self.producer_batch()
+        ready = "Report in the ready batch."
+        self.assertEqual(self.send_producer(ready).outcome, "kept")
+        owner = self.staff_rows["recipient"].id
+        overflow = staff.StaffId("overflow")
+        out_of_range = staff.StaffId("out-of-range")
+        readable = staff.StaffId("readable")
+        record = replace(staff.snapshot(), review_sessions={
+            session: ((0, owner),) for session in (overflow, out_of_range, readable)
+        })
+        for session, timestamp in ((overflow, 10**400), (out_of_range, 1e20)):
+            path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(json.dumps({"messages": [{"sender": "impl", "sent": timestamp, "text": "Bad"}]}))
+        reports = write_legacy_hold(self.root, readable, at.timestamp())
+
+        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
+              redirect_stderr(io.StringIO()) as errors):
+            self.release_producer_batch(at + timedelta(seconds=60))
+
+        for session in (overflow, out_of_range):
+            self.assertIn(f"{session}.json", errors.getvalue())
+            self.assertTrue((self.root / ".local/state/adhoc_review/.holds" / f"{session}.json").exists())
         delivered, = self.relayed
         for report in (ready, *reports):
             self.assertEqual(self.batch_text(delivered).count(report), 1)

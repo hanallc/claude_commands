@@ -433,6 +433,10 @@ def _import_legacy_file(key: BatchRecipientKey, source: Path, state: RecipientBa
     if not _is_legacy_review(record):
         return state
     legacy = _decode_state(source, record)
+    for message in legacy.saved:
+        _ = datetime.fromtimestamp(message.sent, timezone.utc)
+    if isinstance(legacy.typed_at, float):
+        _ = datetime.fromtimestamp(legacy.typed_at, timezone.utc)
     identity = hashlib.sha256((source.stem + json.dumps(record, sort_keys=True)).encode()).hexdigest()
     if identity not in state.legacy_sources:
         typed = state.typed_at
@@ -452,7 +456,8 @@ def _import_legacy_file(key: BatchRecipientKey, source: Path, state: RecipientBa
     return state
 
 
-def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bool, wait: bool = True) -> bool:
+def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bool, wait: bool = True,
+                         membership: StaffSnapshot | None = None) -> bool:
     """Move available legacy holds to their fixed batch."""
     path = key.state_path
     identities = dict.fromkeys(BatchRecipientKey(session).value for session in sessions)
@@ -476,8 +481,14 @@ def import_legacy_review(key: BatchRecipientKey, *sessions: str, release_now: bo
             try:
                 with _try_file_lock(source.with_suffix(".lock")) as acquired:
                     if acquired:
+                        if membership is not None:
+                            owner = membership.review_session_owner(source.stem, source.stat().st_mtime_ns)
+                            if key.value != (owner or source.stem):
+                                continue
                         state = _import_legacy_file(key, source, state, release_now=release_now)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, OverflowError, KeyError, TypeError, AttributeError) as error:
                 print(f"saved review messages: {source}: {error}", file=sys.stderr)
                 state = _read_state(path)
         return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
@@ -498,11 +509,14 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
     except staff.StaffAbsent:
         return
     for path in paths:
-        row = record.rows_by_id.get(record.legacy_review_owner(path.stem))
-        if row is None:
-            continue
         try:
-            _ = import_legacy_review(BatchRecipientKey(str(row.id)), path.stem, release_now=row.kind != "producer")
+            owner = record.review_session_owner(path.stem, path.stat().st_mtime_ns)
+            row = None if owner is None else record.rows_by_id.get(owner)
+            if row is not None:
+                _ = import_legacy_review(BatchRecipientKey(row.id), path.stem, membership=record,
+                                         release_now=row.kind != "producer")
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"saved review messages: {error}", file=sys.stderr)
 

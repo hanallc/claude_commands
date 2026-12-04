@@ -942,7 +942,7 @@ class AdhocItemsTests(unittest.TestCase):
     def test_the_render_watches_the_legacy_file_when_migration_fails(self) -> None:
         previous = staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f")
         member = replace(WORKER, current_session=staff.StaffId("3b4e6582-7c81-4dd2-bdf4-117fd34d07d0"))
-        record = staff.StaffSnapshot((member,), review_sessions={member.id: (previous,)})
+        record = staff.StaffSnapshot((member,), review_sessions={previous: ((0, member.id),)})
         with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}),
               patch.object(adhoc_items, "migrate_count", side_effect=PermissionError("count move failed"))):
             legacy = adhoc_items.count_file(previous)
