@@ -9056,9 +9056,13 @@ done
                 and previous.outcome != GUEST_SETTLEMENT_REQUESTED):
             return self._placement_status(assignment, "the attempt already has a terminal report", check_lifetime=False)
         now = self.clock.now()
-        limit = _guest_wait_limit()
-        if not isinstance(limit, int) or not now >= outcome.outage_since + limit:
-            return self._placement_status(assignment, "the Mac outage wait has not expired", check_lifetime=False)
+        # A settled native path reports a confirmed restart after exact cleanup.
+        # A pending path still needs the full outage wait.
+        if not (outcome.evidence is placement.MacOutage.MAC_STATUS_MISSING
+                and isinstance(request.path, placement.DispatchPathSettled)):
+            limit = _guest_wait_limit()
+            if not isinstance(limit, int) or not now >= outcome.outage_since + limit:
+                return self._placement_status(assignment, "the Mac outage wait has not expired", check_lifetime=False)
 
         self._close_lost_attempt(saved, outcome, now, submitted=submitted)
         self.persist()

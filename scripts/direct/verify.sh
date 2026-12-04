@@ -4060,26 +4060,37 @@ placement_once() {
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
             refused$'\t'*)
+                local refusal=${line#*$'\t'}
+                if [[ "$refusal" == 'retry deadline has not passed'
+                        && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
+                    refusal=$last_decline
+                fi
+                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                        && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
+                            || "$refusal" == 'retry deadline has not passed'
+                            || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
+                    case "$refusal" in
+                        'retry deadline has not passed') refusal=busy ;;
+                        'the Mac must answer before the run can start') refusal=unreachable ;;
+                    esac
+                    BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
+                    # Give a waiting Mac-only step one probe before the backoff ends.
+                    if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then
+                        MAC_BACKOFF_PROBED=1
+                        verify_helper "$BUILD_TARGETS_SCRIPT" probe-backoff --target mac || BUILDLOG_MAC_REASON=unreachable
+                    fi
+                    step_state waiting_mac
+                    return 78
+                fi
                 if [[ -n "${PINNED_TARGET:-}" ]]; then
-                    pinned_target_refuse "${line#*$'\t'}"
+                    pinned_target_refuse "$refusal"
                 fi
                 if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
-                    LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=${line#*$'\t'}
+                    LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
                     status=$LINT_LEFT_QUEUE_STATUS
                     continue
                 fi
-                BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=${line#*$'\t'} BUILDLOG_MAC_S=0
-                # The backoff can outlast a short outage, so one fresh probe decides a Mac-only
-                # step. After it, the step waits while the service still reports the cleared backoff.
-                if [[ "$BUILDLOG_MAC_REASON" == backoff && "$MAC_ONLY" == 1 ]]; then
-                    local probe_args=(probe-backoff --target mac)
-                    [[ "$MAC_BACKOFF_PROBED" == 0 ]] || probe_args+=(--no-probe)
-                    if verify_helper "$BUILD_TARGETS_SCRIPT" "${probe_args[@]}"; then
-                        MAC_BACKOFF_PROBED=1
-                        return 78
-                    fi
-                    [[ "$MAC_BACKOFF_PROBED" == 1 ]] || BUILDLOG_MAC_REASON=unreachable
-                fi
+                BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
                 mac_only_refuse "$BUILDLOG_MAC_REASON" ;;
             *) route=$line ;;
         esac
@@ -4343,7 +4354,12 @@ route_test() {
         fi
         (( target_status == 0 )) || return "$target_status"
         [[ "$MAC_PASSED" != 1 ]] || return 0
-        if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked ]]; then
+        if [[ "${LAST_TARGET_REASON:-}" == mac_restarted ]]; then
+            last_decline=mac_restarted
+            continue
+        fi
+        if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked
+                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass did not run" >/dev/null 2>&1 || true
             return "$LINT_LEFT_QUEUE_STATUS"
@@ -4356,10 +4372,11 @@ route_test() {
             wait_reason=$last_decline
         fi
         # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
+                && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
-        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy ]]; then
+        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             mac_only_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
