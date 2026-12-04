@@ -27,7 +27,7 @@ from typing import ClassVar, Literal, cast, override
 from unittest import mock
 
 
-from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gate_source, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import gate_retirement
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
@@ -2930,8 +2930,6 @@ sys.exit(7)
             'build-admin', 'us-east-1', 1, execute=execute)))
         _ = self.enterContext(mock.patch.object(subject, '_stack', return_value=outputs))
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'))
-        _ = self.enterContext(mock.patch.object(gate_source, 'prepare_tools',
-                                               return_value=('/nix/store/' + 'a' * 32 + '-fixture',)))
 
         def scaler(arguments: Sequence[str], *, env: dict[str, str] | None = None,
                    **_options: object) -> subprocess.CompletedProcess[str]:
@@ -3075,6 +3073,9 @@ sys.exit(7)
     def test_gate_up_records_regional_stack_after_home_stack(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture'],
+        }))
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
         network = deploy.RegionalNetwork('us-west-2', 'vpc-fixture-west', [], 'ami-west')
@@ -3098,6 +3099,7 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
+        self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])

@@ -282,7 +282,7 @@ It releases the lock when no live claim remains.
 - The watcher reads the claims under `state.lock` and releases the lock before SSH.
   It checks activity once per host, using the recorded `remote_host` or the configured host for a process-bound claim.
   It updates or releases only the exact claim it read.
-- The startup probe saves the historical mirror root and the Mac's `IOPlatformUUID` with the exact claim.
+- The startup probe saves the mirror root, the Mac's `IOPlatformUUID`, and the boot session UUID with the exact claim.
   The holder records the fixed checkout separately.
 - For early release, the watcher confirms that the owner ended and takes the lease for the saved mirror root.
   The remote check reads the Mac identity before it opens the fence.
@@ -292,6 +292,12 @@ It releases the lock when no live claim remains.
   When the count is zero, the release path removes the fence and releases the claim.
   Work in another repository does not delay this release.
   The SSH call, the read-only check, and the held-fence diagnostic use `leftover_timeout_s`.
+- A verified new boot of the same Mac permits release of the exact kept claim before the idle deadline.
+  The watcher checks the boot again before it scans the saved mirror for live work.
+  It requires that scan even if the saved folder has no keep file.
+  Cleanup keeps any saved verdict. The boot probe leaves the queue backoff in place.
+  A held fence, live work in the mirror, or unconfirmed cleanup keeps the claim.
+  The original boot and unavailable boot evidence use the existing release rules.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
   A complete zero count with a missing fence uses the idle rule.

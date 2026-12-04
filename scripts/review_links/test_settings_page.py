@@ -13,6 +13,7 @@ from scripts.agents import remote
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console_theme, console_tune, settings_page
+from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.whoami import github_unlock
 
 UNLOCK_DAYS = 12
@@ -112,7 +113,11 @@ class GitHubUnlockCardTests(TestCase):
         for machine, cached in (("natedev", github_unlock.SshCache.WARM), ("mac", github_unlock.SshCache.COLD)):
             _ = (state / f"{machine}.json").write_text(github_unlock.UnlockObservation(
                 now - timedelta(hours=1), lifetime, cached, now).json_line(), encoding="utf-8")
-        card = settings_page.unlock_card()
+        review_config = config.with_name("review_links.conf")
+        _ = write_config_fixture(review_config)
+        page = settings_page.render(home / "reviews", conf.read(review_config), "fixture-token")
+        assert_shared_switches(self, page)
+        card = page.decode()
         self.assertIn('min="1" max="90" step="1" value="12"', card)
         self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
         self.assertIn(f"({UNLOCK_DAYS} days left)", card)

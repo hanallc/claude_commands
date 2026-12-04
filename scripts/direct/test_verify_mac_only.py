@@ -18,10 +18,13 @@ from unittest import mock
 
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.buildlog.mac_outcome import OffloadDeclined, offload_record
 from scripts.direct import verify_mac_offload_test_support
 from scripts.direct.verify_mac_offload_test_support import (
     CARGO_STUB, VERIFY, VerifyMacOffloadFixture, install_fixed_cargo,
 )
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.build_folders_test_support import tool_folders
@@ -428,7 +431,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                            timeout=TEST_HANG_GUARD_SECS)
         return {reason: (output / reason).read_text() for reason in reasons}
 
-    def test_runner_refusals_never_fall_back_or_retry(self) -> None:
+    def test_runner_refusals_stay_on_the_mac_and_unreachable_retries(self) -> None:
         reasons = {
             "blocked": "the Mac is blocked (/build:status names the holder and when it lifts)",
             "unreachable": "the Mac cannot be reached (/build:status --probe)",
@@ -443,9 +446,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         for reason, text in reasons.items():
             with self.subTest(reason=reason):
                 self.assertEqual(texts[reason], f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n")
-        # After a refusal, only the printed text depends on the reason. One full run covers each runner
-        # mode and each placement.retry_decision class: no retry, an immediate retry and a delayed retry.
-        for reason in ("off", "blocked", "unreachable", "lost", "runner"):
+        for reason in ("off", "blocked", "lost", "runner"):
             text = reasons[reason]
             with self.subTest(reason=reason, run="full"):
                 self.clear_observations()
@@ -461,17 +462,71 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                 self.assertEqual(self.last_call()["status"], 2)
                 self.assertEqual(self.last_call()["local_reason"], "")
 
-    def test_eligibility_refuses_before_runner_and_records_decline(self) -> None:
-        self.write_executable(self.bin_directory / "ssh", '#!/bin/sh\nexit 255\n')
-        result = self.routing_result()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        with self.subTest(reason="unreachable", run="full"):
+            self.clear_observations()
+            self.route_waits_through_sleep()
+            admission = caller_admission(self, self.root, self.environment)
+            admission.configure(remote_decline_wait_seconds=10)
+            controls = caller_provider_controls(self, admission)
+            self.set_mac_answer("declined", "unreachable", 75)
+            process = self.start_verify("test", "sample", "--mac", "why", "--no-cache", extra={
+                "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
+                "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1", "TEST_PAUSE_ROUTING_SLEEP": "1",
+            })
+            self.wait_for_path(self.runner_state / "routing-sleep", (process,))
+            self.assertEqual(len(self.runner_events()), 1)
+            refusal = cast(dict[str, object], json.loads((self.runner_state / "placement-refusal.json").read_text()))
+            self.assertEqual(refusal, {"reason": "unreachable", "attempt": 1, "target": "mac"})
+
+            self.set_mac_answer("passed", "", 0)
+            controls.advance(10)
+            (self.runner_state / "continue-sleep").touch()
+            result = self.finish_verify(process)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+            events = self.runner_events()
+            self.assertEqual(len(events), 2)
+            files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
+            self.assertEqual(len(files), 1, files)
+            self.assertEqual(self.local_runs(), [])
+            self.assertEqual(self.routing_record()["target"], "mac")
+            self.assertEqual(self.last_call()["outcome"], "ran")
+            self.assertEqual(self.last_call()["status"], 0)
+            self.assertEqual(self.last_call()["local_reason"], "")
+
+    def start_verify_while_mac_is_offline(self, *arguments: str) -> tuple[ManagedProcess[str], Path]:
+        ssh = self.bin_directory / "ssh"
+        reachable = self.runner_state / "mac-reachable"
+        _, _, script = ssh.read_text().partition("\n")
+        self.write_executable(ssh, r"""#!/bin/sh
+if [ ! -f "$TEST_RUNNER_STATE/mac-reachable" ]; then
+    printf '%s\n' "$*" >> "$TEST_RUNNER_STATE/failed-ssh-probes"
+    exit 255
+fi
+""" + script)
+        steps = Path(self.environment["VERIFY_STEPS_DIR"])
+        steps.mkdir(exist_ok=True)
+        process = self.start_verify(*arguments, extra={"TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
+
+        def waiting_for_mac() -> bool:
+            return any(path.read_text() == "waiting_mac\n" for path in steps.glob("*.state"))
+
+        self.wait_until(waiting_for_mac, "Verify to wait for the Mac", (process,), directory=steps)
+        return process, reachable
+
+    def test_eligibility_waits_for_the_mac_before_starting_the_runner(self) -> None:
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "needs macOS", "--no-cache")
         self.assertEqual(self.runner_events(), [])
+        reachable.touch()
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
-        self.assertEqual(self.last_call()["mac"], "declined")
-        self.assertEqual(self.last_call()["mac_reason"], "unreachable")
-        self.assertEqual(self.last_call()["mac_s"], 0)
-        self.assertEqual(self.routing_record()["target"], "")
+        self.assertEqual(self.last_call()["mac"], "passed_full")
+        self.assertEqual(self.last_call()["mac_reason"], "")
+        self.assertEqual(self.last_call()["mac_s"], 3.25)
+        self.assertEqual(self.routing_record()["target"], "mac")
 
     def write_backoff(self) -> Path:
         """Mark the Mac as unreachable a short time ago, as a failed probe does."""
@@ -493,16 +548,21 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.routing_record()["target"], "mac")
 
-    def test_backoff_with_a_failed_fresh_probe_refuses_as_unreachable(self) -> None:
+    def test_backoff_waits_after_a_failed_probe_until_the_mac_answers(self) -> None:
         backoff = self.write_backoff()
-        self.write_executable(self.bin_directory / "ssh", '#!/bin/sh\nexit 255\n')
-        result = self.routing_result()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "needs macOS", "--no-cache")
         self.assertTrue(backoff.exists())
+        failed_probes = (self.runner_state / "failed-ssh-probes").read_text().splitlines()
+        self.assertIn(["mac", "true"], [probe.split()[-2:] for probe in failed_probes])
         self.assertEqual(self.runner_events(), [])
+        reachable.touch()
+        write_text_atomic(backoff, "0\n")
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
-        self.assertEqual(self.last_call()["mac_reason"], "unreachable")
+        self.assertEqual(self.last_call()["mac_reason"], "")
 
     def test_mac_failure_keeps_runner_status(self) -> None:
         result = self.mac_result(extra={
@@ -529,18 +589,21 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
 
-    def test_current_eligibility_refuses_even_with_a_cached_mac_pass(self) -> None:
+    def test_current_eligibility_waits_before_reusing_a_cached_mac_pass(self) -> None:
         passed = self.verify("test", "sample", "--mac", "why", extra={
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
         self.clear_observations()
-        self.write_executable(self.bin_directory / "ssh", '#!/bin/sh\nexit 255\n')
-        refused = self.verify("test", "sample", "--mac", "why")
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("the Mac cannot be reached", refused.stderr)
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "why")
+        self.assertEqual(self.runner_events(), [])
+        reachable.touch()
+        reused = self.finish_verify(process)
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertNotIn("the Mac cannot be reached", reused.stderr)
+        self.assertIn("PASS (recorded)", reused.stdout)
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
-        self.assertEqual(self.last_call()["mac_reason"], "unreachable")
+        self.assertEqual(self.last_call()["outcome"], "reused")
 
     def test_mac_pass_published_during_placement_takes_no_run_slot(self) -> None:
         passed = self.verify("test", "sample", "--mac", "why", extra={
@@ -622,18 +685,48 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
 
     def test_term_during_busy_wait_stops_every_child(self) -> None:
         self.route_waits_through_sleep()
-        process = self.start_verify("test", "sample", "--mac", "why", extra={
-            "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
-            "TEST_PAUSE_ROUTING_SLEEP": "1"})
-        self.addCleanup(self.stop_verify, process)
-        self.wait_for_path(self.runner_state / "routing-sleep", (process,))
-        process.send_signal(signal.SIGTERM)
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(process.returncode, 143, output + errors)
-        self.assertEqual(self.last_call()["outcome"], "interrupted")
-        self.assertEqual(self.last_call()["status"], 143)
-        self.assertEqual(self.local_runs(), [])
-        self.assert_nothing_outlives(guardian=process.session_id)
+        admission = caller_admission(self, self.root, self.environment)
+        controls = caller_provider_controls(self, admission)
+        filter_reply = admission.server.reply_filter
+
+        def give_outage_refusal(reply: wire.Reply) -> wire.Reply:
+            # The queue can close an offer with the same reason when it records an outage.
+            if (isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.PlacementResourceWait)
+                    and reply.wait.reason == placement.MAC_OUTAGE_WAIT):
+                reason = reply.wait.reason
+                return wire.DispatchStatus(placement.UnknownAssignment(reply.episode, ""),
+                    placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason,
+                    placement.RetryAt(0))
+            return filter_reply(reply)
+
+        with mock.patch.object(admission.server, "reply_filter", new=give_outage_refusal):
+            for refusal, expected in (("busy", "busy"), ("retry deadline has not passed", "busy"),
+                                      (placement.MAC_OUTAGE_WAIT, "unreachable")):
+                with self.subTest(refusal=refusal):
+                    self.clear_observations()
+                    sleeping = self.runner_state / "routing-sleep"
+                    sleeping.unlink(missing_ok=True)
+                    if refusal != "busy":
+                        controls.set_host("mac", placement.TemporaryExclusion(refusal))
+                    process = self.start_verify("test", "sample", "--mac", "why", extra={
+                        "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
+                        "TEST_PAUSE_ROUTING_SLEEP": "1"})
+                    self.addCleanup(self.stop_verify, process)
+                    self.wait_for_path(sleeping, (process,))
+                    process.send_signal(signal.SIGTERM)
+                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(process.returncode, 143, output + errors)
+                    call = self.last_call()
+                    self.assertEqual(call["outcome"], "interrupted")
+                    self.assertEqual(call["status"], 143)
+                    self.assertEqual(self.local_runs(), [])
+                    self.assert_nothing_outlives(guardian=process.session_id)
+                    if refusal != "busy":
+                        self.assertEqual(self.runner_events(), [])
+                        self.assertEqual(call["mac_reason"], expected)
+                        parsed = offload_record(call["mac"], call["mac_reason"], call["local_reason"],
+                                               call["mac_s"], call["outcome"])
+                        self.assertIsInstance(parsed, OffloadDeclined)
 
     def test_missing_runner_refuses_instead_of_running_locally(self) -> None:
         self.runner.unlink()

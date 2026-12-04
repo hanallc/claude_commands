@@ -26,7 +26,7 @@ from dataclasses import fields, replace
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast, final, override
+from typing import IO, TYPE_CHECKING, cast, final, override
 from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
@@ -1156,12 +1156,13 @@ if sys.stdin.read(1) != "\\n":
 print("build_folder_cleared", flush=True)
 """
 
-        def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, text: bool) -> subprocess.Popen[bytes]:
+        def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, stderr: int | IO[bytes],
+                         text: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(arguments[0], "ssh")
             self.assertEqual(shlex.split(arguments[-1])[2:5], ["hold-offload-folder", "mac", "hana"])
             self.assertFalse(text)
             return START_SUBPROCESS([sys.executable, "-I", "-S", "-c", holder, str(checkout)],
-                                    cwd=self.root, stdin=stdin, stdout=stdout)
+                                    cwd=self.root, stdin=stdin, stdout=stdout, stderr=stderr)
 
         def complete_claim(controller: offload.ProcessController, arguments: Sequence[str],
                            attempt: offload.LocalClaimAttempt) -> None:
@@ -2881,7 +2882,13 @@ if not {drop_clearance!r}:
                 _ = ssh.write_text(source)
                 result = self.command()
                 issue = "invalid" if reply.endswith("\n") else "incomplete"
-                self.assert_declined(result, f"the remote host sent an {issue} build folder refusal")
+                self.assertEqual(result.returncode, 75, result.stdout)
+                self.assertTrue(result.stdout.endswith(
+                    f"mac_test: not running on the Mac (the remote host sent an {issue} build folder refusal (SSH exited 0))\n"),
+                    result.stdout)
+                self.assertNotIn("mac_test: running on the Mac", result.stdout)
+                self.assert_wire("declined", "state")
+                self.assertFalse(self.claim_file.exists())
                 self.assertEqual(self.events_for("rsync"), [])
 
     @contextmanager
