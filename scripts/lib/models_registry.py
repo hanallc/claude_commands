@@ -137,11 +137,7 @@ class LaunchSettings(NamedTuple):
 
 
 class InvalidModelRegistryValue(ValueError):
-    """The registry contains or would receive an invalid model value."""
-
-
-class RegistryResolverFailed(OSError):
-    """The shell could not load the registry or return a settings record."""
+    """The registry data or a candidate model value is invalid."""
 
 
 def codex_model_arguments(settings: LaunchSettings) -> list[str]:
@@ -377,7 +373,7 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
                       arguments: list[str], context: str, *,
                       validation_error: type[ValueError] = InvalidModelRegistryValue) -> LaunchSettings:
     if "\0" in configuration.text:
-        raise RegistryResolverFailed(f"{configuration.path}: the model registry contains a NUL byte")
+        raise InvalidModelRegistryValue(f"{configuration.path}: the model registry contains a NUL byte")
     result = subprocess.run(
         ["bash", "-c", 'source "$1" || exit 2; IFS= read -r -d "" table; _models_table_load "$table" || exit 2; '
          + '{ ' + resolver + '; } && '
@@ -390,7 +386,7 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
     if result.returncode == 1:
         raise validation_error(result.stderr.strip() or f"invalid launch settings for {context}")
     if result.returncode or len(values) != 4 or kind not in ("claude", "codex") or not values[1]:
-        raise RegistryResolverFailed(result.stderr.strip() or f"invalid launch settings for {context}")
+        raise InvalidModelRegistryValue(result.stderr.strip() or f"invalid launch settings for {context}")
     if result.stderr:
         print(result.stderr, end="", file=sys.stderr)
     return LaunchSettings(kind, values[1], values[2], values[3])

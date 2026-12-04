@@ -168,8 +168,8 @@ Bash loads that table with `_models_table_load` and runs the real `agents_resolv
 The child environment sets `MODELS_CONFIG_TIER_ONLY=1`, so this path never synchronizes the Codex catalog.
 The result is four lines: family, model, effort, and service tier.
 A rejected model or effort raises `ValueError`.
-A table load failure or an invalid settings record raises `RegistryResolverFailed`, an `OSError`.
-A missing registry raises `OSError` before Bash starts.
+A NUL byte, a table load failure, or an invalid settings record raises `InvalidModelRegistryValue`, a `ValueError`.
+A missing registry or a missing Bash executable raises `OSError`.
 
 ### Claude family resolution
 

@@ -29,6 +29,7 @@ from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, machines, operation_deadline, process_start as process_probe, unit_runs
+from scripts.lib.models_registry import OPERATION_ENVIRONMENT
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_identity, session_records
 from scripts.message.relay_identity import relay_senders_directory
@@ -39,6 +40,23 @@ from scripts.production.staff_test_support import (
 from scripts.agents import inventory, pane_record, stop_results, stop_resume, worker_lifecycle
 from scripts.whoami import account, agent_accounts, note_file
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
+
+
+class ProducerInventoryTests(unittest.TestCase):
+    def test_producer_inventory_excludes_a_producer_when_the_registry_contains_a_nul_byte(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        registry = home / "models.conf"
+        _ = registry.write_text("[producers]\nfixture=claude:opus:high\n# Damaged registry\0\n", encoding="utf-8")
+        identity = staff.StaffId("fixture")
+        producer = staff.StaffRow(identity, "producer", "fixture", staff.STAFF_ROOT, current_session=identity)
+        output = io.StringIO()
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), OPERATION_ENVIRONMENT[0]: ""}),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((producer,))),
+              accounts.settings_report_scope(), redirect_stderr(output)):
+            self.assertEqual(accounts.producer_upkeep_members(), ())
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"accounts: anomaly: fixture: {registry}: the model registry contains a NUL byte",
+        ])
 
 
 class SingleSessionMoveNoticeTests(unittest.TestCase):
