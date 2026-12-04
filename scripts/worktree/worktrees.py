@@ -74,7 +74,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
-    from scripts.lib import land_main, scratch
+    from scripts.lib import land_main, removal_guard, scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -314,14 +314,15 @@ def _target_matches(target: Path, output: Path) -> bool:
 
 
 def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = True,
-                       output_parent: int | None = None) -> None:
+                       output_parent: int | None = None,
+                       checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output and repair the checkout's target link."""
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
-        _link_with_previous_target(checkout, output, target)
+        _link_with_previous_target(checkout, output, target, checked_root=checked_root)
         return
     if output_parent is None:
-        ensure_output_folder(output)
+        ensure_output_folder(output, checked_root=checked_root)
     else:
         _mkdir_output(output, output_parent)
     if _target_matches(target, output):
@@ -383,9 +384,12 @@ def _saved_targets(checkout: Path) -> tuple[Path, ...]:
     return ()
 
 
-def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> None:
+def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *,
+                               checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Use or retain the previous target while holding the output lock."""
     target = checkout / "target"
+    if checked_root is not None:
+        checked_root.recheck()
     git_exclude.ensure_excluded(checkout, "/target")
     with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent, ExitStack() as locks:
         try:
@@ -402,6 +406,8 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> 
         build_folder_lock.mark_lock(descriptor)
         if not build_folders.allocation_parent_current(output, parent):
             raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
+        if checked_root is not None:
+            checked_root.recheck()
         _mkdir_output(output, parent)
         if stat.S_ISDIR(previous.lstat().st_mode):
             # A stop between the rename and the link leaves the checkout with no target.
@@ -458,16 +464,24 @@ def _mkdir_output(output: Path, parent: int) -> None:
             raise ValueError(f"{output}: expected a real output folder") from None
 
 
-def ensure_output_folder(output: Path) -> None:
+def ensure_output_folder(output: Path, *, checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output under the current parent without following links."""
     for _attempt in range(2):
+        if checked_root is not None:
+            checked_root.recheck()
         with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+            if checked_root is not None:
+                checked_root.recheck()
+                if not build_folder_lock.parent_current(output, parent):
+                    raise FileNotFoundError(f"{output}: the build folder parent changed")
             try:
                 _mkdir_output(output, parent)
             except FileNotFoundError:
                 if build_folder_lock.parent_current(output, parent):
                     raise
                 continue
+            if checked_root is not None:
+                checked_root.recheck()
             if build_folder_lock.parent_current(output, parent):
                 return
     raise FileNotFoundError(f"{output}: the build folder parent changed")
@@ -1074,14 +1088,22 @@ def create_checkout(path: Path, source: Path,
                     owner: str = "", merge_branch: str = "", allow_empty: bool = False,
                     allow_existing: bool = False, fixed_base: bool = False,
                     use_recorded_branch: bool = False, record_adoption: bool = False,
-                    carry_envrc_permission: bool = False) -> Path:
+                    carry_envrc_permission: bool = False,
+                    planned_root: removal_guard.CheckedBuildRoot | removal_guard.MissingBuildRoot | None = None) -> Path:
     """Finish a recorded checkout or make one through the shared allocator.
 
     Unit admission opts in to setting up and recording an existing checkout.
     """
     path = path.absolute()
     repo = main_checkout(source)
-    with move_lock():
+    with move_lock(), ExitStack() as allocation:
+        checked_root = None
+        if planned_root is not None:
+            from scripts.lib.removal_guard import MissingBuildRoot
+
+            checked_root = planned_root.create() if isinstance(planned_root, MissingBuildRoot) else planned_root
+            checked_root.recheck()
+            allocation.enter_context(build_folders.use_build_root(checked_root.path))
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1105,7 +1127,7 @@ def create_checkout(path: Path, source: Path,
                         raise ValueError(f"{path}: adoption requires a worktree output assignment")
                     output = checked_output(layout)
                     base = checkout_base(path, "HEAD")
-                    ensure_target_link(path, output)
+                    ensure_target_link(path, output, checked_root=checked_root)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
                     write_record(replace(record, layout=layout))
                 return path
@@ -1117,7 +1139,7 @@ def create_checkout(path: Path, source: Path,
             updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
             if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
                 output = checked_output(layout)
-                ensure_target_link(path, output)
+                ensure_target_link(path, output, checked_root=checked_root)
             if updated != record:
                 write_record(updated)
             return path
@@ -1144,7 +1166,7 @@ def create_checkout(path: Path, source: Path,
             record = replace(record, stage=MakeStage.MAKING)
             write_record(record)
         _finish_checkout(path, source, branch, replace(record, owner=owner, merge_branch=merge_branch),
-                         registered=registered)
+                         registered=registered, checked_root=checked_root)
     if carry_envrc_permission:
         _allow_copied_envrc(source, path)
     return path
@@ -1168,7 +1190,8 @@ def pending_checkout(path: Path, source: Path, branch: str) -> bool:
 
 def _finish_checkout(path: Path, source: Path,
                      branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
-                     record: WorktreeRecord, *, registered: bool) -> None:
+                     record: WorktreeRecord, *, registered: bool,
+                     checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Finish a saved make without replacing its checkout."""
     repo = Path(record.repo)
     try:
@@ -1183,11 +1206,13 @@ def _finish_checkout(path: Path, source: Path,
                 branch = build_folders.ExistingWorktreeBranch(record.branch)
             elif isinstance(branch, build_folders.NewWorktreeBranch):
                 branch = replace(branch, start_point=record.base)
+            if checked_root is not None:
+                checked_root.recheck()
             _ = build_folders.create_build_folder(
                 build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
-            ensure_target_link(path, layout.output)
+            ensure_target_link(path, layout.output, checked_root=checked_root)
         write_record(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
@@ -1255,9 +1280,17 @@ def _allow_copied_envrc(source: Path, checkout: Path) -> None:
     print(f"make: .envrc not allowed. Run direnv allow {shlex.quote(str(checkout))}", file=sys.stderr)
 
 
-def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource) -> Path:
+@dataclass(frozen=True)
+class CheckedWorktreePaths:
+    checkout: Path
+    layout: RecordedWorktreeOutput
+    build_root: removal_guard.CheckedBuildRoot | removal_guard.MissingBuildRoot
+
+
+def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource, *,
+         checked_paths: CheckedWorktreePaths | None = None) -> Path:
     """Make a named worktree from the selected source."""
-    path = build_folders.worktree_path(repo, unit, short_name)
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
@@ -1273,10 +1306,12 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
         if refusal:
             raise Refused(1, f"make_worktree: {refusal}")
+    layout = checked_paths.layout if checked_paths is not None else output_record(repo, unit, short_name)
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
-                           output_record(repo, unit, short_name), owner=owner, merge_branch=merge_branch,
+                           layout, owner=owner, merge_branch=merge_branch,
                            fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
-                           carry_envrc_permission=True)
+                           carry_envrc_permission=True,
+                           planned_root=checked_paths.build_root if checked_paths is not None else None)
 
 
 def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, retain_record: bool = False,

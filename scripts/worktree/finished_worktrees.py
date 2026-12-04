@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folders, git_files, process_start
+from scripts.lib import build_folders, git_files, process_start, removal_guard
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 
@@ -282,17 +282,25 @@ def main(arguments: list[str]) -> int:
         return 2
     repo, unit, short_name = arguments
     try:
-        destination = build_folders.worktree_path(repo, unit, short_name).resolve()
+        checkout = build_folders.worktree_path(repo, unit, short_name)
         source = worktree_records.main_checkout_for_word(repo)
         snapshot = worktrees.staff_record()
-        finished = finished_worktrees(source, destination, unit, snapshot)
+        finished = finished_worktrees(source, checkout.resolve(), unit, snapshot)
         if not finished:
-            print(worktrees.make(repo, unit, short_name, snapshot))
+            root = build_folders.build_root()
+            with build_folders.use_build_root(root):
+                layout = worktrees.output_record(repo, unit, short_name)
+            guard = removal_guard.read(build_top=root, allow_missing_root=True)
+            if guard.match_planned_path(layout.output) is not removal_guard.Form.SHORT:
+                raise removal_guard.Refused(removal_guard.RefusalReason.UNMATCHED_FORM, str(layout.output))
+            paths = worktrees.CheckedWorktreePaths(checkout, layout, guard.build_root)
+            print(worktrees.make(repo, unit, short_name, snapshot, checked_paths=paths))
             return 0
     except worktree_records.Refused as error:
         print(error, file=sys.stderr)
         return error.code
-    except (OSError, ValueError, KeyError, staff.StaffRefused, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, staff.StaffRefused, removal_guard.Refused,
+            subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
     print(f"{unit} has finished worktrees.", *finished, sep="\n", file=sys.stderr)

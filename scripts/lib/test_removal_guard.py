@@ -20,7 +20,7 @@ from unittest import mock
 from scripts.build_targets.target_config import SshTarget
 from scripts.buildlog import repository
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, cargo_output, removal_guard, scratch, session_move
+from scripts.lib import build_folders, cargo_output, conf, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -96,7 +96,7 @@ class RemovalGuardTests(unittest.TestCase):
             rows.append({
                 "id": f"22222222-2222-4222-8222-{index:012d}", "parent": showrunner,
                 "kind": "unit", "name": unit, "unit_type": "direct",
-                "worktree": {"machine": "natedev", "path": str(worktree), "state": "present"},
+                "worktree": {"machine": conf.local_host_key_name(), "path": str(worktree), "state": "present"},
             })
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
         other = self.fixture / "other-repository"
@@ -132,10 +132,10 @@ class RemovalGuardTests(unittest.TestCase):
             {"id": showrunner, "parent": None, "kind": "showrunner", "name": "tools"},
             {"id": "22222222-2222-4222-8222-222222222222", "parent": showrunner,
              "kind": "unit", "name": "aws", "former_names": ["aws-unit"],
-             "worktree": {"machine": "natedev", "path": str(self.home / "aws"), "state": "present"}},
+             "worktree": {"machine": conf.local_host_key_name(), "path": str(self.home / "aws"), "state": "present"}},
         ]
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
-        with (mock.patch.object(removal_guard, "git_common_dir", return_value=str(self.home / ".git")),
+        with (mock.patch.object(removal_guard, "_registered_common_directory", return_value=self.home / ".git"),
               mock.patch.object(removal_guard, "word_from_git_directory", return_value="sample")):
             names = removal_guard.known_names()
         self.assertIn("aws-unit", names.units)
@@ -144,6 +144,80 @@ class RemovalGuardTests(unittest.TestCase):
         guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root, names=names)
         with guard.check(output) as checked:
             self.assertIs(checked.form, removal_guard.Form.SHORT)
+
+    def test_repository_names_use_only_local_staff_evidence(self) -> None:
+        staff_file = self.fixture / "staff.json"
+        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
+        _ = write_config_fixture(self.fixture / "machines.conf")
+        _ = write_config_fixture(self.fixture / "copies.conf", "git_timeout_seconds=5\n")
+        main = self.home / "claude"
+        foreign = self.home / "foreign"
+        for checkout in (main, foreign):
+            checkout.mkdir()
+            for args in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{checkout.name}.git")):
+                _ = subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, timeout=5)
+        doc = main / "production.md"
+        _ = doc.write_text("# Production\n")
+        runner = "33333333-3333-4333-8333-333333333333"
+        rows: list[dict[str, object]] = [
+            {"id": runner, "parent": None, "kind": "showrunner", "name": "tools",
+             "doc": {"machine": "mac", "path": str(doc), "state": "live"}},
+        ]
+        for index, path in enumerate((self.home / "resources", foreign), start=1):
+            rows.append({
+                "id": f"22222222-2222-4222-8222-{index:012d}", "parent": runner,
+                "kind": "unit", "name": path.name, "unit_type": "direct",
+                "worktree": {"machine": "natedev", "path": str(path), "state": "present"},
+            })
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
+        with (mock.patch.object(conf, "local_host_key_name", return_value="nates-macbook-pro-2023"),
+              mock.patch.object(removal_guard, "_registered_common_directory") as worktree_evidence,
+              mock.patch.object(subprocess, "run", wraps=subprocess.run) as commands):
+            names = removal_guard.known_names()
+            doc.unlink()
+            missing = removal_guard.known_names()
+        worktree_evidence.assert_not_called()
+        commands.assert_called_once()
+        self.assertEqual(commands.call_args.args[0][:3], ["git", "--git-dir", str(main / ".git")])
+        self.assertEqual(names.repositories, frozenset({"claude"}))
+        self.assertEqual(names.mac_mirror_repositories, {"claude": "claude"})
+        self.assertEqual(missing.repositories, frozenset())
+
+    def test_legacy_staff_document_requires_a_registered_linked_worktree(self) -> None:
+        staff_file = self.fixture / "staff.json"
+        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
+        _ = write_config_fixture(self.fixture / "machines.conf")
+        _ = write_config_fixture(self.fixture / "copies.conf", "git_timeout_seconds=5\n")
+        main = self.home / "claude"
+        main.mkdir()
+        worktree = self.home / "production"
+        environment = fixture_git_environment(self.fixture)
+        for args in (
+            ("init", "-q"),
+            ("remote", "add", "origin", "https://example.invalid/claude.git"),
+            ("commit", "-q", "--allow-empty", "-m", "Create the fixture"),
+            ("worktree", "add", "-q", "--detach", str(worktree)),
+        ):
+            _ = subprocess.run(["git", "-C", str(main), *args], env=environment, check=True,
+                               capture_output=True, timeout=5)
+        doc = worktree / "production.md"
+        _ = doc.write_text("# Production\n")
+        copy = self.home / "unregistered"
+        _ = shutil.copytree(worktree, copy)
+        runner = "33333333-3333-4333-8333-333333333333"
+        for document, approved in ((doc, True), (copy / doc.name, False)):
+            rows = [
+                {"id": runner, "parent": None, "kind": "showrunner", "name": "tools",
+                 "doc": {"machine": "mac", "path": str(document), "state": "live"}},
+                {"id": "22222222-2222-4222-8222-222222222222", "parent": runner,
+                 "kind": "unit", "name": "resources", "unit_type": "direct",
+                 "worktree": {"machine": "natedev", "path": str(main), "state": "present"}},
+            ]
+            _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
+            with (self.subTest(document=document),
+                  mock.patch.object(conf, "local_host_key_name", return_value="nates-macbook-pro-2023")):
+                names = removal_guard.known_names()
+                self.assertEqual(names.repositories, frozenset({"claude"} if approved else ()))
 
     def test_whole_folder_removal_keeps_symlink_targets(self) -> None:
         keep = self.home / "keep"
@@ -272,6 +346,21 @@ class RemovalGuardTests(unittest.TestCase):
         with self.assertRaises(removal_guard.Refused) as refused:
             _ = guard.match_planned_path(planned)
         self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+
+    def test_planned_form_accepts_missing_root_and_refuses_a_link_above_it(self) -> None:
+        parent = self.fixture / "missing"
+        root = parent / "build"
+        target = root / "sample/unit/short"
+        _ = self.config.write_text(f"removal.path_templates={root}/<repo>/<unit>/<short>\n")
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"),), build_top=root,
+                                   names=self.names, allow_missing_root=True)
+        self.assertIs(guard.match_planned_path(target), removal_guard.Form.SHORT)
+        self.assertFalse(parent.exists())
+        parent.symlink_to(self.home, target_is_directory=True)
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = guard.match_planned_path(target)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        self.assertFalse((self.home / "build").exists())
 
     def test_planned_mac_mirror_uses_the_configured_root(self) -> None:
         root = self.home / "configured/mirror"

@@ -356,8 +356,9 @@ class SweepCase(unittest.TestCase):
         self.assertEqual(list(self.review.rows), list(targets))
         self.assertTrue(all(not row.fingerprint for row in self.review.rows.values()))
         if targets:
+            root = removal_guard.CheckedBuildRoot(self.output_root, removal_guard.identity(self.output_root.stat()))
             guard = removal_guard.RemovalGuard(
-                self.build_home, self.output_root, removal_guard.identity(self.output_root.stat()),
+                self.build_home, root,
                 frozenset(), (removal_guard.Form.SHORT,), removal_guard.KnownNames(frozenset(), frozenset()),
                 removal_guard.Mounts(frozenset(), frozenset()),
             )
@@ -1525,6 +1526,7 @@ class ReclamationTests(SweepCase):
         guard = self.guard(self.output_root)
         plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
         with guard.check(folder) as checked:
+            device = checked.root_identity[0]
             stamp = removal_guard.fingerprint(folder, checked)
             _ = plan.add_checked(checked, 0, "idle build folder", stamp)
 
@@ -1534,7 +1536,7 @@ class ReclamationTests(SweepCase):
         def fstat_with_different_device(descriptor: int) -> os.stat_result:
             info = fstat(descriptor)
             if os.path.samestat(info, folder_info):
-                return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                return os.stat_result((info.st_mode, info.st_ino, device + 1, *info[3:]))
             return info
 
         with (mock.patch.object(os, "fstat", side_effect=fstat_with_different_device),

@@ -12,7 +12,7 @@ from typing import override
 from unittest import mock
 
 from scripts.buildlog import repository
-from scripts.lib import removal_guard
+from scripts.lib import conf, removal_guard
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -45,7 +45,7 @@ class SharedGitDirectoryTests(unittest.TestCase):
             {"id": showrunner, "parent": None, "kind": "showrunner", "name": "claude"},
             {"id": "22222222-2222-4222-8222-222222222222", "parent": showrunner,
              "kind": "unit", "name": "resources", "unit_type": "direct",
-             "worktree": {"machine": "natedev", "path": str(worktree), "state": "present"}},
+             "worktree": {"machine": conf.local_host_key_name(), "path": str(worktree), "state": "present"}},
         ]
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
         self.assertEqual(removal_guard.known_names().repositories, frozenset({"claude"}))
