@@ -77,6 +77,10 @@ class GateControllerCleanupUnconfirmed(GateControllerStopFailed):
     """The invocation ended without a matching cleanup receipt."""
 
 
+class ControllerCleanupFailedAfterSliceEnd(GateControllerStopFailed):
+    """The local slice ended before a controller cleanup failed."""
+
+
 class SliceRelease(Enum):
     COMPLETE = auto()
     POPULATED = auto()
@@ -654,11 +658,15 @@ def _check_saved_slice(scope: RunSliceIdentity) -> None:
 
 
 def slice_has_ended(scope: RunSliceIdentity) -> bool:
-    """Use the kernel event for the full run slice."""
+    """Check the local slice and its controller records."""
+    return slice_processes_have_ended(scope) and not _gate_controller_records(scope["unit"])
+
+
+def slice_processes_have_ended(scope: RunSliceIdentity) -> bool:
+    """Use the kernel event to check the local slice."""
     with suppress(_SliceRemoved), _slice_events(scope) as (_, descriptor):
-        if not _slice_is_empty(scope, descriptor):
-            return False
-    return not _gate_controller_records(scope["unit"])
+        return _slice_is_empty(scope, descriptor)
+    return True
 
 
 @contextmanager
@@ -769,7 +777,15 @@ def _slice_ends_on(scope: RunSliceIdentity, descriptor: int, deadline: float) ->
 def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
     """Send TERM, then kill the slice if it stays populated through the grace period."""
     _stop_slice_processes(run_slice, grace, kill_grace)
-    stop_gate_controllers(run_slice)
+    finish_slice_controllers(run_slice)
+
+
+def finish_slice_controllers(run_slice: RunSliceIdentity) -> None:
+    """Stop the controllers after the caller confirms the local slice ended."""
+    try:
+        stop_gate_controllers(run_slice)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ControllerCleanupFailedAfterSliceEnd(str(error)) from error
 
 
 def _controller_stop_seconds(run_slice: RunSliceIdentity) -> float:
@@ -844,6 +860,17 @@ def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
     if stopped.returncode != 0:
         raise SliceStopFailed(f"systemctl stop exited {stopped.returncode}: {stopped.stderr.strip()}")
     return SliceRelease.COMPLETE
+
+
+def retry_slice_release(run_slice: RunSliceIdentity) -> SliceRelease:
+    """Retry controller cleanup and release after the local slice ends."""
+    try:
+        if not slice_processes_have_ended(run_slice):
+            return SliceRelease.POPULATED
+    except _SliceIdentityChanged:
+        return SliceRelease.COMPLETE
+    finish_slice_controllers(run_slice)
+    return release_slice(run_slice)
 
 
 def stop_group(leader: ProcessLifetime, number: int) -> None:

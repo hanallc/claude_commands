@@ -845,7 +845,11 @@ The added wait lets a merge batch roll back and a gate step stop its AWS unit be
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
 The record stays running until the supervisor or recovery can confirm that the slice is empty.
+If cleanup cannot confirm the local slice is empty after command exit, the caller receives one error notice.
 The supervisor saves the exit code and cleanup intent before it releases the watcher.
+If controller cleanup fails after the local slice ends, the run record saves the cleanup error with the command exit code.
+The supervisor or reaper delivers the normal result with one `Cleanup error:` line and marks the run finished.
+The controller record stays in place. A later start retries cleanup through the failed slice stop index.
 The run record saves `finished_at` when it records the confirmed end of the slice.
 The caller saves the stop commit before it sends a signal. The stop commit is final.
 Recovery syncs the record directory before it signals a slice for a saved stop commit.

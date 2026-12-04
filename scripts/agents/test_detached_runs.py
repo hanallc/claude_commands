@@ -2386,7 +2386,7 @@ sys.exit(1)
                     _ = descriptors.callback(os.close, write)
                     return read
 
-                def send(_descriptor: int, number: int) -> None:
+                def send_term_signal(_descriptor: int, number: int) -> None:
                     nonlocal interrupted
                     if number == signal.SIGKILL:
                         self.assertIn(outcome, ("Builds KILL", "gate joins after the KILL check"))
@@ -2476,7 +2476,7 @@ sys.exit(1)
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
-                      patch.object(signal, "pidfd_send_signal", side_effect=send) as send_term,
+                      patch.object(signal, "pidfd_send_signal", side_effect=send_term_signal) as send_term,
                       patch.object(os, "write", side_effect=write_kill),
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as stderr):
@@ -2586,7 +2586,8 @@ sys.exit(1)
                     if outcome in ("natural", "unreadable"):
                         if outcome == "unreadable":
                             events.unlink()
-                        with patch.object(detached_runs, "_run", return_value=0):
+                        with (patch.object(detached_runs, "_run", return_value=0),
+                              patch.object(send, "send", return_value=send.Result("queued", "private fixture")) as notice):
                             status = detached_runs.main(["supervise", str(path)])
                         self.assertEqual(status, 0 if outcome == "natural" else 1)
                         if outcome == "natural":
@@ -2601,6 +2602,7 @@ sys.exit(1)
                             self.assertIs(saved["slice_cleanup_pending"], True)
                             self.assertNotIn("finished_at", saved)
                             self.assertIn("cannot read cgroup.events", stderr.getvalue())
+                            notice.assert_called_once_with(ANY)
                             self.assertNotIn("scope_error", saved)
                             self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
                             self.assertEqual(self.sent, [])
@@ -2675,6 +2677,119 @@ sys.exit(1)
                                 self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
                 self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
                 self.sent.clear()
+
+    def record_slice_with_broken_controller(self) -> tuple[Path, Path, Path]:
+        path, cgroups, events = self.record_populated_slice()
+        runtime = self.root / "runtime"
+        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}))
+        _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", cgroups))
+        _ = self.enterContext(patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups))
+        manager = SimpleNamespace(run=MagicMock(return_value=subprocess.CompletedProcess[str]([], 0, "", "")))
+        _ = self.enterContext(patch.object(process_stop, "subprocess", manager))
+        _ = events.write_text("populated 0\n")
+        registry = runtime / "claude-gate-controllers" / events.parent.name
+        registry.mkdir(parents=True)
+        target = self.root / "gate" / "fixture.controller"
+        target.parent.mkdir()
+        _ = target.write_text("{}", encoding="utf-8")
+        link = registry / target.name
+        link.symlink_to(target)
+        return path, events, link
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_controller_cleanup_error_delivers_the_exit_and_keeps_the_controller_for_retry(self) -> None:
+        path, events, link = self.record_slice_with_broken_controller()
+        # The done message is for success. The caller still receives the cleanup error.
+        self.update_record(path, done_message_file=str(self.root / "done.txt"))
+        with patch.object(detached_runs, "_run", return_value=7):
+            saved = self.supervise(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 7))
+        self.assertTrue(saved.get("finished_at"))
+        self.assertNotIn("slice_cleanup_pending", saved)
+        self.assertEqual(saved.get("completion_cleanup_failure"), {
+            "kind": "controller-cleanup-failed", "error": f"{link.resolve()}: invalid gate controller record",
+        })
+        (result,) = self.sent
+        self.assertIn("Result: FAIL (exit 7)", result)
+        self.assertIn("Cleanup error: ", result)
+        self.assertEqual(result.count("Cleanup error:"), 1)
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        self.assertEqual(cast(object, json.loads(index.read_text())), [saved.get("command_slice")])
+        self.assertTrue(link.is_symlink())
+
+        # Repair the private controller record and let the next start retry cleanup.
+        _ = link.write_text(json.dumps({"unit": "cloud-gate-" + "0" * 32, "timeout": 1,
+                                      "folder": str(link.resolve().parent), "slice": events.parent.name}))
+        with (patch.object(process_stop, "read_user_unit", return_value=process_stop.UserUnitReading(
+                  process_stop.UserUnitState.ENDED, "", "")),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker())):
+            self.start(["next command"])[0].assert_called_once()
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(index.read_text(), "[]\n")
+        self.assertEqual(self.sent, [result])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_reap_delivers_saved_controller_cleanup_error_once(self) -> None:
+        path, _, link = self.record_slice_with_broken_controller()
+        with (patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "deliver_in_fresh_process", side_effect=SystemExit("supervisor lost")),
+              self.assertRaisesRegex(SystemExit, "supervisor lost")):
+            _ = detached_runs.main(["supervise", str(path)])
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual(saved["status"], "running")
+        self.assertIn("completion_cleanup_failure", saved)
+        self.assertEqual(self.sent, [])
+        with patch.object(detached_run_process, "supervises", return_value=False):
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        self.assertEqual(detached_run_record.read_detached_record(path)["status"], "finished")
+        (result,) = self.sent
+        self.assertIn("Result: PASS (exit 0)", result)
+        self.assertIn(f"Cleanup error: {link.resolve()}: invalid gate controller record", result)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_reap_saves_a_controller_cleanup_error_after_the_supervisor_exits(self) -> None:
+        path, _, link = self.record_slice_with_broken_controller()
+        self.update_record(path, pid=DEAD_PID, exit_code=3, slice_cleanup_pending=True)
+        self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+        self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 3))
+        self.assertIn("completion_cleanup_failure", saved)
+        (result,) = self.sent
+        self.assertIn("Result: FAIL (exit 3)", result)
+        self.assertIn(f"Cleanup error: {link.resolve()}: invalid gate controller record", result)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_populated_slice_keeps_the_run_open_and_sends_one_cleanup_notice(self) -> None:
+        path, events, link = self.record_slice_with_broken_controller()
+        _ = events.write_text("populated 1\n")
+        (events.parent / "cgroup.kill").touch()
+        notices: dict[str, str] = {}
+
+        def send_notice(options: send.Options) -> send.Result:
+            assert options.once_per_key and options.key is not None and options.text is not None
+            _ = notices.setdefault(options.key, options.text)
+            return send.Result("queued", "private fixture")
+
+        with (patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
+              patch.object(process_stop, "_term_slice"),
+              patch.object(send, "send", side_effect=send_notice),
+              patch.object(detached_run_process, "supervises", return_value=False),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 1)
+            self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        self.assertEqual(list(notices.values()), [
+            f"Cleanup error: the slice remains populated after KILL\nRun {path.stem} remains open.",
+        ])
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("running", 0))
+        self.assertNotIn("finished_at", saved)
+        self.assertNotIn("completion_cleanup_failure", saved)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.sent, [])
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_start_retries_a_failed_slice_stop_after_the_run_files_move(self) -> None:

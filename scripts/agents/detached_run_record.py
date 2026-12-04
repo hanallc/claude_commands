@@ -24,6 +24,13 @@ class StopFields(TypedDict, total=False):
     self_stop: Literal[True]
 
 
+class ControllerCleanupFailure(TypedDict):
+    """A controller cleanup error after the command and local slice end."""
+
+    kind: Literal["controller-cleanup-failed"]
+    error: str
+
+
 class RunRecord(StopFields):
     pending_hold_stop_requests: NotRequired[list[str]]
     run_id: str
@@ -48,6 +55,7 @@ class RunRecord(StopFields):
     completion_after_slice_cleanup: NotRequired[Literal[True]]
     slice_cleanup_pending: NotRequired[Literal[True]]
     slice_leftovers: NotRequired[Literal[True]]
+    completion_cleanup_failure: NotRequired[ControllerCleanupFailure]
     director_dir: str
     done_message_file: str
     # The tree key of cwd at start, "" when unknown; records before 2026-10-21 have none.
@@ -76,6 +84,14 @@ def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
     )
 
 
+def _is_controller_cleanup_failure(value: object) -> TypeGuard[ControllerCleanupFailure]:
+    match value:
+        case {"kind": "controller-cleanup-failed", "error": str()}:
+            return True
+        case _:
+            return False
+
+
 def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
     pane_dispatch = raw.get("pane_dispatch_id")
     match raw:
@@ -100,6 +116,9 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and ("delivered_at" not in raw or type(raw["delivered_at"]) in (int, float))
                     and ("completion_pending" not in raw or isinstance(raw["completion_pending"], bool))
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
+                    and ("completion_cleanup_failure" not in raw or (
+                        "command_slice" in raw and "exit_code" in raw
+                        and _is_controller_cleanup_failure(raw["completion_cleanup_failure"])))
                     and all(key not in raw or raw[key] is True
                             for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
                                         "blocked_notice_accepted", "push_alert_attempted",
