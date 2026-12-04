@@ -3872,7 +3872,7 @@ record_verify_step_plan() {
         read -r VERIFY_PLAN_NUMBER VERIFY_PLAN_TOTAL < "$VERIFY_PLAN_PROGRESS"
     fi
     VERIFY_PLAN_NUMBER=$((${VERIFY_PLAN_NUMBER:-${VERIFY_PLAN_OFFSET:-0}} + 1))
-    local steps_left=$((${VERIFY_STEP_COUNT:-1} - BUILDLOG_VERIFY_POSITION + ${VERIFY_PLAN_FOLLOWUP:-0}))
+    local steps_left=$((${VERIFY_STEP_COUNT:-1} - ${BUILDLOG_VERIFY_POSITION:-1} + ${VERIFY_PLAN_FOLLOWUP:-0}))
     if (( steps_left < 0 )); then steps_left=0; fi
     local needed_total=$((VERIFY_PLAN_NUMBER + ${VERIFY_PLAN_REMAINING:-0} + steps_left))
     if (( ${VERIFY_PLAN_TOTAL:-0} < needed_total )); then VERIFY_PLAN_TOTAL=$needed_total; fi
