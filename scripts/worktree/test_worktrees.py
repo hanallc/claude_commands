@@ -32,7 +32,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
-from scripts.lib import ssh_text
+from scripts.lib import conf_fixture, ssh_text
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.fork_test_support import forked_main
@@ -866,9 +866,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def make_output_fixture(self, build: Path | None = None) -> Path:
         build = self.root / "build" if build is None else build
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
-        host = conf.local_host_key_name()
-        _ = write_config_fixture(config, f"roots.build.{host}={build}\n"
-                                 + f"removal.path_templates.{host}={build}/<repo>/<unit>/<short>\n")
+        _ = write_config_fixture(config, conf_fixture.worktree_build_root_settings(build))
         return build
 
     def next_flat_fixture(self) -> None:

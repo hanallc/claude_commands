@@ -362,6 +362,15 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
         self.assertFalse((self.home / "build").exists())
 
+    def test_planning_requires_live_removal_templates(self) -> None:
+        root = self.fixture / "missing-build"
+        _ = self.config.write_text(f"roots.build={root}\n")
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = removal_guard.read(mount_reader=lambda: (Path("/"),), build_top=root,
+                                   names=self.names, allow_missing_root=True)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNAVAILABLE_ROOTS)
+        self.assertFalse(root.exists())
+
     def test_planned_mac_mirror_uses_the_configured_root(self) -> None:
         root = self.home / "configured/mirror"
         _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/configured/mirror\n")
