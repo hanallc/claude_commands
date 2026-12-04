@@ -8732,6 +8732,7 @@ class RoomAndSlotTests(unittest.TestCase):
     def held_gpu_claim(self, fixture: AdmissionFixture, step: wire.AdmitRequest, state: placement.AssignmentState) -> str:
         """Save the hana-gpu assignment that the step's own process holds, and return its key."""
         from scripts.build_queue.placement_test_support import placement_request
+        from scripts.mac_test import claim_state, mac_test
 
         request = placement_request(fixture)
         scope = request.constraints.candidates[0].destination.scope
@@ -8743,6 +8744,19 @@ class RoomAndSlotTests(unittest.TestCase):
         holder = placement.ClaimHolderIdentity(fixture.server.host, step.owner.pid, step.owner.start_time)
         fixture.server.assignments[key] = records.SavedPlacementAssignment(assignment, state,
             placement.PermissionConsumed(fixture.clock.now()), claim, holder)
+        fixture.server.current_assignments[assignment.episode] = key
+        assert isinstance(scope, claim_state.RepositoryScope)
+        paths = claim_state.state_paths(destination.target)
+        path = mac_test.claim_path(paths, scope)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mac_test.write_json(path, {
+            "claim_id": claim.claim_id, "episode": assignment.episode, "attempt": assignment.attempt,
+            "pid": holder.pid, "proc_start": holder.start_time, "what": "Hana GPU fixture",
+            "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(), "worktree": str(fixture.root),
+            "submitting_session": claim_state.session_id(assignment.session), "repo_name": scope.name,
+            "repo_key": scope.key, "slot": destination.slot, "remote_host": destination.host,
+            "instance_generation": "fixture",
+        })
         return key
 
     def head_waiting_for_room(self, fixture: AdmissionFixture) -> wire.AdmitRequest:
@@ -8771,6 +8785,24 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual([row.pid for row in reply.reading.view.waiting], [head.owner.pid])
             running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
             self.assertEqual(running.step, "build")
+
+    def test_only_the_live_gpu_claim_holder_can_start_local_lint_before_the_head(self) -> None:
+        from scripts.mac_test import claim_state
+
+        with AdmissionFixture() as fixture:
+            head = self.head_waiting_for_room(fixture)
+            mend = fixture.request(need=9 * GIB, step="mend")
+            _ = self.held_gpu_claim(fixture, mend, placement.CurrentAssignment())
+            stranger = fixture.request(need=9 * GIB, step="mend")
+            self.assertIsInstance(fixture.server.handle_request(stranger)[0], wire.Wait)
+            grant = only_admitted(fixture.server.handle_request(mend))
+            fixture.release(grant)
+
+            claim, = claim_state.read_claims(claim_state.state_paths("hana-gpu"))
+            claim.path.unlink()
+            later = fixture.request(owner=mend.owner, need=9 * GIB, step="clippy", episode="repair-after-claim-loss")
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.Wait)
+            self.assertIn(head.episode, fixture.server.waiters)
 
     def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
         from scripts.build_queue import kill_action

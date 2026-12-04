@@ -3959,25 +3959,36 @@ class AdmissionServer:
             waiting.continuation_claim = claim
             claimed.add(owner)
 
-    def _gpu_claim_holders(self) -> dict[tuple[int, str], str]:
+    def _gpu_claim_holders(self, owners: set[wire.Owner]) -> dict[wire.Owner, str]:
         """Map each process on this host that holds a current, consumed Hana GPU claim to the claim's target."""
-        holders: dict[tuple[int, str], str] = {}
-        for saved in self.assignments.values():
+        from scripts.aws_target.hana_placement_adapter import gpu_claim_is_held
+
+        holders: dict[wire.Owner, str] = {}
+        for attempt in self.current_assignments.values():
+            saved = self.assignments.get(attempt)
+            if saved is None or not is_hana_gpu_destination(saved.assignment.destination):
+                continue
             holder = saved.holder
-            if (saved.assignment.destination.provider == "ssh" and isinstance(saved.state, placement.CurrentAssignment)
+            if not isinstance(holder, placement.ClaimHolderIdentity) or holder.host != self.host:
+                continue
+            owner = wire.Owner(holder.pid, holder.start_time)
+            if (owner in owners and isinstance(saved.state, placement.CurrentAssignment)
                     and isinstance(saved.permission, placement.PermissionConsumed)
-                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
-                    and isinstance(self._ssh_transport(saved), HanaGpuNextestTransport)):
-                holders[(holder.pid, holder.start_time)] = saved.assignment.destination.target
+                    and isinstance(saved.terminal_report, placement.NoTerminalReport)
+                    and self._live(owner) and isinstance(self._ssh_transport(saved), HanaGpuNextestTransport)
+                    and gpu_claim_is_held(saved.assignment, holder)):
+                holders[owner] = saved.assignment.destination.target
         return holders
 
     def _mark_gpu_claims(self) -> None:
         """Mark each step whose own process holds a live Hana GPU claim; the mark ends with the claim (List 1142)."""
-        holders = self._gpu_claim_holders() if self.waiters else {}
+        owners = {waiting.request.owner for waiting in self.waiters.values()
+                  if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.LocalPlace)}
+        holders = self._gpu_claim_holders(owners) if owners else {}
         for waiting in self.waiters.values():
             request = waiting.request
-            target = (holders.get((request.owner.pid, request.owner.start_time))
-                      if isinstance(request, wire.AdmitRequest) else None)
+            target = (holders.get(request.owner)
+                      if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.LocalPlace) else None)
             if target is not None:
                 waiting.row["gpu_claim"] = target
             else:

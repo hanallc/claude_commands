@@ -3201,17 +3201,16 @@ Gate runs start with a ranked peak from their host's recorded peaks from the las
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
 
-The GPU trial preparation is a `build` row of its repository, such as `hana`.
-A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
-The request carries no field for this; the service finds the claim by itself on each pass.
-It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
-The assignment's holder must be the step's own process on this host.
-Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
-Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
-It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
-When it starts, its need reduces the room for rows behind it.
-The hand command and the size comparison hold no place, so their preparation waits in the line.
-The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+GPU input preparation uses a `build` row for its repository.
+Hana GPU Verify takes an AWS claim before each compiling step, including local mend and Clippy repair.
+The service checks the current assignment, consumed permission, and saved claim on each pass.
+The local step's process must match the claim holder on this host.
+The service marks the local request with `gpu_claim: "hana-gpu"` while these checks pass.
+The holder skips memory order, room, pressure, start spacing, and local run and GPU slot limits.
+A natedev hold, disk floor, or occupied Cargo folder can still delay the step.
+When the step starts, its need reduces the room for later steps.
+If the claim ends or the owner differs, the local request follows ordinary admission order.
+Hand runs and size comparisons use ordinary admission for input preparation.
 The feed uses the assignment's claim ID to find the GPU trial folder.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
 Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.

@@ -2264,6 +2264,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     run_limit_waiters: dict[str, str] = {}
     first_held_by_run_limit: dict[str, RankedWaiter] = {}
     first_for_folder: dict[placement.CargoFolder, Waiter] = {}
+    started_folders: set[placement.CargoFolder] = set()
+    gpu_folders: set[placement.CargoFolder] = set()
     folder_slot_bytes: dict[placement.CargoFolder, int] = {}
     for owner, claim in claims.items():
         folder = inputs.cargo_folders.get(owner)
@@ -2288,15 +2290,21 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         local_route = can_use_natedev(row)
         local = local_route and isinstance(state, QueuedWaiter)
         wait = inputs.local_waits.get(owner)
+        folder = inputs.cargo_folders.get(owner) if local_route else None
+        folder_busy = folder in inputs.occupied_cargo_folders or folder in gpu_folders
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
         if "gpu_claim" in row:
-            can_start = local and not remote_start_pending and disk_allows_start and wait is None
+            folder_busy = folder_busy or folder in started_folders
+            can_start = local and not remote_start_pending and disk_allows_start and wait is None and not folder_busy
             fits = readable and extra <= remaining
             decision = AdmissionDecision("admit" if can_start else "hold",
                 extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
                 room=RoomCheck(extra, remaining, fits, basis=Fits() if fits else DoesNotFit()))
-            decisions.append(WaiterAdmission(row, decision, state))
+            cargo_folder = placement.CargoFolderWait() if folder_busy else placement.CargoFolderFree()
+            decisions.append(WaiterAdmission(row, decision, state, cargo_folder))
             if can_start:
+                if folder is not None:
+                    gpu_folders.add(folder)
                 memory_head_seen = True
                 remaining += held - need
                 new_started |= not reused
@@ -2318,8 +2326,6 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         if (follows_run_limit and isinstance(limit, records.RepositoryRunLimit)
                 and runs is not None and run_owner not in runs and len(runs) >= limit.maximum):
             run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine)
-        folder = inputs.cargo_folders.get(owner) if local_route else None
-        folder_busy = folder in inputs.occupied_cargo_folders
         earlier = first_for_folder.get(folder, NoWaiter()) if folder is not None else NoWaiter()
         if not isinstance(earlier, NoWaiter):
             earlier_limit = run_limit_waiters.get(records.waiter_owner(earlier))
@@ -2375,6 +2381,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()
         decisions.append(WaiterAdmission(row, decision, state, cargo_folder, run_limit_line))
         if can_start:
+            if folder is not None:
+                started_folders.add(folder)
             memory_head_seen = True
             remaining += held + released - need
             gpu_used += gpu_step
@@ -2498,6 +2506,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
                     cause: HeadCause = BehindHead("remote startup", row["since"], "")
                 elif can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
                     cause = inputs.build_space
+                elif isinstance(entry.cargo_folder, placement.CargoFolderWait):
+                    cause = entry.cargo_folder
                 elif isinstance(local_wait, placement.EvidenceNeeded):
                     cause = ReadingUnavailable(local_wait.reason)
                 else:

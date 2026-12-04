@@ -6687,6 +6687,23 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold"])
         self.assertIsInstance(following.decision.order_hold, admission_records.NoOrderHold)
 
+    def test_an_occupied_cargo_folder_holds_only_the_gpu_claim_step(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu")
+        _ = self.waiting(400, 2 * GIB, 5)
+        folder = placement.CargoFolder(self.root / "busy")
+        snapshot = self.snapshot_inputs()
+        owner = admission_records.waiter_owner(snapshot.ordered[0][1])
+        inputs = replace(snapshot, host=admission_records.HostMemory(60 * GIB, 60 * GIB),
+            cargo_folders={owner: folder}, occupied_cargo_folders=frozenset({folder}))
+
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+
+        prep, following = result.rows
+        assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
+        self.assertIsInstance(prep.reason.cause, placement.CargoFolderWait)
+        self.assertIsInstance(prep.admission, gate.NotAdmitted)
+        self.assertIsInstance(following.admission, gate.ProposedAdmission)
+
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
         # The head starts on another machine. It keeps its place and its need on natedev (List 705).
         _ = self.waiting(300, 20 * GIB, 20)
