@@ -265,12 +265,15 @@ def publish() -> PublishResult | PeerReadFailed:
         return PublishResult.COMPLETE
 
 
-def _read(path: Path, now: datetime, max_age: timedelta, days: int | UnavailableLifetime) -> Warm | Locked | Unknown:
+def _read(path: Path, now: datetime, max_age: timedelta, days: int | UnavailableLifetime, *,
+          checked_after: datetime | None = None) -> Warm | Locked | Unknown:
     try:
         observation = _decode(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, OverflowError, RecursionError):
         return Unknown()
     if not -CLOCK_SKEW <= now - observation.checked_at <= max_age:
+        return Unknown()
+    if checked_after is not None and observation.checked_at <= checked_after:
         return Unknown()
     unlocked_at = observation.unlocked_at
     if unlocked_at is UnavailableUnlockTime.UNREADABLE:
@@ -290,6 +293,10 @@ def _read(path: Path, now: datetime, max_age: timedelta, days: int | Unavailable
     return Warm(ends_at) if observation.ssh_key_cached is SshCache.WARM else Unknown()
 
 
+def _observation_max_age() -> timedelta:
+    return 3 * _remote_read_interval()
+
+
 def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
     """Read saved observations with a maximum age of three peer intervals."""
     try:
@@ -298,11 +305,26 @@ def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
         return ()
     try:
         folder = _state_dir()
-        max_age = 3 * _remote_read_interval()
+        max_age = _observation_max_age()
     except (OSError, ValueError):
         return tuple(MachineUnlock(machine, Unknown()) for machine in machines)
     days = _unlock_days()
     return tuple(MachineUnlock(machine, _read(folder / f"{machine}.json", now, max_age, days)) for machine in machines)
+
+
+def has_warm_observation_after(machine: str, checked_after: datetime, *, now: datetime) -> bool:
+    """Check for a saved warm observation after the supplied time."""
+    try:
+        names = _machine_names()
+        folder = _state_dir()
+        max_age = _observation_max_age()
+    except (OSError, ValueError):
+        return False
+    for name in names:
+        if name.casefold() == machine.casefold():
+            state = _read(folder / f"{name}.json", now, max_age, _unlock_days(), checked_after=checked_after)
+            return isinstance(state, Warm)
+    return False
 
 
 def relock() -> Relock:

@@ -74,9 +74,10 @@ from scripts.production import (
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
+from scripts.rebuild import need
 from scripts.review_links import test_change_page
 from scripts.review_links import (
-    console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
+    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
@@ -1531,6 +1532,7 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
+        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -2246,8 +2248,8 @@ addEventListener('DOMContentLoaded', async () => {
  link.click();
  const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
  settingsCheck(link.getAttribute('aria-current')==='page' && frame && !frame.hidden,'Settings opens in the main area.');
- settingsCheck(link.parentElement.firstElementChild.matches('.for-you-slot') && link===link.parentElement.lastElementChild,
-  'Settings is below For you.');
+ settingsCheck(link.parentElement.matches('.nav-bottom') && link===link.parentElement.lastElementChild,
+  'Settings stays at the bottom of navigation.');
  if(!frame.contentDocument?.querySelector('#undo-time')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  window.settingsDocument=frame.contentDocument;
  const input=settingsDocument.querySelector('#undo-time input[type=range]');
@@ -2266,7 +2268,7 @@ addEventListener('DOMContentLoaded', async () => {
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
- await settingsWhen(document.body,()=>document.querySelector('.for-you-slot button[data-state=quiet]'));
+ settingsCheck(document.querySelector('[data-page=for-you]').hidden,'Zero actions keep For you hidden.');
 })();
 """)
             if proof := os.environ.get("SETTINGS_PROOF"):
@@ -13796,6 +13798,321 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, json.loads(body)),
                          (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": None}))
 
+    def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
+        """Open the For you frame and return a browser assertion runner."""
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
+        browser = shared_chrome(self)
+
+        def evaluate(expression: str) -> None:
+            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
+            self.assertNotIn("exceptionDetails", reply, reply)
+
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        evaluate(r"""
+(async()=>{
+window.entry=document.querySelector('[data-page=for-you]');
+window.check=(ok,message)=>{if(!ok) throw new Error(message);};
+window.until=async predicate=>{
+ const end=performance.now()+5000;
+ while(!predicate()){
+  check(performance.now()<end,'The frame did not update.');
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+};
+if(!document.querySelector('[data-console-page=for-you]')){
+ await until(()=>!entry.hidden);
+ window.previousBadgeLabel=entry.getAttribute('aria-label');
+ entry.click();
+}
+window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.page=()=>actionFrame.contentDocument;
+await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+})();
+""")
+        return evaluate
+
+    @staticmethod
+    def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
+        return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
+                                 reason, "The release", "", "open", "manual", "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_open_frame_publishes_its_own_count(self) -> None:
+        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with (patch.object(for_you, "read_for_console", return_value=snapshot) as read,
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}) as separate):
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+check(page().querySelector('[data-copy-code]'),'The frame shows the open card.');
+check(!entry.hidden && entry.querySelector('b').textContent==='1','The frame publishes the count from its cards.');
+""")
+            separate.assert_not_called()
+            read.return_value = for_you.ForYouSnapshot((), ())
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>page().querySelector('[data-for-you-empty]:not([hidden])'));
+ check(entry.hidden && !page().querySelector('[data-copy-code]'),'One empty snapshot hides the entry and clears the card.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_retry_recovers_the_first_failed_frame(self) -> None:
+        with patch.object(for_you, "read_for_console", side_effect=OSError("Fixture read failed.")) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+window.firstDocument=page();
+check(page().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed frame offers Retry.');
+check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy control.');
+""")
+            read.side_effect = None
+            read.return_value = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+            evaluate(r"""
+(async()=>{
+ page().querySelector('[data-for-you-retry]').click();
+ await until(()=>page().querySelector('[data-copy-code]'));
+ check(page()===firstDocument && !entry.hidden,'Retry recovers the same frame and updates the count.');
+ await until(()=>page().querySelector('[data-page-status][data-state="Live"]'));
+})();
+""")
+            read.side_effect = OSError("Fixture read failed again.")
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
+ check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
+ check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_refresh_recovers_after_invalid_request_timeout(self) -> None:
+        settings = conf.path("review_links")
+        valid = settings.read_text(encoding="utf-8")
+        _ = write_config_fixture(settings, "page_request_timeout_seconds=invalid\n")
+        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with patch.object(for_you, "read_for_console", return_value=snapshot):
+            evaluate = self.open_for_you_browser()
+            reply = self.request(for_you_page.PAGE_PATH)
+            self.assertEqual(reply.status, 503)
+            self.assertIn(b"data-for-you-retry", reply.body)
+            atomic_file.write_text_atomic(settings, valid)
+            evaluate(r"""
+(async()=>{
+ const original=page();
+ const retry=original.querySelector('[data-for-you-unavailable]:not([hidden]) [data-for-you-retry]');
+ check(retry,'The error page has a Retry button.');
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page().querySelector('[data-copy-code]'));
+ check(page()===original && retry.parentElement.hidden,'The same frame refreshes and hides Retry.');
+})();
+""")
+
+    def test_for_you_page_shows_readable_cards_when_one_record_is_bad(self) -> None:
+        store = ActionStore()
+        action = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
+                           waits="The release check", concerns="admin-console", dedupe_key="github-access")
+        need.add_need("natedev", "a" * 40, "Apply the settings.", "devtools", "release")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for folder, source in ((store.folder, b"action bad.json"), (need.needs_folder(), b"rebuild needs")):
+                with self.subTest(folder=folder.name):
+                    damaged = folder / "bad.json"
+                    _ = damaged.write_text("{", encoding="utf-8")
+                    try:
+                        reply = self.request(for_you_page.PAGE_PATH)
+                    finally:
+                        damaged.unlink()
+                    self.assertEqual(reply.status, 200)
+                    self.assertTrue(f'data-action="{action.key}"'.encode() in reply.body,
+                                    "The page hides a readable action.")
+                    self.assertIn(b'data-action="rebuild/natedev"', reply.body)
+                    self.assertIn(b'data-count="2" data-count-partial', reply.body)
+                    self.assertIn(b'data-for-you-partial role="status">At least one record could not be read.', reply.body)
+                    self.assertIn(b"Unavailable sources", reply.body)
+                    self.assertIn(source, reply.body)
+            _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
+            with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
+                failed_store = self.request(for_you_page.PAGE_PATH)
+            self.assertIn(b'data-for-you-unavailable><p', failed_store.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', failed_store.body)
+            self.assertIn(b"rebuild needs", failed_store.body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_applies_completion_while_selection_defers_script_reload(self) -> None:
+        first = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with patch.object(for_you, "read_for_console", return_value=first) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+window.original=page();
+original.getSelection().selectAllChildren(original.querySelector('h1'));
+check(original.getSelection().toString()==='For you','The title is selected.');
+check(original.querySelector('[data-copy-code]'),'The open card has a Copy button.');
+""")
+            read.return_value = for_you.ForYouSnapshot((), ())
+            with patch.object(for_you_page, "SCRIPT_VERSION", "fixture-next"):
+                evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page()!==original || original.defaultView.eval('Boolean(pageReloadHeld)'));
+ check(page()===original,'The selection defers the script reload.');
+ check(entry.hidden && !page().querySelector('[data-copy-code]'),'The completion removes the badge and Copy button.');
+ check(original.getSelection().toString()==='For you','The selection remains.');
+ original.getSelection().removeAllRanges();
+ await until(()=>page()!==original && page().querySelector('[data-script-version="fixture-next"]'));
+})();
+""")
+
+    def test_for_you_hides_a_saved_rebuild_when_the_request_store_fails(self) -> None:
+        revision = "a" * 40
+        need.add_need("natedev", revision, "Apply the settings.", "devtools", "release")
+        source = need.needs_folder() / f"natedev-{revision}.json"
+        completed = need.needs_folder() / "done"
+        completed.mkdir()
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            first = self.request("/console/for-you.html")
+            self.assertIn(b'data-action="rebuild/natedev"', first.body)
+            _ = source.rename(completed / source.name)
+            with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
+                failed = self.request("/console/for-you.html")
+            self.assertIn(b"Some actions could not be read.", failed.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', failed.body)
+            self.assertIn(b"data-for-you-retry", failed.body)
+            recovered = self.request("/console/for-you.html")
+            self.assertIn(b"Nothing needs you now.", recovered.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', recovered.body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_card(self) -> None:
+        first = self.for_you_fixture_row()
+        second = self.for_you_fixture_row("action/second")
+        with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((first, second), ())) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+(async()=>{
+ const doc=page();
+ window.original=doc.querySelector('article');
+ window.copy=original.querySelector('[data-copy-code]');
+ Object.defineProperty(doc.defaultView.navigator,'clipboard',{value:{writeText:async()=>{}}});
+ copy.click();
+ await until(()=>!copy.querySelector('[data-copied-icon]').hidden);
+ doc.getSelection().selectAllChildren(original.querySelector('code'));
+})();
+""")
+            read.return_value = for_you.ForYouSnapshot((first, replace(second, reason="Updated reason.")), ())
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>page().querySelector('[data-action="action/second"]').textContent.includes('Updated reason.'));
+ check(page().querySelector('article')===original,'Refresh keeps the unchanged card.');
+ check(!copy.querySelector('[data-copied-icon]').hidden,'The Copy confirmation survives the refresh.');
+ check(page().getSelection().toString()==='github-warmup','The command selection survives the refresh.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_page_and_navigation_follow_the_open_actions(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("statusline"), "rebuild.cwd.natedev=/etc/nixos\n")
+        store = ActionStore()
+
+        def add_action(title: str) -> str:
+            return store.add(title=title, command="github-warmup", machine="mac", cwd="/Users/natepiano",
+                             requested_by="release", reason="GitHub access expired on the Mac. The release is waiting.",
+                             waits="The release", concerns="devtools", dedupe_key=title).key
+
+        _ = store.mark_done(add_action("Completed action"), evidence="The fixture completed it.")
+        _ = store.withdraw(add_action("Withdrawn action"), requested_by="release", reason="The fixture withdrew it.")
+        revision = "a" * 40
+        paths = {"natedev": "/nix/store/fixture-natedev", "mac": "/nix/store/fixture-mac"}
+        expected = rebuild_row.ExpectedSystems(revision, (), paths["natedev"], paths["mac"])
+        comparison = rebuild_row.RebuildAnswer(
+            (), False, expected, probes=rebuild_row.RunningSystemProbes(True, True), running_paths=paths,
+            evaluated_system_paths={machine: rebuild_row.EvaluatedSystemPath(path, 1.0, revision)
+                                    for machine, path in paths.items()})
+        browser = shared_chrome(self)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1360, "height": 852, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", reply, reply)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(rebuild_row, "_read_cache", return_value=comparison),
+              patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=for-you")
+            evaluate(r"""
+(async()=>{
+ window.check=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.until=async predicate=>{
+  const end=performance.now()+14000;
+  while(!predicate()){
+   if(performance.now()>end) throw new Error('The For you page did not update.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ window.entry=document.querySelector('[data-page=for-you]');
+ window.actionFrame=()=>document.querySelector('[data-console-page=for-you]');
+ window.cards=()=>actionFrame()?.contentDocument.querySelector('[data-for-you-cards]');
+ await until(()=>cards()?.textContent.includes('Nothing needs you now.'));
+ check(entry.hidden && cards().querySelectorAll('article').length===0,'Zero actions give an empty page and no entry.');
+ check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ document.querySelector('[data-page=settings]').click();
+ check(!actionFrame(),'Leaving the empty page releases its frame.');
+})();
+""")
+            action = add_action("Restore GitHub access")
+            need.add_need("natedev", revision, "The new backup settings are ready to apply.", "devtools", "release")
+            evaluate(r"""
+(async()=>{
+ await until(()=>!entry.hidden && entry.querySelector('b').textContent==='2');
+ entry.click();
+ check(!actionFrame().hidden && entry.getAttribute('aria-current')==='page','The entry opens the For you page.');
+ await until(()=>cards()?.querySelectorAll('article').length===2);
+ const page=actionFrame().contentDocument;
+ check(page.querySelector('h1').textContent==='For you','The page has its own heading.');
+ check(getComputedStyle(page.body).backgroundColor==='rgb(18, 18, 17)','The page uses the dark theme.');
+ check(!cards().textContent.includes('Completed action') && !cards().textContent.includes('Withdrawn action'),
+       'Completed and withdrawn actions are absent.');
+ const [access,rebuild]=cards().querySelectorAll('article');
+ check(access.querySelector('h2').textContent==='Restore GitHub access' &&
+       access.textContent.includes('The release is waiting.') && access.textContent.includes('Run on the Mac'),
+       'The action shows the cause and the machine.');
+ check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
+       rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
+})();
+""")
+            if proof := os.environ.get("FOR_YOU_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            evaluate(r"""
+(() => {
+ const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
+ Object.defineProperty(actionFrame().contentWindow.navigator,'clipboard',{value:clipboard});
+ cards().querySelector('[data-copy-code]').click();
+ check(copied==='github-warmup' && entry.querySelector('b').textContent==='2','Copy preserves the open action.');
+})();
+""")
+            (need.needs_folder() / f"natedev-{revision}.json").unlink()
+            evaluate(r"""
+(async()=>{
+ await until(()=>entry.querySelector('b').textContent==='1' && cards()?.querySelectorAll('article').length===1);
+ check(cards().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the page.');
+})();
+""")
+            _ = store.mark_done(action, evidence="GitHub access works.")
+            evaluate(r"""
+(async()=>{
+ await until(()=>entry.hidden && cards()?.querySelector('[data-for-you-empty]:not([hidden])'));
+ check(!actionFrame().hidden && cards().querySelectorAll('article').length===0,'The last completion clears the page.');
+})();
+""")
+
     def test_review_records_signed_for_you_completion_once(self) -> None:
         case = self.review_fixture()
         store = ActionStore()
@@ -13852,6 +14169,153 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(payload.get('unavailable'), ['action bad.json'])
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_open_for_you_keeps_the_badge_stale_until_a_complete_read(self) -> None:
+        store = ActionStore()
+        _ = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
+                      cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
+                      waits="The release check", concerns="admin-console", dedupe_key="github-access")
+        damaged = store.folder / "bad.json"
+        _ = damaged.write_text("{", encoding="utf-8")
+        _ = write_config_fixture(conf.path("statusline"))
+        expected = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/linux", "/nix/store/mac")
+        paths = {machine: expected.path_for(machine) for machine in rebuild_row.MACHINES}
+        current = rebuild_row.RebuildAnswer(
+            (), False, expected, needs=(), probes=rebuild_row.RunningSystemProbes(natedev=True, mac=True),
+            running_paths=paths, evaluated_system_paths={
+                machine: rebuild_row.EvaluatedSystemPath(path, 1.0, expected.commit) for machine, path in paths.items()
+            },
+        )
+        with patch.object(rebuild_row, "read", return_value=current):
+            evaluate = self.open_for_you_browser(from_navigation=True)
+            evaluate(r"""
+check(previousBadgeLabel==='For you: 1, stale','The shell marks the partial count stale.');
+check(page().querySelector('[data-for-you-partial]:not([hidden])'),'The frame reports the partial read.');
+check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps the partial count stale.');
+check(page().querySelector('[data-for-you-sources]')?.textContent.includes('action bad.json'),
+      'The warning names the damaged action record.');
+check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+""")
+            damaged.unlink()
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page().querySelector('[data-count-confirmed]'));
+ check(entry.getAttribute('aria-label')==='For you: 1','A complete read clears the stale marker.');
+ check(!page().querySelector('[data-for-you-sources]').textContent &&
+       !page().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
+       'A complete read removes the source warning and Retry.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_clear_undo_and_refresh_use_the_card_id(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds_slider_min=1\n")
+        _ = settings_page.save(self.server.store_folder, conf.read("review_links"), "2")
+        store = ActionStore()
+
+        def add_action() -> str:
+            return store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                             cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                             waits="Release", concerns="console", dedupe_key="release-go").key
+
+        first = add_action()
+        evaluate = self.open_for_you_browser()
+        evaluate(r"""
+(async()=>{
+ window.visibleCard=()=>page().querySelector('[data-clear-id]:not([hidden])');
+ window.clearCard=()=>visibleCard().querySelector('[data-for-you-clear]').click();
+ window.undoClear=()=>document.querySelector('[data-send-undo] button');
+ window.badgeCount=()=>entry.querySelector('[data-for-you-count]').textContent;
+ check(visibleCard() && badgeCount()==='1','The page and badge show the open card.');
+ clearCard();
+ check(!visibleCard() && entry.hidden && badgeCount()==='0','Clear hides the card and updates the badge at once.');
+ await until(undoClear);
+ document.querySelector('[data-page=settings]').click();
+ check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the frame when Settings opens.');
+ check(undoClear(),'Undo stays available on Settings.');
+})();
+""")
+        self.assertEqual(store.get(first).status, "open")
+        evaluate(r"""
+(async()=>{
+ entry.click();
+ check(!actionFrame.hidden && undoClear(),'For you reopens the frame with its held Clear.');
+ undoClear().click();
+ await until(visibleCard);
+ check(!entry.hidden && badgeCount()==='1','Undo restores the card and badge.');
+ clearCard();
+ await until(()=>page().querySelector('[data-for-you-cards][data-count="0"]'));
+ check(!visibleCard() && entry.hidden,'The clear remains after a fresh read.');
+})();
+""")
+        self.assertEqual(store.get(first).evidence, "Cleared in For you.")
+        second = add_action()
+        self.assertNotEqual(first, second)
+        evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(visibleCard);
+ check(page().querySelectorAll('[data-clear-id]').length===1 && badgeCount()==='1','Only the new occurrence shows.');
+ const settings=document.querySelector('[data-page=settings]');
+ clearCard();
+ settings.click();
+ check(actionFrame.isConnected && actionFrame.hidden,'Navigation keeps the frame before the hold response.');
+ await until(undoClear);
+ undoClear().click();
+ await until(()=>!actionFrame.isConnected && !entry.hidden && badgeCount()==='1');
+ check(settings.getAttribute('aria-current')==='page','Undo restores the count while Settings stays open.');
+})();
+""")
+        self.assertEqual(store.get(second).status, "open")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_clear_restores_the_card_when_the_save_fails(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        store = ActionStore()
+        action = store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="release-go")
+        with patch.object(ActionStore, "mark_done", side_effect=OSError("Fixture clear write failed.")):
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+(async()=>{
+ const card=page().querySelector('[data-clear-id]');
+ card.querySelector('[data-for-you-clear]').click();
+ check(card.hidden && entry.hidden,'Clear hides the card during the hold.');
+ await until(()=>page().querySelector('[data-for-you-notice]:not([hidden])'));
+ check(!card.hidden && !entry.hidden,'A failed clear restores the card and badge.');
+ check(page().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
+       'The notice names the card.');
+})();
+""")
+        self.assertEqual(store.get(action.key).status, "open")
+
+    def test_for_you_clear_requires_the_console_token_and_origin(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="release-go")
+        origin = f"http://127.0.0.1:{self.port}"
+        form = urlencode({"token": self.server.new_item_token, "card": action.key})
+        with patch.object(self.server, "request_tailscale_address", return_value="127.0.0.2"):
+            for headers in ({}, {send_hold.HOLD_HEADER: "1"}):
+                with self.subTest(headers=headers):
+                    status, body = self.post(for_you_page.CLEAR_PATH, form, origin=origin, headers=headers)
+                    self.assertEqual(status, 403)
+                    self.assertEqual(json.loads(body), {"reason": "Open this page through this machine's Tailscale address."})
+                    self.assertEqual(store.get(action.key).status, "open")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form)[0], 403)
+            wrong_token = urlencode({"token": "invalid", "card": action.key})
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, wrong_token, origin=origin)[0], 403)
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form, origin=origin,
+                                       headers={send_hold.REPLAY_HEADER: "1"})[0], 409)
+            self.assertEqual(store.get(action.key).status, "open")
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form, origin=origin)[0], 200)
+        self.assertEqual(store.get(action.key).status, "done")
 
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)
@@ -19819,6 +20283,8 @@ class ServerStartupTests(unittest.TestCase):
             # The script start is tested in test_list_fixture_serves_private_records_and_exits_when_the_folder_is_removed.
             with (patch.dict(os.environ, {"PATH": str(root), "REVIEW_LINKS_ROOT": str(root / "snapshots"),
                                           "SHOWRUNNER_STATE_DIR": str(root / "state")}),
+                  patch.object(serve, "ReviewLinksServer",
+                               side_effect=AssertionError("The server must not start without a Tailscale address.")),
                   redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
                 result = serve.main(["--port", "0"])
             self.assertNotEqual(result, 0)

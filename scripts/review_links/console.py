@@ -20,11 +20,11 @@ from scripts.production import staff
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    accounts_page, change_page, console_theme, for_you, new_item_dialog, page_frame, record_table, review_link,
+    accounts_page, change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, record_table, review_link,
     review_legacy, review_submissions,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
-from scripts.for_you.action import review_place
+from scripts.for_you.action import FOR_YOU_QUERY
 
 PHONE_QUERY = "(max-width:680px)"
 
@@ -352,9 +352,9 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 
 
 def for_you_payload() -> ForYouPayload:
-    """Read the shared action sources without changing their stores."""
+    """Read the cards and count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
-    snapshot = for_you.read(include_running_revision=False, skipped_action=lambda _path, _error: None)
+    snapshot = for_you.read_for_console()
     count = snapshot.open_count
     unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
     if isinstance(count, for_you.UnavailableOpenCount):
@@ -362,12 +362,9 @@ def for_you_payload() -> ForYouPayload:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
     entries: list[ForYouEntry] = []
-    for row in (row for row in snapshot.rows if row.status == "open"):
-        if len(entries) == 2:
-            break
-        place = review_place(row.key)
+    for row in snapshot.open_rows[:2]:
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": place_query("review", place)})
+                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
     payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
     if isinstance(count, for_you.PartialOpenCount):
         payload = {"available": True, "count": count.value, "stale": True, "partial": True,
@@ -437,7 +434,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
-    """Render navigation, the action notifier, and the page frames."""
+    """Render the navigation entries and page frames."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
     for page in pages:
@@ -457,6 +454,10 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
                        + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
+    position = next((index for index, page in enumerate(pages) if page.identity == "placement_disk"), len(pages))
+    entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
+                   + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
+                   + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
@@ -466,27 +467,18 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
                               + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}"')
     content = content.replace("<!-- REBUILD -->", icon_svg("refresh-cw"))
-    button = ('<button type="button" class="for-you-button" data-for-you-toggle data-state="pending" '
-              + 'aria-controls="action-popover" aria-expanded="false" aria-label="For you">'
-              + icon_svg("inbox") + '<span class="for-you-label">For you</span><b data-for-you-count hidden></b>'
-              + '<span class="for-you-state" data-for-you-state hidden></span></button>')
-    content = content.replace("<!-- FOR YOU BUTTON -->", button)
     content = content.replace("<!-- SETTINGS -->", '<a class="nav-entry" href="?page=settings" data-page="settings" '
                               + f'data-url="{SETTINGS_PATH}" data-title="Settings" aria-label="Settings">'
                               + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
-    content = content.replace("<!-- FOR YOU LINK -->", html.escape(place_query("review", review_place()), quote=True))
-    content = content.replace("<!-- SHARED STYLES -->", page_frame.BUTTON_STATES + page_frame.COPY_STYLE + FOR_YOU_STYLE)
-    notifier = FOR_YOU_SCRIPT
+    notifier = NAV_BADGES_SCRIPT
     if any(page.identity == "accounts" and isinstance(page.destination, AvailablePage) for page in pages):
         icons = {level: accounts_page.quota_icon(level)
                  for level in (accounts_page.QuotaLevel.WARNING, accounts_page.QuotaLevel.URGENT)}
         notifier = notifier.replace("/* Quota icons. */ {}", json.dumps(icons))
     if any(page.identity == "alerts" and isinstance(page.destination, AvailablePage) for page in pages):
         notifier = notifier.replace("/* Alert icon. */ ''", json.dumps(page_frame.icon_svg("octagon-alert")))
-    content = content.replace("<!-- FOR YOU SCRIPT -->", page_frame.COPY_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + notifier)
-    content = content.replace("<!-- FOR YOU COPY -->", page_frame.COPY_BUTTON)
-    content = content.replace("<!-- FOR YOU REBUILD -->", icon_svg("refresh-cw"))
-    content = content.replace("<!-- FOR YOU ACTION -->", icon_svg("list-checks"))
+    content = content.replace("<!-- NAV BADGES SCRIPT -->", notifier)
+    content = content.replace("/* Button states. */", page_frame.BUTTON_STATES)
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
@@ -501,119 +493,47 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
 
 
-FOR_YOU_STYLE = r'''
-.rebuild-slot{display:none!important}
-.nav-bottom{margin-top:auto;display:grid;gap:8px}
-.for-you-button{position:relative;display:flex;align-items:center;gap:12px;min-height:48px;width:100%;padding:12px 14px;
-border:1px solid var(--notice-hover);border-radius:9px;background:var(--notice);color:var(--notice-text);font-weight:600;text-align:left;cursor:pointer}
-.for-you-button b{margin-left:auto;background:var(--notice-text);color:var(--notice);border-radius:999px;min-width:24px;line-height:24px;text-align:center;font-size:13px}
-.for-you-button[data-state=quiet]{background:var(--hover);border-color:var(--border);color:var(--muted)}
-.for-you-button[data-state=quiet] b{background:var(--border);color:var(--muted)}
-.for-you-button[data-state=pending]{background:var(--hover);border-color:var(--border);color:var(--muted)}
-.for-you-state{position:absolute;bottom:0;left:46px;font-size:10px;line-height:12px}
-.collapsed .for-you-label,.collapsed .for-you-state{display:none}
-.collapsed .for-you-button b{position:absolute;top:3px;right:2px;min-width:17px;line-height:17px;font-size:11px;padding:0 3px}
-.collapsed .for-you-button[data-state=stale] b{outline:2px dotted var(--notice-text);outline-offset:2px}
-#action-popover{--popover-left:256px;position:fixed;left:var(--popover-left);bottom:24px;
- width:min(460px,calc(100vw - var(--popover-left) - 12px));max-height:calc(100dvh - 48px);overflow:auto;z-index:10;
-border:1px solid var(--border);border-radius:12px;background:var(--nav);color:var(--text);box-shadow:0 16px 54px #0008}
-.collapsed~#action-popover{--popover-left:84px}
-#action-popover header{display:flex;align-items:center;justify-content:space-between;padding:17px 20px 0;font-size:17px}
-#action-popover header span{margin-left:5px;color:var(--notice-text)}
-#action-popover header button{background:none;border:0;border-radius:6px;color:var(--muted);font-size:24px;line-height:28px;width:28px;padding:0;cursor:pointer}
-#action-popover .panel-note{margin:5px 20px 14px;font-size:13px;color:var(--muted)}
-#action-popover article{padding:18px 20px;border-top:1px solid var(--border)}
-.short-head{display:flex;align-items:center;gap:9px;font-size:14px}.short-head svg{width:17px;height:17px;color:var(--notice-text)}
-.short-head strong{overflow-wrap:anywhere}
-#action-popover article p{margin:5px 0 12px 26px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
-#action-popover .code-block{margin:0 0 10px}
-#action-popover pre{border:1px solid var(--border);background:var(--page);border-radius:6px;margin:0;padding:12px 48px 12px 13px;
-font:14px/1.4 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-#action-popover [data-copy-code]{opacity:1;color:var(--muted)}
-#action-popover a{color:var(--accent);font-size:13px;text-decoration:none}
-#action-popover footer{padding:14px 20px;border-top:1px solid var(--border);background:var(--hover)}
-.mobile-header .for-you-button{display:none}
-@media /* Phone query */{.for-you-slot{display:none}.mobile-header .for-you-button{display:flex;width:auto;gap:6px;min-height:36px;padding:5px 8px;font-size:12px}
-.mobile-header .for-you-button svg{width:16px;height:16px}.mobile-header .for-you-label{display:inline}
-.mobile-header .for-you-state{display:none}.mobile-header .for-you-button b{position:static;min-width:20px;line-height:20px}
-.mobile-header .for-you-button[data-state=stale] b{outline:2px dotted var(--notice-text);outline-offset:2px}
-#action-popover,body:has(.shell.collapsed) #action-popover{left:12px;right:12px;top:68px;bottom:auto;width:auto;max-height:calc(100dvh - 80px)}}
-'''
-
-FOR_YOU_SCRIPT = r'''
-function createForYouNotifier(openCard){
- const triggers=[...document.querySelectorAll('[data-for-you-toggle]')],panel=document.getElementById('action-popover');
- const entries=panel.querySelector('[data-for-you-entries]');
- const failure=panel.querySelector('[data-for-you-failure]'),empty=panel.querySelector('[data-for-you-empty]');
- const summary=panel.querySelector('[data-for-you-summary]');
+NAV_BADGES_SCRIPT = r'''
+function createNavBadges(showNavLabel){
+ const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
  const countKey='console.for-you.count';
- let count=null,lastEntries=[],state='pending',reading=false,completionPending=false,opener=null,displayed='',unavailableSources=[];
- let fallbackCount=null,fallbackEntries=[];
+ const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
+ let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
+ let source=0;
  try{
   const saved=JSON.parse(localStorage.getItem(countKey));
-  if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;state='stale';}
+  if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;stale=true;}
  }catch(_){}
- function selectionIntersects(node){
-  const selection=getSelection();
-  if(!selection || selection.isCollapsed) return false;
-  for(let i=0;i<selection.rangeCount;i++){
-   if(selection.getRangeAt(i).intersectsNode(node)) return true;
-  }
-  return false;
- }
- function actionURL(href){
-  const url=new URL(location.href);
-  const destination=new URL(href,url);
-  url.searchParams.set('page','review');
-  url.searchParams.set('at.review',destination.searchParams.get('at.review'));
-  return url;
- }
- function syncLinks(){
-  for(const link of panel.querySelectorAll('[data-for-you-card]')){
-   link.href=actionURL(link.href).href;
-  }
- }
- function showEntries(items){
-  const value=JSON.stringify(items);
-  if(value===displayed || entries.contains(document.activeElement)) return;
-  const nodes=items.map(item=>{
-   const article=document.getElementById('for-you-entry').content.firstElementChild.cloneNode(true);
-   article.dataset.key=item.key;
-   article.querySelector('strong').textContent=item.title;
-   article.querySelector('[data-entry-rebuild]').hidden=item.kind!=='rebuild';
-   article.querySelector('[data-entry-action]').hidden=item.kind==='rebuild';
-   article.querySelector('[data-entry-machine]').textContent=[item.machine,item.requested_by].filter(Boolean).join(' · ');
-   article.querySelector('code').textContent=item.command;
-   article.querySelector('a').href=actionURL(item.href).href;
-   return article;
-  });
-  entries.replaceChildren(...nodes);displayed=value;
- }
- function drawPanel(){
-  if(selectionIntersects(panel)) return;
-  const heading=panel.querySelector('[data-panel-count]');
-  const text=count===null ? '' : String(count);
-  if(heading.textContent!==text) heading.textContent=text;
-  const sourceNotice=unavailableSources.length ? 'Unavailable sources · '+unavailableSources.join(', ')+'.' : '';
-  showActionFailure(failure,sourceNotice || (state==='stale' ? 'The action count is stale.' : ''));
-  panel.querySelector('[data-for-you-retry]').hidden=!sourceNotice && state!=='stale';
-  empty.hidden=state!=='quiet';
-  summary.hidden=state!=='ready';
-  showEntries(lastEntries);
- }
  function draw(){
-  for(const button of triggers){
-   button.dataset.state=state;
-   const badge=button.querySelector('[data-for-you-count]');
-   const text=count===null ? '' : String(count);
-   badge.hidden=count===null;
-   if(badge.textContent!==text) badge.textContent=text;
-   const label=button.querySelector('[data-for-you-state]');
-   showActionFailure(label,state==='stale' ? 'Stale' : '');
-   button.setAttribute('aria-label',count===null ? 'For you' : 'For you: '+count+(state==='stale' ? ', stale' : ''));
+  for(const entry of entries){
+   entry.hidden=count===0;
+   entry.querySelector('[data-for-you-count]').textContent=String(count);
+   entry.toggleAttribute('data-stale',stale);
+   entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
   }
-  drawPanel();
+  showNavLabel();
  }
+ function rememberCount(){
+  try{localStorage.setItem(countKey,String(count));}catch(_){}
+ }
+ function keepCount(){
+  count=fallbackCount;stale=true;
+ }
+ function updateFromFrame(event){
+  const frame=event.target;
+  if(!frame.matches?.('iframe[data-console-page=for-you]')) return;
+  const cards=frame.contentDocument?.querySelector('[data-for-you-cards]');
+  if(cards?.hasAttribute('data-count')){
+   const hidden=Number(cards.dataset.hiddenCount || 0);
+   count=Math.max(0,Number(cards.dataset.count)-hidden);stale=cards.hasAttribute('data-count-stale');
+   if(!hidden){
+    if(!cards.hasAttribute('data-count-partial')) fallbackCount=count;
+    if(cards.hasAttribute('data-count-confirmed')) rememberCount();
+   }
+  }else keepCount();
+  draw();
+ }
+ document.addEventListener('for-you-snapshot',updateFromFrame);
  const quota=document.getElementById('nav-quota'),quotaIcons=/* Quota icons. */ {};
  function drawQuota(alert){
   if(!quota || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -633,68 +553,43 @@ function createForYouNotifier(openCard){
  }
  async function refresh(){
   if(reading || document.visibilityState!=='visible') return;
+  // The open page or its held Clear supplies the count.
+  const readCount=!actionFrame(), own=source;
+  if(!readCount && !quota && !alertMark) return;
+  const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
   reading=true;completionPending=false;
   try{
-   const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
+   const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
-   unavailableSources=Array.isArray(value?.unavailable) ? value.unavailable : [];
-   if(value?.available===false) fallbackEntries=[];
-   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0 || !Array.isArray(value.entries)) throw Error('Invalid action count.');
-   count=value.count;lastEntries=value.entries;
+   if(!readCount || own!==source) return;
+   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
+   count=value.count;
    const partial=value.partial===true;
-   const stale=value.stale===true || partial;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
-   state=stale && !comparisonOnly ? 'stale' : count===0 ? 'quiet' : 'ready';
-   if(!partial){fallbackCount=count;fallbackEntries=lastEntries;}
-   if(!stale){
-    try{localStorage.setItem(countKey,String(count));}catch(_){}
-   }
+   stale=(value.stale===true || partial) && !comparisonOnly;
+   if(!partial) fallbackCount=count;
+   if(!value.stale && !partial) rememberCount();
   }catch(error){
-   count=fallbackCount;lastEntries=fallbackEntries;
-   state=count===null ? 'pending' : 'stale';
+   if(readCount && own===source) keepCount();
   }
   finally{
    reading=false;draw();
    if(completionPending) refresh();
   }
  }
- function close(){
-  if(panel.hidden) return;
-  panel.hidden=true;triggers.forEach(button=>button.setAttribute('aria-expanded','false'));
-  const visibleButton=opener?.getClientRects().length ? opener : triggers.find(button=>button.getClientRects().length);
-  visibleButton?.focus({preventScroll:true});
- }
- triggers.forEach(button=>button.addEventListener('click',()=>{
-  if(!panel.hidden){close();return;}
-  opener=button;syncLinks();panel.hidden=false;triggers.forEach(item=>item.setAttribute('aria-expanded','true'));refresh();
- }));
- document.getElementById('close-actions').addEventListener('click',close);
- panel.querySelector('[data-for-you-retry]').addEventListener('click',refresh);
- function escape(event){
-  if(event.key!=='Escape' || panel.hidden) return;
-  if(event.target.matches?.('[data-filter-words]') && event.target.value) return;
-  event.preventDefault();event.stopPropagation();close();
- }
- addEventListener('keydown',escape,true);
- panel.addEventListener('click',event=>{
-  const link=event.target.closest?.('[data-for-you-card]');
-  if(!link || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();close();openCard(actionURL(link.href));
- });
- entries.addEventListener('focusout',()=>queueMicrotask(drawPanel));
- document.addEventListener('selectionchange',drawPanel);
  addEventListener('message',event=>{
   if(event.origin!==location.origin) return;
   const frame=[...document.querySelectorAll('iframe')].find(item=>item.contentWindow===event.source);
   if(frame && (event.data==='for-you-completed' || (event.data==='accounts-quota-cleared'
       && frame.dataset.consolePage==='accounts'))){
+   if(event.data==='for-you-completed') actionFrame()?.contentWindow.postMessage(event.data,location.origin);
    completionPending=true;refresh();
   }
  });
  draw();
- return {refresh,escape,syncLinks};
+ return {refresh,sourceChanged(){source++;completionPending=true;refresh();}};
 }
 '''
 
@@ -777,6 +672,10 @@ border-radius:9px;background:var(--notice-text);color:var(--notice);font-size:11
 @media /* Phone query */{.shell,.shell.collapsed{display:flex;flex-direction:column}
 .mobile-header{height:56px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px;
 background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
+.mobile-for-you{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
+border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
+.mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
+.collapsed .mobile-for-you [data-for-you-count]{position:static}
 .sidebar{position:fixed;inset:56px auto 0 0;width:244px;box-shadow:10px 0 32px #0002;overflow-y:auto}
 .sidebar .brand,.collapsed .sidebar{display:none}
 .workspace{flex:1;width:100%}
@@ -785,16 +684,24 @@ background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
 .rebuild-slot:has(>[hidden]){display:none}
 .rebuild-link,.collapsed .rebuild-link{width:auto;max-width:none;margin:12px}
 .collapsed .rebuild-link .entry-label{display:inline}.collapsed .rebuild-count,.collapsed .rebuild-link .tooltip{display:none!important}}
-<!-- SHARED STYLES -->
+/* Button states. */
+.rebuild-slot{display:none!important}
+.nav-bottom{margin-top:auto}
+[data-for-you-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+ background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
+[data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
+.collapsed [data-for-you-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
-aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1><!-- FOR YOU BUTTON --></header>
+aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
+<a class="mobile-for-you" href="?page=for-you" data-mobile-page="for-you" aria-label="For you" hidden>
+<span>For you</span><b data-for-you-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
 <nav id="console-nav" aria-label="Console pages"><!-- ENTRIES -->
-<div class="nav-bottom"><div class="for-you-slot"><!-- FOR YOU BUTTON --></div><!-- SETTINGS --></div></nav></aside>
+<div class="nav-bottom"><!-- SETTINGS --></div></nav></aside>
 <span class="tooltip" id="nav-tooltip" aria-hidden="true" hidden></span>
 <div class="rebuild-slot"><a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"
 <!-- REBUILDS --> data-title="Rebuilds needed" hidden><!-- REBUILD --><span class="entry-label" id="rebuild-label"></span>
@@ -806,21 +713,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
 <!-- UNAVAILABLE OWNERS --></section></div></main>
 </div>
-<section id="action-popover" aria-label="For you actions" hidden>
-<header><strong>For you <span data-panel-count></span></strong><button type="button" id="close-actions" aria-label="Close actions">×</button></header>
-<p class="panel-note" role="status" data-for-you-failure hidden></p>
-<button type="button" data-for-you-retry hidden>Retry</button>
-<p class="panel-note" role="status" data-for-you-empty hidden>No actions required.</p>
-<p class="panel-note" data-for-you-summary hidden>These actions require you now.</p>
-<div data-for-you-entries></div>
-<footer><a data-for-you-card href="<!-- FOR YOU LINK -->">Open For you →</a></footer>
-</section>
-<template id="for-you-entry"><article>
-<div class="short-head"><span data-entry-rebuild><!-- FOR YOU REBUILD --></span><span data-entry-action><!-- FOR YOU ACTION --></span><strong></strong></div>
-<p data-entry-machine></p><div class="code-block"><pre><code></code></pre><!-- FOR YOU COPY --></div>
-<a data-for-you-card>Open card →</a></article></template>
 <script>
-<!-- FOR YOU SCRIPT -->
+<!-- NAV BADGES SCRIPT -->
 (() => {
   const shell = document.getElementById('console-shell');
   const toggle = document.getElementById('nav-toggle');
@@ -828,11 +722,12 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const phone = matchMedia('/* Phone query */');
   const entries = [...document.querySelectorAll('.nav-entry')];
   const sidebar = document.querySelector('.sidebar');
+  const mobileForYou = document.querySelector('[data-mobile-page=for-you]');
   const tooltip = document.getElementById('nav-tooltip');
   let hoveredEntry, keyboardEntry;
   function showNavLabel() {
     const entry = keyboardEntry || hoveredEntry || document.activeElement;
-    if (phone.matches || !shell.classList.contains('collapsed') || !entry?.matches('.nav-entry')) {
+    if (phone.matches || !shell.classList.contains('collapsed') || !entry?.matches('.nav-entry:not([hidden])')) {
       tooltip.hidden = true;
       return;
     }
@@ -843,7 +738,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const label = entry.querySelector('.entry-label').firstChild.textContent;
     const suffix = !entry.dataset.url ? ' · Not available'
       : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
-    tooltip.textContent = label + suffix;
+    tooltip.textContent = entry.querySelector('[data-for-you-count]') ? entry.getAttribute('aria-label') : label + suffix;
     tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
     tooltip.style.setProperty('--label-top', middle + 'px');
   }
@@ -861,6 +756,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
   const pages = [...entries, rebuildLink];
+  const pageLinks = [...pages, mobileForYou];
+  const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
   const unavailable = document.getElementById('page-unavailable');
   const unavailableOwners = unavailable.querySelectorAll('[data-unavailable-owner]');
@@ -942,7 +839,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (place === entry.dataset.url) url.searchParams.delete(placeKey(entry.dataset.page));
     else url.searchParams.set(placeKey(entry.dataset.page), place);
     history.replaceState(state, '', url);
-    actions.syncLinks();
   }
   function frameFor(entry) {
     let frame = frames.get(entry.dataset.page);
@@ -987,7 +883,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         }, true);
       }
       frame.contentWindow.addEventListener('hashchange', recordPlace);
-      frame.contentWindow.addEventListener('keydown', actions.escape, true);
       if (pendingPlace) applyPlace();
       else record(entry);
     }
@@ -1044,9 +939,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
     try {
-      // The Rebuilds page has no navigation entry, so its news request names no open page.
+      // Rebuilds and For you do not have news marks.
       // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
-      const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;
+      const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
+        ? '' : current.dataset.page;
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
         body: new URLSearchParams({open: opened})});
       if (!response.ok) return;
@@ -1065,10 +961,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       openConsolePlace(reviewEntry, url, navigate);
       return;
     }
-    const selected = pages.find(entry => entry.dataset.page === identity) || entries[0];
+    const selected = pages.find(entry => entry.dataset.page === identity) || entries.find(entry => !entry.hidden);
     if (!selected) return;
-    pages.forEach(entry => {
-      if (entry === selected) entry.setAttribute('aria-current', 'page');
+    pageLinks.forEach(entry => {
+      if (linkPage(entry) === selected.dataset.page) entry.setAttribute('aria-current', 'page');
       else entry.removeAttribute('aria-current');
     });
     const title = selected.dataset.title;
@@ -1076,8 +972,11 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const url = new URL(location.href);
     url.searchParams.set('page', selected.dataset.page);
     history.replaceState(history.state, '', url);
-    actions.syncLinks();
     const path = selected.dataset.url;
+    const actionFrame = frames.get('for-you');
+    if (actionFrame && selected.dataset.page !== 'for-you' && !actionFrame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(actionFrame);
+    }
     frames.forEach((frame, page) => { if (page !== selected.dataset.page) frame.hidden = true; });
     unavailable.hidden = Boolean(path);
     unavailableOwners.forEach(owner => { owner.hidden = owner.dataset.unavailableOwner !== selected.dataset.page; });
@@ -1091,10 +990,15 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         if (opened) frame.contentWindow.postMessage('console-shown', location.origin);
       }
     }
+    if (Boolean(actionFrame) !== frames.has('for-you')) badges.sourceChanged();
     // Opening a page clears its mark at once; the server records the open page.
     showNews();
     loadNews();
     if (navigate && phone.matches) collapse(true);
+  }
+  function releaseForYouFrame(frame) {
+    frame.remove();
+    frames.delete('for-you');
   }
   function openConsolePlace(entry, destination, navigate = true) {
     const identity = entry.dataset.page;
@@ -1128,14 +1032,14 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     openConsolePlace(entry, url);
   }
   collapse(collapsed);
-  pages.forEach(entry => entry.addEventListener('click', event => {
+  pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault(); select(entry.dataset.page, true);
+    event.preventDefault(); select(linkPage(entry), true);
   }));
   toggle.addEventListener('click', () => collapse(!collapsed, true));
   mobileToggle.addEventListener('click', () => {
     collapse(!collapsed);
-    if (!collapsed) (entries.find(entry => entry.hasAttribute('aria-current')) || entries[0])?.focus();
+    if (!collapsed) (entries.find(entry => !entry.hidden && entry.hasAttribute('aria-current')) || entries.find(entry => !entry.hidden))?.focus();
   });
   phone.addEventListener('change', () => collapse(phone.matches || desktopCollapsed));
   document.getElementById('nav-dismiss').addEventListener('click', () => collapse(true, true));
@@ -1168,14 +1072,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));
     } catch (_) {}
   }
-  const actions = createForYouNotifier(url => {
-    const review = pages.find(entry => entry.dataset.page === 'review');
-    if (review) openConsolePlace(review, url);
+  const badges = createNavBadges(showNavLabel);
+  document.addEventListener('for-you-snapshot', event => {
+    const frame = frames.get('for-you');
+    if (frame === event.target && frame.hidden && !frame.hasAttribute('data-clear-pending')) {
+      releaseForYouFrame(frame);
+      badges.sourceChanged();
+    }
   });
   const start = new URL(location.href);
   if (studioPlace(start)) history.replaceState(history.state, '', start);
   select(start.searchParams.get('page'));
-  function refresh() { loadRebuilds(); loadNews(); actions.refresh(); }
+  function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }
   function scheduleRebuilds() {
     clearInterval(rebuildTimer);
     if (document.visibilityState === 'visible') rebuildTimer = setInterval(refresh, Number(shell.dataset.refreshSeconds) * 1000);

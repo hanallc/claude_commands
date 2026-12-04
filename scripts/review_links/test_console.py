@@ -48,7 +48,7 @@ class ConsoleMarkup(HTMLParser):
     @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
-        if values.get("class") == "nav-entry" and (identity := values.get("data-page")):
+        if values.get("class") == "nav-entry" and "hidden" not in values and (identity := values.get("data-page")):
             self.pages.append(identity)
         if tag in ("script", "link", "img", "iframe"):
             self.sources.extend(value for key in ("src", "href") if (value := values.get(key)))
@@ -124,7 +124,9 @@ class ConsoleTests(unittest.TestCase):
         setup = b"<script>const fixture=" + json.dumps(payload).encode() + br""";
 const nativeFetch=window.fetch.bind(window);
 window.fetch=(url,options)=>String(url).includes('for-you.json')
- ? Promise.resolve(Response.json(fixture)) : nativeFetch(url,options);
+ ? Promise.resolve(Response.json(fixture))
+ : String(url)==='/console/news' ? Promise.resolve(Response.json({new:[]}))
+ : nativeFetch(url,options);
 </script>"""
         probe = br"""<script>
 (async()=>{
@@ -134,23 +136,15 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
-  frameElement.style.width='1440px';await flush();
-  const desktop=document.querySelector('.for-you-slot button');
-  const badge=desktop.querySelector('[data-for-you-count]');
-  check(innerWidth===1440 && !badge.hidden && badge.textContent==='1','The desktop badge shows one.');
-  check(desktop.querySelector('[data-for-you-state]').hidden &&
-        desktop.getAttribute('aria-label')==='For you: 1','The desktop badge omits the stale state.');
-  desktop.click();await flush();
-  const panel=document.querySelector('#action-popover');
-  check(!panel.hidden && panel.querySelector('article').dataset.key==='rebuild/natedev',
-        'The panel shows the natedev request.');
-  check(panel.querySelector('[data-for-you-failure]').hidden,'The panel omits the stale text.');
-  frameElement.style.width='390px';await flush();
-  const phone=document.querySelector('.mobile-header [data-for-you-toggle]');
-  const phoneBadge=phone.querySelector('[data-for-you-count]');
-  check(innerWidth===390 && phoneBadge.getBoundingClientRect().width>0 &&
-        phoneBadge.textContent==='1' && getComputedStyle(phoneBadge).outlineStyle==='none',
-        'The phone badge shows one without a stale outline.');
+  const entry=document.querySelector('[data-page=for-you]');
+  const badge=entry.querySelector('[data-for-you-count]');
+  for(const width of [1440,390]){
+   frameElement.style.width=width+'px';await flush();
+   if(width===390) document.getElementById('mobile-nav-toggle').click();
+   check(badge.getBoundingClientRect().width>0 && badge.textContent==='1','The badge shows one.');
+   check(!entry.hasAttribute('data-stale') && entry.getAttribute('aria-label')==='For you: 1',
+         'The comparison-only count omits the stale state.');
+  }
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -354,15 +348,14 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
                                         "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        # Settings has an icon. Each other page has an icon and a new mark.
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 30)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 27)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
         self.assertIn("const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');", source)
-        self.assertIn("function refresh() { loadRebuilds(); loadNews(); actions.refresh(); }", source)
+        self.assertIn("function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }", source)
         base = f"/{change_page.CONSOLE_FOLDER}"
         changes = f"{base}/review.html"
         self.assertIn(f'data-url="{changes}" data-title="Review"', source)
@@ -377,7 +370,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
         self.assertIn("const pages = [...entries, rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
-        self.assertIn("const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;", source)
+        self.assertIn("const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()", source)
         self.assertIn("body: new URLSearchParams({open: opened})", source)
         self.assertNotIn("<iframe", source)
         self.assertIn(".frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}", source)
@@ -406,7 +399,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertIn('aria-label="Open navigation"', source)
         self.assertIn('class="lucide lucide-menu"', source)
         self.assertIn('.sidebar .brand,.collapsed .sidebar{display:none}', source)
-        self.assertEqual(source.count(f'@media {console.PHONE_QUERY}'), 2)
+        self.assertIn(f'@media {console.PHONE_QUERY}', source)
         self.assertIn(f"matchMedia('{console.PHONE_QUERY}')", source)
         self.assertNotIn('page-header', source)
         self.assertIn('.workspace{flex:1;width:100%}', source)
@@ -998,8 +991,7 @@ class ForYouNotifierTests(unittest.TestCase):
         self.assertEqual(result["count"], 3)
         self.assertEqual(len(result["entries"]), 2)
         self.assertEqual(result["entries"][1]["machine"], "mac")
-        self.assertEqual(result["entries"][0]["href"],
-                         "?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Ffixture")
+        self.assertEqual([entry["href"] for entry in result["entries"]], ["?page=for-you", "?page=for-you"])
 
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
@@ -1011,13 +1003,13 @@ class ForYouNotifierTests(unittest.TestCase):
                 self.assertEqual(answer, expected)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for notifier controls.")
-    def test_notifier_controls_on_desktop_and_phone(self) -> None:
+    def test_for_you_navigation_on_desktop_and_phone(self) -> None:
         for width in (1400, 390, 681, 700, 715, 716):
             with self.subTest(width=width):
-                assert_notifier_browser(self, width)
+                assert_for_you_navigation(self, width)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the action badge.")
-    def test_notifier_waits_for_first_count_and_retains_the_last_count(self) -> None:
+    def test_navigation_hides_zero_and_retains_the_last_count(self) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
             source = console.render((), console.UnavailablePage())
@@ -1025,7 +1017,9 @@ class ForYouNotifierTests(unittest.TestCase):
 const nativeFetch=window.fetch.bind(window);
 let answer=Response.json({available:false});
 window.fetch=(url,options)=>String(url).includes('for-you.json')
- ? Promise.resolve(answer.clone()) : nativeFetch(url,options);
+ ? Promise.resolve(answer.clone())
+ : String(url)==='/console/news' ? Promise.resolve(Response.json({new:[]}))
+ : nativeFetch(url,options);
 </script>"""
         probe = br"""<script>
 (async()=>{
@@ -1034,35 +1028,27 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const badges=doc=>[...doc.querySelectorAll('[data-for-you-count]')].map(badge=>badge.textContent);
- const hasCount=(doc,count)=>JSON.stringify(badges(doc))===JSON.stringify([count,count]);
+ const entry=doc=>doc.querySelector('[data-page=for-you]');
+ const show=(doc,count)=>!entry(doc).hidden && entry(doc).querySelector('b').textContent===String(count);
  try{
   await flush();
-  check(hasCount(document,'') && [...document.querySelectorAll('[data-for-you-count]')].every(badge=>badge.hidden),
-        'The first failed read leaves both badges hidden.');
-  answer=Response.json({available:true,count:0,entries:[],stale:true});
+  check(entry(document).hidden,'The first failed read leaves For you hidden.');
+  answer=Response.json({available:true,count:0,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
-  check(hasCount(document,'0') && document.querySelector('[data-for-you-toggle]').dataset.state==='stale',
-        'A server count of zero appears with its stale state.');
+  check(entry(document).hidden,'A confirmed zero leaves For you hidden.');
   answer=Response.json({available:true,count:3,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
-  check(hasCount(document,'3'),'A complete read sets both badges.');
+  check(show(document,3),'A complete read shows For you with the count.');
   answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
-  check(hasCount(document,'0'),'The badges show the partial count from the current read.');
+  check(entry(document).hidden,'For you hides when the current count is zero.');
   const frame=document.createElement('iframe');
   frame.src=location.pathname+'?reload';
   await new Promise(resolve=>{frame.onload=resolve;document.body.append(frame);});
-  check(hasCount(frame.contentDocument,'3'),'A new page starts with the last complete count.');
   answer=Response.json({available:false});
   dispatchEvent(new Event('focus'));await flush();
-  check(hasCount(document,'3'),'An incomplete read keeps the last complete count.');
-  const button=document.querySelector('.for-you-slot button');
-  button.click();await flush();
-  const panel=document.querySelector('#action-popover');
-  check(panel.querySelector('[data-panel-count]').textContent==='3' &&
-        !panel.textContent.toLowerCase().includes('unavailable'),
-        'The panel keeps the number and omits the unavailable message.');
+  frame.contentWindow.dispatchEvent(new Event('focus'));await flush();
+  check(show(document,3) && show(frame.contentDocument,3),'An incomplete read keeps the last complete count.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -1101,6 +1087,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 const nativeFetch=window.fetch.bind(window);
 let answer={available:true,count:fixture.confirmed,entries:[]};
 window.fetch=(url,options)=>{
+ if(String(url)==='/console/news') return Promise.resolve(Response.json({new:[]}));
  if(!String(url).includes('for-you.json')) return nativeFetch(url,options);
  if(answer===null) return Promise.reject(Error('Fixture transport failure.'));
  return Promise.resolve(Response.json(answer));
@@ -1114,21 +1101,16 @@ window.fetch=(url,options)=>{
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const refresh=async value=>{answer=value;dispatchEvent(new Event('focus'));await flush();};
- const badges=[...document.querySelectorAll('[data-for-you-count]')];
- const hasCount=count=>badges.length===2 && badges.every(badge=>!badge.hidden && badge.textContent===String(count));
- const panel=document.querySelector('#action-popover');
+ const entry=document.querySelector('[data-page=for-you]');
+ const hasCount=count=>entry.hidden===(count===0) && entry.querySelector('b').textContent===String(count);
  try{
   await flush();
-  check(hasCount(fixture.confirmed),'The badges show the confirmed count.');
-  document.querySelector('.for-you-slot button').click();await flush();
+  check(hasCount(fixture.confirmed),'The entry uses the confirmed count.');
   await refresh(fixture.interim);
-  check(hasCount(fixture.interim.count),'The badges show the latest response.');
-  check(panel.querySelectorAll('article').length===fixture.interim.entries.length,'The panel shows the latest entries.');
+  check(hasCount(fixture.interim.count),'The entry uses the latest response.');
   await refresh(fixture.failure==='transport' ? null : {available:false});
-  check(hasCount(fixture.expected),'The badges retain the newest complete count after '+fixture.failure+'.');
-  check(panel.querySelector('[data-panel-count]').textContent===String(fixture.expected),
-        'The panel retains the newest complete count.');
-  check(document.querySelector('[data-for-you-toggle]').dataset.state==='stale','The retained count is stale.');
+  check(hasCount(fixture.expected),'The entry uses the latest complete count after '+fixture.failure+'.');
+  check(entry.hasAttribute('data-stale'),'The retained count is stale.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -1137,8 +1119,8 @@ window.fetch=(url,options)=>{
         self.assertEqual(firefox_probe_results(markup), [[]])
 
 
-def assert_notifier_browser(case: unittest.TestCase, width: int) -> None:
-    'Exercise the real shell with controlled reads, timers, and clipboard writes.'
+def assert_for_you_navigation(case: unittest.TestCase, width: int) -> None:
+    'Exercise the real shell with controlled reads and timers.'
     settings = Path(__file__).resolve().parents[2] / "config"
     pages = (console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page")),
              console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage("/console/review.html")),
@@ -1147,19 +1129,15 @@ def assert_notifier_browser(case: unittest.TestCase, width: int) -> None:
         source = console.render(pages, console.UnavailablePage()).decode()
     setup = r'''<script>
 const nativeFetch=window.fetch.bind(window),timers=new Map();
-let mode='failed',reads=0,visibility='visible',copied='',finishRead;
+let mode='failed',reads=0,visibility='visible',finishRead;
 let accountsQuota={level:'urgent',name:'Urgent: 4% left'};
 Object.defineProperty(document,'visibilityState',{get:()=>visibility});
 window.setInterval=(run,ms)=>{const id=timers.size+1;timers.set(id,{run,ms});return id;};
 window.clearInterval=id=>timers.delete(id);
-const entries=[{key:'rebuild/natedev',kind:'rebuild',title:'Apply the new console settings',command:'rebuild',
- machine:'natedev',requested_by:'',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
- {key:'action/demo',kind:'action',title:'Restore GitHub access',command:'github-warmup',machine:'mac',requested_by:'sdlc',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Fdemo'}];
-Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
 window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
-  const payload=unavailable ? {available:false} : {available:true,count:mode==='zero'?0:2,entries:mode==='zero'?[]:entries};
+  const payload=unavailable ? {available:false} : {available:true,count:mode==='zero'?0:2,entries:[]};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1175,147 +1153,68 @@ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
 const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
 try{
  await flush();
- const trigger=[...document.querySelectorAll('[data-for-you-toggle]')].find(node=>node.getBoundingClientRect().width);
- const panel=document.querySelector('#action-popover'),shell=document.querySelector('.shell');
- check(Boolean(trigger),'a visible notifier exists');
- if(!trigger) throw Error('Missing notifier.');
- check(trigger.dataset.state==='pending' && trigger.querySelector('b').hidden,
-  'The first failed read shows no count.');
- mode='good';trigger.click();await flush();
- check(!panel.hidden && trigger.getAttribute('aria-expanded')==='true','the button opens the panel');
- check(trigger.textContent.includes('2') && panel.querySelectorAll('article').length===2,'the count and two entries appear');
- check(panel.textContent.includes('natedev') && panel.textContent.includes('mac'),'the entries name each machine');
- check([...panel.querySelectorAll('[data-entry-machine]')].map(n=>n.textContent).join('|')==='natedev|mac · sdlc',
-  'a machine line shows no dot before an empty requester');
- check(panel.getBoundingClientRect().right<=innerWidth && panel.getBoundingClientRect().left>=0,'the panel fits the viewport');
- const copy=panel.querySelector('[data-copy-code]');copy.focus();copy.click();await flush();
- check(copied==='rebuild' && !copy.querySelector('[data-copied-icon]').hasAttribute('hidden'),'Copy writes the command and shows a check');
- const code=panel.querySelector('code'),selection=getSelection(),range=document.createRange();
- range.selectNodeContents(code);selection.removeAllRanges();selection.addRange(range);
+ const entry=document.querySelector('[data-page=for-you]'),shell=document.querySelector('.shell');
+ const badge=entry.querySelector('b');
+ const header=document.querySelector('.mobile-header [data-mobile-page=for-you]');
+ check(entry.getAttribute('href')==='?page=for-you','The navigation link points to For you.');
+ check(header?.getAttribute('href')==='?page=for-you','The phone link points to For you.');
+ check(entry.hidden,'A failed first read leaves For you hidden.');
+ check(header?.hidden,'A failed first read leaves the header control hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- check(document.activeElement===copy && selection.toString()==='rebuild','refresh keeps focus and command selection');
- entries[0].command='rebuild --new';dispatchEvent(new Event('focus'));await flush();
- check(document.activeElement===copy && selection.toString()==='rebuild' && code.textContent==='rebuild','changed entries wait for the focused selection');
- selection.removeAllRanges();trigger.focus();await flush();
- check(panel.querySelector('code').textContent==='rebuild --new','released commands receive the pending refresh');
- const note=panel.querySelector('[data-for-you-summary]');
- const crossCode=panel.querySelector('code');
- selection.setBaseAndExtent(note.firstChild,0,crossCode.firstChild,crossCode.textContent.length);
- const selected=selection.toString();
- entries[0].command='rebuild --later';dispatchEvent(new Event('focus'));await flush();
- check(selected.includes('rebuild --new') && selection.toString()===selected &&
-  panel.querySelector('code')===crossCode,'a selection from the panel note into a command survives refresh');
- selection.removeAllRanges();await flush();
- check(panel.querySelector('code').textContent==='rebuild --later','releasing a cross-entry selection applies the update');
- const heading=panel.querySelector('[data-panel-count]');
- for(const result of ['zero','unavailable','http-unavailable']){
-  mode='good';dispatchEvent(new Event('focus'));await flush();
-  const start=heading.firstChild,end=panel.querySelector('code').firstChild;
-  selection.setBaseAndExtent(start,0,end,end.length);
-  const text=selection.toString(), count=result==='zero'?'0':'2';
-  mode=result;dispatchEvent(new Event('focus'));await flush();
-  check(trigger.querySelector('b').textContent===count,result+' updates the badge during selection');
-  check(text.startsWith('2') && text.endsWith('rebuild --later') && selection.toString()===text &&
-   selection.anchorNode===start && selection.focusNode===end,result+' preserves the panel count and command selection');
-  selection.removeAllRanges();await flush();
-  check(heading.textContent===count && panel.querySelectorAll('article').length===0 &&
-   panel.querySelector('.panel-note:not([hidden])').textContent===(result==='zero'?'No actions required.':'The action count is stale.'),
-   result+' updates the panel after selection ends');
- }
- mode='good';dispatchEvent(new Event('focus'));await flush();
+ check(!entry.hidden && badge.textContent==='2','The entry shows two actions.');
+ check(!header?.hidden && header?.querySelector('b').textContent==='2','The header control shows two actions.');
+ check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
+ check(!document.querySelector('#action-popover') && !document.querySelector('.for-you-slot'),'The old panel is absent.');
+ check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ if(innerWidth<=680) document.getElementById('mobile-nav-toggle').click();
+ check(badge.getBoundingClientRect().width>0,'The count is visible in the navigation.');
  mode='failed';dispatchEvent(new Event('focus'));await flush();
- check(trigger.dataset.state==='stale' && trigger.textContent.includes('2'),'a failed read keeps the last count and marks it stale');
- if(innerWidth<=680){
-  const toggle=document.querySelector('#mobile-nav-toggle');
-  const initial=shell.classList.contains('collapsed');
-  for(const collapsed of [true,false]){
-   if(shell.classList.contains('collapsed')!==collapsed) toggle.click();
-   const badge=trigger.querySelector('b');
-   check(badge.getBoundingClientRect().width>0 && getComputedStyle(badge).outlineStyle==='dotted',
-    'the phone badge shows stale with '+(collapsed?'closed':'open')+' navigation');
-  }
-  if(shell.classList.contains('collapsed')!==initial) toggle.click();
- }
- mode='unavailable';dispatchEvent(new Event('focus'));await flush();
- check(trigger.dataset.state==='stale' && trigger.querySelector('b').textContent==='2' &&
-  panel.querySelectorAll('article').length===0,'An incomplete read keeps the last count and clears the entries.');
+ check(entry.hasAttribute('data-stale') && badge.textContent==='2','A failed read keeps the last count.');
  visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));const before=reads;
  for(const timer of timers.values()) timer.run();await flush();
- check(reads===before && timers.size===0,'hidden pages stop timed reads');
+ check(reads===before && timers.size===0,'Hidden pages stop timed reads.');
  mode='good';visibility='visible';document.dispatchEvent(new Event('visibilitychange'));await flush();
- check(reads>before && timers.size>0,'visibility resumes reads and the timer');
- const completed=reads;dispatchEvent(new MessageEvent('message',{origin:location.origin,source:document.querySelector('iframe').contentWindow,data:'for-you-completed'}));await flush();
- check(reads>completed,'completion refreshes actions');
- const frame=document.querySelector('iframe');
+ check(reads>before && timers.size>0,'Visibility resumes reads and the timer.');
+ const frame=document.querySelector('[data-console-page=studio]');
  const queued=reads;mode='delayed';dispatchEvent(new Event('focus'));
- check(reads===queued+1 && typeof finishRead==='function','the fixture starts one blocked read');
+ check(reads===queued+1 && typeof finishRead==='function','The fixture starts one blocked read.');
  const completion={origin:location.origin,source:frame.contentWindow,data:'for-you-completed'};
  dispatchEvent(new MessageEvent('message',completion));
  dispatchEvent(new MessageEvent('message',completion));
- check(reads===queued+1,'completion does not start a concurrent read');
+ check(reads===queued+1,'Completion does not start a concurrent read.');
  mode='zero';finishRead();await flush();
- check(reads===queued+2 && trigger.dataset.state==='quiet','completion queues one read after a read in progress');
+ check(reads===queued+2 && entry.hidden,'Completion queues one read and zero hides the entry.');
+ check(header?.hidden,'Zero hides the phone header control.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- const collapsed=shell.classList.contains('collapsed');
- const escapeInFrame=()=>new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});
- const frameSearch=frame.contentDocument.querySelector('[data-filter-words]');
- frameSearch.value='auto';
- frameSearch.focus();
- frameSearch.dispatchEvent(escapeInFrame());
- check(!panel.hidden && frameSearch.value==='' && frame.contentDocument.activeElement===frameSearch,
-  'Escape clears the List filter and keeps For you open.');
- const frameButton=frame.contentDocument.querySelector('button');
- frameButton.focus();
- check(document.activeElement===frame && frame.contentDocument.activeElement===frameButton,'focus enters the page frame');
- frameButton.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
- await flush();
- check(panel.hidden && document.activeElement===trigger,'Escape in the page frame closes the panel and restores focus');
- check(shell.classList.contains('collapsed')===collapsed,'frame Escape preserves sidebar state');
- if(panel.hidden) trigger.click();
- trigger.focus();
- trigger.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
- check(panel.hidden && document.activeElement===trigger,'Escape in the shell closes the panel and restores focus');
- check(shell.classList.contains('collapsed')===collapsed,'shell Escape preserves sidebar state');
- await flush();
- mode='zero';trigger.click();await flush();
- check(trigger.dataset.state==='quiet' && trigger.textContent.includes('0'),'zero uses a quiet visible notifier');
- check(panel.textContent.includes('No actions required.'),'the empty panel names the zero state');
- mode='http-unavailable';dispatchEvent(new Event('focus'));await flush();
- check(trigger.dataset.state==='stale' && trigger.querySelector('b').textContent==='0',
-  'An HTTP 503 keeps the last count of zero.');
+ entry.click();
+ const actionFrame=document.querySelector('[data-console-page=for-you]');
+ const url=new URL(location.href);
+ check(actionFrame && !actionFrame.hidden && new URL(actionFrame.src).pathname==='/console/for-you.html',
+  'The entry opens the For you page in the console.');
+ check(url.searchParams.get('page')==='for-you' && url.searchParams.get('at.studio')==='/page?filter=mine'
+  && url.searchParams.get('extra')==='kept','The For you link preserves the other console parameters.');
+ await new Promise(resolve=>actionFrame.addEventListener('load',resolve,{once:true}));
+ const publish=count=>{
+  actionFrame.contentDocument.body.innerHTML='<div data-for-you-cards data-count-confirmed data-count="'+count+'"></div>';
+  actionFrame.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
+ };
  mode='zero';dispatchEvent(new Event('focus'));await flush();
- mode='unavailable';dispatchEvent(new Event('focus'));await flush();
- check(trigger.dataset.state==='stale' && trigger.querySelector('b').textContent==='0',
-  'An incomplete read keeps the last count of zero.');
- mode='good';dispatchEvent(new Event('focus'));await flush();
- const link=panel.querySelector('[data-for-you-card]');
- check(new URL(link.href).searchParams.get('at.studio')==='/page?filter=mine','the card href keeps the saved List location');
- link.click();
- const reviewFrame=document.querySelector('[data-console-page=review]');
- await new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
- const url=new URL(location.href),place=new URL(url.searchParams.get('at.review'),location.origin);
- check(url.searchParams.get('page')==='review' && place.searchParams.get('type')==='for-you' &&
- place.searchParams.get('item')==='rebuild/natedev','a card opens Review with the reserved parameters and key');
- check(panel.hidden,'a card closes the panel');
- check(url.searchParams.get('at.studio')==='/page?filter=mine' && url.searchParams.get('extra')==='kept',
-  'opening a card preserves unrelated console parameters');
- const original=reviewFrame.contentDocument;
- trigger.click();await flush();
- const reloaded=new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
- panel.querySelector('footer a').click();
- await reloaded;
- const footerURL=new URL(location.href),footerPlace=new URL(footerURL.searchParams.get('at.review'),location.origin);
- const child=new URL(reviewFrame.contentWindow.location.href);
- check(reviewFrame.contentDocument!==original && child.search===footerPlace.search,
-  'The footer reloads the fixture at the recorded query.');
- check(footerURL.searchParams.get('at.studio')==='/page?filter=mine' && footerURL.searchParams.get('extra')==='kept' &&
-  footerPlace.searchParams.get('type')==='for-you' && !footerPlace.searchParams.has('item'),
-  'opening the footer preserves unrelated parameters and clears the card key');
- if(innerWidth>680){document.getElementById('nav-toggle').click();await flush();
-  check(trigger.getBoundingClientRect().width>0 && trigger.querySelector('b').getBoundingClientRect().width>0,'collapsed navigation keeps the icon and badge');
-  trigger.click();await flush();
-  const bounds=panel.getBoundingClientRect();
-  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');}
+ check(!entry.hidden && badge.textContent==='2','Other badge reads cannot change the open frame count.');
+ publish(0);
+ check(entry.hidden && !actionFrame.hidden,'Zero hides the entry while the For you page stays open.');
+ mode='good';publish(2);dispatchEvent(new Event('focus'));await flush();
+ if(innerWidth<=680 && header){
+  document.querySelector('[data-page=studio]').click();
+  await flush();
+  header.click();
+  const reopened=document.querySelector('[data-console-page=for-you]');
+  check(reopened && !reopened.hidden && header.getAttribute('aria-current')==='page',
+   'The phone header opens For you in the console.');
+ }
+ if(innerWidth>680){
+  document.getElementById('nav-toggle').click();await flush();
+  check(badge.getBoundingClientRect().width>0,'The collapsed rail keeps the badge.');
+ }
  if(innerWidth===1400){
   const badge=document.querySelector('[data-page=accounts] #nav-quota');
   check(!badge.hidden && badge.getBoundingClientRect().width>0 && badge.getAttribute('aria-label')==='Urgent: 4% left',
@@ -1344,24 +1243,6 @@ try{
    'the legacy Console bookmark opens the combined filter and preserves its filters');
   check(filters.get('sort')==='Owner' && filters.get('dir')==='desc',
    'The legacy tab uses the sort and direction from the fragment.');
-  const sidebar=layout.querySelector('.shell'),toggle=layout.querySelector('#nav-toggle');
-  const box=layout.querySelector('#action-popover');
-  const button=layout.querySelector('.for-you-slot button');
-  button.click();
-  for(const collapsed of [false,true]){
-   if(sidebar.classList.contains('collapsed')!==collapsed) toggle.click();
-   for(let width=681;width<=716;width++){
-    fixture.style.width=width+'px';
-    const bounds=box.getBoundingClientRect();
-    check(bounds.width>0 && bounds.left>=0 && bounds.right<=width,
-     'the panel fits at '+width+' px with '+(collapsed?'collapsed':'expanded')+' navigation');
-   }
-  }
-  fixture.style.width='390px';
-  await flush();
-  const mobile=layout.querySelector('.mobile-header [data-for-you-toggle]');
-  layout.dispatchEvent(new fixture.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  check(box.hidden && layout.activeElement===mobile,'Escape restores focus to the visible button after resizing');
   fixture.remove();
 
   const listLoaded=()=>new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
