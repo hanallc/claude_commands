@@ -1904,6 +1904,26 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nTokens  —\n" + expected.removesuffix("\n"))
 
+    def test_running_trial_row_and_hover_show_the_same_wait_text(self) -> None:
+        run: dict[str, object] = {"name": "fixture nextest", "unit": "fixture", "queued": True,
+            "reserved": 0, "counted": 0, "started_at": 100, "machine": "hana-gpu", "assignment_target": "hana-gpu"}
+        details = "input-wait.json · eu-south-2 · shared-input"
+        for text, measured in (("waits for trial holder-trial (upload since 14:02)", False),
+                               ("waits for an unknown holder", False),
+                               ("GPU capacity round 3: no eligible offer", True)):
+            with self.subTest(text=text):
+                row = {**run, "used": 1 if measured else {"kind": "RemoteMemoryUnavailable"},
+                       "trial_wait": {"text": text, "details": details}}
+                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [row]}
+                table, tips = cast(tuple[str, list[dict[str, str]]], self.page_expression(
+                    "(renderWalk(data), [$('walk').innerHTML, tooltipRows('row:fixture-run-0', data)])", data, walk=True))
+                self.assertIn(text, table)
+                self.assertNotIn(details, table)
+                fields = [(field.get("label"), field.get("value")) for field in tips]
+                for label, shown in (("Waits for", text), ("Details", details)):
+                    index = next(i for i, (name, _) in enumerate(fields) if name == label)
+                    self.assertEqual(fields[index][1] or fields[index + 1][1], shown)
+
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
         run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,

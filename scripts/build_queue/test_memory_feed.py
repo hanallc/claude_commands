@@ -2754,6 +2754,77 @@ document.getElementById("result").textContent =
                 self.assertIn(f'<span class="machine" data-machine="aws-hana">{expected}</span>', table)
                 self.assertNotIn(">aws-hana</span>", table)
 
+    def test_running_gpu_trial_names_the_input_wait_until_the_lock_is_taken(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        trial.mkdir(parents=True)
+        waiter = trial / "input-wait.json"
+        region, key = "eu-south-2", "shared-input"
+        digest = sha256(f"{region}\0{key}".encode()).hexdigest()
+        holder = target_config.ssh_target_state_directory("aws") / "gpu-size-trial" / "input-locks" / f"{digest}.holder"
+        holder.parent.mkdir(parents=True)
+        since = int(datetime(2026, 10, 31, 18, 2, tzinfo=UTC).timestamp())
+        wait = {"action": "copy", "region": region, "key": key, "since": since + 30}
+        shown = "waits for trial holder-trial (upload since 14:02)"
+        with (mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "VERIFY_PROC_ROOT": "/proc"}),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(time, "time", return_value=reading.explanation.now)):
+            for name, pid, expected in (("live", os.getpid(), shown),
+                                        ("stale", 2**31 - 1, "waits for an unknown holder"),
+                                        ("finished", os.getpid(), "")):
+                with self.subTest(name=name):
+                    _ = holder.write_text(json.dumps({**wait, "action": "upload", "since": since,
+                                                      "trial": "holder-trial", "pid": pid}))
+                    _ = waiter.write_text(json.dumps(wait))
+                    states = (shown, expected) if name == "finished" else (expected,)
+                    actual: list[str] = []
+                    for index, text in enumerate(states):
+                        if index:
+                            waiter.unlink()
+                        page = memory_feed.reading()
+                        row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                        value = row.get("trial_wait")
+                        actual.append(value["text"] if value else "")
+                        if text and value:
+                            self.assertIn(str(waiter), value["details"])
+                            self.assertIn(str(holder), value["details"])
+                    self.assertEqual(actual, list(states))
+
+    def test_running_gpu_trial_names_the_latest_capacity_round_until_launch(self) -> None:
+        reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
+        now = int(reading.explanation.now)
+        trial = gpu_size_trial.trial_root() / claim.claim_id
+        size, attempt, region = "g6.2xlarge", "a" * 64, "eu-south-2"
+        box = trial / "boxes" / size / attempt
+        box.mkdir(parents=True)
+        latest = trial / "capacity-round-3.json"
+        for number in (1, 2, 3):
+            _ = (trial / f"capacity-round-{number}.json").write_text(json.dumps({
+                "round": number, "offers": [], "outcome": "no eligible offer", "ended_at": now - 4 + number,
+            }))
+        online = trial / "online.json"
+        retry = {"trial": claim.claim_id, "capacity_round": 3, "capacity_retry_at": now + 60}
+        launch = box / "launch.json"
+        text = "GPU capacity round 3: no eligible offer"
+        actual: list[str] = []
+        for state in ("no selection", "expired retry", "launch location", "launched"):
+            with self.subTest(state=state):
+                evidence = retry if state in ("no selection", "expired retry") else {
+                    **retry, "types": [size], "selected_attempt": attempt,
+                }
+                if state == "launch location":
+                    _ = launch.write_text(json.dumps({"region": region, "zone": region + "a"}))
+                elif state == "launched":
+                    _ = launch.write_text(json.dumps({"region": region, "instance": "i-gpu"}))
+                _ = online.write_text(json.dumps(evidence))
+                page = self.read_aws_rows_without_processes(reading, snapshot_age=60 if state == "expired retry" else 0)
+                row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+                value = row.get("trial_wait")
+                actual.append(value["text"] if value else "")
+                if value:
+                    self.assertIn(str(latest), value["details"])
+        self.assertEqual(actual, [text, "", text, ""])
+
     def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
         now = reading.explanation.now

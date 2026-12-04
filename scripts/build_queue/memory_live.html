@@ -430,9 +430,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
-   fitWaitNotes sets the room. */
-.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
+/* fitWaitNotes lets a wait note use free space up to the first mark on the memory track. */
+:is(.wrow.wait:not(.cloud-work), .wrow.trial-wait) .wait-note {
+  width: max-content; max-width: var(--note-room, 100%);
+}
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -2310,6 +2311,8 @@ function stepTooltip(key, data, machineWaits = []) {
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
+  if (!waiting && row.trial_wait) rows.push(...valueRows('Waits for', row.trial_wait.text),
+    ...valueRows('Details', row.trial_wait.details));
   const detail = waiting ? '' : visibleDetail(row);
   const detailFields = detail && detail !== ownerText(row.unit) ? [field('Detail', detail)] : [];
   if (!waiting && shownInRunningTable(row) && !row.between_steps && row.kind !== 'mac-unavailable') {
@@ -4530,7 +4533,9 @@ function renderWalk(d) {
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
-    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
+    const trialWait = r.trial_wait?.text || "";
+    const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
+    return `<div class="wrow${rowClass}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels, "", trialWait)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
   });
   const notices = $("bump-notices");
@@ -5186,7 +5191,7 @@ function fitWaitNotes() {
   const walk = $("walk");
   const table = walk.querySelector(".walk-table");
   const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
-  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  const notes = [...walk.querySelectorAll(":is(.wrow.wait:not(.cloud-work), .wrow.trial-wait) .wait-note")];
   for (const note of notes) note.style.removeProperty("--note-room");
   const rooms = notes.map(note => {
     const line = note.getBoundingClientRect();
