@@ -215,6 +215,9 @@ class ProcessStopTests(unittest.TestCase):
                 self.assertEqual(process_stop.GateController.read(controller.record), controller)
                 self.assertEqual(list(process_stop.GateController.pending_in(root)), [])
                 self.assertTrue(process_stop.slice_has_ended(identity))
+                with self.assertRaisesRegex(process_stop.ControllerCleanupFailedAfterSliceEnd,
+                                            f"No cleanup receipt for {invocation}"):
+                    process_stop.report_missing_gate_cleanup_receipts(identity)
 
                 confirmed = process_stop.GateController.register(unit, 10, root)
                 self.assertFalse(process_stop.slice_has_ended(identity))

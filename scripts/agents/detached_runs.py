@@ -736,6 +736,13 @@ class ControllerCleanupComplete(Enum):
     CONFIRMED = auto()
 
 
+def _retain_controller_cleanup_failure(
+    run_slice: process_stop.RunSliceIdentity, error: process_stop.ControllerCleanupFailedAfterSliceEnd,
+) -> ControllerCleanupFailure:
+    _keep_failed_slice_stop(run_slice)
+    return {"kind": "controller-cleanup-failed", "error": " ".join(str(error).splitlines()) or type(error).__name__}
+
+
 def _confirm_slice_end(
     path: Path, run_slice: process_stop.RunSliceIdentity, *,
     cleanup: ControllerCleanupFailure | ControllerCleanupComplete = ControllerCleanupComplete.CONFIRMED,
@@ -754,6 +761,12 @@ def _confirm_slice_end(
             _ = record.pop("self_stop", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
+        if (cleanup is ControllerCleanupComplete.CONFIRMED and "exit_code" in record
+                and "completion_cleanup_failure" not in record):
+            try:
+                process_stop.report_missing_gate_cleanup_receipts(run_slice)
+            except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
+                cleanup = _retain_controller_cleanup_failure(run_slice, error)
         if not isinstance(cleanup, ControllerCleanupComplete):
             record["completion_cleanup_failure"] = cleanup
         if cleanup_pending or pending_requests or builds_refused or "completion_cleanup_failure" in record:
@@ -768,10 +781,7 @@ def _finish_command_cleanup(path: Path, run_slice: process_stop.RunSliceIdentity
             process_stop.finish_slice_controllers(run_slice)
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=True)
     except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
-        _keep_failed_slice_stop(run_slice)
-        _confirm_slice_end(path, run_slice, cleanup={
-            "kind": "controller-cleanup-failed", "error": " ".join(str(error).splitlines()) or type(error).__name__,
-        })
+        _confirm_slice_end(path, run_slice, cleanup=_retain_controller_cleanup_failure(run_slice, error))
 
 
 def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, allow_cleanup: bool) -> None:
@@ -811,14 +821,16 @@ def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: 
 
 def _stop_slice_command(
     path: Path, run_slice: process_stop.RunSliceIdentity, reason: str, *,
-    check: Callable[[], bool], self_stop: bool, retry_slice_read: bool, stop_notice_id: str, hold_request_id: str,
+    check: Callable[[], bool], self_stop: bool, supervisor_lost: bool, stop_notice_id: str, hold_request_id: str,
 ) -> bool:
     grace, kill_grace = _scope_stop_graces()
     with _scope_stop_lock(path, blocking=True):
         record = _read_record_if_present(path)
         if record is None or record.get("command_slice") != run_slice or record["status"] != "running":
             return False
-        ended = _read_slice_end(run_slice, retry_seconds=grace if retry_slice_read else 0.0)
+        if supervisor_lost and record.get("slice_cleanup_pending") and not record.get("stop_pass_requested"):
+            return False
+        ended = _read_slice_end(run_slice, retry_seconds=grace if supervisor_lost else 0.0)
         with record_lock(path):
             record = _read_record_if_present(path)
             if record is None or record.get("command_slice") != run_slice or record["status"] != "running" or not check():
@@ -827,6 +839,8 @@ def _stop_slice_command(
             if refused and (not stop_notice_id or record.get("stop_notice_id")):
                 return False
             recovered_commit = bool(record.get("stop_pass_requested")) and not refused
+            if supervisor_lost and record.get("slice_cleanup_pending") and not recovered_commit:
+                return False
             if stop_notice_id and recovered_commit and record.get("stop_notice_id") != stop_notice_id:
                 return False
             if not recovered_commit and record.get("stop_notice_id"):
@@ -896,7 +910,7 @@ def _stop_caller_is_owner(owner: object, environment: Mapping[str, str]) -> bool
 def stop_command(
     path: Path, reason: str, *, check: Callable[[], bool] = lambda: True,
     stop_pass: bool = True, signal_group: Callable[[int, int], None] | None = None,
-    retry_slice_read: bool = False, stop_notice_id: str = "", hold_request_id: str = "",
+    supervisor_lost: bool = False, stop_notice_id: str = "", hold_request_id: str = "",
 ) -> bool:
     """Stop the saved run slice or signal the verified command group."""
     if not reason:
@@ -913,7 +927,7 @@ def stop_command(
         self_stop = (stop_pass and not stop_notice_id and not hold_request_id
                      and _stop_caller_is_owner(record.get("staff_id"), os.environ))
         return _stop_slice_command(path, run_slice, reason, check=check, self_stop=self_stop,
-                                   retry_slice_read=retry_slice_read, stop_notice_id=stop_notice_id,
+                                   supervisor_lost=supervisor_lost, stop_notice_id=stop_notice_id,
                                    hold_request_id=hold_request_id)
     if stop_notice_id:
         return False
@@ -1214,9 +1228,11 @@ def reap_orphan(path: Path) -> None:
         return
     if _supervisor_alive(path, record):
         return
+    open_slice_errors = _recover_orphan_slice_stops(path.parent, only=path)
     with (path.parent / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
         result = _reap_orphans_locked(path.parent, only=path)
+    result.open_slice_errors.extend(open_slice_errors)
     result.complete()
 
 
@@ -1229,9 +1245,11 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     runs = _runs_dir(session_dir)
     result = OrphanReapResult()
     if runs.is_dir():
+        open_slice_errors = _recover_orphan_slice_stops(runs, worker)
         with (runs / ".start.lock").open("a") as admission:
             fcntl.flock(admission, fcntl.LOCK_EX)
             result = _reap_orphans_locked(runs, worker)
+        result.open_slice_errors.extend(open_slice_errors)
         result.complete()
     run = runs.parent
     if next(run.glob(".*.pending-done.json"), None) is not None:
@@ -1241,6 +1259,34 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
         retry_notices = cast(Callable[[Path, str], None], import_module("scripts.herdr.pass_notices").retry)
         retry_notices(run, worker)
     return result.run_ids
+
+
+def _recover_orphan_slice_stops(
+    runs: Path, worker: str = "", *, only: Path | None = None,
+) -> list[tuple[RunRecord, str]]:
+    """Recover slice stops outside the admission lock."""
+    open_slice_errors: list[tuple[RunRecord, str]] = []
+    paths = [only] if only is not None else sorted(runs.glob("*.json"))
+    for path in paths:
+        try:
+            record = _read_record_if_present(path)
+        except (SystemExit, worker_lifecycle.WorkerStateUnreadable):
+            continue  # The admission scan reports invalid records.
+        if (record is None or record["status"] != "running" or (worker and record["worker"] != worker)
+                or not (run_slice := record.get("command_slice"))):
+            continue
+        supervisor_alive = _supervisor_alive(path, record)
+        if not (record.get("stop_pass_requested") or record.get("pending_hold_stop_requests")
+                or record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+                or (record.get("slice_cleanup_pending") and not supervisor_alive)):
+            continue
+        try:
+            _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
+        except (OSError, ValueError) as error:
+            print(f"detached_runs: {path.stem}: stop recovery failed: {error}", file=sys.stderr)
+            if not supervisor_alive and "exit_code" in record:
+                open_slice_errors.append((record, str(error)))
+    return open_slice_errors
 
 
 def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = None) -> OrphanReapResult:
@@ -1262,26 +1308,15 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
             continue
         if raw["status"] != "running":
             continue
-        supervisor_alive = _supervisor_alive(path, raw)
-        if (run_slice := raw.get("command_slice")) and (
-                raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
-                or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
-                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
-            try:
-                _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
-            except (OSError, ValueError) as error:
-                print(f"detached_runs: {path.stem}: stop recovery failed: {error}", file=sys.stderr)
-                if not supervisor_alive and "exit_code" in raw:
-                    result.open_slice_errors.append((raw, str(error)))
-                continue
-        if supervisor_alive:
+        if _supervisor_alive(path, raw):
             continue
         try:
             with record_lock(path), contextlib.ExitStack() as scope_lock:
                 record = _read_record(path)
                 if _has_saved_cgroup(record) and not scope_lock.enter_context(_scope_stop_lock(path, blocking=False)):
                     continue
-                if record.get("pending_hold_stop_requests") or not _orphaned(path, record, now):
+                if (record.get("slice_cleanup_pending") or record.get("pending_hold_stop_requests")
+                        or not _orphaned(path, record, now)):
                     continue
                 record = _recover_staged_pane_stop(path, record)
                 newer = "exit_code" not in record and any(
@@ -2863,7 +2898,6 @@ def command_start(args: argparse.Namespace) -> int:
     if _uses_unsupported_systemd_run(command):
         print(SCOPE_REFUSAL, file=sys.stderr)
         return 2
-    _retry_failed_slice_stops()
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
@@ -4673,7 +4707,7 @@ def command_supervisor_gone(args: argparse.Namespace) -> int:
     try:
         if use_pidfd:
             _ = stop_command(path, SUPERVISOR_GONE_REASON, check=supervisor_is_gone,
-                             stop_pass=False, retry_slice_read=True)
+                             stop_pass=False, supervisor_lost=True)
         elif watched_group is not None:
             _stop_watched_group(path, watched_group)
     except OSError as error:
@@ -4781,6 +4815,7 @@ def command_stop(args: argparse.Namespace) -> int:
 def command_reap(args: argparse.Namespace) -> int:
     for run_id in reap_orphans(str(getattr(args, "session_dir", "")), str(getattr(args, "worker", "") or "")):
         print(f"run {run_id} ended: its supervisor is gone")
+    _retry_failed_slice_stops()
     return 0
 
 

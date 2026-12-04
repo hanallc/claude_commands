@@ -509,6 +509,24 @@ def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
         raise GateControllerStopFailed("\n".join(failures))
 
 
+def report_missing_gate_cleanup_receipts(run_slice: RunSliceIdentity) -> None:
+    """Report saved receipt failures after the local slice ends."""
+    try:
+        try:
+            markers = sorted(path for path in _gate_controllers(run_slice["unit"]).iterdir()
+                             if path.suffix == ".unconfirmed")
+        except FileNotFoundError:
+            return
+        failures: list[str] = []
+        for path in markers:
+            with suppress(FileNotFoundError):
+                failures.append(path.read_text().strip())
+    except (OSError, ValueError) as error:
+        raise ControllerCleanupFailedAfterSliceEnd(str(error)) from error
+    if failures:
+        raise ControllerCleanupFailedAfterSliceEnd("\n".join(failures))
+
+
 def scope_slice_args(default: str = "", *, environment: Mapping[str, str] = os.environ) -> list[str]:
     """Use the detached run slice or the caller's usual slice."""
     name = environment.get(DETACHED_SLICE_ENV) or default
