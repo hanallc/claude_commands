@@ -765,13 +765,15 @@ type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSigne
 NO_TYPE = "no-type"
 
 
-def type_icon(kind: the_list.ItemType | the_list.NoItemType, *,
+def type_icon(kind: the_list.ItemType | the_list.NoItemType, *, linked_icon_id: str = "",
               draw_icon: Callable[[str], str] = page_frame.item_type_icon) -> str:
     """Draw the icon before the title if the item has a type."""
     if isinstance(kind, the_list.NoItemType):
         return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
-    return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
+    tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{kind.value}" tabindex="0"'
+               if linked_icon_id else f'title="{kind.value}"')
+    return (f'<span class="list-type" role="img" aria-label="{kind.value}" {tooltip} '
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + draw_icon(icon) + '</span>')
 
 
@@ -864,10 +866,12 @@ def item_card_href(entry: ListRecord) -> str:
     return html.escape(link + "&reveal=1" if entry.item.state is the_list.ItemState.CLOSED else link)
 
 
-def numbered_item_link(entry: ListRecord) -> str:
-    """Link the item number to its card and follow it with the plain title; each title starts at the same place."""
+def numbered_item_link(entry: ListRecord, *, source: ListRecord) -> str:
+    """Link the item number to its card. Show the type icon before its title."""
+    identity = f"linked-type-{source.key.replace('/', '-')}-{entry.item.number}"
+    icon = type_icon(the_list.item_type(entry.item), linked_icon_id=identity)
     return (f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(entry)}">#{entry.item.number}</a> '
-            + f'<span>{html.escape(entry.item.title)}</span>')
+            + f'<span>{icon}{html.escape(entry.item.title)}</span>')
 
 
 def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | None, words: str = "") -> str:
@@ -1964,7 +1968,7 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
                      + f'#{number} not found</a></span><span></span>' + NO_ETA)
         else:
             on_main = the_list.reached_main(linked.item)
-            cells = ('<span class="link-item">' + numbered_item_link(linked) + '</span>'
+            cells = ('<span class="link-item">' + numbered_item_link(linked, source=entry) + '</span>'
                      + '<span class="link-state">' + state_with_waits_html(linked.item, links)
                      + ('<span class="link-main">✓ on main</span>' if on_main else '') + '</span>'
                      + (NO_ETA if on_main or is_closed else linked_eta_html(linked.item, today)))
@@ -2013,7 +2017,8 @@ def related_card_version(entry: ListRecord, linked_records: Mapping[tuple[Path, 
         return ""
     folder = the_list.list_folder_identity(entry.keeper)
     afters = the_list.after_numbers(entry.item)
-    return repr((tuple((number, number in afters, target.item.title, target.item.state, target.item.eta,
+    return repr((tuple((number, number in afters, target.item.title, the_list.item_type(target.item),
+                        target.item.state, target.item.eta,
                         the_list.reached_main(target.item), waiting_befores(target.item, links),
                         target.item.start_delay_hours)
                        for number in numbers if (target := linked_records.get((folder, number))) is not None),
@@ -4988,12 +4993,16 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
-[data-feedback-form] button[value="read"][aria-description]{position:relative}
-[data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after{
- content:attr(aria-description);position:absolute;z-index:3;right:0;bottom:calc(100% + 6px);
+[data-feedback-form] button[value="read"][aria-description],
+[data-linked-items] .list-type[aria-description]{position:relative}
+[data-linked-items] .list-type[aria-description]{--list-tooltip-z-index:5}
+[data-feedback-form] button[value="read"][aria-description]:is(:hover,:focus-visible)::after,
+[data-linked-items] .list-type[aria-description]:is(:hover,:focus-visible)::after{
+ content:attr(aria-description);position:absolute;z-index:var(--list-tooltip-z-index,3);right:0;bottom:calc(100% + 6px);
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
  border:1px solid var(--ink-3);border-radius:6px;font-size:13px;font-weight:normal;pointer-events:none
 }
+[data-linked-items] .list-type[aria-description]::after{left:0;right:auto;bottom:calc(100% + 3px);width:max-content}
 .list-ask{border:1px solid var(--warning);border-radius:8px;padding:12px 14px;margin:0 0 12px}
 .list-ask h3{color:var(--warning);margin:0 0 8px}
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}

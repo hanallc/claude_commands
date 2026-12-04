@@ -860,8 +860,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
-        closed = self.add("Close this check", number=512)
-        _ = self.add("Check the notice", number=713)
+        closed = self.add("Close this check", number=512, item_type=the_list.ItemType.ENHANCEMENT)
+        _ = self.add("Check the notice", number=713, item_type=the_list.NoItemType.ABSENT)
         shown = self.add("Close works after a feedback button", number=716)
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
@@ -877,6 +877,19 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             ('#406 not found', '', '—'), ('#512 Close this check', 'Closed', '—'),
             ('#713 Check the notice', 'Working', FIXTURE_DATE),
         ])
+        typed, untyped = parsed.findall("ul/li/span[@class='link-item']/span")
+        icon = typed.find("span[@class='list-type']")
+        assert icon is not None
+        self.assertEqual(icon.attrib['aria-description'], 'Enhancement')
+        self.assertEqual(icon.attrib['tabindex'], '0')
+        self.assertEqual(icon.attrib['style'], 'color:#efbd63')
+        self.assertNotIn('title', icon.attrib)
+        symbol = icon.find('{*}svg/{*}use')
+        assert symbol is not None
+        self.assertEqual(symbol.attrib['href'], '#item-type-sparkles')
+        self.assertEqual(icon.tail, 'Close this check')
+        self.assertEqual(list(untyped), [])
+        self.assertEqual(untyped.text, 'Check the notice')
 
     def test_open_item_follows_the_approved_studio_design(self) -> None:
         """List 1084, 1088, 1089 and 1090: one column, the Tags column, the link row and the folded log."""
@@ -1155,7 +1168,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_items_open_and_refresh_with_the_page(self) -> None:
         closed = self.add("Close a linked item after the page shows the full title across several lines "
-                          + "and keeps its state in the same column as every other linked item", number=210)
+                          + "and keeps its state in the same column as every other linked item", number=210,
+                          item_type=the_list.NoItemType.ABSENT)
         open_item = self.add("Keep a linked item open", number=413)
         waiting = self.add("Ask for a decision", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=464)
         umbrella = self.add("The workflow is consistent and simple", number=494)
@@ -1164,6 +1178,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         _ = the_list.make_top_priority(MORTY.id, umbrella.id)
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
+        _ = the_list.update(MORTY.id, closed.id, {'item_type': the_list.ItemType.BUG}, source='morty')
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
@@ -1184,11 +1199,19 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
   titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
   'The unfocused link is a bold number in the accent color with no underline.');
+ const typeIcon=number=>links().querySelector('[data-unlink-item="'+number+'"]').closest('li').querySelector('.list-type');
+ check(!typeIcon(210),'The first linked item starts without an icon.');
+ const focusedIcon=typeIcon(413);
+ focusedIcon.focus({preventScroll:true});
+ check(document.activeElement===focusedIcon,'The second linked item starts with focus on its icon.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  check(states()==='Closed,Working,Working,Needs me' && pageReads===1,'One page refresh updates the state badges.');
  check(heading()==='Linked items · 1 of 3 closed','The heading counts the Closed item after refresh.');
+ check(typeIcon(210)?.dataset.itemType==='bug','The earlier item gains an icon.');
+ check(!focusedIcon.isConnected && document.activeElement===typeIcon(413),
+  'Focus stays on the same linked item after the refresh replaces its icon.');
  const sectionRight=links().getBoundingClientRect().right;
  const badges=[...links().querySelectorAll('.list-state')].map(badge=>badge.getBoundingClientRect());
  const stateBadges=[...links().querySelectorAll('.list-state:not([data-item-mark])')];
@@ -4114,6 +4137,7 @@ window.fetch=()=>new Promise(resolve=>{
             with the_list.lock_exchange_source(exchange.source_key) as source:
                 _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                             owner=OWNER.id, members=members)
+        _ = the_list.update(MORTY.id, the_list.load(MORTY.id, 'L3').id, {'related_to': (1,)}, source='morty')
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -4129,11 +4153,42 @@ window.fetch=()=>new Promise(resolve=>{
  show('answered').click();await paint();
  const item=row(3);
  check(item.querySelector('[data-new-answer]'),'The answer is unread.');
- const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-question-read]'),words=form.elements.words;
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
+ const linkedIcon=detail.querySelector('[data-linked-items] .list-type');
+ for(const [target,description] of [[submit,'Mark read closes this question.'],[linkedIcon,'Question']]){
+  check(Boolean(target),'The tooltip has a control.');
+  if(!target) continue;
+  target.focus();
+  check(getComputedStyle(target,'::after').content===JSON.stringify(description),'Focus shows '+description);
+ }
+ const header=document.querySelector('.page-top'), savedScroll=scrollY, savedPadding=document.body.style.paddingBottom;
+ const hitTest=document.createElement('style');
+ hitTest.textContent='[data-linked-items] .list-type::after{pointer-events:auto!important}';
+ document.head.append(hitTest);
+ document.body.style.paddingBottom='100vh';
+ try{
+  scrollBy({top:linkedIcon.getBoundingClientRect().top-header.getBoundingClientRect().bottom-8,behavior:'instant'});
+  await paint();
+  const bounds=linkedIcon.getBoundingClientRect(), gap=bounds.top-header.getBoundingClientRect().bottom;
+  check(gap>=6 && gap<=10,'The icon sits just below the sticky header.');
+  const tip=getComputedStyle(linkedIcon,'::after');
+  const pixels=names=>names.reduce((sum,name)=>sum+(parseFloat(tip[name])||0),0);
+  const height=pixels(['height','paddingTop','paddingBottom','borderTopWidth','borderBottomWidth']);
+  const width=pixels(['width','paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']);
+  const x=bounds.left+pixels(['left']);
+  const y=tip.bottom==='auto' ? bounds.top+pixels(['top']) : bounds.bottom-pixels(['bottom'])-height;
+  check([x+5,x+width-5].every(left=>[y+5,y+height-5].every(top=>document.elementFromPoint(left,top)===linkedIcon)),
+   'The full tooltip is visible beside the sticky header.');
+ }finally{
+  hitTest.remove();
+  document.body.style.paddingBottom=savedPadding;
+  scrollTo({top:savedScroll,behavior:'instant'});
+ }
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
  check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
