@@ -529,7 +529,7 @@ def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | Un
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
-    """A block that nate ordered names him in its reason, or offload=off turns the Mac off as well."""
+    """A block that nate ordered names him in its reason, or enabled.mac=off turns the Mac off."""
     from scripts.mac_test import mac_test
 
     return (re.search(r"\bnate\b", block.reason, re.IGNORECASE) is not None

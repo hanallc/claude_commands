@@ -90,6 +90,8 @@ class RemoteEntryTests(unittest.TestCase):
         _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
         cls.case_environment = private_copy_config(cls.case_root).environment
+        registry = Path(cls.case_environment["CONF_DIR"]) / "build_targets.conf"
+        _ = write_config_fixture(registry, "lanes.mac.origin=1\n")
         # These tests cover the per-unit Mac mirrors, so the Mac keeps the per-unit build folder form.
         settings = Path(cls.case_environment["CONF_DIR"]) / "build_folders.conf"
         text = settings.read_text()
@@ -824,7 +826,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
     def admission(self, *, free_gib: float = 200) -> Generator[tuple[offload.ProcessController,
             eligibility.OffloadConfig, offload.OffloadRequest]]:
         settings = self.root / "target.conf"
-        _ = write_config_fixture(settings, "offload=on\n", template="mac_test")
+        _ = write_config_fixture(settings, "", template="mac_test")
         target = target_config.SshTarget("mac", "macos", settings)
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("host", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
                                       1, 1, 1, "1", {"mirror_busy_backoff_s": "120"})

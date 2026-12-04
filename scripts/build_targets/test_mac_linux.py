@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
@@ -1641,6 +1641,11 @@ fi
         _ = self.registry.write_text('enabled.mac-linux=off\n'
                                      + "# whole: 1..2147483647\nstall_timeout_seconds=120\n", encoding='utf-8')
         self.assertEqual(self.route(), 'mac-linux is off (build_targets.conf enabled.mac-linux=off)')
+        self.assert_guest_clean()
+
+    def test_missing_lane_names_the_lane_without_ssh(self) -> None:
+        _ = self.registry.write_text('enabled.mac-linux=on\n', encoding='utf-8')
+        self.assertEqual(self.route(), 'mac-linux has no open lane (build_targets.conf lanes.mac-linux.claude_commands)')
         self.assert_guest_clean()
 
     def test_guest_end_proof_is_durable_before_the_report_send_fails(self) -> None:
@@ -3530,6 +3535,10 @@ with (patch.object(conf, 'read', read_config),
               patch.object(conf, '_repository_path', return_value=fallback)):
             _ = os.environ.pop('CONF_DIR', None)
             self.assertEqual(mac_test.free_now(paths, configuration, self.repo), 'free')
+            gate_settings = mac_linux.new_run_settings()
+            assert isinstance(gate_settings, str), gate_settings
+            self.assertIn('enabled.mac-linux', gate_settings)
+            self.assertIsInstance(admission_service.mac_linux_backoff(time.time()), admission_service.MacLinuxReadyForProbe)
 
     def test_free_now_reads_the_probe_backoff_for_a_registered_guest(self) -> None:
         _ = write_config_fixture(self.registry, 'pinned_targets=hana-gpu,mac-linux\n')
@@ -6763,6 +6772,7 @@ with (patch.object(conf, 'read', read_config),
     def test_selected_guest_uses_the_candidate_rerun_limit(self) -> None:
         _ = write_config_fixture(conf.path('gate'), 'rerun.max_failed_modules=1\n')
         _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(
@@ -6813,6 +6823,7 @@ with (patch.object(conf, 'read', read_config),
                     self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
 
     def use_real_gate_report(self) -> None:
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(REPORT_MODULE_RUNNER, encoding='utf-8')
