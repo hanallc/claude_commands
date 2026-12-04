@@ -16,7 +16,7 @@ from typing import cast
 
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows
+from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows, session_footer
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
@@ -45,12 +45,6 @@ class Role:
 class ScreenChecks:
     delay: float
     pane_timeout: float
-
-
-@dataclass(frozen=True)
-class ScreenModel:
-    model: str = ""
-    effort: str = ""
 
 
 def select_role(word: str) -> Role:
@@ -98,10 +92,6 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
             changes.append(_change(f"direct.{target.kind}", task, pair))
             changes.append(_change("assignments", f"direct.{task}", target.kind))
     return changes
-
-
-_CLAUDE_MODEL = r"(?:claude-)?[a-zA-Z]+[ -]\d+(?:[.-]\d+)*"
-DISPLAY_EFFORT = r"low|medium|high|xhigh|max|ultra"
 
 
 class CodexRolloutResult(StrEnum):
@@ -187,24 +177,11 @@ class CodexTranscriptCursor:
         return CodexRolloutResult.UNCONFIRMED if saw_user_prompt else result
 
 
-def _claude_model_key(model: str) -> str:
-    return re.sub(r"[ .]", "-", model.lower().removeprefix("claude-"))
-
-
-def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
-    """Read the model and effort that Claude displays now."""
-    for line in footer:
-        for field in line.split("|"):
-            if status := re.fullmatch(rf"\s*({_CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT}))?(?:\s+·.*)?\s*", field):
-                return ScreenModel(_claude_model_key(status[1]), status[2] or "")
-    return ScreenModel()
-
-
 def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str,
-                           wanted: ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
+                           wanted: session_footer.ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
     while time.monotonic() < deadline:
         try:
-            current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+            current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
         except (TimeoutError, HerdrFailure):
             if time.monotonic() >= deadline:
                 break
@@ -288,8 +265,8 @@ def update_pane(place: unit_lookup.Place, identity: str, target: models_registry
         terminal = client.command_terminal(pane)
         if target.kind == "codex":
             return _update_codex(client, pane, terminal, identity, target, checks)
-        current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
-        wanted = ScreenModel(_claude_model_key(target.model), target.effort)
+        current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        wanted = session_footer.ScreenModel(session_footer.claude_model_key(target.model), target.effort)
         if current == wanted:
             return ""
         interval = checks.delay or herdr.PANE_POLL_SECONDS
@@ -373,7 +350,7 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": config_dir}
     model = models_registry.claude_model(target.model, environment, timeout=operation_deadline.remaining())
     operation_deadline.check()
-    if not TOKEN.fullmatch(model) or not re.fullmatch(_CLAUDE_MODEL, model):
+    if not TOKEN.fullmatch(model) or not re.fullmatch(session_footer.CLAUDE_MODEL, model):
         raise ValueError(f"could not resolve {target.model} to one Claude model version")
     return target._replace(model=model)
 
