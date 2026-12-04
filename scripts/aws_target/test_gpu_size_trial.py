@@ -25,7 +25,7 @@ import select
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Barrier, Event, Lock, Thread
 import time
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
@@ -2242,6 +2242,7 @@ class FakeGpuAws:
         self.copy_parts: dict[int, bytes] = {}
         self.copies: list[tuple[str, str, str]] = []
         self.on_copy_start: Callable[[str, str], None] | None = None
+        self.on_copy_abort: Callable[[], None] | None = None
         self.on_missing_head: Callable[[str], None] = lambda _key: None
         self.refuse_copy_create = False
         self.fail_copy_part = 0
@@ -2487,6 +2488,8 @@ class FakeGpuAws:
             reply = {}
         elif operation == 'abort-multipart-upload':
             self.copy_parts.clear()
+            if self.on_copy_abort is not None:
+                self.on_copy_abort()
             reply = {}
         elif operation == 'list-objects-v2':
             prefix = arguments[arguments.index('--prefix') + 1]
@@ -4788,7 +4791,8 @@ print('\n200', end='')
                 'result_bucket': home.name, 'result_bucket_region': home.region, 'upload_started': True}
             with ExitStack() as staging:
                 uploads, _ = self.worker.prepare_shared_transfers(folder, online, entries, staging, last_stop_at=stop_at)
-                self.worker.transfer_shared_inputs(folder, online, uploads, last_stop_at=stop_at, lifetime_s=5)
+                self.worker.transfer_shared_inputs(folder, online, uploads, wait_lock=Lock(),
+                                                   last_stop_at=stop_at, lifetime_s=5)
 
         stop_at = int(self.fake.now) + 3600
         since = datetime.fromtimestamp(self.fake.now, UTC)
@@ -5133,6 +5137,28 @@ print('\n200', end='')
             self.assertEqual(saved.transfer.usd, Decimal(closure.stat().st_size) * Decimal('.02') / 10**9)
 
         self.fake.on_copy_start = require_copy_reservation
+        overlap = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+
+        def copy_with_source(bucket: str, key: str) -> None:
+            require_copy_reservation(bucket, key)
+            _ = overlap.wait()
+
+        def check_upload_order(path: Path) -> None:
+            if path.name == 'source.tar':
+                _ = overlap.wait()
+            if path.name in ('payload.tar', 'manifest.json'):
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                copied, = (row for row in self.book.read_snapshot().gpu_closure_copies if row.trial.trial_id == trial_id)
+                self.assertIsInstance(copied.state, ledger.GpuClosureCopyCompleted)
+                uploads = self.fake.regional_objects[name]
+                self.assertIn(trial.gpu_shared_input_key('source.tar', trial.digest(self.folder / 'source.tar')), uploads)
+                self.assertTrue(any(key.endswith('.tar') and '/cargo-home/' in key for key in uploads))
+
+        def check_transfer_log(errors: str, entry: str, checksum: str, action: str, region: str, size_gb: str) -> None:
+            stamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC'
+            label = re.escape(f'GPU trial {entry} {checksum[:12]} {action} to {region}')
+            self.assertRegex(errors, rf'(?m)^{stamp} {label} started, {re.escape(size_gb)} GB$')
+            self.assertRegex(errors, rf'(?m)^{stamp} {label} done in \d+\.\d{{2}} s$')
         for case, region, grant, copied in (('old grant', remote, False, False), ('home', home, False, False),
                                              ('long name', long_region, False, False),
                                              ('first regional run', remote, True, True),
@@ -5224,6 +5250,14 @@ print('\n200', end='')
                           redirect_stderr(StringIO()) as diagnostic):
                         code = trial.run_nextest(self.root, 'a' * 40, request).exit_code
                     errors = diagnostic.getvalue()
+                elif case == 'first regional run':
+                    with (mock.patch.object(self.fake, 'on_copy_start', new=copy_with_source),
+                          mock.patch.object(self.fake, 'on_put_path', new=check_upload_order)):
+                        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                    source = self.folder / 'source.tar'
+                    check_transfer_log(errors, 'closure', trial.digest(closure), 'copy', region, '0.01')
+                    check_transfer_log(errors, 'source', trial.digest(source), 'upload', region, '0.00')
+                    self.assertNotRegex(errors, r'GPU trial (payload|manifest) .*upload to')
                 else:
                     code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
                 saved = self.book.read_snapshot()
@@ -5347,7 +5381,7 @@ print('\n200', end='')
                 else:
                     self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
 
-        for failure in ('create refused', 'part interrupted', 'worker stopped after copy'):
+        for failure in ('create refused', 'part interrupted', 'worker stopped after copy', 'home seed'):
             with self.subTest(copy=failure):
                 with closure.open('ab') as stream:
                     _ = stream.write(failure.encode())
@@ -5375,7 +5409,41 @@ print('\n200', end='')
                     self.assertEqual(reused.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
                     self.assertEqual(self.fake.events[events:].count('create-multipart-upload'), 1)
                     continue
-                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
+                if failure == 'home seed':
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote))
+                    self.assertEqual(code, 0, errors)
+                    checksum = trial.digest(closure)
+                    check_transfer_log(errors, 'closure', checksum, 'upload', home, '0.01')
+                    check_transfer_log(errors, 'closure', checksum, 'copy', remote, '0.01')
+                    self.assertLess(errors.index(f'upload to {home} done'), errors.index(f'copy to {remote} started'))
+                    continue
+                if failure == 'part interrupted':
+                    source = self.folder / 'source.tar'
+                    source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+                    del self.fake.regional_objects[name][source_key]
+                    closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                    self.fake.objects[closure_key] = closure.read_bytes()
+                    upload_started, copy_aborted = Event(), Event()
+                    put_start = len(self.fake.put_locations)
+                    launch_start = len(self.fake.launches)
+
+                    def copy_during_upload(bucket: str, key: str) -> None:
+                        require_copy_reservation(bucket, key)
+                        self.assertTrue(upload_started.wait(TEST_HANG_GUARD_SECS))
+
+                    def upload_during_copy(path: Path) -> None:
+                        if path.name == 'source.tar':
+                            upload_started.set()
+                            self.assertTrue(copy_aborted.wait(TEST_HANG_GUARD_SECS))
+
+                    with (mock.patch.object(self.fake, 'on_copy_start', new=copy_during_upload),
+                          mock.patch.object(self.fake, 'on_put_path', new=upload_during_copy),
+                          mock.patch.object(self.fake, 'on_copy_abort', new=copy_aborted.set)):
+                        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
+                    self.assertEqual(self.fake.put_locations[put_start:], [(remote, name, source_key)])
+                    self.assertEqual(self.fake.launches[launch_start:], [])
+                else:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
                 self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
                 charges = self.book.read_snapshot().gpu_closure_copies[charge_start:]
                 if failure == 'create refused':
@@ -6723,6 +6791,8 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
         self.assertFalse((self.folder / 'inputs-removed.json').exists())
 
     def test_upload_failure_removes_the_payload_and_requires_new_preparation(self) -> None:
+        cargo = self.root / 'cargo-home.tar'
+        trial.archive_cargo_home(self.folder / 'cargo-home', cargo)
         cases = (('payload-put', 'put-object'), ('home-closure-put', 'put-object'),
                  ('regional-copy', 'create-multipart-upload'))
         for name, operation in cases:
@@ -6735,12 +6805,16 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                     remote = conf.read('cloud_gate').words('spot_candidate_regions')[1]
                     self.fake.quotas = {remote: largest_gate_vcpus(self.fake.types)}
                     self.fake.allow_regional_buckets = True
+                    home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
+                    regional = self.worker.prepare_input_bucket(home, str(self.deployment['deployment_id']),
+                                                                remote, trial=folder.name)
+                    for path in (folder / 'source.tar', cargo):
+                        key = trial.gpu_shared_input_key(path.name, trial.digest(path))
+                        self.fake.regional_objects[regional.name][key] = path.read_bytes()
                 closure = folder / 'closure.export'
                 closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
                 available: dict[str, bytes] = {}
                 if name == 'payload-put':
-                    cargo = self.root / 'cargo-home.tar'
-                    trial.archive_cargo_home(folder / 'cargo-home', cargo)
                     for path in (closure, folder / 'source.tar', cargo):
                         available[trial.gpu_shared_input_key(path.name, trial.digest(path))] = path.read_bytes()
                     self.fake.objects.update(available)
