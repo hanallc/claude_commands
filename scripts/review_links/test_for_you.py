@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from itertools import product
@@ -29,6 +29,7 @@ from scripts.production import staff
 from scripts.rebuild import need
 from scripts.review_links import change_browser, change_page, console, for_you, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
+from scripts.whoami import github_unlock
 
 
 def comparison_cache_details(expected: rebuild_row.ExpectedSystems, observed: dict[str, str],
@@ -110,6 +111,89 @@ class ForYouTests(unittest.TestCase):
         return self.store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture/repo",
                               requested_by="staff-a", reason="The login requires the user.", waits="Release",
                               concerns="console", dedupe_key=dedupe).key
+
+    def github_observation_folder(self) -> Path:
+        folder = self.root / "github-unlock"
+        folder.mkdir()
+        _ = write_config_fixture(self.root / "accounts.conf", "github_unlock_remote_read_minutes=10\ngithub_unlock_days=1")
+        _ = self.enterContext(patch.object(github_unlock, "_state_dir", return_value=folder))
+        _ = self.enterContext(patch.object(github_unlock, "_machine_names", return_value=("natedev", "mac")))
+        return folder
+
+    def test_the_github_check_completes_the_card_for_its_machine(self) -> None:
+        folder = self.github_observation_folder()
+        key = self.add_action("github-access")
+        filed = datetime.fromisoformat(self.store.get(key).created_at)
+        warm = github_unlock.UnlockObservation(filed, 3600, github_unlock.SshCache.WARM, filed + timedelta(seconds=1))
+        _ = (folder / "natedev.json").write_text(warm.json_line())
+        self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        _ = (folder / "mac.json").write_text(warm.json_line())
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+        self.assertEqual(self.store.get(key).status, "done")
+        self.assertNotEqual(self.add_action("github-access"), key)
+
+    def test_a_saved_warm_check_before_filing_keeps_the_card_open(self) -> None:
+        folder = self.github_observation_folder()
+        key = self.add_action("github-access")
+        filed = datetime.fromisoformat(self.store.get(key).created_at)
+        before = filed - timedelta(seconds=1)
+        warm = github_unlock.UnlockObservation(before, 3600, github_unlock.SshCache.WARM, before)
+        mac = folder / "mac.json"
+        for checked_at in (before, filed):
+            with self.subTest(checked_at=checked_at):
+                _ = mac.write_text(replace(warm, checked_at=checked_at).json_line())
+                self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        locked = replace(warm, checked_at=filed + timedelta(seconds=1), ssh_key_cached=github_unlock.SshCache.COLD)
+        _ = mac.write_text(locked.json_line())
+        self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        self.assertEqual(self.store.get(key).status, "open")
+
+    def test_clear_keeps_the_rebuild_need_and_hides_only_the_cleared_occurrence(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the first change.", "console", "release")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+        for_you.clear_card(before.clear_id)
+        after = for_you.read_for_console()
+        self.assertEqual((after.open_rows, after.open_count), ((), for_you.KnownOpenCount(0)))
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual([row.clear_id for row in self.read().open_rows], [before.clear_id])
+
+        need.add_need("natedev", "c" * 40, "Apply the next change.", "console", "release")
+        next_card, = for_you.read_for_console().open_rows
+        self.assertNotEqual(next_card.clear_id, before.clear_id)
+        for_you.clear_card(before.clear_id)
+        self.assertEqual(for_you.read_for_console().open_rows, (next_card,))
+
+    def test_cleared_request_stays_hidden_during_a_comparison_cache_failure(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the change.", "console", "release")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+
+        self.cache.unlink()
+        self.assertEqual([row.clear_id for row in self.read().open_rows], [before.clear_id])
+        after = for_you.read_for_console()
+        self.assertEqual(after.open_rows, ())
+        self.assertEqual(after.count_with_current_stores(), for_you.KnownOpenCount(0))
+
+    def test_a_cleared_comparison_card_returns_as_a_new_card_after_rollback(self) -> None:
+        self.write_comparison("rebuild mac")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+
+        self.cache.unlink()
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+        self.write_comparison("rebuild mac")
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+
+        self.write_comparison()
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+
+        self.write_comparison("rebuild mac")
+        after, = for_you.read_for_console().open_rows
+        self.assertEqual(after.key, before.key)
+        self.assertNotEqual(after.clear_id, before.clear_id)
+        for_you.clear_card(before.clear_id)
+        self.assertEqual(for_you.read_for_console().open_rows, (after,))
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:

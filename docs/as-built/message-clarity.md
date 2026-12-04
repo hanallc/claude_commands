@@ -451,6 +451,8 @@ New escalate holds retain their registered template and values.
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
 - `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.
+- The `aws.snapshot_failed` push ends with a **For you** link to the console.
+  It uses the Review Links host and `server_port` setting.
 - `shutdown.restart_failed` uses the title `{session} did not start on {account}`.
   The title uses an ellipsis when it shortens a long name or account.
   The title fits 44 characters.

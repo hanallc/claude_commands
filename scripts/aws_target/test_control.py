@@ -11,6 +11,7 @@ from io import StringIO
 import fcntl
 import json
 import shutil
+import socket
 import os
 from pathlib import Path
 import subprocess
@@ -39,6 +40,12 @@ PRICE_REFUSAL_BODY = (
     'AWS refused the us-east-1 price read, because our AWS setup does not allow it yet. '
     + 'The step adds the permission. After 2 hours without the read, test runs on AWS can pick a region that costs more.'
 )
+
+
+def snapshot_for_you_line() -> str:
+    host = review_link.link_host()
+    port = conf.read('review_links').whole('server_port')
+    return f'\nFor you: http://{host}:{port}/console/?page=for-you'
 
 
 def table_texts(tables: spot_table.SpotTables) -> tuple[str, ...]:
@@ -98,6 +105,7 @@ region_transfer_usd={"us-west-1":0.00015}
             'AWS_SESSION_TOKEN': 'fixture-token', 'AWS_CONFIG_FILE': '/fixture/admin-config',
             'AWS_PROFILE': 'fixture-admin', 'AWS_DEFAULT_PROFILE': 'fixture-admin',
             'AWS_SHARED_CREDENTIALS_FILE': str(self.root / 'private-scaler'),
+            'REVIEW_LINKS_HOST': socket.gethostname(),
         }))
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
                                                 side_effect=plan_identity.PlanIdentityRefused('The AWS plan key is missing.')))
@@ -949,7 +957,7 @@ region_transfer_usd={"us-west-1":0.00015}
             self.clock.advance(interval)
         self.assertEqual(len(self.notices), 1)
         key, text, timeout = self.notices[0]
-        self.assertEqual(text.body, PRICE_REFUSAL_BODY)
+        self.assertEqual(text.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
         self.assertEqual(text.action, AWS_READ_FIX_ACTION)
         self.assertEqual(timeout, conf.read(self.settings).number('snapshot_notification_timeout_s'))
         self.failure = ''
@@ -1273,6 +1281,31 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertEqual(self.snapshot(), 1)
         self.assertEqual(len(self.notices), 2)
 
+    def test_notice_retries_after_the_for_you_host_lookup_fails(self) -> None:
+        self.failure = 'describe-spot-price-history'
+        since = int(self.clock.now)
+        interval = conf.read(self.settings).whole('price_refresh_seconds')
+        with (mock.patch.object(review_link, 'link_host', side_effect=OSError('Fixture host unavailable.')),
+              redirect_stderr(StringIO())):
+            self.assertEqual(self.snapshot(), 1)
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], False)
+        self.assertEqual(self.notices, [])
+
+        self.clock.advance(interval)
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.snapshot(), 1)
+        (key, push, _), = self.notices
+        self.assertEqual(key, f'aws-spot-snapshot:{since}')
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
+        saved = ledger.mapping(aws_target.read_snapshot(self.state)['failure_streak'])
+        self.assertIs(saved['notice_claimed'], True)
+
+        self.clock.advance(interval)
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.snapshot(), 1)
+        self.assertEqual(len(self.notices), 1)
+
     def test_other_failures_preserve_the_streak_without_claiming_a_notice(self) -> None:
         interval = conf.read(self.settings).whole('price_refresh_seconds')
         since = int(self.clock.now)
@@ -1346,19 +1379,23 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertTrue(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
         arguments = cast(list[str], run.call_args.args[0])
         send_script = Path(__file__).resolve().parents[1] / 'message/send.py'
-        self.assertEqual(arguments[:-1], [
+        self.assertEqual(arguments[:-4], [
             sys.executable, str(send_script), '--to', 'user', '--from', 'buildlog', '--need', 'note',
-            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak', '--value',
+            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak',
         ])
-        name, separator, value = arguments[-1].partition('=')
+        url = snapshot_for_you_line().removeprefix('\nFor you: ')
+        self.assertEqual(arguments[-4::2], ['--value', '--value'])
+        self.assertEqual(arguments[-1], f'for_you_url={url}')
+        name, separator, value = arguments[-3].partition('=')
         self.assertEqual((name, separator), ('failures', '='))
         expected_failures = [{'region': 'us-east-1', 'read': 'price'}]
         self.assertEqual(cast(object, json.loads(value)), expected_failures)
         self.assertEqual(push.title, 'AWS refused a price read')
         self.assertEqual(push.action, AWS_READ_FIX_ACTION)
-        self.assertEqual(set(push.values), {'failures'})
+        self.assertEqual(set(push.values), {'failures', 'for_you_url'})
+        self.assertEqual(push.values['for_you_url'], url)
         self.assertEqual(cast(object, json.loads(push.values['failures'])), expected_failures)
-        self.assertEqual(push.body, PRICE_REFUSAL_BODY)
+        self.assertEqual(push.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
         self.assertEqual(run.call_args.kwargs['timeout'], timeout)
         with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fixture notice', timeout)):
             self.assertFalse(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
@@ -1373,7 +1410,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(push.body,
                          'AWS refused the price reads in us-east-1 and us-west-1, because our AWS setup does not allow them yet. '
                          + 'The step adds the permission. After 2 hours without the reads, '
-                         + 'test runs on AWS can pick a region that costs more.')
+                         + 'test runs on AWS can pick a region that costs more.' + snapshot_for_you_line())
         self.assertNotIn('DescribeSpotPriceHistory', push.body)
         self.assertNotIn(reason, push.body)
 
@@ -1388,7 +1425,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertIn(
             f'aws_target: snapshot {failure.region} {failure.read} unavailable: {failure.error}: {failure.reason}',
             log.getvalue().splitlines())
-        self.assertEqual(self.notices[0][1].body, PRICE_REFUSAL_BODY)
+        self.assertEqual(self.notices[0][1].body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
 
     def test_fresh_reply_without_an_offer_names_the_missing_price(self) -> None:
         self.omitted = self.gpu[-1]

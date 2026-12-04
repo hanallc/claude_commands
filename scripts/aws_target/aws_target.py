@@ -41,6 +41,7 @@ from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
+from scripts.review_links import review_link
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
@@ -153,9 +154,12 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Send the region and read name for each permission error."""
+    """Render the refused reads and the link to the console."""
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
-    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
+    host = review_link.link_host()
+    port = conf.read('review_links').whole('server_port')
+    for_you_url = f'http://{host}:{port}/console/?page=for-you'
+    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads), for_you_url=for_you_url)
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
@@ -603,14 +607,20 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 streak = replace(streak, action_created=True)
                 save_snapshot()
             if not streak.notice_claimed:
-                # Save the claim before delivery because note keys alone do not suppress repeats.
-                streak = replace(streak, notice_claimed=True)
-                save_snapshot()
-                if not notify(f'aws-spot-snapshot:{streak.since}', snapshot_failure_push(access_failures),
-                              configuration.number('snapshot_notification_timeout_s')):
-                    streak = replace(streak, notice_claimed=False)
+                try:
+                    push = snapshot_failure_push(access_failures)
+                    timeout = configuration.number('snapshot_notification_timeout_s')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = ' '.join(str(error).split())
+                    print(f'aws_target: snapshot user notice remains pending: {detail}', file=sys.stderr)
+                else:
+                    # Save the claim before delivery because note keys alone do not suppress repeats.
+                    streak = replace(streak, notice_claimed=True)
                     save_snapshot()
-                    print('aws_target: snapshot user notice remains pending', file=sys.stderr)
+                    if not notify(f'aws-spot-snapshot:{streak.since}', push, timeout):
+                        streak = replace(streak, notice_claimed=False)
+                        save_snapshot()
+                        print('aws_target: snapshot user notice remains pending', file=sys.stderr)
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)
