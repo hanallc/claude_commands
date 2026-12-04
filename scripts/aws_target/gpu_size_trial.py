@@ -3911,7 +3911,8 @@ class GpuTrialWorker:
                 self.log_reused_input(entry, evidence)
                 continue
             with self.gates.book.gpu_input_uploads(bucket.region, entry.key, trial=owner,
-                                                  action='upload', clock=self.gates.clock):
+                                                  action='upload', clock=self.gates.clock,
+                                                  wait_file=folder / 'input-wait.json'):
                 current = self.input_availability(bucket, entry.key)
                 if isinstance(current, GpuInputAvailable) and current.expires_at > last_stop_at:
                     self.log_reused_input(entry, current)
@@ -3951,7 +3952,8 @@ class GpuTrialWorker:
             return
         for can_seed_home in (True, False):
             with self.gates.book.gpu_input_uploads(bucket.region, entry.key, trial=owner,
-                                                  action='copy', clock=self.gates.clock):
+                                                  action='copy', clock=self.gates.clock,
+                                                  wait_file=folder / 'input-wait.json'):
                 evidence = self.input_availability(bucket, entry.key, verify_checksum=True)
                 if isinstance(evidence, GpuInputAvailable) and self.record_regional_closure(
                         folder, online, bucket, entry, evidence, size, last_stop_at):
@@ -3971,7 +3973,8 @@ class GpuTrialWorker:
                     return
             if can_seed_home:
                 with self.gates.book.gpu_input_uploads(origin.region, entry.key, trial=owner,
-                                                      action='upload', clock=self.gates.clock):
+                                                      action='upload', clock=self.gates.clock,
+                                                      wait_file=folder / 'input-wait.json'):
                     if isinstance(self.input_availability(origin, entry.key), GpuInputMissing):
                         if entry.path.stat().st_size != size or digest(entry.path) != entry.checksum:
                             raise ValueError('The prepared GPU closure differs from its saved size or SHA-256')

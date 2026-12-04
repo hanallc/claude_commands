@@ -2468,6 +2468,10 @@ The bucket setup lock uses `gpu-size-trial/buckets/<region>/controller.holder` w
 The worker removes its holder record before it releases the lock.
 A crash can leave the record. A waiter names the holder only if the PID and start identity match a live process.
 The next lock holder replaces a stale record.
+The worker writes `input-wait.json` in the trial folder when an input lock blocks.
+The fields are `action` (`copy` or `upload`), `region`, `key`, and `since` in epoch seconds.
+The worker removes the file when it acquires the lock or when an error or interrupt ends the wait.
+A forced process exit can leave the file.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.

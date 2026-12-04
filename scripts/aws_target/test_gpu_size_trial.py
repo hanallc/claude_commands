@@ -4787,11 +4787,13 @@ print('\n200', end='')
                                          'since': int(self.fake.now), 'pid': pid, 'start': identity.start})
             with subprocess.Popen([sys.executable, '-c', 'pass']) as exited:
                 self.assertEqual(exited.wait(timeout=TEST_HANG_GUARD_SECS), 0)
-            for case, changes, expected_puts in (
-                ('ended process', {'pid': exited.pid}, 2),
-                ('reused PID', {'start': identity.start + '-old'}, 3),
+            wait_file = self.folder / 'input-wait.json'
+            for case, changes, expected_puts, holder_name in (
+                ('ended process', {'pid': exited.pid}, 2, 'an unknown holder'),
+                ('reused PID', {'start': identity.start + '-old'}, 3, 'an unknown holder'),
+                ('live process', {}, 4, f'trial stale (upload since {at:%Y-%m-%d %H:%M:%S UTC})'),
             ):
-                with self.subTest(stale_holder=case):
+                with self.subTest(holder_state=case):
                     trial.write_json(record, {**saved, **changes})
                     del self.fake.objects[shared.key]
                     stale_wait = Event()
@@ -4801,8 +4803,14 @@ print('\n200', end='')
                             self.assertIs(locked, LockResult.ACQUIRED)
                             retry = workers.submit(transfer, 'retry after crash', home, shared)
                             self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file), {
+                                'action': 'upload', 'region': home.region, 'key': shared.key,
+                                'since': int(self.fake.now),
+                            })
                         retry.result(timeout=TEST_HANG_GUARD_SECS)
-                    self.assertIn(f'{label} waits for an unknown holder', stale_log.getvalue())
+                    with self.assertRaises(FileNotFoundError):
+                        _ = trial.read_json(wait_file)
+                    self.assertIn(f'{label} waits for {holder_name}', stale_log.getvalue())
                     self.assertEqual(self.fake.put_locations.count(region_source), expected_puts)
 
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:

@@ -3037,16 +3037,25 @@ def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
 
 @contextmanager
 def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
-                       holder: Callable[[], str]) -> Generator[None]:
+                       holder: Callable[[], str], *,
+                       wait_record: tuple[Path, Mapping[str, str]] | None = None) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as lock:
         try:
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             started = time.monotonic()
-            at = datetime.fromtimestamp(clock(), UTC)
-            print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}', file=sys.stderr, flush=True)
-            fcntl.flock(lock, mode)
+            try:
+                now = clock()
+                if wait_record is not None:
+                    wait_file, fields = wait_record
+                    write_text_atomic(wait_file, json.dumps({**fields, 'since': int(now)}) + '\n')
+                at = datetime.fromtimestamp(now, UTC)
+                print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}', file=sys.stderr, flush=True)
+                fcntl.flock(lock, mode)
+            finally:
+                if wait_record is not None:
+                    wait_record[0].unlink(missing_ok=True)
             elapsed = time.monotonic() - started
             at = datetime.fromtimestamp(clock(), UTC)
             print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s', file=sys.stderr, flush=True)
@@ -3055,9 +3064,12 @@ def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], fl
 
 @contextmanager
 def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial: str,
-                       action: Literal['copy', 'upload', 'setup'], region: str, key: str) -> Generator[None]:
+                       action: Literal['copy', 'upload', 'setup'], region: str, key: str, *,
+                       wait_file: Path | None = None) -> Generator[None]:
     record = path.with_suffix('.holder')
-    with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key)):
+    wait_record = None if wait_file is None else (wait_file, {'action': action, 'region': region, 'key': key})
+    with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key),
+                            wait_record=wait_record):
         try:
             pid = os.getpid()
             identity = process_start.process_start(pid)
@@ -3403,11 +3415,11 @@ class CostLedger:
 
     @contextmanager
     def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
-                          clock: Callable[[], float]) -> Generator[None]:
+                          clock: Callable[[], float], wait_file: Path | None = None) -> Generator[None]:
         """Hold one input lock before the account lock."""
         path = self._gpu_input_lock_path(region, key)
         label = f'GPU input {key} in {region}'
-        with (_gpu_recorded_lock(path, label, clock, trial, action, region, key),
+        with (_gpu_recorded_lock(path, label, clock, trial, action, region, key, wait_file=wait_file),
               self.gpu_bucket_writes(label + ' controller', clock)):
             if action == 'copy':
                 with self._locked() as state:
