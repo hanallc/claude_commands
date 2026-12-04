@@ -1054,7 +1054,8 @@ class OffloadSettingsTests(unittest.TestCase):
                 arguments = cast(list[str], run.call_args.args[0])
                 self.assertEqual(arguments[:-1], ["ssh", *offload.ssh_options(config.connection), "kept-host"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
-                self.assertIn('pgrep -u "$(id -u)" -f "$mirror_command_pattern"', arguments[-1])
+                self.assertIn('uid=$(id -u) || return 1', arguments[-1])
+                self.assertIn('pgrep -u "$uid" -f "$mirror_command_pattern"', arguments[-1])
                 self.assertIn(f"mirror_command_pattern={shlex.quote(HANA_COMMAND_PATTERN)}\n", arguments[-1])
         for answer in ("leftovers=0\n", "rc=0\n", "leftovers=-1\nrc=0\n", "leftovers=bad\nrc=0\n"):
             with self.subTest(answer=answer):
@@ -1964,7 +1965,7 @@ class FixedFolderRouteTests(unittest.TestCase):
         script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
                                                     offload.RecordedOffloadCheckout(self.checkout),
                                                     include_open_files=True)
-        self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpn) || return 1', script)
+        self.assertIn('file_records=$(lsof -n -P -a -u "$uid" -Fpn) || return 1', script)
 
     def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))

@@ -11,7 +11,8 @@ The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
 When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
-An owner update preserves the unread state and the unread entry.
+An owner or producer update marks a work item unread.
+On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
 The List sends no message for this update.
 The item producer can also update the other fields that `the_list.py update` permits for producers.
 Morty can update any item with its full set of update fields.
@@ -130,7 +131,7 @@ Reading a linked change answer keeps the item state and saves no next-step notic
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
-The List refuses **Mark read** if a linked answer arrives after the form loads.
+The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
 `investigation.py file` files an Investigation on the List.

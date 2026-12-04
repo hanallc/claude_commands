@@ -96,7 +96,8 @@ Resume omits socket replies with a delivery receipt and leaves unconfirmed repli
 The sender reports the file path with `KEPT`.
 The pause notice can reach a paused director.
 The keyed continuation and follow-up require an active director. The sender delivers both directly.
-Resume saves the pending message and clears the pause in one staff write before calling the sender.
+Resume of a live paused director saves the pending message and clears the pause in one staff write.
+The command then calls the sender.
 The sender moves queued reports and due producer batches into the hold under the pause lock.
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
@@ -111,9 +112,16 @@ A retry can reclaim a relay if its owner exits before the relay records `relay-u
 Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
-A stopped paused director starts through the shared resume path, including its requested `--to` account.
-Start a stopped paused director from another pane so the command can send its continuation after the start.
-With `--keep-workers`, resume requires a live staff recipient for its continuation.
+Resume starts a stopped paused director on the requested `--to` account and keeps the pause record.
+It opens the saved conversation with a pause notice and leaves held messages in place.
+The notice gives the start reason and the pause reason.
+It tells the director to start no work until the pause ends.
+Claude checks pending messages with `send.py pending`.
+Codex checks pending messages with `send.py pending "codex:$CODEX_THREAD_ID"`.
+Messages held for the pause stay held.
+Resume creates no pending continuation. You can start the director from its own pane.
+Resume the live director to clear the pause and send the continuation.
+For a pause with `--keep-workers`, the continuation requires a live staff recipient.
 If the socket is unavailable, the send fails.
 Definite continuation failure restores the same pause record.
 The next continuation includes the held messages and any messages saved after the pause returns.
@@ -201,6 +209,7 @@ An explicit account move records a member pin before the stop.
 The next move of the group ends that pin.
 Standalone sessions retain the account selection on their normal resume path.
 Use `/set_model` to change the configured model or effort.
+The command also updates live sessions during a turn or while idle.
 A new process reads the current configuration at launch.
 The Herdr Claude helper sends its prepared environment to the Accounts exec gate.
 The Nix helper also sends the Codex shell launch through this gate.
@@ -266,7 +275,16 @@ It normalizes the account label and preserves the result and output.
 Each attempt has its own move ID and cause.
 Delegated callers and sessions proved live on the target write nothing.
 
-`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. Each member resumes in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. A normal move resumes the member in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+
+A move checks for a pending Code Mode takeover for each director, regardless of pause state.
+If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
+The source stays stopped.
+A paused director's source pane can use a live replacement.
+If no live replacement is available, the continuation must start from another pane.
+The restart reports worker restore failures separately after it confirms a takeover.
+If the replacement runs on a different account from the target, the move records the failure and the current account.
+Stopping the group move retains the replacement's account and creates no recovery request for it.
 
 For a Claude move, the start window ends when the registry proves the process is live. The `opening_prompt_seconds` window covers the native identity check and resume prompt submission. If Herdr confirms that it sent no prompt, the move sends the message through `send.py` to the session ID. Normal delivery uses the session's messaging socket when it can. If `send.py` confirms that the socket did not receive the message, it can save it for `send.py pending`. The move also saves the message in that queue when a known routing failure prevents delivery. A queued message, a failed send, or an unconfirmed prompt logs an anomaly.
 
@@ -834,8 +852,9 @@ In the mode, `style_plan.py next-phase --session-dir` restores the run and phase
 A skipped worker leaves the restart record. The next assignment resumes it.
 `stop_resume` refuses a Codex worker row with `no-worker mode keeps Codex workers stopped`, before it opens a pane.
 `resume_message.worker_mode()` gives `WorkersHeld` in no-worker mode.
-The resume, restart and relaunch messages of a director then carry the `no_worker_mode_on` text from `config/accounts.conf` and no worker lines.
-A paused director gets `Continue where you stopped.` and the same text.
+The resume, restart and relaunch messages of an active director then carry the `no_worker_mode_on` text from `config/accounts.conf`.
+These messages have no worker lines.
+A terminal relaunch of a paused director sends the pause notice.
 Pane worker resume uses the dispatch record and transcript to select one step.
 An idle worker receives a continuation prompt when its transcript contains the open dispatch.
 Restore holds the dispatch lock across the record read, receipt read, and prompt delivery.
@@ -1068,11 +1087,22 @@ The check ends as soon as every director resumes.
 After the deadline, the report names each director whose check failed.
 The reason can be a missing continuation message, no work after the message, or an unreadable transcript.
 The director checks the continuation message.
-It skips held directors, unchanged rows, failed starts, workers, producers, dry runs, and stop-only commands.
+It skips paused and exited directors, unchanged rows, failed starts, workers, producers, dry runs, and stop-only commands.
 It does not change the exit code, restart record, or staff.
 config/shutdown.conf sets resume_check_seconds=180 and resume_check_interval_seconds=5.
 
-A paused or exited director stays stopped and keeps its hold record and restart entry.
+A paused director starts and keeps its pause record during restart or reboot.
+Restart sends the pause notice and leaves the director's workers on hold.
+Restart, reboot, and resume use the same Code Mode takeover steps for active and paused directors.
+These steps keep the pause record.
+For a paused director with a pending takeover opening, `agents resume` completes the takeover and keeps the pause.
+A later `agents resume` can then clear the pause and send the continuation.
+The takeover opening includes the pause message after the takeover line.
+The pending record keeps the opening text from the switch.
+A pause that starts after the switch does not change the saved text.
+Workers that stay stopped keep their restart entries until they resume or a later action removes the entries.
+The pause continuation stays available to `agents resume`.
+An exited director stays stopped and keeps its exit record and restart entry.
 A running row gets no continuation message.
 Producers keep their existing start behavior.
 Herdr server restore keeps its existing start behavior.
