@@ -1178,7 +1178,7 @@ window.fetch = async (path, options) => {
  if (loseSend) {
   loseSend = false;
   check(Boolean(hold), 'The first Send has a hold request ID.');
-  lostReply = {hold, body:options.body};
+  if (options.keepalive) lostReply = {hold, body:options.body};
   throw new TypeError('The Send response was lost.');
  }
  return Response.json(saved);
@@ -1903,6 +1903,7 @@ window.fetch = async (path, options) => {
   const hold = new Headers(options.headers).get('X-Undo-Request');
   if (lostReply && hold === lostReply.hold && !replayedLostReply) {
    check(options.body === lostReply.body, 'The automatic retry sends the original body.');
+   check(!options.keepalive, 'The retry uses an ordinary POST.');
    replayedLostReply = true;
    throw new TypeError('The Send response was lost.');
   }
@@ -1924,6 +1925,7 @@ window.fetch = async (path, options) => {
      if (response.status !== 503) return response;
     }
     check(Boolean(hold), 'The first Send has a hold request ID.');
+    check(options.keepalive, 'The small first Send uses keepalive.');
     lostReply = {hold, body:options.body};
     throw new TypeError('The Send response was lost.');
    }
@@ -2051,7 +2053,7 @@ async function checkListRetry() {
   if (send.disabled) throw new Error('Send is disabled.');
   send.click();
   await waitFor(sendFinished);
-  check(replayedLostReply, 'The automatic retry uses the original hold request ID.');
+  check(replayedLostReply, 'The eligible keepalive retry uses the original hold request ID.');
   if (reloadAfterSend && !failures.length) {
    check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before reload.');
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
@@ -3370,6 +3372,39 @@ window.fetch = (path, options) => {
         return fixture
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_new_item_transport_retries_only_the_keepalive_size(self) -> None:
+        probe = r"""
+(async()=>{
+ const failures=[],actual=window.fetch;
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  for(const bytes of [65536,65537]){
+   const body='é'.repeat(32768)+'x'.repeat(bytes-65536);
+   const posts=[];
+   window.fetch=async(url,options)=>{
+    posts.push({id:new Headers(options.headers).get('X-Undo-Request'),body:options.body,
+                keepalive:options.keepalive});
+    throw new TypeError('The reply was lost.');
+   };
+   const failed=await heldFetch('/console/review/new-item',{method:'POST',body,keepalive:false},null)
+    .then(()=>false,()=>true);
+   check(failed,'The rejected POST reports a failure.');
+   if(bytes===65537){
+    check(posts.length===1 && !posts[0].keepalive,'The 65,537-byte POST makes one ordinary attempt.');
+   }else{
+    check(posts.length===2 && posts[0].keepalive && !posts[1].keepalive &&
+     posts[0].id && posts[0].id===posts[1].id && posts.every(post=>post.body===body),
+     'The 65,536-byte POST retries with the original request ID and body.');
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ window.fetch=actual;
+ await actual('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(fixture_page(1440, photo=False, script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_renews_an_expired_screenshot_after_the_first_send_is_lost(self) -> None:
         self.check_list_retry(reload_after_send=False)
 
@@ -3546,6 +3581,7 @@ window.fetch = async (path, options = {}) => {
  const holdId = new Headers(options.headers).get('X-Undo-Request');
  if (lostReply && holdId === lostReply.holdId && !replayedLostReply) {
   check(options.body === lostReply.body, 'The automatic retry sends the original capture body.');
+  check(!options.keepalive, 'The retry uses an ordinary POST.');
   replayedLostReply = true;
   throw new TypeError('The Send response was lost.');
  }
@@ -3556,6 +3592,7 @@ window.fetch = async (path, options = {}) => {
   }
   if (['lost','error-close'].includes(outcome)) {
    check(Boolean(holdId), 'The first Send has a hold request ID.');
+   check(options.keepalive, 'The small first Send uses keepalive.');
    lostReply = {holdId, body:options.body};
    throw new TypeError('The Send response was lost.');
   }
@@ -3703,7 +3740,7 @@ async function checkOtherPage() {
          'A pending capture is sent with the held request.');
   }
   if (['lost','error-close'].includes(outcome)) {
-   check(replayedLostReply, 'The automatic retry uses the original hold request ID.');
+   check(replayedLostReply, 'The eligible keepalive retry uses the original hold request ID.');
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
          'A lost response locks Retry and keeps the capture.');
    if (outcome === 'error-close') {

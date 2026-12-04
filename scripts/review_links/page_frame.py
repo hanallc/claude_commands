@@ -1286,7 +1286,6 @@ UNDO_TOAST_STYLE = '''
 border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#141b28);color:var(--text,#e4eaf4);
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
 [data-send-undo][hidden]{display:none}
-[data-inline-send-undo]:not([hidden]){display:inline-flex;margin-inline-start:8px;padding:2px 8px;box-shadow:none}
 [data-send-undo] span{min-width:0;overflow-wrap:anywhere}
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
@@ -1466,20 +1465,16 @@ function trackHeldRequest(key,id){
  heldRequests.set(key,request);
  return request;
 }
-function createSendToast(anchor){
- const inline=anchor?.isConnected;
- const host=inline ? anchor.ownerDocument : sendUndoHost(),view=host.defaultView;
+function createSendToast(){
+ const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
   // Install the observer in the top window so it stays active after a frame closes.
   const script=host.createElement('script');script.textContent=SEND_UNDO_STACK_SCRIPT;
   host.head.append(script);script.remove();
  }
- const toast=host.createElement(inline ? 'span' : 'div'),text=host.createElement('span');
+ const toast=host.createElement('div'),text=host.createElement('span');
  toast.dataset.sendUndo='';toast.append(text);
- if(inline){
-  view.getSendUndoStack();
-  toast.dataset.inlineSendUndo='';anchor.append(toast);
- }else view.getSendUndoStack().append(toast);
+ view.getSendUndoStack().append(toast);
  return {host,view,toast,text};
 }
 const backgroundNotices=new WeakMap();
@@ -1542,7 +1537,7 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,anchor,
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,
                                               backgroundSave=false,label}={}){
  const {hold}=request,{view,toast,text}=createSendToast();
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1551,27 +1546,21 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  const canUndo=!saved || Boolean(hold);
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
- const inline=anchor?.isConnected ? createSendToast(anchor) : null;
- if(inline){
-  inline.text.textContent=text.textContent;
-  fadeSendToast(inline.toast,timing.duration);
- }
- const controls=canUndo ? [toast,...(inline ? [inline.toast] : [])].map(line=>{
-  const button=line.ownerDocument.createElement('button'),bar=line.ownerDocument.createElement('span');
+ let button,bar,shrink;
+ if(canUndo){
+  const host=toast.ownerDocument;
+  button=host.createElement('button');bar=host.createElement('span');
   button.type='button';button.textContent='Undo';
   if(label) button.setAttribute('aria-label','Undo '+label);
-  if(label && line===toast){
-   const item=line.ownerDocument.createElement('span');
-   item.textContent=label;line.append(item);
+  if(label){
+   const item=host.createElement('span');
+   item.textContent=label;toast.append(item);
   }
-  bar.dataset.sendUndoBar='';line.append(button,bar);
-  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),
-   line.ownerDocument.defaultView);
-  return {button,bar,shrink};
- }):[];
+  bar.dataset.sendUndoBar='';toast.append(button,bar);
+  shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
+ }
  const removeUndo=()=>{
-  controls.forEach(({button,bar})=>{button.remove();bar.remove();});
-  inline?.toast.remove();
+  button?.remove();bar?.remove();
  };
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
@@ -1626,9 +1615,9 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    resolve(reportResult);
   },()=>{});
   const undo=async()=>{
-   if(done || controls[0].button.disabled) return;
+   if(done || button.disabled) return;
    countdown.pause();
-   controls.forEach(({button,shrink})=>{button.disabled=true;shrink.pause();});
+   button.disabled=true;shrink.pause();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
@@ -1667,11 +1656,11 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   };
-  controls.forEach(({button})=>button.addEventListener('click',undo));
+  button?.addEventListener('click',undo);
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',
-                          undoAnchor,undoLabel,backgroundSave=false,onSaved,retryPost=true,renewExpiredHold=false,...init}={},
+                          undoLabel,backgroundSave=false,onSaved,retryPost,renewExpiredHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1683,15 +1672,14 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
- const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT &&
-  new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
+ const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
   if(request.expired()) throw new Error('The retry time ended. The send may have left.');
   postSignal?.throwIfAborted();
   return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
  const first=await post(keepalive).catch(error=>{
-  if(!retryPost) throw error;
+  if(!(retryPost ?? keepalive)) throw error;
   return post(false);
  });
  const holdStatus=first.headers.get('X-Send-Hold');
@@ -1710,7 +1698,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
   const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,backgroundSave,
-   anchor:undoAnchor,label:undoLabel,onExpiry:()=>{
+   label:undoLabel,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -1875,15 +1863,15 @@ function showPendingVerdict(button,form,{status,controls=[],notice=form.querySel
  hidden.forEach(control=>control.setAttribute('data-verdict-controls-hidden',''));
  const undoLabel=button.closest('[data-studio-change]')?.dataset.studioChange || form.elements.row?.value;
  const report=startBackgroundAction(undoLabel);
- return {anchor:verdict,undoLabel,report:(message,status=notice)=>report(message,status),
+ return {undoLabel,report:(message,status=notice)=>report(message,status),
   reportDelivery:message=>showBackgroundActionFailure(message,undefined,{label:deliveryLabel ?? undoLabel}),restore(){
   if(status) verdict.replaceWith(status);
   else verdict.remove();
   hidden.forEach(control=>control.removeAttribute('data-verdict-controls-hidden'));
  }};
 }
-function postBackgroundAction(hold,url,options,receiver,{anchor,undoLabel,deliveryFinished,followDelivery}={}){
- const init={...options,backgroundSave:true,undoAnchor:anchor,undoLabel};
+function postBackgroundAction(hold,url,options,receiver,{undoLabel,deliveryFinished,followDelivery}={}){
+ const init={...options,backgroundSave:true,undoLabel};
  if(!deliveryFinished && !followDelivery) return hold.post(url,init,receiver);
  return new Promise((resolve,reject)=>{
   let deliveryPending=false;

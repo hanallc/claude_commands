@@ -309,8 +309,9 @@ SAVE_STAGE_MARKS = {
         + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
     'await saved(result,sendFailure);':
         "traceFixtureSave('saved start');await saved(result,sendFailure);traceFixtureSave('saved end');",
-    'await finished(conflict && !verdict);':
-        "traceFixtureSave('finished start');await finished(conflict && !verdict);traceFixtureSave('finished end');",
+    'await finished(conflict && !verdict,verdictUnknown);':
+        "traceFixtureSave('finished start');" + 'await finished(conflict && !verdict,verdictUnknown);'
+        + "traceFixtureSave('finished end');",
     "if(outcome==='later') await afterRowAnimations(applySaved);":
         "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
         + "traceFixtureSave('later applied');}",
@@ -11345,7 +11346,8 @@ window.fetch=async(url)=>{
   const submit=()=>form.requestSubmit(form.querySelector('[value="works"]'));
   const verdict=()=>recordDetails(row())?.querySelector('[data-pending-verdict="works"]');
   const shown=()=>verdict()?.firstChild?.textContent==='Verdict: Works' && verdict().getClientRects().length>0;
-  const toast=()=>verdict()?.querySelector('[data-send-undo] button');
+  const buttons=()=>[...host.querySelectorAll('[data-send-undo-stack] button')].filter(node=>
+   node.getAttribute('aria-label')==='Undo '+key && node.getClientRects().length);
   const visibleMessage=(message,root=document)=>[...root.querySelectorAll('[role="status"],[role="alert"]')].find(node=>
    node.getClientRects().length && Number(node.ownerDocument.defaultView.getComputedStyle(node).opacity)>0 &&
    node.textContent.includes(message));
@@ -11376,18 +11378,17 @@ window.fetch=async(url)=>{
   const undoEnabled=scenario.startsWith('undo');
   posts.get(key)(Response.json({hold,seconds:undoEnabled ? 30 : 0},{status:202,headers:{'X-Send-Hold':'held'}}));
   if(undoEnabled){
-   await until(toast,'Undo did not show.');
+   await until(()=>buttons().length===1,'One page Undo button must appear.');
    check(shown() && !reads,'Review shows Works during Undo before reading the save result.');
+   check(!verdict()?.querySelector('button'),'The verdict preview has no Undo button.');
    if(scenario==='undo after switch'){
     other.querySelector('.list-toggle').click();
     check(!shown(),'Opening another card hides the inline verdict.');
-    const buttons=()=>[...host.querySelectorAll('[data-send-undo-stack] button')].filter(node=>
-     node.getAttribute('aria-label')==='Undo '+key && node.getClientRects().length);
     await until(()=>buttons().length===1,'One page Undo button must stay visible for the hold.');
     buttons()[0].click();
     await until(()=>!form.dataset.sending,'Undo did not finish after the switch.');
     if(!recordIsOpen(row())) row().querySelector('.list-toggle').click();
-   }else toast().click();
+   }else buttons()[0].click();
   }else{
    await until(()=>finish,'The save result was not requested.');
    check(shown(),'Review still shows Works before the save result.');
@@ -12102,8 +12103,10 @@ window.fetch=async(url,options)=>{
   const works=form.querySelector('[value="works"]');
   form.requestSubmit(works);
   const pending=()=>recordDetails(row())?.querySelector('[data-pending-verdict="works"]');
-  const toast=()=>pending()?.querySelector('[data-send-undo]');
-  await until(()=>toast()?.querySelector('button'),'Undo did not show beside Works.');
+  const toasts=()=>[...window.top.document.querySelectorAll('[data-send-undo-stack] [data-send-undo]')];
+  const toast=()=>toasts().find(line=>line.querySelector('button'));
+  await until(toast,'The page Undo button did not appear.');
+  check(toasts().length===1 && !pending()?.querySelector('button'),'Only the page toast offers Undo.');
   sentTo=toast().querySelector('span').textContent;
   check(sentTo==='Sent to page-owner and builder-unit.',
         'The toast names every receiver of the verdict with words.');

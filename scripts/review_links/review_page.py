@@ -3246,6 +3246,7 @@ async function saveReviewAction(data,{
  const attempt=newSaveAttempt();
  const seconds=reviewRequestSeconds();
  let conflict=false,confirmed=false,response,result,verdictMessage,verdictStatus,verdictDelivery;
+ let verdictUnknown=false;
  const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
   const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
    reason,failure_attempt:failedAttempt});
@@ -3291,7 +3292,7 @@ async function saveReviewAction(data,{
    hold.restore();
     if(carriesOptionalWords) offerFeedbackRetry();
    if(verdict){
-    verdict.restore();verdictMessage=reviewSaveUnknown;
+    verdict.restore();verdictMessage=reviewSaveUnknown;verdictUnknown=true;
    }else unconfirmed(reviewSaveUnknown);
    noteFailure(reviewUnreadableSave,true);
    return;
@@ -3327,11 +3328,10 @@ async function saveReviewAction(data,{
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(verdict){
     verdict.restore();
-    const unknown=lostReply && !refusedAttempt;
-    const message=unknown ? saveTimeoutWords(error,seconds) || reviewSaveUnknown : 'Not saved: '+error.message;
+    verdictUnknown=lostReply && !refusedAttempt;
+    const message=verdictUnknown ? saveTimeoutWords(error,seconds) || reviewSaveUnknown : 'Not saved: '+error.message;
     verdictMessage=message;
-    if(unknown || refusedAttempt) noteFailure(error.message,unknown,refusedAttempt);
-    if(conflict) verdictStatus=await refreshVerdict?.();
+    if(verdictUnknown || refusedAttempt) noteFailure(error.message,verdictUnknown,refusedAttempt);
     return;
    }
    if(lostReply && !refusedAttempt){
@@ -3345,8 +3345,12 @@ async function saveReviewAction(data,{
    else await failed(error.message);
   }
  }finally{
-  try{await finished(conflict && !verdict);}
-  finally{if(verdictDelivery) verdict.reportDelivery(verdictDelivery);}
+  try{
+   if(verdict && (conflict || verdictUnknown)) verdictStatus=await refreshVerdict?.(verdictUnknown);
+  }finally{
+   try{await finished(conflict && !verdict,verdictUnknown);}
+   finally{if(verdictDelivery) verdict.reportDelivery(verdictDelivery);}
+  }
   if(verdictMessage) verdict.report(verdictMessage,verdictStatus);
  }
 }
@@ -3488,8 +3492,8 @@ function bindCard(row,zone,settings){
   if(hadFocus && (focus===showUpdates || focus===document.body))
    card.querySelector('[name="feedback"]')?.focus({preventScroll:true});
  };
- const busy=active=>{
-  setCardSubmitting(form,active);
+ const busy=(active,awaitingVerdict=false)=>{
+  setCardSubmitting(form,active || awaitingVerdict);
   if(form.hasAttribute('data-review-saved-draft'))
    form.querySelectorAll('button').forEach(button=>button.disabled=true);
   if(frame){
@@ -3581,11 +3585,16 @@ function bindCard(row,zone,settings){
    },
    displayFailed:()=>finishSave({detail_unavailable:true}),
    recover,
-   refreshVerdict:async()=>{
+   refreshVerdict:async unknown=>{
     await readCard().then(current=>{current.show(false);}).catch(()=>{});
-    return notice;
+    return unknown ? null : notice;
    },
-   finished:()=>{if(!saved) busy(false);}
+   finished:(_conflict,unknown)=>{
+    if(saved) return;
+    const awaitingVerdict=unknown && form.isConnected;
+    if(awaitingVerdict) form.dataset.verdictRefresh='';
+    busy(false,awaitingVerdict);
+   }
   });
  };
  bindReviewForm(form,{zone:()=>zone,settings:()=>settings,send});
@@ -3609,7 +3618,9 @@ if(boxFrame){
  const refreshCard=async()=>{
   const form=card.querySelector('[data-review-form]');
   const revision=form?.elements.revision?.value;
-  const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden && !pickerBlocksRefresh();
+  const awaitingVerdict=form?.hasAttribute('data-verdict-refresh');
+  const current=()=>form.isConnected && (awaitingVerdict || !cardSubmitBlocked(form)) &&
+   showUpdates.hidden && !pickerBlocksRefresh();
   if(reading || !revision || !current()) return;
   reading=true;
   try{
@@ -3617,7 +3628,7 @@ if(boxFrame){
    if(beforeRead) await beforeRead;
    if(!current()) return;
    const fresh=await readCard();
-   if(fresh.revision===revision || !current()) return;
+   if(!current() || !awaitingVerdict && fresh.revision===revision) return;
    const beforeApply=typingPause(current);
    if(beforeApply) await beforeApply;
    if(!current()) return;
@@ -3630,7 +3641,7 @@ if(boxFrame){
    field.readOnly=true;
    try{await fresh.show(false);}
    finally{
-    if(form.isConnected){setCardSubmitting(form,false);field.readOnly=readOnly;}
+    if(form.isConnected){setCardSubmitting(form,awaitingVerdict);field.readOnly=readOnly;}
    }
    if(focus && document.activeElement===document.body){
     const next=card.querySelector('[name="feedback"]');
@@ -3710,6 +3721,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
+const verdictRefreshes=new Set();
 const currentReviewSnapshot=snapshotOrder();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
@@ -4030,7 +4042,8 @@ function applyReviewDetail(key,row,detail,text,bodyVersion=''){
 function loadBodies(refreshKey=''){
  view.opened.forEach(key=>{
   const row=view.openItem;
-  const refresh=key===refreshKey;
+  const awaitingVerdict=verdictRefreshes.has(key);
+  const refresh=key===refreshKey || awaitingVerdict;
   if(row?.dataset.key!==key || !index.has(key) || (!refresh && !needsBody(row))) return;
   const install=({text,version})=>{
    const current=view.openItem;
@@ -4040,7 +4053,8 @@ function loadBodies(refreshKey=''){
    view.itemError('');
    current.dataset.bodyLoaded='true';
    view.preserveRecordRowTop(()=>{
-    view.presentItemRevision(current,text,apply,{force:version!==content.dataset.version});
+    view.presentItemRevision(current,text,apply,{force:awaitingVerdict || version!==content.dataset.version});
+    if(awaitingVerdict) verdictRefreshes.delete(key);
     current.dataset.bodyVersion=version;
     drawSaveControls(detail.querySelector('[data-review-form]'));
     restoreFocus(key);
@@ -4067,6 +4081,7 @@ function loadBodies(refreshKey=''){
      return;
     }
     if(response.status===404){
+     verdictRefreshes.delete(key);
      missingCard=true;view.closeCard(key);view.applyAction();
      if(bodyVersion && bodyVersion!==pageVersion) void pageRefresh.refresh(true);
      return;
@@ -4099,7 +4114,7 @@ function recoveringForm(key,form){
 function drawSaveControls(form){
  if(!form) return;
  const row=recordFromDetail(form),key=row.dataset.key;
- const pending=pendingSaves.has(key);
+ const pending=pendingSaves.has(key) || verdictRefreshes.has(key);
  setCardSubmitting(form,pending);
  if(pending) return;
  const disabled=row.dataset.bodyLoaded!=='true' || !index.has(key) || recoveringForm(key,form) ||
@@ -4343,10 +4358,18 @@ function bindForm(row){
      }
     }
    },
-   refreshVerdict:()=>{bodies.delete(key);return null;},
-   finished:async conflict=>{
+   refreshVerdict:unknown=>{
+    bodies.delete(key);
+    if(unknown){
+     verdictRefreshes.add(key);
+     bodyRequests.delete(key);
+    }
+    return null;
+   },
+   finished:async (conflict,unknown)=>{
     if(conflict) return;
     await settle();
+    if(unknown) loadBodies(key);
     if(!pendingSaves.size) void pageRefresh.refresh(true);
    }});
   };

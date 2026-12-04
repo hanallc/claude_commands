@@ -4273,6 +4273,7 @@ Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server does not hold the send and handles it at once.
 
 The toast says `Sent to <name>.` and shows an **Undo** button and a bar.
+For a Change verdict, the row shows the verdict while the page toast offers Undo.
 If the page has no receiver name, the toast says "Sending."
 For an action that saves without a message, the toast says "Saved."
 Later, Validate, Park, Unpark, Mark read, Close, and Skip also use "Saved."
@@ -4322,6 +4323,7 @@ The navigation reads the current version record for the Delivered mark.
 Click the Studio chevron, item number or row to open or hide the List item.
 The chevron points down when the item is open and right when it is closed.
 Studio row actions show their new state in the same row at the press. The row stays visible during Undo.
+Make top priority and Clear top priority show the new priority at the press and save at once.
 Undo restores the previous state and keeps the draft. The saved state and current filters determine row visibility after the save.
 Delivered keeps a closed Not fixed frame until delivery ends. The page alert names the item if delivery fails.
 The console frame keeps List and linked Review drafts if Clear lets Delivered reload.

@@ -3115,7 +3115,10 @@ async function until(condition,message){
     }
     const response=await fetch(path,options);
     if(response.headers.get('X-Send-Hold')==='held') topHolds.add((await response.clone().json()).hold);
-    else topStatus=response.status;
+    else {
+     topStatus=response.status;
+     if(mode==='refused' && response.status===409) throw new Error('The action response was lost.');
+    }
     return response;
    }
    if(options.method!=='POST' && url.pathname.startsWith('/send-hold/') && topHolds.has(url.pathname.split('/').at(-1))){

@@ -6610,7 +6610,7 @@ const repairRequests=(()=>{
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
+    allowUndo:!accepted,onPending:pending,retryPost:true},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -6855,21 +6855,23 @@ function bindLinkedChange(card,view){
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
-   refreshVerdict:async()=>{
+   refreshVerdict:async unknown=>{
     refresh=true;
-    if(view!==tableView){
+    if(unknown || view!==tableView){
      await refreshListOverlay(item,view,{focusButton:focus,changeKey:key}).catch(()=>{});
      return recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]');
     }
    },
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
-   finished:()=>{
+   finished:(_conflict,unknown)=>{
     saving--;
-    delete card.dataset.changeSaving;
-    setCardSubmitting(form,false);
-    form.syncSendLabels?.();
-    quick.forEach(control=>control.disabled=false);
+    if(!unknown || !card.isConnected){
+     delete card.dataset.changeSaving;
+     setCardSubmitting(form,false);
+     form.syncSendLabels?.();
+     quick.forEach(control=>control.disabled=false);
+    }
     refreshAfterListSave(refresh);
    },
   });
@@ -8092,11 +8094,7 @@ function bindFeedbackForm(form,view=tableView){
    const priority=beginPrioritySave(item,'top');
    let saved=false,refused=false;
    try{
-    const options={method:'POST',body:data,requestTimeoutSeconds:listRequestSeconds()};
-    const response=await (!inlineHost
-     ? postBackgroundAction(holdCard(item,undefined,{hideDuringUndo:false}),actionPath,options,null,
-      {undoLabel:'Item '+item.dataset.number})
-     : fetch(actionPath,{...options,signal:listRequestSignal()}));
+    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
     const result=await response.json();
     refused=response.headers?.get('X-Send-Hold')==='refused' || (response.status>=400 && response.status<500);
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
@@ -8213,7 +8211,7 @@ function bindFeedbackForm(form,view=tableView){
    const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
    const receiver=readReceiver ?? sendReceiver(submitter ?? tell);
    const changesPriority=action==='top' || action==='clear-top';
-   const heldSave=(saveAction || !inlineHost && changesPriority) && content.dataset.undoEnabled==='true';
+   const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
    const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
@@ -8231,7 +8229,7 @@ function bindFeedbackForm(form,view=tableView){
    const closeInBackground=action==='remove' && schedule?.scope!=='this';
    const inPlace=closeInBackground || action==='unpark' ||
     !inlineHost && (Object.hasOwn(studioActionPreviews,action) || changesPriority);
-   const backgroundSave=inPlace && !rejectsRepair;
+   const backgroundSave=inPlace && !rejectsRepair && !changesPriority;
    const itemLabel='Item '+item.dataset.number;
    const deliveryLabel=listItemLabel(item);
    const failureLabel=inPlace || action==='remove' ? deliveryLabel : itemLabel;

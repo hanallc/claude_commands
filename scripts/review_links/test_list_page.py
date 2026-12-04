@@ -1741,13 +1741,13 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  const button=row.querySelector('[data-feedback-form] button[value="{action}"]');
  window.priorityPage=document.querySelector('[data-list]');
  const request=window.fetch;
- window.priorityHold=new Promise(resolve=>{{
+ window.priorityReply=new Promise(resolve=>{{
   window.fetch=async(url,options)=>{{
+   if(options?.body?.get?.('action')!=='{action}') return request(url,options);
+   window.fetch=request;
    const response=await request(url,options);
-   if(response.headers.get('X-Send-Hold')==='held'){{
-    window.fetch=request;
-    resolve((await response.clone().json()).hold);
-   }}
+   resolve([response.status,new Headers(options.headers).has('X-Undo-Hold'),
+    Boolean(document.querySelector('[data-send-undo] button'))]);
    return response;
   }};
  }});
@@ -1762,15 +1762,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  return preview;
 }})()
 """), [action == "top", label, True, f"#1 {item.title}" if action == "top" else "", action == "top"])
-                    self.assertIs(self.title_eval(browser, """
-(async()=>{
- const hold=await priorityHold;
- await titleWait(()=>document.querySelector('[data-send-undo] button'));
- const response=await fetch('/send-hold/'+hold+'/send',{method:'POST'});
- document.querySelector('[data-send-undo]').getAnimations()[0].finish();
- return response.ok;
-})()
-"""), True)
+                    self.assertEqual(self.title_eval(browser, "priorityReply"), [200, False, False])
                     _ = self.title_eval(browser, """
  titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
                titleRow(1).querySelector('[data-edit-title]') &&
@@ -2658,8 +2650,8 @@ window.fetch=()=>new Promise(resolve=>{
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_undo_priority_words_leaves_no_retry_after_reload(self) -> None:
-        _ = self.add("Check Make top priority", number=1)
+    def test_browser_priority_words_save_without_undo(self) -> None:
+        item = self.add("Check Make top priority", number=1)
         _ = self.studio_avatars(MORTY.id)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
         with (patch.object(change_page, "send_to_staff") as send, self.studio_review_server() as origin):
@@ -2668,43 +2660,52 @@ window.fetch=()=>new Promise(resolve=>{
  const item=row(1),form=(await openRow(item)).querySelector('[data-feedback-form]');
  const words='Keep these priority words.';
  window.priorityUndoProbe=true;
- const top=()=>recordDetails(item).querySelector('[value="top"]:enabled');
  const post=window.fetch,requests=[];
  window.fetch=(url,options)=>{
   if(options?.method==='POST' && new URL(url,location.href).pathname===location.pathname)
-   requests.push(new URLSearchParams(options.body));
+   requests.push({body:new URLSearchParams(options.body),hold:new Headers(options.headers).has('X-Undo-Hold')});
   return post(url,options);
  };
  form.elements.words.value=words;
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
- top().click();
- const undo=()=>document.querySelector('[data-send-undo] button');
- await until(undo);
- check(requests.length===1 && requests[0].get('action')==='top' && requests[0].get('words')===words,
-  'Make top priority starts one held request with words.');
- undo().click();
- await until(()=>!undo() && top());
- check(form.elements.words.value===words && !item.querySelector('.list-top-mark'),
-  'Undo restores the words and the original priority.');
+ form.querySelector('[value="top"]').click();
+ check(item.querySelector('.list-top-mark'),'The item shows top priority at the press.');
+ await until(()=>recordDetails(row(1)).querySelector('[value="clear-top"]:enabled'));
+ check(requests.length===1 && requests[0].body.get('action')==='top' &&
+  requests[0].body.get('words')===words && !requests[0].hold,
+  'Make top priority sends the words in one POST without a hold.');
+ check(!document.querySelector('[data-send-undo] button'),'Make top priority shows no Undo button.');
 """)
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_review_check(r"""
  const item=row(1),detail=await openRow(item);
  check(!window.priorityUndoProbe,'Studio loaded a new document.');
- check(detail.querySelector('[value="top"]:enabled'),'The item still offers Make top priority after reload.');
+ check(detail.closest('[data-list-item]').querySelector('.list-top-mark') &&
+  detail.querySelector('[value="clear-top"]:enabled'),'Reload shows the saved top priority.');
  check(!detail.querySelector('[data-action-words-retries] button'),
-  'Reload does not offer Retry words for the canceled request.');
+  'Reload does not offer Retry words for the delivered request.');
 """)
-        send.assert_not_called()
+        send.assert_called_once()
+        self.assertIn("Keep these priority words.", cast(str, send.call_args.args[2]))
+        producer = staff.snapshot().by_id(MORTY.id)
+        assert producer is not None and isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, item.number)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_priority_refusal_keeps_remove_buttons_disabled(self) -> None:
         self.browser_action_sequence(r'''
+ const post=window.fetch,priorityHolds=[];
+ window.fetch=(url,options)=>{
+  if(options?.body?.get?.('action')==='top') priorityHolds.push(new Headers(options.headers).has('X-Undo-Hold'));
+  return post(url,options);
+ };
+ document.querySelector('[data-list]').dataset.undoEnabled='true';
  form.elements.words.value='Send these words.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  submit('tell');
  const finishTell=finishPost,top=form.querySelector('[value=top]');
  submit('top');
+ check(priorityHolds.length===1 && !priorityHolds[0],'Make top priority during Tell posts without a hold.');
  const finishTop=finishPost,remove=form.querySelector('[value=remove]');
  finishTell({state:'sent'});
  for(let tries=0;tries<200 && remove.disabled;tries++) await flush();
@@ -3577,12 +3578,12 @@ window.fetch=()=>new Promise(resolve=>{
   works().click();
   await ready(()=>accept,'the verdict request with Undo');
   accept(Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
-  const inline=()=>shown()?.querySelector('[data-inline-send-undo] button');
-  await ready(()=>inline()?.getClientRects().length,'the inline Undo button');
-  row(1).querySelector('.list-toggle').click();
-  check(!inline()?.getClientRects().length,'Collapsing the item detail hides inline Undo.');
   const pageUndo=()=>[...window.top.document.querySelectorAll('[data-send-undo-stack] button')].filter(node=>
    node.getAttribute('aria-label')==='Undo sdlc/C3' && node.getClientRects().length);
+  await ready(()=>pageUndo().length===1,'one page Undo button for the open change');
+  check(shown()?.getClientRects().length && !shown().querySelector('button'),
+        'Works shows in the row without an Undo button.');
+  row(1).querySelector('.list-toggle').click();
   await ready(()=>pageUndo().length===1,'one page Undo button for the collapsed change');
   pageUndo()[0].click();
   await ready(()=>!shown(),'the restored change after Undo');
@@ -3838,6 +3839,64 @@ window.fetch=()=>new Promise(resolve=>{
  await ready(()=>!dialog.open,'the closed Question');
 """)
             self.assertIs(the_list.load(MORTY.id, target.id).state, the_list.ItemState.CLOSED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_blocks_another_verdict_until_the_unknown_result_refreshes(self) -> None:
+        target = self.add("Check the linked change verdict", number=1)
+        source = self.add("Open the linked item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const sendVerdict=async(scope,number,lost)=>{
+  const card=()=>scope.querySelector('[data-studio-change="sdlc/C'+number+'"]');
+  const works=()=>card().querySelector('[data-change-verdict="works"]');
+  const original=works(),actual=window.fetch;
+  const posts=[];
+  let release;
+  window.fetch=async(url,options)=>{
+   const path=new URL(url,location.href);
+   if(options?.method==='POST' && path.pathname.endsWith('/review.html')){
+    posts.push(new Headers(options.headers).get('X-Undo-Request'));
+    if(posts.length===1){
+     const response=await actual(url,options);
+     const receipt=response.headers.get('X-Send-Hold')==='held'
+      ? await actual('/send-hold/'+(await response.json()).hold,{signal:options.signal})
+      : response;
+     const result=await receipt.json();
+     check(receipt.ok && result.answer==='works','The server saves the first verdict.');
+    }
+    if(lost) throw new TypeError('The verdict reply was lost.');
+    return new Response('Unreadable verdict result.',{status:200});
+   }
+   if(path.searchParams.has('item-state')) await new Promise(resolve=>{release=resolve;});
+   return actual(url,options);
+  };
+  try{
+   original.click();
+   await ready(()=>release,'the verdict refresh request');
+   const attempts=posts.length;
+   check(attempts===(lost ? 2 : 1) && posts[0] && new Set(posts).size===1,
+    'Only the original verdict request reaches the save path.');
+   check(works()===original && original.disabled,'The old verdict button stays disabled during refresh.');
+   original.click();
+   await paint();
+   check(posts.length===attempts,'A second press during refresh sends no verdict.');
+   release();
+   await ready(()=>works()!==original && works().getAttribute('aria-pressed')==='true','the saved verdict');
+  }finally{
+   release?.();
+   window.fetch=actual;
+  }
+ };
+ await sendVerdict(document,1,false);
+ await sendVerdict(document,2,true);
+ await openRow(row(2));
+ await openLinked(2);
+ await sendVerdict(dialog,3,false);
+ await sendVerdict(dialog,4,true);
+ check(dialog.open,'The linked-item dialog stays open after the refresh.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_after_a_refused_verdict(self) -> None:
