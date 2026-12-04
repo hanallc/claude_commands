@@ -1498,14 +1498,13 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
- if(undoLabel) button.setAttribute('aria-label',undoLabel);
  const canUndo=!saved || Boolean(hold);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
@@ -1610,7 +1609,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
+                          undoText='',releaseOnPageHide=true,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1638,31 +1637,21 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  const {hold,seconds}=await first.json();
  const resumable=Boolean(holdId);
- if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
+ if(resumable && hold!==holdId) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
  let undoExpired=false;
  request.hold=hold;
  let undo=false;
- if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
   const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
-  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{reason,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
-  onHold?.(hold);
-  if(joinHold){
-   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
-   try{
-    return await Promise.race([result,shown.then(undone=>{
-     if(undone===true) throw new SendUndone();
-     return result;
-    })]);
-   }finally{request.closeToast?.();request.finish();}
-  }
+  onHold?.();
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
@@ -1724,9 +1713,9 @@ heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
+heldFetch.showSaved=({hold,seconds,reason})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){

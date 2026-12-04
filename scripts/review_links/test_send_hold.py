@@ -289,12 +289,12 @@ class HoldsTests(unittest.TestCase):
             raise ConnectionResetError("Replay connection closed.")
 
         holds = ListHolds(self.folder, replay)
-        hold_id = holds.hold("/list", {}, b"sequence unlink", 60, validate_list=lambda: None)["hold"]
+        hold_id = holds.hold("/list", {}, b"action=delete-picture", 60, validate_list=lambda: None)["hold"]
         try:
             self.assertTrue(holds.send_now(hold_id))
             self.assertTrue(disconnected.wait(5))
-            self.assertEqual(bodies, [b"sequence unlink"])
-            self.assertEqual(holds.active_bodies("/list"), (b"sequence unlink",))
+            self.assertEqual(bodies, [b"action=delete-picture"])
+            self.assertEqual(holds.active_bodies("/list"), (b"action=delete-picture",))
             self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
             self.assertFalse(holds.stop_if_idle())
         finally:
