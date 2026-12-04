@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.lib import code_pin, land_main, live_settings, main_push_lock, waiting_rows
+from scripts.lib import code_pin, land_main, live_settings, main_publish, main_push_lock
 from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -60,7 +60,7 @@ class ApprovedPromotion:
     def install(self, checkout: Path, expected_head: str) -> None:
         # The steps after a promotion must not import new modules beside old ones.
         _ = code_pin.pin_before_move(checkout)
-        waiting_rows.move_to(checkout, self.sha, fast_forward=True, expected_head=expected_head)
+        main_publish.install_live_checkout(checkout, self.sha, fast_forward=True, expected_head=expected_head)
 
     def land(self, checkout: Path, *, installation: MainInstallation | None = None) -> land_main.Landed:
         advance = installation.advance if installation else None

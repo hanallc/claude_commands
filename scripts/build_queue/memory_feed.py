@@ -65,7 +65,7 @@ from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -228,7 +228,7 @@ def read_configuration(settings: conf.ConfigRead | conf.UseConfiguredValue = con
 
 class PageArguments(CodeRootArguments):
     once: bool = False
-    command: Literal["feed", "link"] = "feed"
+    command: Literal["feed", "link", "refresh-report"] = "feed"
 
 
 def page_arguments(argv: Sequence[str]) -> PageArguments:
@@ -238,6 +238,7 @@ def page_arguments(argv: Sequence[str]) -> PageArguments:
                             help="Read the installed admission code from this repository.")
     commands = parser.add_subparsers(dest="command")
     _ = commands.add_parser("link", help="Print the build memory page link.")
+    _ = commands.add_parser("refresh-report", help="Request a report refresh on the next feed cycle.")
     parser.set_defaults(command="feed")
     return parser.parse_args(argv, namespace=PageArguments())
 
@@ -1662,6 +1663,7 @@ class MemoryWaitRow(WaitRow):
     order_since: float
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
+    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -1821,6 +1823,7 @@ class ReportSections:
 # The page reads report.json only when this version in memory.json changes.
 REPORT_NAME = "report.json"
 REPORT_VERSION_LENGTH = 16
+REPORT_REFRESH_REQUEST = ".report-refresh"
 
 
 @dataclass(frozen=True)
@@ -2423,7 +2426,8 @@ def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -
     if isinstance(counter, progress.NoCounter):
         return {"kind": "NoProgress", "reason": counter.reason}
     return {"kind": "RowProgress", "phase": "testing", "done": counter.done,
-            "total": counter.total, "percent": counter.percent, "unit": "modules"}
+            "total": counter.total, "percent": counter.percent,
+            "unit": "tests" if counter.phase.startswith("test:") else "modules"}
 
 
 def need_in_next_part(steps: Sequence[admission_records.RunningStep]) -> bool:
@@ -4370,18 +4374,23 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
-    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
-        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+    def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """Use the Verify owner when the step has no local holder."""
         nonlocal processes
         if machine != "natedev":
             return ""
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.between_steps_target(run, session, members.members, processes)
+            target = kill_action.verify_owner_target(run, session, members.members, processes)
         except (OSError, ValueError):
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def remote_verify_kill_reference(step: admission_records.RunningStep) -> str:
+        owner = kill_action.remote_verify_owner(step, machine)
+        return (verify_owner_kill_reference(owner.run, owner.session)
+                if isinstance(owner, kill_action.RemoteVerifyOwner) else "")
 
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
@@ -4543,7 +4552,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
               and isinstance(held.identity, admission_records.EndedStepFacts)
               and isinstance(held.identity.staff_id, str)
-              and (reference := between_steps_kill_reference(
+              and (reference := verify_owner_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
         if step is None:
@@ -4593,6 +4602,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
+            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
             key = f"{MAC_LINUX_TARGET}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -4633,7 +4643,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                           or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
                 "pid": remote_pid(step), "detail": owner.labels.unit, "used": row_used,
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None or hana_gpu
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
@@ -4647,6 +4657,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["aws_region"] = step.remote_use.region
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
                 remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
+            if ((hana_gpu or scaler is not None) and isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.used, int)):
+                remote_row["read_at"] = step.remote_use.at
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
@@ -4671,8 +4684,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
                 remote_row = {**remote_row, **aws_prices.scaler(step, scaler["target"])}
-                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
-                    remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
                     remote_row["cpu_share"] = box_cpu_share(box_cpu)
@@ -4694,7 +4705,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 elif (remote_row["machine"] in HANA_CPU_MACHINES
                       or remote_row["assignment_target"] in HANA_CPU_MACHINES):
                     remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
-            if reference := gate_kill_reference(step):
+            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
@@ -4775,10 +4786,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
-    order_holds = {row.waiter.pid: row.decision.order_hold for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-        order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
@@ -4786,7 +4795,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    wait_reason_places: set[int] = set()
+    blocker_places = parsed.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
@@ -4801,15 +4811,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
-            order = order_holds.get(waiter.pid)
-            blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
-            if blocker:
-                ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, labels=labels, fallback_name=cause.head_name)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB)
-            else:
-                reason = f"behind {codec.select_queue_name(cause.head_name)}"
+            wait_reason_places.add(place)
+            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+                                                     blocker_places=blocker_places)
+            if isinstance(blocker, admission_records.BlockerAtPlace):
+                wait_reason_places.add(blocker.place)
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+                                                            blocker_places=blocker_places)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -4855,6 +4863,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+    for place in wait_reason_places & waiters.keys():
+        waiters[place]["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
@@ -4891,6 +4901,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
+            if (placed is not None and build.origin is not queue_view.MacBuildOrigin.CI
+                    and (reference := remote_verify_kill_reference(placed))):
+                mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
@@ -5153,6 +5166,10 @@ def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
         return page_link()
+    if args.command == "refresh-report":
+        folder = configured_output_folder(conf.read("memory_feed"))
+        write_text_atomic(folder / REPORT_REFRESH_REQUEST, os.urandom(16).hex() + "\n", new_file_mode=0o600)
+        return 0
     configuration = read_configuration()
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
@@ -5162,6 +5179,8 @@ def main(argv: Sequence[str]) -> int:
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
     report_version = ""
+    refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
+    last_refresh_request = ""
     next_report_at = 0.0
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.report_refresh_seconds, configuration.interval_seconds)
@@ -5184,13 +5203,18 @@ def main(argv: Sequence[str]) -> int:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
-        if now >= next_report_at:
+        try:
+            requested = refresh_request.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            requested = ""
+        if now >= next_report_at or requested != last_refresh_request:
             report = report_file(report_reading(configuration.history_days),
                                  aws_costs.read_saved_costs(int(time.time())))
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
+            last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:

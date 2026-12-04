@@ -123,6 +123,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -307,7 +308,7 @@ LogEntry = TypedDict("LogEntry", {"time": str, "machine": str, "from": str, "to"
                                   "via": NotRequired[Literal["postmaster", "relay", "queue"]],
                                   "postmaster": NotRequired[postmaster.PostmasterStatus],
                                   "seconds": NotRequired[float], "human": NotRequired[bool], "receiver": NotRequired[str],
-                                  "sender_native_id": NotRequired[str]})
+                                  "sender_native_id": NotRequired[str], "review_ask": NotRequired[str]})
 
 
 class RelayTextDifference(TypedDict):
@@ -728,6 +729,27 @@ class NoDirectRelayClaim:
 
 
 @dataclass(frozen=True)
+class OrdinarySendAcceptance:
+    """Use the ordinary send outcome and exception behavior."""
+
+    def start(self) -> None:
+        """Leave acceptance tracking inactive."""
+
+
+@dataclass
+class MovePromptAcceptance:
+    """Track whether a move needs proof before it can save a queue copy."""
+
+    may_have_started: bool = False
+
+    def start(self) -> None:
+        self.may_have_started = True
+
+
+SendAcceptance = OrdinarySendAcceptance | MovePromptAcceptance
+
+
+@dataclass(frozen=True)
 class Message:
     """Routing identity and body with sending-machine display text, or the raw sender for legacy callers."""
     to: str
@@ -749,6 +771,8 @@ class Message:
     direct_relay_claim: DirectRelayClaim | NoDirectRelayClaim = field(
         default_factory=NoDirectRelayClaim, compare=False, repr=False)
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
+    acceptance: SendAcceptance = field(default=OrdinarySendAcceptance(), compare=False, repr=False)
+    review_ask: str = ""
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -910,12 +934,16 @@ class RecordedDeliveryAcceptance(Result):
     """This keyed send has durable acceptance; later bookkeeping must not repeat it."""
 
 
-class ConfirmedSocketMiss(Result):
+class RecipientNotReached(Result):
+    """The send attempt transmitted no message bytes to the recipient."""
+
+
+class ConfirmedSocketMiss(RecipientNotReached):
     """No message bytes reached the selected socket."""
 
 
 class UncertainRelayDelivery(Result):
-    """A repeat could send another copy of an unconfirmed delivery."""
+    """Keep the relay claim and report an unconfirmed review delivery."""
 
 
 class UnconfirmedPostmasterDelivery(UncertainRelayDelivery):
@@ -1056,12 +1084,20 @@ class RecipientLookupFailed:
     reason: str
 
 
-class RecipientNameMissing(SystemExit):
-    """The recipient name has no staff row or live session."""
+class RecipientResolutionFailed(SystemExit):
+    """Recipient resolution stopped before any transport."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(2)
         self.reason: str = reason
+
+
+class RecipientNameMissing(RecipientResolutionFailed):
+    """The recipient name has no staff row or live session."""
+
+
+class RecipientStaffLookupFailed(RecipientResolutionFailed):
+    """The staff snapshot was unreadable before routing."""
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1258,8 @@ class Options(NamedTuple):
     once_per_key: bool = False
     producer_release: review_hold.ReservedMessageBatch | LegacyReviewDelivery | review_hold.NoReservedMessageBatch = review_hold.NoReservedMessageBatch.EMPTY
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
+    acceptance: SendAcceptance = OrdinarySendAcceptance()
+    review_ask: str = ""
 
     @property
     def to(self) -> str:
@@ -1902,6 +1940,8 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
                        else "", "text": message.text, "outcome": result.outcome, "detail": result.detail}
     entry["sender_native_id"] = sender_native_id(message.stamp)
     entry["human"] = message.human
+    if message.review_ask:
+        entry["review_ask"] = message.review_ask
     if isinstance(route, ClaudeRoute):
         entry["via"] = route.via
         entry["postmaster"] = route.postmaster
@@ -3029,11 +3069,11 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(selection, FixedStaffLookup):
         plan = fixed_plan(selection)
         if isinstance(plan, ClaudeRoutingFailed):
-            return message, Result("failed", plan.failure.reason)
+            return message, RecipientNotReached("failed", plan.failure.reason)
         message = plan.message
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
-        return message, Result("failed", "no Claude delivery attempt was selected")
+        return message, RecipientNotReached("failed", "no Claude delivery attempt was selected")
     started = time.monotonic()
     result = relay(message, timeout)
     if not isinstance(result, ConfirmedSocketMiss):
@@ -3041,31 +3081,36 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(selection, FixedStaffLookup):
         replacement = fixed_plan(selection)
         if isinstance(replacement, ClaudeRoutingFailed):
-            return message, Result("failed", f"{result.detail}; {replacement.failure.reason}")
+            return message, RecipientNotReached("failed", f"{result.detail}; {replacement.failure.reason}")
         if replacement.message.to == message.to:
-            return message, Result("failed", f"{result.detail}; no replacement socket for staff ID {selection.to}")
+            return message, RecipientNotReached("failed", f"{result.detail}; no replacement socket for staff ID {selection.to}")
         retried = relay(replacement.message, max(1.0, timeout - (time.monotonic() - started)))
         return replacement.message, retried
     mailbox = attempt.recipient
     if isinstance(mailbox, RelayProcessRecipient):
         mailbox = mailbox.reply_to
     if isinstance(mailbox, NoRelayReplyMailbox):
-        return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
-    registry = sessions.read_registry()
-    # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
-    if isinstance(mailbox, StaffClaudeRecipient):
-        member = staff.snapshot().by_id(mailbox.staff_id)
-        if member is None or member.awaits_legacy_removal:
-            return message, Result("failed", "the staff recipient is unavailable")
-        mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
-    plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
+        return message, RecipientNotReached("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
+    try:
+        registry = sessions.read_registry()
+        # A staff mailbox follows the member's current session.
+        if isinstance(mailbox, StaffClaudeRecipient):
+            member = staff.snapshot().by_id(mailbox.staff_id)
+            if member is None or member.awaits_legacy_removal:
+                return message, RecipientNotReached("failed", "the staff recipient is unavailable")
+            mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
+        plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if isinstance(message.acceptance, OrdinarySendAcceptance):
+            raise
+        return message, RecipientNotReached("failed", f"{result.detail}; {error}")
     if isinstance(plan, ClaudeRoutingFailed):
-        return message, Result("failed", plan.failure.reason)
+        return message, RecipientNotReached("failed", plan.failure.reason)
     address = conversation_recipient(mailbox).address
     if isinstance(attempt.recipient, RelayProcessRecipient) and isinstance(plan, SessionIdWithoutLiveRecipient):
-        return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
+        return message, RecipientNotReached("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     if isinstance(plan, SessionIdWithoutLiveRecipient) or plan.message.claude_attempt == attempt:
-        return message, Result("queued", result.detail, receiver=address)
+        return message, ConfirmedSocketMiss("queued", result.detail, receiver=address)
     retried = relay(plan.message, max(1.0, timeout - (time.monotonic() - started)))
     if retried.outcome in ("sent", "queued"):
         retried = retried._replace(receiver=address)
@@ -4222,7 +4267,12 @@ class CheckedRelayAcceptance:
 
 @dataclass(frozen=True)
 class RelayRequestNotForwarded:
-    """The proxy did not start the recipient write."""
+    """The proxy sent no request bytes to the recipient."""
+
+
+@dataclass(frozen=True)
+class RelayPrefixOnly:
+    """The relay started the prefix but did not start the final write."""
 
 
 @dataclass(frozen=True)
@@ -4240,19 +4290,38 @@ class RelayRequestForwarded:
     payload: str
 
 
-class RefusedRelayRequest(Result):
+class RefusedRelayRequest(RecipientNotReached):
     """The relay refused the request before it wrote any bytes."""
 
 
-RelayForward = RelayRequestNotForwarded | RelayRequestInterrupted | RelayRequestForwarded | RefusedRelayRequest
+RelayWriteState = RelayRequestNotForwarded | RelayPrefixOnly | RelayRequestInterrupted | RelayRequestForwarded
+RelayForward = RelayWriteState | RefusedRelayRequest
 
 
 @dataclass
 class RelayRecipientWrite:
     """Track the recipient write across the proxy thread and its caller."""
 
-    state: RelayRequestNotForwarded | RelayRequestInterrupted | RelayRequestForwarded = field(
-        default_factory=RelayRequestNotForwarded)
+    state: RelayWriteState = field(default_factory=RelayRequestNotForwarded)
+
+    def send_request_bytes(self, peer: socket.socket, data: bytearray) -> None:
+        remaining = memoryview(data)
+        timeout = peer.gettimeout()
+        deadline = time.monotonic() + timeout if timeout else math.inf
+        try:
+            while remaining:
+                sent = peer.send(remaining)
+                if not sent:
+                    raise BrokenPipeError("the recipient socket closed during the request write")
+                self.state = RelayRequestInterrupted("the proxy did not complete the request")
+                remaining = remaining[sent:]
+                if remaining and timeout:
+                    seconds_left = deadline - time.monotonic()
+                    if seconds_left <= 0:
+                        raise TimeoutError("timed out")
+                    peer.settimeout(seconds_left)
+        finally:
+            peer.settimeout(timeout)
 
 
 def _log_relay_mismatch(target: object, sent: object, *, summary_changed: bool) -> None:
@@ -4349,8 +4418,10 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
 def _unaccepted_relay(forward: RelayForward, reason: str, *, queue_if_unsent: bool = False) -> Result:
     if isinstance(forward, RefusedRelayRequest):
         return forward
+    if isinstance(forward, RelayPrefixOnly):
+        return Result("failed", reason)
     if isinstance(forward, RelayRequestNotForwarded):
-        return Result("queued" if queue_if_unsent else "failed", reason)
+        return RecipientNotReached("queued" if queue_if_unsent else "failed", reason)
     return UncertainRelayDelivery("failed", f"{reason}; delivery unconfirmed")
 
 
@@ -4796,6 +4867,7 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                           attempt: ClaudeDeliveryAttempt, approved: Path,
                           expected: str, write: RelayRecipientWrite,
                           claim: DirectRelayClaim | NoDirectRelayClaim, *,
+                          count_move_write: bool,
                           review_batch: bool = False) -> RelayForward | unit_lookup.SocketUnavailable:
     """Forward the approved request on the connection that passed the owner check."""
     request_bytes = bytearray()
@@ -4859,6 +4931,7 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                                 moved = _validate_attempt_recipient(attempt)
                                 if isinstance(moved, unit_lookup.SocketUnavailable):
                                     return moved
+                                write.state = RelayPrefixOnly()
                                 peer.sendall(prefix)
                                 return None
 
@@ -4871,8 +4944,11 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                             if refused is not None:
                                 return refused
                             request_bytes = bytearray(request_bytes[frame_end:])
-                        write.state = RelayRequestInterrupted("the proxy did not complete the request")
-                        peer.sendall(request_bytes)
+                        if count_move_write:
+                            write.send_request_bytes(peer, request_bytes)
+                        else:
+                            write.state = RelayRequestInterrupted("the proxy did not complete the request")
+                            peer.sendall(request_bytes)
                         write.state = RelayRequestForwarded(tool_id, payload)
                     outgoing.shutdown(socket.SHUT_WR)
                     _ = reader.unregister(incoming)
@@ -4963,9 +5039,11 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                 listener.listen(1)
                 cancel, stop = socket.socketpair()
                 with cancel, stop, ThreadPoolExecutor(max_workers=1) as executor:
+                    count_move_write = isinstance(message.acceptance, MovePromptAcceptance) and message.key is None
                     try:
                         forwarding = executor.submit(_forward_relay_socket, listener, peer, stop, attempt,
                                                      approved, payload, write, message.direct_relay_claim,
+                                                     count_move_write=count_move_write,
                                                      review_batch=message.review_batch)
                     except RuntimeError as error:
                         return _unaccepted_relay(write.state, f"cannot start the relay proxy thread: {error}")
@@ -4975,12 +5053,16 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                         cancel.close()
                     try:
                         forwarded = forwarding.result()
-                    except (OSError, ValueError) as error:
+                    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                        if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
+                            raise
                         return _unaccepted_relay(write.state, f"cannot forward through the checked socket: {error}")
         if isinstance(forwarded, unit_lookup.SocketUnavailable):
             return forwarded
         return RelayTransportResponse(*result, target.to, forwarded)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
+            raise
         return _unaccepted_relay(write.state, f"cannot relay through the checked socket: {error}")
 
 
@@ -5063,48 +5145,52 @@ def relay(message: Message, timeout: float) -> Result:
     from scripts.lib import models_registry
     attempt = message.claude_attempt
     if not isinstance(attempt, ClaudeDeliveryAttempt):
-        return Result("failed", "no Claude delivery attempt was selected")
-    claude = claude_binary()
-    if claude is None:
-        return Result("queued", "no claude binary found")
-    tools = "SendMessage"
-    # An inherited CLAUDE_* variable makes the relay pass for the caller's session:
-    # CLAUDE_CODE_MESSAGING_SOCKET, for one, is that session's inbox.
-    env = {name: value for name, value in os.environ.items() if not name.startswith("CLAUDE")}
+        return RecipientNotReached("failed", "no Claude delivery attempt was selected")
     if not TYPE_CHECKING:
         from scripts.accounts import accounts
         from scripts.whoami.account import named_account_environment
 
-    try:
-        selected = _relay_account(message)
-    except (accounts.AccountsError, staff.StaffUnreadable) as error:
-        return RefusedRelayRequest("refused", str(error))
-    if not isinstance(selected, accounts.LegacyHomeLaunch):
-        env.update(named_account_environment(selected.dir))
-    model = models_registry.claude_model(MODEL, env)
-    command = [claude, "-p", "--model", model, "--permission-mode", PERMISSION_MODE, "--permission-prompts", "none",
-               "--tools", tools, "--allowedTools", tools,
-               "--setting-sources", "",
-               "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
-               "-n", relay_session_name(message.sender), "--output-format", "stream-json", "--verbose"]
-    # A Mac keeps Claude's login in its keychain, which ssh cannot open; the user's
-    # `claude setup-token` token, encrypted behind gpg-agent, stands in for it.
-    try:
-        token_made = mac_fallback_token.prepare_child(env)
-        launch = session_folder.claude_launch(command[1:])
-        command = [command[0], *launch.arguments]
-        relay_env = models_registry.agent_environment(env)
-    except mac_fallback_token.TokenDecryptFailed:
-        return Result("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Result("failed", f"cannot prepare the relay: {error}")
-    command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC, str(STATE / "relay_senders"), message.sender, *command]
-    with session_folder.prepare_launch(launch, relay_env, Path.home()) as folder:
+    with ExitStack() as resources:
+        try:
+            claude = claude_binary()
+            if claude is None:
+                return RecipientNotReached("queued", "no claude binary found")
+            try:
+                selected = _relay_account(message)
+            except (accounts.AccountsError, staff.StaffUnreadable) as error:
+                return RefusedRelayRequest("refused", str(error))
+            # Omit the caller's Claude session variables, including its messaging socket.
+            env = {name: value for name, value in os.environ.items() if not name.startswith("CLAUDE")}
+            if not isinstance(selected, accounts.LegacyHomeLaunch):
+                env.update(named_account_environment(selected.dir))
+            model = models_registry.claude_model(MODEL, env)
+            tools = "SendMessage"
+            command = [claude, "-p", "--model", model, "--permission-mode", PERMISSION_MODE, "--permission-prompts", "none",
+                       "--tools", tools, "--allowedTools", tools,
+                       "--setting-sources", "",
+                       "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+                       "-n", relay_session_name(message.sender), "--output-format", "stream-json", "--verbose"]
+            # SSH cannot open the Mac keychain. The relay uses the token from gpg-agent.
+            try:
+                token_made = mac_fallback_token.prepare_child(env)
+                launch = session_folder.claude_launch(command[1:])
+                relay_env = models_registry.agent_environment(env)
+            except mac_fallback_token.TokenDecryptFailed:
+                return RecipientNotReached("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
+            command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
+                       str(STATE / "relay_senders"), message.sender, claude, *launch.arguments]
+            folder = resources.enter_context(session_folder.prepare_launch(launch, relay_env, Path.home()))
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if isinstance(message.acceptance, OrdinarySendAcceptance):
+                raise
+            return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
         observed = _bound_relay(message, timeout, command, folder, attempt)
     if isinstance(observed, unit_lookup.ClaudeSocketAbsent):
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
-        return Result("failed", observed.reason)
+        return RecipientNotReached("failed", observed.reason)
     if isinstance(observed, Result):
         return observed
     code, out, err = observed.code, observed.stdout, observed.stderr
@@ -5150,7 +5236,7 @@ def relay(message: Message, timeout: float) -> Result:
     if mac_token_relay:
         return result._replace(detail="the relay did not confirm delivery")
     if result.outcome == "queued" and code != 0:
-        return Result("queued", f"relay exit {code}: {result.detail}; {one_line(err, 200)}")
+        return result._replace(detail=f"relay exit {code}: {result.detail}; {one_line(err, 200)}")
     return result
 
 
@@ -5888,6 +5974,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--human", action="store_true", help="the message was written by a person, including a verbatim human relay")
     _ = parser.add_argument("--no-accounting", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--review-delivery", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--review-ask", help=argparse.SUPPRESS)
     _ = parser.add_argument("--report-recipient", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-shown-sender", help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-sender-stamp", help=argparse.SUPPRESS)
@@ -6050,7 +6137,8 @@ def parse(argv: list[str]) -> Options:
         LocalOnly() if attr(args, "here") is True else LocalThenPeer()
     )
     get = {name: attr(args, name) for name in Options._fields
-           if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin", "reference", "recipient_identity", "silence_policy", "producer_release"}}
+           if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
+                           "reference", "recipient_identity", "silence_policy", "producer_release", "acceptance"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -6068,7 +6156,7 @@ def parse(argv: list[str]) -> Options:
                       recipient_identity=LogicalRecipientIdentity(recipient_key) if recipient_key else TransportRecipientIdentity(),
                       review_delivery=get["review_delivery"] is True, urgent=get["urgent"] is True,
                       skip_closed=get["skip_closed"] is True, user_asked=get["user_asked"] is True,
-                      once_per_key=get["once_per_key"] is True,
+                      once_per_key=get["once_per_key"] is True, review_ask=optional_str(get["review_ask"]) or "",
                       message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]))
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
@@ -6366,7 +6454,9 @@ def send_with_membership(options: Options) -> Result:
         membership = (staff.snapshot() if options.to != USER
                       else staff.StaffSnapshot(()))
     except staff.StaffUnreadable as error:
-        usage_error(f"staff lookup for {options.to!r}: {error}")
+        reason = f"staff lookup for {options.to!r}: {error}"
+        print(f"send.py: {reason}", file=sys.stderr)
+        raise RecipientStaffLookupFailed(reason) from error
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
         return _send(options, membership=membership)
     identity = Message(options.recipient_identity.name, options.sender or default_sender(),
@@ -6955,7 +7045,8 @@ def repeat_guard_protected(message: Message) -> bool:
 
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
-                       urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP) -> Result:
+                       urgent: bool,
+                       wait: review_hold.BatchWait = review_hold.BatchWait.GROUP) -> Result:
     batch_key = review_hold.BatchRecipientKey(str(row.id))
     try:
         if not urgent:
@@ -6982,8 +7073,13 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             reservation = review_hold.reserved_batch(batch_key)
         replace_reserved_key = (isinstance(reservation, review_hold.ReservedMessageBatch)
                                 and batch_can_merge_urgent(reservation))
-        kept = review_hold.keep_producer_message(batch_key, saved, urgent=urgent,
-                                                 replace_reserved_key=replace_reserved_key, wait=wait)
+        message.acceptance.start()
+        try:
+            kept = review_hold.keep_producer_message(batch_key, saved, urgent=urgent,
+                                                     replace_reserved_key=replace_reserved_key, wait=wait)
+        except conf.Unusable as error:
+            # Batch configuration is read before the timer or message is saved.
+            return RecipientNotReached("failed", f"producer batch for {row.name}: {error}")
         if isinstance(kept, review_hold.AlreadyKeptForReview):
             return Result("skipped", ONCE_ACCEPTED if message.once_per_key else
                           f"key {message.key!r} is already held for {row.name}")
@@ -7130,7 +7226,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       review_batch=batch_delivery,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
-                      once_per_key=options.once_per_key, message_kind=options.message_kind)
+                      once_per_key=options.once_per_key, message_kind=options.message_kind,
+                      acceptance=options.acceptance, review_ask=options.review_ask)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
@@ -7235,12 +7332,14 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     if isinstance(evidence, RepeatPending):
                         return Result("pending", evidence.reason)
                     if isinstance(producer_release, review_hold.ReservedMessageBatch):
+                        message.acceptance.start()
                         review_hold.transfer_batch_to_pause(
                             review_hold.BatchRecipientKey(str(director.id)), producer_release, pause_hold, started.timestamp())
                         return Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     saved = review_hold.ReviewMessage(display, started.timestamp(),
                         delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
+                    message.acceptance.start()
                     pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
                     record_acceptance(replace(message, to=stable.value), started)
                     result = Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
@@ -7367,11 +7466,13 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
 
     def deliver() -> Result:
         nonlocal claim_result, log_route
+        if isinstance(route, (RemoteDelivery, UserDelivery, CodexPaneRecipient, CodexSessionRecipient, PaneWorkerRecipient)):
+            message.acceptance.start()
         if isinstance(route, RecipientLookupFailed):
             from scripts.message import failed_lookup
 
             _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
-            result = Result("failed", route.reason)
+            result = RecipientNotReached("failed", route.reason)
         elif isinstance(route, RemoteDelivery):
             forwarded = options._replace(selection=ForwardedConversation(route.address)) if route.selected_conversation else options
             result = remote(message, route.host, forwarded)
@@ -7401,10 +7502,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                                    review_recipient=stable.value)
         elif isinstance(route, QueuedStaffRecipient):
             if pause_delivery is not PauseDelivery.ORDINARY:
-                return Result("failed", f"no live director answers to {route.name} ({route.session_id})")
+                return RecipientNotReached("failed", f"no live director answers to {route.name} ({route.session_id})")
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
+            message.acceptance.start()
             enqueue(replace(message, key=None if message.review_batch and not message.once_per_key
                             else message.key), result.detail, started,
                     recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
@@ -7418,23 +7520,22 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float) -> Result:
+                relay_message.acceptance.start()
                 delivery_message, relayed_result = relay_socket(relay_message, timeout, selection=options.selection)
-                if isinstance(options.selection, FixedStaffLookup):
-                    if relayed_result.outcome == "queued":
-                        return Result("failed", relayed_result.detail)
-                    if relayed_result.outcome == "sent":
-                        owner = delivery_message.claude_attempt
-                        assert isinstance(owner, ClaudeDeliveryAttempt) and isinstance(owner.recipient, StaffClaudeRecipient)
-                        return relayed_result._replace(receiver=owner.recipient.current.address)
+                if fixed and relayed_result.outcome == "sent":
+                    owner = delivery_message.claude_attempt
+                    assert isinstance(owner, ClaudeDeliveryAttempt) and isinstance(owner.recipient, StaffClaudeRecipient)
+                    return relayed_result._replace(receiver=owner.recipient.current.address)
                 if relayed_result.outcome != "queued":
                     return relayed_result
-                if pause_delivery is not PauseDelivery.ORDINARY:
-                    return Result("failed", relayed_result.detail)
+                failure = RecipientNotReached if isinstance(relayed_result, RecipientNotReached) else Result
+                if fixed or pause_delivery is not PauseDelivery.ORDINARY:
+                    return failure("failed", relayed_result.detail)
                 attempt = delivery_message.claude_attempt
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    return Result("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
+                    return failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient))
                 enqueue(queued_message, relayed_result.detail, started, order=order,
                         membership=membership, mailbox=queue_recipient)
@@ -7454,11 +7555,12 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
 
             if isinstance(plan, SessionIdWithoutLiveRecipient):
                 if pause_delivery is not PauseDelivery.ORDINARY:
-                    return Result("failed", f"no live director answers to {plan.address}")
+                    return RecipientNotReached("failed", f"no live director answers to {plan.address}")
                 result = Result(
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
+                message.acceptance.start()
                 enqueue(message, result.detail, started, recipient=attempt_recipient, order=order,
                         membership=membership, mailbox=plan.recipient, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
@@ -7488,6 +7590,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         result = Result("retry" if options.review_delivery else "pending", reservation.reason)
                 elif isinstance(postmaster_recipient, postmaster.RegisteredClaudeRecipient):
                     try:
+                        relay_message.acceptance.start()
                         delivery = postmaster.attempt(STATE, postmaster_recipient.session, message.sender, entry_id,
                                                       delivered_text(message, entry_id), live,
                                                       reply_identity=sender_native_id(message.stamp), membership=membership,

@@ -5,34 +5,45 @@ import fcntl
 import io
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack, redirect_stdout
-from functools import partial
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_copies, build_folders, conf, finished_output, removal_guard
-from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib import build_copies, build_folders, conf, finished_output, machines, removal_guard
+from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
-from scripts.lint import sweep
+from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.mac_test import floor_claims
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees
+
+# This exceeds the highest assignable PID on Linux and macOS.
+FIRST_FIXTURE_PID = 2**22
 
 HOLD = """
 import os
+from pathlib import Path
 import sys
 
-os.chdir(sys.argv[1])
+path = Path(sys.argv[1])
+if path.is_dir():
+    os.chdir(path)
+else:
+    held = path.open("rb")
 print("ready", flush=True)
 _ = sys.stdin.read()
 """
@@ -45,21 +56,42 @@ def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> P
     return path
 
 
+def private_mac_process_reads() -> AbstractContextManager[mock.Mock]:
+    """Supply process data for lsof and ps in the sweep."""
+    def read(args: Sequence[str] | str, **_options: object) -> object:
+        if args == finished_output.MAC_BUILD_PS:
+            return subprocess.CompletedProcess(args, 0, f"{FIRST_FIXTURE_PID} 0 launchd\n", "")
+        if args and args[0] == tmp_sweep.LSOF[0]:
+            return subprocess.CompletedProcess(args, 0, f"p{FIRST_FIXTURE_PID}\nfcwd\nn/\n", "")
+        return cast(object, mock.DEFAULT)
+
+    return mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read)
+
+
 class FinishedFolderTests(unittest.TestCase):
+    base: Path = Path()
     build: Path = Path()
     worktrees: Path = Path()
+    proc: Path = Path()
     assessed: list[tuple[Path, str]] = []
 
     @override
     def setUp(self) -> None:
-        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-"))).resolve()
-        self.worktrees = base / "worktrees"
-        environment = config_environment(base / "config")
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-"))).resolve()
+        self.worktrees = self.base / "worktrees"
+        environment = config_environment(self.base / "config")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.worktrees}\nremoval.mode=report\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment, "HOME": str(base)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment, "HOME": str(self.base)})))
         self.build = build_folders.build_root()
         self.assessed = []
+        staff_file = self.base / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        _ = self.enterContext(isolated_staff_file(staff_file, {}))
+        self.proc = self.base / "proc"
+        self.proc.mkdir()
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
+        _ = self.enterContext(private_mac_process_reads())
 
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
@@ -69,7 +101,8 @@ class FinishedFolderTests(unittest.TestCase):
                ] = finished_output.form_folder_use,
                on_failure: Callable[[Path, finished_output.SweepFailure], None]
                = finished_output.ignore_sweep_failure) -> None:
-        del guard, plan, uses, check_use, on_failure
+        del guard, plan, uses, on_failure
+        self.assertTrue(callable(check_use))
         self.assessed.append((path, reason))
 
     def sweep(self, guard: object = None) -> str:
@@ -79,6 +112,184 @@ class FinishedFolderTests(unittest.TestCase):
         with read, mock.patch.object(finished_output, "assess_whole_folder", self.assess), redirect_stdout(text):
             self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint")), 0)
         return text.getvalue()
+
+    def old_output(self, name: str = "work", *, repo: str = "proof") -> tuple[Path, Path]:
+        source = self.worktrees / repo / "unit" / name
+        source.mkdir(parents=True)
+        path = output(self.build, name, repo=repo)
+        (source / "target").symlink_to(path, target_is_directory=True)
+        stamp = path / build_folders.COPY_USE_STAMP
+        stamp.touch()
+        os.utime(stamp, (0, 0))
+        with build_folders.folder_removal_lease(path, create=True):
+            pass
+        return source, path
+
+    def test_expired_output_with_a_live_child_cwd_stays(self) -> None:
+        _source, path = self.old_output()
+        self.assert_output_stays_with_child(path, path / "debug")
+
+    def test_expired_output_with_an_open_file_stays(self) -> None:
+        _source, path = self.old_output()
+        self.assert_output_stays_with_child(path, path / "debug/output")
+
+    def assert_output_stays_with_child(self, folder: Path, held: Path) -> None:
+        staff_file = self.base / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        with (isolated_staff_file(staff_file, {}),
+              subprocess.Popen([sys.executable, "-c", HOLD, str(held)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child):
+            try:
+                assert child.stdout is not None
+                self.assertTrue(select.select([child.stdout], [], [], 10)[0], "The child did not start.")
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                if sys.platform == "linux":
+                    (self.proc / str(child.pid)).symlink_to(Path("/proc") / str(child.pid))
+                how = tmp_sweep.WORKS_IN if held.is_dir() else tmp_sweep.HOLDS_FILE
+                uses = tmp_sweep.ProcessUsesKnown([(str(held), child.pid, how)])
+                scan = (mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses)
+                        if sys.platform == "darwin" else nullcontext())
+                with scan, redirect_stderr(errors := io.StringIO()):
+                    self.assertNotIn(f"{folder} (sweep, expired build folder)", self.sweep())
+                    self.assertEqual(len(errors.getvalue().splitlines()), 0)
+            finally:
+                _ = child.communicate(timeout=10)
+
+    def test_expired_output_of_a_staff_home_stays(self) -> None:
+        source, path = self.old_output()
+        with isolated_staff_file(self.base / "staff.json", {}):
+            showrunner = fixture_member("showrunner", name="proof")
+            _ = fixture_member("unit", name="unit", parent=showrunner.id,
+                               worktree=staff.PresentWorktree(local_machine(), source))
+            self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
+
+    def test_expired_output_without_a_process_or_staff_home_is_listed(self) -> None:
+        _source, path = self.old_output()
+        platforms = ("linux", "darwin") if sys.platform == "linux" else ("darwin",)
+        for platform in platforms:
+            system = mock.Mock(wraps=sys, platform=platform)
+            with (self.subTest(platform=platform), mock.patch.object(tmp_sweep, "sys", system),
+                  mock.patch.object(finished_output, "sys", system)):
+                self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
+
+    def test_repository_sweep_lists_only_output_of_the_selected_repository(self) -> None:
+        checkout = self.base / "proof"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                            "git@example.invalid:group/proof.git"], check=True, timeout=30)
+        _ = write_config_fixture(conf.path("build_folders"), f"main_checkout.proof={checkout}\n")
+        source, selected = self.old_output()
+        other_source, other = self.old_output(repo="other")
+        listed = self.sweep()
+        self.assertIn(f"{selected} (sweep, expired build folder)", listed)
+        self.assertIn(f"{other} (sweep, expired build folder)", listed)
+
+        with redirect_stdout(io.StringIO()) as printed:
+            status = sweep.main(["--unused-folders", "--dry-run", "--repo", str(checkout)])
+        self.assertEqual(status, 0, printed.getvalue())
+        self.assertIn(f"{selected} (sweep, expired build folder)", printed.getvalue())
+        self.assertNotIn(str(other), printed.getvalue())
+        for path in (source, selected, other_source, other):
+            self.assertTrue(path.is_dir(), path)
+
+    def test_unreadable_staff_record_keeps_all_expired_outputs(self) -> None:
+        _ = self.old_output()
+        _ = self.old_output("another")
+        staff_file = self.base / "staff.json"
+        _ = staff_file.write_text("{")
+        with isolated_staff_file(staff_file, {}), redirect_stderr(errors := io.StringIO()):
+            self.assertNotIn("expired build folder", self.sweep())
+        line, = errors.getvalue().splitlines()
+        self.assertIn(f"kept, not listed: {self.build}", line)
+        self.assertIn("cannot read staff record", line)
+
+    def test_unreadable_process_keeps_the_expiry_batch(self) -> None:
+        _ = self.old_output()
+        _ = output(self.build, "gone")
+        scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
+        for platform in ("linux", "darwin"):
+            with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
+                  mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
+                  redirect_stderr(errors := io.StringIO())):
+                self.assertNotIn("expired build folder", self.sweep())
+                self.assertEqual(self.assessed, [])
+                line, = errors.getvalue().splitlines()
+                self.assertIn("process use scan is incomplete", line)
+
+    def test_partial_lsof_keeps_the_expiry_batch(self) -> None:
+        _ = self.old_output()
+        _ = self.old_output("another")
+        row = f"p{FIRST_FIXTURE_PID}\nfcwd\nn/elsewhere"
+        for status, stdout, stderr, reason in (
+            (1, row + "\n", "", "lsof exited 1"),
+            (0, row + "\n", "a warning\nmore detail\n", "lsof reported a warning"),
+            (0, row, "", "lsof output is incomplete"),
+        ):
+            with self.subTest(reason=reason):
+                result = subprocess.CompletedProcess(tmp_sweep.LSOF, status, stdout, stderr)
+                with (mock.patch.object(sys, "platform", "darwin"),
+                      mock.patch.object(subprocess, "run", return_value=result),
+                      redirect_stderr(errors := io.StringIO())):
+                    self.assertEqual(finished_output.unprotected_output_folders(
+                        (self.build / "proof/unit/work", self.build / "proof/unit/another"), self.build), ())
+                line, = errors.getvalue().splitlines()
+                self.assertIn(reason, line)
+
+    def test_expired_output_of_a_staff_home_with_a_host_alias_stays(self) -> None:
+        source, path = self.old_output()
+        mac = next(machine for machine in machines.workstations() if machine.platform == "darwin")
+        hostname = next(name for name in mac.host_names if name.casefold() != mac.alias.casefold())
+        self.register_home(source, mac.alias)
+        with (mock.patch("scripts.agents.remote.local_machine", return_value=hostname),
+              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+            self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
+
+    def register_home(self, source: Path, machine: str) -> None:
+        showrunner = fixture_member("showrunner", name="proof")
+        _ = fixture_member("unit", name="unit", parent=showrunner.id,
+                           worktree=staff.PresentWorktree(machine, source))
+
+    def test_finished_output_linked_from_a_staff_home_stays(self) -> None:
+        (self.worktrees / "proof").mkdir(parents=True)
+        path = output(self.build, "gone")
+        home = self.base / "home"
+        home.mkdir()
+        (home / "target").symlink_to(path)
+        self.register_home(home, local_machine())
+        _ = self.sweep()
+        self.assertEqual(self.assessed, [])
+
+    def test_output_adopted_after_listing_stays(self) -> None:
+        (self.worktrees / "proof").mkdir(parents=True)
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+
+        def idle(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
+            return ""
+
+        for name, reason in (("gone", finished_output.FINISHED_REASON), ("idle", "idle build folder")):
+            with self.subTest(reason=reason):
+                path = output(self.build, name)
+                guard = removal_guard.read(build_top=self.build, names=names,
+                                           mount_reader=lambda: (Path("/"), self.build))
+                plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+                home = self.base / name
+                home.mkdir()
+                staff_file = home / "staff.json"
+                _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+                deleted: list[str] = []
+                with isolated_staff_file(staff_file, {}):
+                    _ = finished_output.check_whole_folder(guard, path, plan, reason, check_use=idle)
+                    (home / "target").symlink_to(path)
+                    self.register_home(home, local_machine())
+                    result = finished_output.remove_listed_output(
+                        plan.rows[path], guard, check_use=idle, record_delete=deleted.append,
+                    )
+                self.assertEqual(result, removal_guard.Kept(finished_output.STAFF_HOME_OUTPUT))
+                self.assertEqual((path / "debug" / "output").read_text(), CANARY)
+                self.assertEqual(deleted, [])
 
     def test_only_output_of_a_removed_worktree_is_assessed(self) -> None:
         (self.worktrees / "proof" / "unit" / "present").mkdir(parents=True)
@@ -100,10 +311,8 @@ class FinishedFolderTests(unittest.TestCase):
         names = removal_guard.KnownNames(frozenset({"claude"}), frozenset({"unit"}))
         guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
         plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
-        assess = partial(finished_output.assess_whole_folder, check_use=lambda _path, _guard, _uses: "")
         with (mock.patch.object(removal_guard, "read", return_value=guard),
-              mock.patch.object(finished_output, "process_uses", return_value={}),
-              mock.patch.object(finished_output, "assess_whole_folder", assess),
+              mock.patch.object(finished_output, "form_folder_use", return_value=""),
               redirect_stdout(io.StringIO())):
             result = finished_output.finished_build_folders(self.build, plan, time.time() - 86400)
         self.assertEqual(result.worktree_outputs, (gone,))
@@ -111,6 +320,70 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(plan.rows[gone].reason, finished_output.FINISHED_REASON)
         for folder in (gone, present):
             self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
+
+    def test_finished_outputs_share_one_process_scan(self) -> None:
+        (self.worktrees / "proof").mkdir(parents=True)
+        idle = output(self.build, "idle")
+        busy_file = output(self.build, "busy-file")
+        waiting = output(self.build, "waiting")
+        busy_cwd = output(self.build, "busy-cwd")
+        cwd_pid = FIRST_FIXTURE_PID + 1
+        file_pid = FIRST_FIXTURE_PID + 2
+        waiting_pid = FIRST_FIXTURE_PID + 3
+        process = self.proc / str(cwd_pid)
+        (process / "fd").mkdir(parents=True)
+        (process / "cwd").symlink_to(busy_cwd)
+        (process / "exe").symlink_to(sys.executable)
+        (process / "root").symlink_to("/")
+        _ = (process / "status").write_text(
+            f"State:\tS\nUid:\t{os.geteuid()}\t{os.geteuid()}\nThreads:\t1\n",
+        )
+        _ = (process / "cmdline").write_text(f"cargo-nextest\0nextest\0run\0--target-dir\0{waiting}\0")
+        _ = (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {busy_file}/debug/output\n")
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        lsof = tuple(arg for arg in tmp_sweep.LSOF if arg != "-w")
+        reads = (
+            subprocess.CompletedProcess(
+                lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output\n", "",
+            ),
+            subprocess.CompletedProcess(
+                finished_output.MAC_BUILD_PS, 0,
+                f"{waiting_pid} {FIRST_FIXTURE_PID} cargo nextest run --target-dir={waiting}\n", "",
+            ),
+        )
+        platforms = ("linux", "darwin") if sys.platform == "linux" else ("darwin",)
+        for platform in platforms:
+            with (self.subTest(platform=platform), ExitStack() as fixtures,
+                  mock.patch.object(removal_guard, "read", return_value=guard),
+                  mock.patch.object(finished_output, "whole_folder_build_held", return_value=False),
+                  mock.patch.object(tmp_sweep, "process_uses_with_lsof", side_effect=AssertionError("second scan")),
+                  mock.patch.object(finished_output, "process_uses", side_effect=AssertionError("second scan")),
+                  mock.patch.object(tmp_sweep, "removal_process_paths", wraps=tmp_sweep.removal_process_paths) as scan,
+                  redirect_stdout(io.StringIO())):
+                run = None
+                if platform == "darwin":
+                    mac = mock.Mock(wraps=sys, platform=platform)
+                    _ = fixtures.enter_context(mock.patch.object(tmp_sweep, "sys", mac))
+                    _ = fixtures.enter_context(mock.patch.object(finished_output, "sys", mac))
+                    _ = fixtures.enter_context(mock.patch.object(
+                        floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset()),
+                    ))
+                    run = fixtures.enter_context(mock.patch.object(subprocess, "run", side_effect=reads))
+                plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+                _ = finished_output.finished_build_folders(self.build, plan, time.time() - 86400)
+                scan.assert_called_once()
+                self.assertEqual(list(plan.rows), [idle])
+                if run is not None:
+                    self.assertEqual(run.call_args_list, [
+                        mock.call(lsof, capture_output=True, text=True, errors="replace",
+                                  timeout=tmp_sweep.LSOF_TIMEOUT_SECONDS, check=False),
+                        mock.call(finished_output.MAC_BUILD_PS, capture_output=True, text=True, check=True,
+                                  timeout=finished_output.MAC_BUILD_PS_TIMEOUT),
+                    ])
 
     def test_a_repository_without_a_worktree_folder_assesses_nothing(self) -> None:
         _ = output(self.build, "gone")
@@ -189,6 +462,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         scan = finished_worktrees.ProcessDirectoriesRead((self.base,))
         with (mock.patch.object(finished_worktrees, "linux_process_directories", return_value=scan),
               mock.patch.object(finished_worktrees, "mac_process_directories", return_value=scan),
+              private_mac_process_reads(),
               redirect_stdout(text)):
             status = sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint"))
         self.assertEqual(status, 0, text.getvalue())
@@ -269,9 +543,14 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **configuration.environment,
             "HOME": str(self.root),
-            "STAFF_FILE": str(self.root / "staff.json"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
         })))
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        _ = self.enterContext(isolated_staff_file(staff_file, {}))
+        _ = self.enterContext(mock.patch.object(
+            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
+        _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()
         _ = subprocess.run(["git", "init", "-q", str(self.source)], check=True, timeout=30)
@@ -484,22 +763,22 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     def test_remove_mode_sends_no_notice_when_a_lease_arrives_after_the_claim(self) -> None:
         path = self.idle_copy(1)
-        expired_folder = build_folders.expired_folder
+        folder_has_old_use = cast(Callable[[Path, float], bool], getattr(build_folders, "_folder_has_old_use"))
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             for _ in range(2):
                 with ExitStack() as leases:
                     reads = 0
 
-                    def take_late_lease(candidate: Path, *, cutoff: float) -> bool:
+                    def take_late_lease(candidate: Path, cutoff: float) -> bool:
                         nonlocal reads
-                        expired = expired_folder(candidate, cutoff=cutoff)
+                        expired = folder_has_old_use(candidate, cutoff)
                         reads += 1
                         if reads == 2:
                             lease = leases.enter_context(build_folders.folder_removal_lease(candidate))
                             self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
                         return expired
 
-                    with mock.patch.object(build_folders, "expired_folder", side_effect=take_late_lease):
+                    with mock.patch.object(build_folders, "_folder_has_old_use", side_effect=take_late_lease):
                         status, printed = self.run_sweep("remove")
                     self.assertEqual(status, 1, printed)
                     self.assertEqual(reads, 2)
@@ -524,6 +803,23 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         records = self.records()
         self.assertIn('"copy release"', records)
         self.assertIn(str(path), records)
+
+    def test_report_checks_the_saved_copy_and_its_stage(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+        for location in (path, stage):
+            with self.subTest(location=location):
+                uses = tmp_sweep.ProcessUsesKnown([(str(location / "target"), FIRST_FIXTURE_PID, tmp_sweep.WORKS_IN)])
+                with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses):
+                    status, printed = self.run_sweep("report")
+                self.assertEqual(status, 0, printed)
+                self.assertNotIn(f"{path} (sweep, saved numbered copy removal)", printed)
+                self.assertNotIn(f"{stage} (sweep, expired build folder)", printed)
+        status, printed = self.run_sweep("report")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"{path} (sweep, saved numbered copy removal)", printed)
+        self.assertNotIn(f"{stage} (sweep, expired build folder)", printed)
+        self.assertTrue(stage.is_dir())
 
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_remove_mode_removes_an_idle_numbered_copy_in_bubblewrap(self) -> None:

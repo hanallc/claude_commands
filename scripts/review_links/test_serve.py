@@ -7857,6 +7857,16 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(detail.status, 200, detail.body)
         return detail
 
+    def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+        detail = self.studio_detail(keeper, item)
+        panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
+        assert panel is not None
+        self.assertIn('value="read">Mark read</button>', panel[1])
+        fields = {key: html.unescape(value) for key, value in re.findall(
+            r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
+        self.assertIn("change_read", fields)
+        return fields
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_legacy_delivered_links_open_the_studio_filter_and_item(self) -> None:
         _ = self.check_console_browser(console_probe(br"""
@@ -11387,33 +11397,210 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotIn("answer-question", cast(str, retried_ask.args[2]))
         self.assertIn(first_answer, delivered.call_args_list)
 
-    def test_studio_ask_recovery_uses_the_current_reply_command_after_a_second_ask(self) -> None:
+    def test_studio_ask_recovery_delivers_the_original_reply_command(self) -> None:
+        self.check_studio_ask_recovery("open")
+
+    def test_studio_ask_recovery_omits_the_command_after_the_question_closes(self) -> None:
+        self.check_studio_ask_recovery("new-alert")
+
+    def test_studio_alert_omits_the_command_after_the_question_closes(self) -> None:
+        self.check_studio_ask_recovery("pending-alert")
+
+    def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        with (patch.object(change_page, "send_to_staff", return_value="pending"),
+              patch.object(change_page, "studio_alert_targets", return_value=())):
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
+        fields = case.status.closeout_fields(delivery.page, delivery.row)
+        first, = fields.get("pending_alerts", [])
+        self.assertIn("answer-question", first["message"])
+        team = fixture_member("showrunner", name="alert-team")
+        second = change_page.PendingDeliveryAlert(recipient=team.id, message="Another delivery failed.")
+        fields["pending_alerts"] = [first, second]
+        path = case.status.closeout_path(delivery.page, delivery.row)
+        case.status.write_closeout(path, fields)
+        source = delivery.page.review_list
+        moved = source.with_suffix(".moved")
+        _ = source.rename(moved)
+        try:
+            with (patch.object(change_page, "studio_alert_targets", return_value=(team.id,)),
+                  patch.object(change_page, "send_to_staff", return_value=None) as sent,
+                  redirect_stderr(StringIO()) as errors):
+                case.status.send_pending_alerts(path)
+            sent.assert_called_once_with(team.id, change_page.SENDER, second["message"], key="", purpose="alert")
+            lines = errors.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn(source.name, lines[0])
+            self.assertEqual(case.status.closeout_fields(delivery.page, delivery.row).get("pending_alerts"), [first])
+        finally:
+            _ = moved.rename(source)
+
+    def save_studio_question_for_recovery(self, case: test_review_page.ReviewPageTests, key: str,
+                                          row: list_page.ListRecord, action: Literal["question", "answer"],
+                                          words: str) -> change_page.MessageDelivery:
+        cache = self.server.review_cache
+        data = cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        body = case.body(key, action, words) + "&" + urlencode({"revision": shown[1].decode()})
+        delivery = cache.save(body, case.status).delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        return delivery
+
+    def test_studio_reply_recovers_after_a_stop_before_the_next_ask_is_saved(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        words = "Does the wide layout fit on a laptop?"
+        first = self.save_studio_question_for_recovery(case, key, row, "question", words)
+        assert isinstance(first.page, change_page.UserQuestionPage)
+        first_id = first.page.saved.get("question_id", "")
+        self.assertTrue(first_id)
+        with patch.object(change_page, "send_to_staff", return_value=None):
+            change_page.deliver(first, case.status)
+        staged: dict[Path, bytes] = {}
+
+        def stop_before_write(_record: update_registration.QuestionRecord, *, assign_id: bool,
+                              before_write: Callable[[], None]) -> None:
+            self.assertTrue(assign_id)
+            before_write()
+            staged.update({path: path.read_bytes() for path in case.status.read_view().paths})
+            raise KeyboardInterrupt
+
+        with (patch.object(update_registration, "write_question_record", side_effect=stop_before_write),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.save_studio_question_for_recovery(case, key, row, "question", "Does it fit on a phone?")
+        # Restore the files as they were before the exception handler could run.
+        self.assertTrue(staged)
+        for path, data in staged.items():
+            _ = path.write_bytes(data)
+        restarted = change_page.DeliveryStatus(case.status.root)
+        source = replace(first.page, rows=(first.page.review_list.stem,))
+        slot = restarted.slots(source, source.rows[0]).question
+        assert isinstance(slot, change_page.OpenQuestion)
+        self.assertNotEqual(slot.question_id, first_id)
+        pending = update_registration.read_question_record(first.page.review_list).item.get("followup")
+        assert pending is not None
+        self.assertEqual(pending["text"], words)
+
+        answer = "Yes, it fits."
+        self.assertTrue(change_page.answer_item(key, answer, first_id, restarted))
+        self.assertFalse(change_page.answer_item(key, answer, first_id, restarted))
+        record = update_registration.read_question_record(first.page.review_list)
+        self.assertNotIn("followup", record.item)
+        self.assertEqual(restarted.slots(source, source.rows[0]).question,
+                         change_page.AnsweredQuestion(first_id, words, answer))
+        with patch.object(change_page, "send_to_staff") as sent:
+            change_page.recover_question_answers(restarted)
+        sent.assert_not_called()
+
+    def test_studio_ask_input_error_releases_the_delivery_attempt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        with (patch.object(update_registration, "read_question_record",
+                           side_effect=update_registration.InputError("The Question could not be parsed.")),
+              patch.object(change_page, "studio_alert_targets", return_value=()),
+              patch.object(change_page, "send_to_staff") as sent):
+            outcome = change_page.deliver_with_outcome(delivery, case.status)
+        sent.assert_not_called()
+        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+        self.assertNotIn(delivery.attempt, case.status.request_attempts)
+        failure = case.status.failed_delivery(delivery.page, delivery.row)
+        assert isinstance(failure, change_page.FailedDelivery)
+        self.assertEqual(failure.last_error, "The Question could not be parsed.")
+        self.assertTrue(case.status.has_deferred_questions())
+
+    def test_studio_ask_recovers_its_reference_from_the_save_receipt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        write = case.status.write_slots
+
+        def fail_saved_mark(page: change_page.ReviewPage, row_id: str, slots: change_page.DeliverySlots) -> None:
+            if isinstance(page, change_page.UserQuestionPage) and page.saved["saved"]:
+                raise OSError("The saved delivery mark did not reach disk.")
+            write(page, row_id, slots)
+
+        with patch.object(case.status, "write_slots", side_effect=fail_saved_mark):
+            delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        assert isinstance(delivery.page, change_page.UserQuestionPage)
+        reference = delivery.page.saved.get("review_ask", "")
+        self.assertTrue(reference)
+        saved = case.status.metadata_page(delivery.page)
+        assert isinstance(saved, change_page.UserQuestionPage)
+        self.assertNotIn("review_ask", saved.saved)
+        self.assertFalse(saved.saved["saved"])
+        restarted = change_page.DeliveryStatus(case.status.root)
+        with patch.object(change_page, "send_to_staff", return_value=None) as sent:
+            change_page.recover_question_answers(restarted)
+            change_page.recover_question_answers(restarted)
+        sent.assert_called_once()
+        self.assertEqual(sent.call_args.kwargs["review_ask"], reference)
+
+    def check_studio_ask_recovery(self, mode: Literal["open", "new-alert", "pending-alert"]) -> None:
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         first_words = "Does the wide layout fit on a laptop?"
         current_words = "Does the compact layout fit on a phone?"
 
-        def ask(words: str) -> change_page.MessageDelivery:
-            cache = self.server.review_cache
-            snapshot = cache.get()
-            data = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
-            shown = re.search(rb'name="revision" value="([^"]+)"', data)
-            assert shown is not None
-            body = case.body(key, "question", words) + "&" + urlencode({"revision": shown[1].decode()})
-            delivery = cache.save(body, case.status).delivery
-            assert isinstance(delivery, change_page.MessageDelivery)
-            return delivery
-
-        first = ask(first_words)
+        first = self.save_studio_question_for_recovery(case, key, row, "question", first_words)
+        assert isinstance(first.page, change_page.UserQuestionPage)
+        first_id = first.page.saved.get("question_id", "")
+        self.assertTrue(first_id)
+        alert_error = OSError("The alert write failed.") if mode == "new-alert" else None
         with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+              patch.object(case.status, "record_studio_failure_locked", wraps=case.status.record_studio_failure_locked,
+                           side_effect=alert_error),
               patch.object(change_page, "studio_alert_targets", return_value=())):
             self.assertIsInstance(change_page.deliver_with_outcome(first, case.status), change_page.DeliveryUnconfirmed)
-        current = ask(current_words)
+        pending.assert_called_once()
+        self.assertIn(first_id, cast(str, pending.call_args.args[2]).splitlines()[-1])
         with patch.object(change_page, "send_to_staff", return_value=None) as sent:
-            self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
-            current_message = cast(str, sent.call_args.args[2])
+            current = first
+            if mode != "new-alert":
+                current = self.save_studio_question_for_recovery(case, key, row, "question", current_words)
+                self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
+            if mode == "pending-alert":
+                final = self.save_studio_question_for_recovery(case, key, row, "answer", "Use the wide layout.")
+                self.assertIsInstance(change_page.deliver_with_outcome(final, case.status), change_page.DeliveryConfirmed)
+                self.assertEqual(update_registration.read_question_record(first.page.review_list).status, "closed")
+                self.assertEqual(case.status.slots(final.page, final.page.review_list.stem).earlier_questions[first_id],
+                                 first_words)
             sent.reset_mock()
             restarted = change_page.DeliveryStatus(case.status.root)
+            if mode == "new-alert":
+                def close_during_send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+                    self.assertIn(first_words, message)
+                    self.assertEqual(message.splitlines()[-1], change_page.reply_command(key, first_id))
+                    record = update_registration.read_question_record(first.page.review_list)
+                    self.assertEqual(record.status, "open")
+                    update_registration.write_question_record(replace(record, status="closed"))
+                    raise RuntimeError("The owner is offline.")
+
+                with patch.object(change_page, "studio_alert_targets", return_value=()):
+                    sent.side_effect = close_during_send
+                    change_page.recover_question_answers(restarted)
+                sent.assert_called_once()
+                alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
+                self.assertIn(first_words, alert["message"])
+                self.assertIn("This question no longer accepts a reply.", alert["message"])
+                self.assertNotIn("answer-question", alert["message"])
+                return
+            if mode == "pending-alert":
+                team = fixture_member("showrunner", name="alert-team")
+                with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
+                    sent.side_effect = [None, RuntimeError("The owner is offline.")]
+                    change_page.recover_pending(restarted)
+                alert, retry = sent.call_args_list
+                self.assertEqual(alert.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert.kwargs["purpose"], "alert")
+                self.assertEqual(retry.args[:2], (row.item.owner, change_page.SENDER))
+                self.assertEqual(retry.kwargs, pending.call_args.kwargs)
+                for entry in (alert, retry):
+                    message = cast(str, entry.args[2])
+                    self.assertIn(first_words, message)
+                    self.assertIn("This question no longer accepts a reply.", message)
+                    self.assertNotIn("answer-question", message)
+                return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
@@ -11422,13 +11609,26 @@ addEventListener('DOMContentLoaded', async () => {
         retry_message = cast(str, sent.call_args.args[2])
         self.assertIn(first_words, retry_message)
         self.assertIn("A newer question superseded this question.", retry_message)
-        self.assertIn(current_words, retry_message)
-        self.assertNotIn(first.message.splitlines()[-1], retry_message)
         command = retry_message.splitlines()[-1]
-        self.assertEqual(command, current_message.splitlines()[-1])
-        arguments = shlex.split(command)
-        self.assertTrue(change_page.answer_item(arguments[arguments.index("--item") + 1], "Yes, it fits.",
-                                               arguments[arguments.index("--question") + 1], restarted))
+        arguments = shlex.split(command)[2:]
+        answer = "Yes, it fits."
+        arguments[arguments.index("--text") + 1] = answer
+        source_row = current.page.review_list.stem
+        latest = restarted.slots(current.page, source_row).question
+        assert isinstance(latest, change_page.OpenQuestion)
+        self.assertEqual(latest.text, current_words)
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(restarted.root)}):
+            self.assertEqual(change_page.main(arguments), 0)
+
+        self.assertEqual(restarted.slots(current.page, source_row).question, latest)
+        self.assertEqual(command, cast(str, pending.call_args.args[2]).splitlines()[-1])
+        first_id = arguments[arguments.index("--question") + 1]
+        record = update_registration.read_question_record(first.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(first_id, first_words, answer)])
+        stored = the_list.load(row.keeper, row.item.id)
+        self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
+                          if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(first_words, answer)])
 
     def test_studio_undo_replay_confirms_the_save_while_delivery_is_blocked(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -11565,9 +11765,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                   owner=morty.id, members=staff.snapshot())
         keeper = destination.keeper
         item = the_list.load(keeper, f"L{destination.number}")
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper, item),
-                                                      list_page.form_secret(self.server.root))
-        address = {"keeper": keeper, "id": item.id, "request": prefix, "token": token}
+        address = self.studio_mark_read_fields(keeper, item)
         words = "I will use the wide layout."
         body = urlencode({**address, "action": "read", "words": words, "until": ""})
         attempt = uuid4().hex
@@ -11604,7 +11802,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
-        report = urlencode({**address, "row": f"{keeper}/{item.id}", "feedback": words,
+        report = urlencode({**{key: value for key, value in address.items() if key != "change_read"},
+                            "row": f"{keeper}/{item.id}", "feedback": words,
                             "failure_attempt": attempt, "reason": "The held reply was lost."})
         with (patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(attempts_folder)),
               patch.object(self.server, "send_holds", holds)):
@@ -11652,11 +11851,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIsInstance(answered.unread_since, datetime)
             self.assertEqual(answered.log[-1].what, the_list.FieldChange("Updated", {"state": answered.state}))
             self.assertEqual(sum(isinstance(entry.what, the_list.ReturnedAnswer) for entry in answered.log), 1)
-            prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
-                                                         list_page.form_secret(self.server.root))
+            address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
-            body = urlencode({"keeper": keeper.id, "id": answered.id, "request": prefix, "token": token,
-                              "action": "read", "words": words, "until": ""})
+            body = urlencode({**address, "action": "read", "words": words, "until": ""})
             send.reset_mock()
             old_request, old_token = list_page.signed_item_request(list_page.ListRecord(keeper.id, working),
                                                                   list_page.form_secret(self.server.root))
@@ -11682,7 +11879,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIs(result["words_saved"], True)
             self.assertEqual(result["item_state"], "Closed")
             report = urlencode({"row": f"{keeper.id}/{answered.id}", "keeper": keeper.id, "id": answered.id,
-                                "request": prefix, "token": token, "feedback": words, "failure_attempt": attempt,
+                                "request": address["request"], "token": address["token"],
+                                "feedback": words, "failure_attempt": attempt,
                                 "reason": "The reply was lost."})
             report_headers = {"Content-Type": "application/x-www-form-urlencoded"}
             status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, report.encode(),
@@ -11721,11 +11919,8 @@ addEventListener('DOMContentLoaded', async () => {
                                                   owner=owner.id, members=staff.snapshot())
         answered = the_list.load(keeper.id, f"L{destination.number}")
         self.assertTrue(the_list.unread_answer_ids(answered))
-        self.assertIn(b'value="read">Mark read</button>', self.studio_detail(keeper.id, answered).body)
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
-                                                     list_page.form_secret(self.server.root))
-        body = urlencode({"keeper": keeper.id, "id": answered.id, "request": prefix, "token": token,
-                          "action": "read", "words": "", "until": ""}).encode()
+        address = self.studio_mark_read_fields(keeper.id, answered)
+        body = urlencode({**address, "action": "read", "words": "", "until": ""}).encode()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               capture_sender("send_to_staff")):
@@ -11788,6 +11983,11 @@ addEventListener('DOMContentLoaded', async () => {
         visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
         self.assertEqual(chips["show", "answering"], ("true", "1"))
+        detail = self.studio_detail(keeper.id, pending)
+        replies = detail.body.split(b"data-unread-replies>", 1)[1].split(b"</div>", 1)[0]
+        self.assertIn(b"Use 800 pixels.", replies)
+        self.assertIn(b"Use 16 pixels.", replies)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -11913,12 +12113,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        detail = self.studio_detail(keeper.id, current)
-        self.assertIn(b'value="read">Mark read</button>', detail.body)
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
-                                                     list_page.form_secret(self.server.root))
-        body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
-                          "action": "read", "words": "", "until": ""})
+        address = self.studio_mark_read_fields(keeper.id, current)
+        body = urlencode({**address, "action": "read", "words": "", "until": ""})
         status, response = self.post(studio_page.PAGE_PATH, body)
         self.assertEqual(status, 200, response)
         saved = the_list.load(keeper.id, item.id)

@@ -929,6 +929,16 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 '''
 
 
+MAC_GIVE_BACK_STUB = f'''
+import sys
+
+if sys.argv[1:2] == ["give-back"]:
+    import runpy
+
+    runpy.run_path({str(VERIFY.parent.parent / "mac_test/mac_test.py")!r}, run_name="__main__")
+'''
+
+
 # mac_test.py free-now as verify.sh asks it: busy while the runner stub's
 # TEST_RUNNER_BUSY_UNTIL file is missing, so both answer alike. With
 # TEST_FREE_NOW_ONCE, it answers free once, when that file exists, and busy
@@ -936,10 +946,9 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 # TEST_FREE_NOW_FREE=1 answers free always, so each routing pass tries a claim
 # that may still decline. Each call's words after the settings path go to
 # free-now-roots.
-FREE_NOW_STUB = r'''
+FREE_NOW_STUB = MAC_GIVE_BACK_STUB + r'''
 import os
 from pathlib import Path
-import sys
 
 root = Path(os.environ["TEST_RUNNER_STATE"])
 with (root / "free-now-roots").open("a") as output:
@@ -1721,14 +1730,15 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             self.fail(f"processes outlived the test:\n{commands}")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
-                      step_sleep: bool = False, once: Path | None = None) -> ManagedProcess[str]:
+                      step_sleep: bool = False, once: Path | None = None,
+                      arguments: tuple[str, ...] = (), holder: str = "other tests") -> ManagedProcess[str]:
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
-        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", extra={
+        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", *arguments, extra={
             **({"TEST_FREE_NOW_ONCE": str(once)} if once else {}),
             "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": real_sleep,
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-            "TEST_RUNNER_BUSY_REASON": reason, "TEST_PAUSE_ROUTING_SLEEP": "1",
+            "TEST_RUNNER_BUSY_REASON": reason, "TEST_RUNNER_HOLDER": holder, "TEST_PAUSE_ROUTING_SLEEP": "1",
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1", "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1",
             "TEST_RUNNER_PAUSE_RETRY": "1" if pause_retry else "0",
             "TEST_STEP_ROUTING_SLEEP": "1" if step_sleep else "0",
