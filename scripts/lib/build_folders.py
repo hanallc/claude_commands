@@ -3429,6 +3429,7 @@ class CheckedRemovalTree:
     parent: int
     info: os.stat_result
     source: Path | UnrecordedRemovalSource = UnrecordedRemovalSource()
+    child_lease_fds: tuple[int, ...] = ()
 
     def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = ()) -> None:
         require_no_fixed_build_folders(self.path, dir_fd=self.parent, repair_access=repair_access,
@@ -3461,6 +3462,11 @@ class StagedRemoval:
         if not isinstance(name, str) or type(device) is not int or type(inode) is not int:
             raise ValueError("invalid removal stage")
         return cls(name, device, inode)
+
+    def path_for(self, source: Path) -> Path | None:
+        if _HIDDEN_REMOVAL.fullmatch(self.name) is None or self.name == source.name:
+            return None
+        return source.with_name(self.name)
 
     def fields(self) -> dict[str, object]:
         return {"removal_stage": self.name, "copy_device": self.device, "copy_inode": self.inode}
@@ -3506,11 +3512,13 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
     held = {(inode.st_dev, inode.st_ino) for inode in map(os.fstat, child_locks)}
     review_root = path.absolute() if review_temporary else None
     with ExitStack() as leases:
+        child_lease_fds: list[int] = []
         try:
             rules = FixedFolderRemovalRules.read()
             layout = FixedFolderRemovalLayout.from_open_parent(path, directory, rules)
             refusal = hold_child_leases_at(path, directory, leases, layout,
-                                           wait=wait, held=held, repair_access=repair_access, review_root=review_root)
+                                           wait=wait, held=held, repair_access=repair_access, review_root=review_root,
+                                           probe_fds=child_lease_fds)
             current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
         except FixedBuildFolderRemovalRefused:
             return FolderRemovalResult.PROTECTED
@@ -3529,7 +3537,8 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
         removed = False
         keep_staging_record = False
         try:
-            tree = CheckedRemovalTree(hidden, directory, allocated, source=path)
+            tree = CheckedRemovalTree(hidden, directory, allocated, source=path,
+                                      child_lease_fds=(*child_locks, *child_lease_fds))
             _publish_lease(hidden, directory, _staging_identity(allocated))
             if before_stage is not None:
                 before_stage(tree)
@@ -4527,7 +4536,31 @@ def repository_folder_forms(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
 
 
 def expired_folder(path: Path, *, cutoff: float) -> bool:
-    """Check an old use stamp while the folder is free."""
+    """Check the folder's age, lease, staff home and process use."""
+    if not _folder_has_old_use(path, cutoff):
+        return False
+    return bool(_output_folder_protection().unprotected_output_folders((path,), build_root().resolve()))
+
+
+def staff_home_output_use(path: Path, root: Path) -> str:
+    return _output_folder_protection().staff_home_output_use(path, root)
+
+
+class _OutputFolderProtection(Protocol):
+    def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
+    def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
+
+
+def _output_folder_protection() -> _OutputFolderProtection:
+    return cast(_OutputFolderProtection, cast(object, import_module("scripts.lib.finished_output")))
+
+
+def folders_with_old_use(paths: Iterable[Path], *, cutoff: float) -> tuple[Path, ...]:
+    """Select folders that pass the age and lease checks."""
+    return tuple(path for path in paths if _folder_has_old_use(path, cutoff))
+
+
+def _folder_has_old_use(path: Path, cutoff: float) -> bool:
     form = parse_form(path)
     if not isinstance(form, (WorktreeOutput, MainOutput, BuildCopy)):
         return False
@@ -5016,6 +5049,7 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
     """Hold the staging lock through deletion of the matching folder."""
     with ExitStack() as leases:
         original: os.stat_result | None = None
+        child_lease_fds: list[int] = []
         try:
             stage = _hold_free_lease(path, directory, leases, wait=wait)
             if isinstance(stage, UnreservedRemovalFolder):
@@ -5044,7 +5078,8 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
                 rules = FixedFolderRemovalRules.read()
                 layout = FixedFolderRemovalLayout.from_open_parent(source or path, directory, rules)
                 refusal = hold_child_leases_at(path, directory, leases, layout,
-                                               wait=wait, repair_access=True, legacy_stage=source is None)
+                                               wait=wait, repair_access=True, legacy_stage=source is None,
+                                               probe_fds=child_lease_fds)
                 if isinstance(refusal, RefusedRemovalLease):
                     return False
         except (OSError, ValueError):
@@ -5052,7 +5087,8 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
         if original is not None:
             try:
                 source_record = source if source is not None else UnrecordedRemovalSource()
-                tree = CheckedRemovalTree(path, directory, original, source=source_record)
+                tree = CheckedRemovalTree(path, directory, original, source=source_record,
+                                          child_lease_fds=tuple(child_lease_fds))
                 if delete is None:
                     tree.remove(repair_access=True)
                 else:
