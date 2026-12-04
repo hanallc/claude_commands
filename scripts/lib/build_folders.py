@@ -636,61 +636,6 @@ def _private_test_folders(root: Path) -> list[Path]:
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 
-@dataclass(frozen=True)
-class _ProcessParent:
-    parent_pid: int
-    start: str
-
-
-def _darwin_process_parents() -> dict[int, _ProcessParent]:
-    try:
-        rows = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid=,lstart=,stat="], text=True,
-            timeout=process_start.ps_read_timeout(process_start.STANDARD_PROCESS_READ_BUDGET),
-            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
-    except (OSError, UnicodeError, subprocess.SubprocessError):
-        return {}
-    parents: dict[int, _ProcessParent] = {}
-    for row in rows.splitlines():
-        fields = row.split(None, 2)
-        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
-            continue
-        identity = fields[2].rsplit(None, 1)
-        if len(identity) == 2 and not identity[1].startswith("Z"):
-            parents[int(fields[0])] = _ProcessParent(int(fields[1]), identity[0])
-    return parents
-
-
-def _running_ancestor_starts() -> dict[int, str]:
-    """Read this process and its parents as far as the process table permits."""
-    linux = os.uname().sysname == "Linux"
-    parents = {} if linux else _darwin_process_parents()
-    pid = os.getpid()
-    starts: dict[int, str] = {}
-    child_ticks = 0
-    while pid > 0 and pid not in starts:
-        if linux:
-            try:
-                _, close, tail = (Path("/proc") / str(pid) / "stat").read_bytes().rpartition(b")")
-                fields = tail.split()
-                if not close or fields[0] in {b"Z", b"X", b"x"} or not fields[1].isdigit() or not fields[19].isdigit():
-                    break
-                start_ticks = int(fields[19])
-                if starts and start_ticks > child_ticks:
-                    break
-                child_ticks = start_ticks
-                member = _ProcessParent(int(fields[1]), fields[19].decode("ascii"))
-            except (OSError, IndexError, ValueError):
-                break
-        elif pid in parents:
-            member = parents[pid]
-        else:
-            break
-        starts[pid] = member.start
-        pid = member.parent_pid
-    return starts
-
-
 def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[], dict[int, str]]) -> bool:
     try:
         with build_folder_lock.open_folder_parent(folder, root, create=False) as directory:
@@ -1094,7 +1039,7 @@ def _root_for_paths(*paths: Path) -> Path:
         live = live_build_root()
         private = _private_test_folders(live)
         # Read the live ancestry once per check. A process can lose an ancestor between calls.
-        running_starts = cache(_running_ancestor_starts)
+        running_starts = cache(process_start.running_ancestor_starts)
 
         @cache
         def owns_folder(folder: Path) -> bool:
