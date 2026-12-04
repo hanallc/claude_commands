@@ -37,7 +37,7 @@ from tempfile import mkstemp, TemporaryDirectory
 from threading import Event, Thread
 import time
 import tomllib
-from typing import BinaryIO, cast, final, Literal, Protocol
+from typing import BinaryIO, cast, final, Literal, Protocol, TypedDict, Unpack
 from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -48,12 +48,12 @@ from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, 
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
-from scripts.aws_target.gate_box import BOX_CURL_RETRY
+from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
-from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue import admission_records, admission_wire, progress_profile, remote_use, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
@@ -75,6 +75,7 @@ ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
 GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
+GPU_NEXTEST_COUNTER = re.compile(progress_profile.TEST_COUNTER.pattern.encode())
 GPU_SIZE_SCAN_SECONDS = 3
 GPU_SIZE_UPLOAD_SECONDS = 3
 GPU_SIZE_REPORT_SECONDS = GPU_SIZE_SCAN_SECONDS + GPU_SIZE_UPLOAD_SECONDS + 1
@@ -2004,20 +2005,95 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         return execute(command)
 
 
+class GpuTestCounts(TypedDict, total=False):
+    tests_done: int
+    tests_total: int
+
+
+def gpu_memory_sample() -> dict[str, int]:
+    """Read system RAM use in bytes for the guest progress report."""
+    try:
+        memory: dict[str, int] = {}
+        with Path('/proc/meminfo').open() as stream:
+            for entry in stream:
+                name, _, value = entry.partition(':')
+                if name in ('MemTotal', 'MemAvailable'):
+                    memory[name] = int(value.split()[0])
+                if len(memory) == 2:
+                    used = memory['MemTotal'] - memory['MemAvailable']
+                    return {'ram_used_bytes': used * 1024} if used >= 0 else {}
+    except (OSError, ValueError, IndexError):
+        pass
+    return {}
+
+
 def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '', *,
-                        deadline: float = math.inf) -> None:
+                        deadline: float = math.inf, **counts: Unpack[GpuTestCounts]) -> None:
     url = links.get('progress')
     if not isinstance(url, str):
         return
     try:
         path = root / 'progress.json'
-        write_json(path, {'step': step, 'at': int(time.time()), 'line': line})
+        write_json(path, {'step': step, 'at': int(time.time()), 'line': line, **gpu_memory_sample(), **counts})
         timeout = min(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS, deadline - time.monotonic())
         if timeout > 0:
             _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
                                 check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+
+
+def gpu_test_counts(frame: bytes) -> GpuTestCounts:
+    if match := GPU_NEXTEST_COUNTER.search(frame):
+        try:
+            done, total = int(match[1]), int(match[2])
+        except ValueError:
+            return {}
+        if total > 0 and done <= total:
+            return {'tests_done': done, 'tests_total': total}
+    return {}
+
+
+@final
+class GpuCargoProgress:
+    def __init__(self, step: str, *, track_tests: bool) -> None:
+        self.step = step
+        self.track_tests = track_tests
+        self.counts: GpuTestCounts = {}
+        self.offset = 0
+        self.partial_line = b''
+        self.starting = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
+
+    def read(self, descriptor: int, exited: Callable[[], bool]) -> str:
+        try:
+            end = os.fstat(descriptor).st_size
+            while self.track_tests and self.offset < end and not exited():
+                chunk = os.pread(descriptor, min(end - self.offset, NEXTEST_LOG_TAIL_CHUNK_BYTES), self.offset)
+                if not chunk:
+                    break
+                self.offset += len(chunk)
+                pending = self.partial_line + chunk
+                if self.step == 'build start' and self.starting.search(pending):
+                    self.step = 'test start'
+                frames = pending.split(b'\n')
+                self.partial_line = frames.pop()[-4096:]
+                for frame in frames:
+                    if counts := gpu_test_counts(frame):
+                        self.counts = counts
+            tail = os.pread(descriptor, min(end, 4096), max(0, end - 4096))
+        except OSError:
+            return ''
+        lines = tail.decode('utf-8', errors='replace').splitlines()
+        return next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+
+
+def upload_final_gpu_progress(root: Path, links: dict[str, object], stderr: str, deadline: float) -> None:
+    for line in reversed(stderr.splitlines()):
+        if time.monotonic() >= deadline:
+            return
+        if counts := gpu_test_counts(line.encode()):
+            upload_gpu_progress(root, links, 'test start', line.strip()[:200], deadline=deadline, **counts)
+            return
 
 
 def toml_value(value: object) -> str:
@@ -2187,20 +2263,15 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
 
 
 def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links: dict[str, object],
-                            stderr_fd: int, started: float, progress_seconds: int, step: str,
+                            stderr_fd: int, started: float, progress_seconds: int, progress: GpuCargoProgress,
                             deadline: float) -> tuple[int, float]:
     finished = Event()
 
     def publish_progress() -> None:
         while not finished.wait(progress_seconds):
-            try:
-                end = os.fstat(stderr_fd).st_size
-                tail = os.pread(stderr_fd, min(end, 4096), max(0, end - 4096))
-            except OSError:
-                tail = b''
-            lines = tail.decode('utf-8', errors='replace').splitlines()
-            line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
-            upload_gpu_progress(root, links, step, line, deadline=deadline)
+            line = progress.read(stderr_fd, finished.is_set)
+            if not finished.is_set():
+                upload_gpu_progress(root, links, progress.step, line, deadline=deadline, **progress.counts)
 
     reporter = Thread(target=publish_progress)
     reporter.start()
@@ -2283,10 +2354,8 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     _ = environment.pop('CARGO_BUILD_JOBS', None)
     progress_seconds = int(str(links['progress_seconds']))
     tail_bytes = 4096
-    starting = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
     step = 'test start' if is_archive_run else 'build start'
-    offset = 0
-    partial_line = b''
+    progress = GpuCargoProgress(step, track_tests=not verb and not is_archive)
 
     def record_exit(process: subprocess.Popen[bytes]) -> int:
         status = process.wait()
@@ -2305,7 +2374,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                               start_new_session=is_archive_run) as process:
             if measured:
                 status, command_minutes = wait_for_measured_cargo(
-                    process, root, links, stderr.fileno(), started, progress_seconds, step, deadline)
+                    process, root, links, stderr.fileno(), started, progress_seconds, progress, deadline)
                 steps['end'] = steps[step] + command_minutes * 60
             else:
                 with ThreadPoolExecutor(max_workers=1) as observers:
@@ -2315,25 +2384,9 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
                             status = exit_status.result(timeout=progress_seconds)
                             break
                         except TimeoutError:
-                            try:
-                                descriptor = stderr.fileno()
-                                end = os.fstat(descriptor).st_size
-                                while not verb and step == 'build start' and offset < end and not exit_status.done():
-                                    chunk = os.pread(descriptor, min(end - offset, 64 * 1024), offset)
-                                    if not chunk:
-                                        break
-                                    offset += len(chunk)
-                                    pending = partial_line + chunk
-                                    if starting.search(pending):
-                                        step = 'test start'
-                                    partial_line = pending[pending.rfind(b'\n') + 1:]
-                                tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
-                            except OSError:
-                                tail = b''
-                            lines = tail.decode('utf-8', errors='replace').splitlines()
-                            line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+                            line = progress.read(stderr.fileno(), exit_status.done)
                             if not exit_status.done():
-                                upload_gpu_progress(root, links, step, line)
+                                upload_gpu_progress(root, links, progress.step, line, deadline=deadline, **progress.counts)
         if status < 0 and not measured:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
         if status == 4 and not verb and not measured:
@@ -2482,6 +2535,11 @@ finally:
             sizes = root / 'sizes.json'
             sizes.write_bytes(measured)
             transfer('Upload GPU output sizes', '--max-time', str(GPU_SIZE_UPLOAD_SECONDS), '-T', str(sizes), sizes_url)
+    if 'nextest' in result:
+        request = mapping(manifest['hana_nextest'])
+        if not request.get('hana_cargo') and request.get(HANA_ARCHIVE) is not True:
+            report = mapping(result['nextest'])
+            upload_final_gpu_progress(root, links, str(report['stderr']), deadline)
 '''
 
 
@@ -2490,7 +2548,8 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, gpu_output_sizes,
                    measure_machine, string_list,
-                   verify_hana_nextest, upload_gpu_progress, read_test_environment, aws_timestamp,
+                   verify_hana_nextest, gpu_memory_sample, upload_gpu_progress, gpu_test_counts, GpuCargoProgress,
+                   upload_final_gpu_progress, read_test_environment, aws_timestamp,
                    toml_value, hana_junit_arguments, record_junit_start, archive_transfer, archive_part_count,
                    download_hana_archive, upload_hana_archive_parts, upload_hana_archive,
                    check_process_group, _send_checked_group, send_process_group, wait_for_measured_cargo,
@@ -2500,9 +2559,11 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + 'from contextlib import contextmanager, suppress\n'
             + 'from concurrent.futures import ThreadPoolExecutor\nfrom datetime import date, datetime, time as local_time\n'
             + 'from threading import Event, Thread\n'
-            + 'from typing import cast\nfrom xml.etree import ElementTree\n'
+            + 'from typing import cast, final\nfrom xml.etree import ElementTree\n'
             + 'import hashlib, json, math, os, re, shlex, shutil, signal, stat, subprocess, sys, tarfile, time, tomllib\n'
             + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
+            + f'NEXTEST_LOG_TAIL_CHUNK_BYTES = {NEXTEST_LOG_TAIL_CHUNK_BYTES}\n'
+            + f'GPU_NEXTEST_COUNTER = re.compile({GPU_NEXTEST_COUNTER.pattern!r})\n'
             + f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n'
             + f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n'
             + f'ARCHIVE_RUN_DEADLINE_EXIT = {ARCHIVE_RUN_DEADLINE_EXIT}\n'
@@ -2568,7 +2629,12 @@ progress_url={shell_value(links['progress'])}
 progress() {{
     line=$(printf '%s' "${{2-}}" | tr '\\n' ' ' | LC_ALL=C tr -cd '[:print:]' |
         cut -c "1-${{3:-200}}" | sed 's/[\\\\"]/\\\\&/g') || line=
-    printf '{{"step":"%s","at":%s,"line":"%s"}}\\n' "$1" "$(date +%s)" "$line" > "$root/progress.json" || return 0
+    memory=$(awk '{MEMORY_USED_AWK}' /proc/meminfo) || memory=
+    case "$memory" in
+        ''|*[!0-9]*) memory= ;;
+        *) memory=,"\\\"ram_used_bytes\\\":"$memory ;;
+    esac
+    printf '{{"step":"%s","at":%s,"line":"%s"%s}}\\n' "$1" "$(date +%s)" "$line" "$memory" > "$root/progress.json" || return 0
     curl --fail --silent {retries} --max-time {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS} -T "$root/progress.json" "$progress_url" || true
 }}
 report_start_failure() {{
@@ -3227,10 +3293,20 @@ class GpuProgressRecord:
     step: str
     at: int
     line: str
+    ram_used: int | remote_use.UnknownUse
+    counter: progress_profile.ProgressCounter | progress_profile.NoCounter
 
     def launch_offset(self, started: int) -> str:
         minutes = (self.at - started) // 60
         return f'at {minutes} min after launch' + (f' ({self.line})' if self.line else '')
+
+
+@dataclass(frozen=True)
+class NoGpuProgressSidecar:
+    """This launch has no Builds page sample destination."""
+
+
+NO_GPU_PROGRESS_SIDECAR = NoGpuProgressSidecar()
 
 
 HANA_GPU_BOX_STEPS = ('launch', 'import', 'build start', 'test start', 'end')
@@ -3281,10 +3357,12 @@ class HanaSpotVcpuLookupFailure(ValueError):
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
     def __init__(self, gates: cloud_gate.GateWorker, launch_times: GpuLaunchTimeRecorder, *,
-                 report_pending_end: bool = True) -> None:
+                 report_pending_end: bool = True,
+                 progress_sidecar: Path | NoGpuProgressSidecar = NO_GPU_PROGRESS_SIDECAR) -> None:
         self.gates = gates
         self.launch_times = launch_times
         self.report_pending_end = report_pending_end
+        self.progress_sidecar = progress_sidecar
 
     def select_region(self, deployment: dict[str, object], limits: TrialLimits) -> dict[str, object]:
         values = conf.read_or_repository('cloud_gate')
@@ -4274,7 +4352,31 @@ class GpuTrialWorker:
                 raise ValueError('The GPU progress record has an invalid line')
         except (OSError, ValueError, RecursionError) as error:
             return MalformedGpuProgress(str(error))
-        return GpuProgressRecord(step, at, line)
+        ram_used = record.get('ram_used_bytes')
+        done, total = record.get('tests_done'), record.get('tests_total')
+        return GpuProgressRecord(step, at, line,
+            ram_used if type(ram_used) is int and ram_used >= 0 else remote_use.UnknownUse(),
+            progress_profile.ProgressCounter('test:1', done, total)
+            if type(done) is int and type(total) is int and total > 0 and 0 <= done <= total
+            else progress_profile.NoCounter())
+
+    def publish_nextest_progress(self, progress: GpuProgressRecord, region: str) -> bool:
+        sidecar = self.progress_sidecar
+        if isinstance(sidecar, NoGpuProgressSidecar):
+            return True
+        published = True
+        if isinstance(progress.ram_used, int):
+            try:
+                remote_use.publish(sidecar, remote_use.RemoteUse(self.gates.size_vcpus or remote_use.UnknownVcpus(),
+                    progress.ram_used, remote_use.PidNotReported(), self.gates.clock(), region=region))
+            except OSError:
+                published = False
+        if isinstance(progress.counter, progress_profile.ProgressCounter):
+            try:
+                progress_profile.publish_counter(sidecar, progress.counter)
+            except OSError:
+                published = False
+        return published
 
     def read_nextest_result(self, api: AwsCli, instance_id: str, bucket: str, key: str, path: Path) -> bool:
         finished = self.download_result(bucket, key, path)
@@ -4359,18 +4461,23 @@ class GpuTrialWorker:
         attempt = ledger.text(request, 'attempt')
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
         bucket = gpu_result_bucket_name(online)
-        api = self.gates.regional_api(ledger.text(online, 'region'))
+        region = ledger.text(online, 'region')
+        api = self.gates.regional_api(region)
         started = ledger.instant(request, 'started')
         stop_at = ledger.instant(request, 'stop_at')
         boot_minutes = cloud_gate.settings().whole('gpu_size_trial.boot_report_minutes')
         boot_deadline = started + boot_minutes * 60
         boot_report_pending = True
+        last_progress: GpuProgressRecord | NoGpuProgress = NoGpuProgress()
         result_key, result_path = prefix + '/finished.json', box / 'finished.json'
         multipart_offered = False
         is_archive = 'archive_key' in request
         while True:
             poll_time = self.gates.clock()
             progress = self.read_gpu_progress(bucket, prefix + '/progress.json', box / 'progress.json')
+            if (isinstance(progress, GpuProgressRecord) and progress != last_progress
+                    and self.publish_nextest_progress(progress, region)):
+                last_progress = progress
             if isinstance(progress, GpuProgressRecord) and progress.step == 'start failed':
                 if self.download_result(bucket, result_key, result_path):
                     self.collect_nextest_sizes(box, request, online)
@@ -5049,6 +5156,7 @@ def online_main(arguments: Sequence[str]) -> int:
     _ = parser.add_argument('--directory', type=Path, required=True)
     _ = parser.add_argument('--settings', type=Path, required=True)
     _ = parser.add_argument('--assigned', action='store_true')
+    _ = parser.add_argument('--progress-sidecar', default='')
     args = parser.parse_args(arguments)
     directory, settings_path = cast(Path, args.directory), cast(Path, args.settings)
     cleanup = cast(Path | None, args.cleanup)
@@ -5063,9 +5171,11 @@ def online_main(arguments: Sequence[str]) -> int:
     api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                  cloud_gate.settings().number('api_timeout_s'), gpu_aws_executor(execute_command, launch_times))
     assigned = cast(bool, args.assigned)
+    sidecar = cast(str, args.progress_sidecar)
     # The assigned caller reports the pending end with the result.
     worker = GpuTrialWorker(cloud_gate.GateWorker(api, ledger.CostLedger(directory), settings_path,
-        folder / 'reservation.cgroup'), launch_times, report_pending_end=not assigned)
+        folder / 'reservation.cgroup'), launch_times, report_pending_end=not assigned,
+        progress_sidecar=Path(sidecar) if assigned and sidecar else NO_GPU_PROGRESS_SIDECAR)
     try:
         if cleanup is not None:
             controller = directory / 'gpu-size-trial'
@@ -5107,6 +5217,7 @@ def online_main(arguments: Sequence[str]) -> int:
 class AssignedHanaGpuLaunch:
     trial: str
     before_service: Callable[[], None]
+    sidecar: Path | NoGpuProgressSidecar = NO_GPU_PROGRESS_SIDECAR
 
 
 @dataclass(frozen=True)
@@ -5154,6 +5265,8 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
         def service(command: Sequence[str]) -> int:
             if isinstance(launch, AssignedHanaGpuLaunch):
                 launch.before_service()
+                if isinstance(launch.sidecar, Path):
+                    command = [*command, '--progress-sidecar', str(launch.sidecar)]
             return subprocess.run(command, stdout=sys.stderr, env=process_stop.user_systemd_environment()).returncode
 
         directory = target_config.ssh_target_state_directory('aws')

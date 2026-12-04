@@ -118,7 +118,9 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 class PlacementStatusTests(unittest.TestCase):
     def test_hana_gpu_claims_fill_selected_regions_and_leave_other_regions_free(self) -> None:
         from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
-        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, consume_permission, coordinator_holder, placement_request, publish_candidate,
+        )
         from scripts.build_targets.target_config import PinnedTarget
         from scripts.mac_test.claim_state import RepositoryScope
 
@@ -138,7 +140,10 @@ class PlacementStatusTests(unittest.TestCase):
             def submit(region: PinValue) -> wire.Reply:
                 fixture.allow_next_start()
                 request = placement_request(fixture)
-                request = replace(request, route=PinnedTarget("hana-gpu"),
+                local = request.local
+                assert isinstance(local, wire.LocalAdmissionContext)
+                sidecar = fixture.root / f"{request.episode}.cgroup"
+                request = replace(request, route=PinnedTarget("hana-gpu"), local=replace(local, sidecar=str(sidecar)),
                     constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
                         candidates=(placement.PlacementCandidate(destination),), hana_gpu_region=region))
                 key = fixture.server.host_evidence_key(request, destination)
@@ -164,6 +169,15 @@ class PlacementStatusTests(unittest.TestCase):
             self.assertEqual(waiting.wait, wire.PlacementResourceWait("hana-gpu", "Hana GPU region eu-west-2 is busy"))
             self.assertIsInstance(submit(Pinned("eu-south-1")), wire.Assignment)
             self.assertEqual(len(fixture.server.current_assignments), 3)
+
+            saved = fixture.server.placement_requests[first.assignment.episode]
+            claim = placement.assigned_claim_reference(first.assignment)
+            _ = publish_candidate(fixture, saved, claims=(placement.AdoptedProviderClaim(
+                claim, coordinator_holder(first.assignment), first.assignment.session, destination.host,
+                "host-generation-a"),))
+            authorized, = fixture.connect(consume_permission("gpu-launch", first.assignment, claim)).replies()
+            self.assertEqual(authorized, wire.FirstAuthorization(first.assignment, claim,
+                sidecar=str(fixture.root / f"{first.assignment.episode}.cgroup")))
 
     def replace_waiting_placement(self, fixture: PlacementFixture) -> wire.PlacementRequest:
         from scripts.build_queue.test_place_take import mac_step, replacing, unit_request, wait_in_line
@@ -9016,7 +9030,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(running.step, "build")
 
     def test_remote_verify_job_keeps_its_place_and_local_preparation_has_one_row(self) -> None:
-        from scripts.build_queue import kill_action
+        from scripts.build_queue import kill_action, remote_use
         from scripts.build_queue.placement_test_support import placement_request
         from scripts.build_targets.target_config import PinnedTarget
 
@@ -9035,10 +9049,13 @@ class RoomAndSlotTests(unittest.TestCase):
             destination = saved.assignment.destination
             original = placement_request(fixture)
             assert isinstance(original.profile, records.StepProfile)
+            assert isinstance(original.local, wire.LocalAdmissionContext)
+            sidecar = fixture.root / "gpu-step.cgroup"
             verify = records.VerifyCall("test", "verify test hana_mimesis_tools --test shader_variants --target hana-gpu", 1, 1)
             route = PinnedTarget(destination.target)
             request = replace(original, episode=saved.assignment.episode, owner=saved.assignment.owner,
                 profile=replace(original.profile, repo="hana"), route=route,
+                local=replace(original.local, sidecar=str(sidecar)),
                 identity=replace(original.identity, name="builds", verify=verify))
             server.assignments[key] = replace(saved, placement_candidates=(
                 placement.CandidateEligibility(destination, placement.AllowedHost()),))
@@ -9070,6 +9087,46 @@ class RoomAndSlotTests(unittest.TestCase):
                 self.assertEqual((remote.project, remote.job, remote.route, remote.assignment_target),
                                  ("hana", StepJob("test"), route, destination.target))
                 self.assertEqual(remote.remote_claim, saved.provider)
+
+            assert isinstance(saved.permission, placement.PermissionConsumed)
+            consumed_at = saved.permission.consumed_at
+            counter = progress.ProgressCounter("test:1", 770, 1395)
+            for sample, permission, current in (
+                ("earlier attempt", saved.permission, True),
+                ("unconsumed", placement.PermissionAvailable(), True),
+                ("not current", saved.permission, False),
+                ("current attempt", saved.permission, True),
+            ):
+                with self.subTest(sample=sample):
+                    at = consumed_at - 1 if sample == "earlier attempt" else consumed_at + 1
+                    use = remote_use.RemoteUse(8, 3 * GIB, 710002, at)
+                    remote_use.publish(sidecar, use)
+                    progress.publish_counter(sidecar, counter)
+                    os.utime(progress.progress_path(sidecar, "json"), (at, at))
+                    server.assignments[key] = replace(server.assignments[key], permission=permission)
+                    server.current_assignments[request.episode] = key if current else "replacement"
+                    reading = server._placement_reading(initial.reading)  # pyright: ignore[reportPrivateUsage]
+                    remote, = (step for step in reading.view.running if step.assignment_host == destination.host)
+                    if sample == "current attempt":
+                        self.assertEqual((remote.remote_use, remote.counter), (use, counter))
+                    else:
+                        self.assertIsInstance(remote.remote_use, remote_use.NoRemoteUse)
+                        self.assertIsInstance(remote.counter, progress.NoCounter)
+
+            _ = sidecar.write_text("caller scope\n")
+            for path, state, keep_samples in (
+                (placement.DispatchPathPending("GPU cleanup is pending"), placement.CurrentAssignment(), True),
+                (placement.DispatchPathSettled(), placement.ClosedAssignment("completed"), False),
+            ):
+                with self.subTest(path=path):
+                    reply, = server.handle_request(wire.ExecutionReport(f"gpu-end-{keep_samples}",
+                        saved.assignment, saved.provider, execution_identity.ObservedExecution(evidence),
+                        placement.AttemptCompleted(0), path))
+                    assert isinstance(reply, wire.DispatchStatus)
+                    self.assertEqual(reply.state, state)
+                    self.assertEqual(remote_use.use_path(sidecar).exists(), keep_samples)
+                    self.assertEqual(progress.progress_path(sidecar, "json").exists(), keep_samples)
+                    self.assertEqual(sidecar.read_text(), "caller scope\n")
 
     def test_placement_job_uses_the_request_kind_when_other_job_facts_are_missing(self) -> None:
         from scripts.build_queue.placement_test_support import (

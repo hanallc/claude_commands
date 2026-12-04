@@ -2295,6 +2295,22 @@ def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool
     return destination.provider == "ssh" and destination.target == "hana-gpu"
 
 
+def hana_gpu_samples(sidecar: Path, consumed_at: float
+                     ) -> tuple[progress.ProgressCounter | progress.NoCounter, remote_use.RemoteUse | remote_use.NoRemoteUse]:
+    """Read samples from the current launch."""
+    use = remote_use.read(sidecar)
+    if isinstance(use, remote_use.RemoteUse) and use.at < consumed_at:
+        use = remote_use.NoRemoteUse("the remote use record predates the GPU launch")
+    counter = progress.NoCounter()
+    try:
+        written = progress.progress_path(sidecar, "json").stat()
+    except OSError:
+        return counter, use
+    if progress.written_since(written, consumed_at):
+        return progress.read_counter(sidecar), use
+    return counter, use
+
+
 def hana_gpu_region_busy_reason(region: Pinned) -> str:
     return f"Hana GPU region {region.value} is busy"
 
@@ -5393,18 +5409,21 @@ class AdmissionServer:
                         and isinstance(permission, placement.PermissionConsumed))
             consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
-            # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
-            sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
+            hana_gpu = is_hana_gpu_destination(assignment.destination)
+            sidecar = (Path(local.sidecar) if (guest or scaler or hana_gpu) and consumed
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
-            counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
             reported_vcpus: int | records.GuestCpuCountUnavailable = records.GuestCpuCountUnavailable()
             if sidecar is None:
-                use = remote_use.NOT_READ
-            elif guest:
-                use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
+                counter, use = progress.NoCounter(), remote_use.NOT_READ
+            elif hana_gpu:
+                counter, use = hana_gpu_samples(sidecar, consumed_at)
             else:
-                use = remote_use.read(sidecar)
+                counter = progress.read_counter(sidecar)
+                if guest:
+                    use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
+                else:
+                    use = remote_use.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
             confirmed = None
@@ -8433,7 +8452,9 @@ done
         self.persist()
         if destination.target == mac_linux.TARGET:
             self.pass_stale = True
-        return wire.FirstAuthorization(assignment, reference)
+        local = submitted.local
+        sidecar = local.sidecar if is_hana_gpu_destination(destination) and isinstance(local, wire.LocalAdmissionContext) else ""
+        return wire.FirstAuthorization(assignment, reference, sidecar=sidecar)
 
     def _guest_took_no_run(self, saved: records.SavedPlacementAssignment, request: wire.ClaimFailure) -> bool:
         """A guest gate that consumed its launch permission took no run and ended.
@@ -8491,6 +8512,17 @@ done
                 saved = self._end_remote_start_hold(request, saved)
                 if reason in ("cancelled", "completed"):
                     self._end_placement_rank(request)
+                local = request.local
+                if (is_hana_gpu_destination(assignment.destination)
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar):
+                    sidecar = Path(local.sidecar)
+                    for sample in (remote_use.use_path(sidecar), progress.progress_path(sidecar, "json")):
+                        try:
+                            self.writes.require(sample)
+                            sample.unlink(missing_ok=True)
+                        except (OSError, override_guard.SharedStateWriteRefused) as error:
+                            print(f"memory admission: cannot remove Hana GPU sample {sample}: {error}", file=sys.stderr)
             del self.current_assignments[assignment.episode]
         self.assignments[key] = replace(saved, state=placement.ClosedAssignment(reason), retry=retry)
         self.manual_guest_settlement.discard(key)
