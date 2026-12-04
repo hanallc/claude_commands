@@ -3730,6 +3730,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         with change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=the_list.PageRequest(request, "read", words),
+                signed_recipient=prefix.recipient,
                 prepare_linked_read=partial(prepare_linked_changes_read, root, keeper, observed))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)

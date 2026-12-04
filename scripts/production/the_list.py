@@ -388,6 +388,10 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
+class ReadCurrentRecipient(Enum):
+    CURRENT = "current recipient"
+
+
 class NoAdditionalRecipient(Enum):
     ABSENT = "absent"
 
@@ -1269,7 +1273,7 @@ class FieldChange:
 
 @dataclass(frozen=True)
 class OwnerUpdateChange(FieldChange):
-    """Record an owner's update outside the unread log."""
+    """Record an update from the item's owner."""
 
     action: Literal["Updated"]
 
@@ -5296,7 +5300,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
             closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
-            preserve_unread = (tags_only or type_only or closed_link_change or isinstance(event, OwnerUpdateChange)
+            preserve_unread = (tags_only or type_only or closed_link_change
+                               or (_is_question_type(changed) and _staff_field_update(event, source))
                                or keep_reply_update and not stays_unread)
             unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -8579,9 +8584,19 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
 _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 
 
-def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
-                ) -> list[tuple[int, str, str | dict[str, object], str]]:
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, (TagsChanged, OwnerUpdateChange))
+def _staff_field_update(event: LogContent, source: str) -> bool:
+    """Find a field update from an owner or producer."""
+    # Producer entries store the fields and the source.
+    return (isinstance(event, OwnerUpdateChange)
+            or (isinstance(event, FieldChange) and event.action == "Updated"
+                and source.split(maxsplit=1)[:1] != ["nate"] and not event.fields.keys() <= {"state"}))
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES, *,
+                include_question_field_updates: bool = False) -> list[tuple[int, str, str | dict[str, object], str]]:
+    ignore_field_updates = not include_question_field_updates and _is_question_type(item)
+    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
+                and not (ignore_field_updates and _staff_field_update(entry.what, entry.source))
                 and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
             if not (_own_page_entry(entry) or _is_tell_move(log, index))]
@@ -8589,7 +8604,7 @@ def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHAN
 
 def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
     """Find List updates that the open Question must show on request."""
-    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
+    text = json.dumps(_update_log(item, linked_changes, include_question_field_updates=True), ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -8617,6 +8632,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
     """
     if not isinstance(item.unread_since, datetime):
         return
+    question = _is_question_type(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
@@ -8624,7 +8640,8 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
                 or isinstance(content, FieldChange) and content.action == "Closed"):
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
-        if park_receipt or not (isinstance(content, (TagsChanged, OwnerUpdateChange)) or _own_page_entry(change)
+        if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
+                                or (question and _staff_field_update(content, change.source))
                                 or _is_tell_move(item.log, index)):
             yield change
         if isinstance(content, Reopened) or content == "Reopened":
@@ -8685,6 +8702,7 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
+                   signed_recipient: FeedbackRecipient | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
                    ) -> ListEdit:
     """Return the result and the item read under the write lock.
@@ -8692,6 +8710,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
     Mark read of an unread answer keeps the state of an ordinary item.
     A page read clears the Needs me mark when no question or ask waits for nate.
     """
+    recipient = keeper if signed_recipient is LegacyFeedbackRecipient.KEEPER else signed_recipient
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
@@ -8702,6 +8722,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
+                if recipient is not ReadCurrentRecipient.CURRENT and item.owner != recipient:
+                    raise ListError("The question recipient changed. Check it again before sending.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
         linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
         unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
@@ -10031,20 +10053,43 @@ OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
 def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
+    def field_size(value: str) -> int:
+        # Match the form encoding of URLSearchParams.
+        return len(quote_plus(value, safe="*").replace("~", "%7E"))
+
+    def form_size(old_words: str) -> int:
+        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
+        return form_overhead + field_size(words)
+
+    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
+                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
+    form_overhead += field_size(identity)
+    keeper_size = field_size(keeper)
+    root = record_store.state_root()
+    try:
+        name_max = os.pathconf(root, "PC_NAME_MAX")
+    except OSError:
+        name_max = -1
+    if name_max > 0:
+        # A character uses at most four UTF-8 bytes. The form can triple each byte.
+        longest_words = 12 * len(description)
+        longest_keeper = max(keeper_size, 3 * name_max)
+        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
+            return
+
     physical = list_folder_identity(keeper)
-    aliases = (path.parent.name for path in record_store.state_root().glob("*/list")
-               if record_store.folder_identity(path) == physical)
     # Studio can use another keeper for the same List folder.
-    longest_keeper = max(chain((keeper,), aliases),
-                         key=lambda candidate: len(quote_plus(candidate, safe="*").replace("~", "%7E")))
-    words = json.dumps([description, "x"], ensure_ascii=False, separators=(",", ":"))
-    body = urlencode({"keeper": longest_keeper, "id": identity, "request": "0" * 32 + "." + "0" * 32,
-                      "token": "0" * 64, "action": "edit-description", "words": words, "until": ""})
-    # Count the bytes that URLSearchParams sends for a tilde or an asterisk.
-    size = len(body) + 2 * (body.count("~") - body.count("%2A"))
-    if size > LIST_POST_MAX_BYTES:
-        limit = f"{LIST_POST_MAX_BYTES:,}"
-        raise ListError(f"The description must leave room for an edit in the List page's {limit}-byte form limit.")
+    for path in root.glob("*/list"):
+        if record_store.folder_identity(path) != physical:
+            continue
+        try:
+            alias_size = field_size(path.parent.name)
+        except UnicodeEncodeError:
+            continue
+        keeper_size = max(keeper_size, alias_size)
+    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
+        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
+        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
 
 
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
