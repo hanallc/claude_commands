@@ -1,5 +1,6 @@
 """Check Codex trust arguments with a private Git repository."""
 
+import os
 import subprocess
 import tempfile
 import tomllib
@@ -62,17 +63,42 @@ class CodexTrustTests(unittest.TestCase):
         folder.mkdir()
         self.assert_trust(folder, folder)
 
-    def test_linked_worktree_of_a_bare_repository_trusts_only_the_folder(self) -> None:
-        storage = self.root / "bare-storage"
-        storage.mkdir()
-        for name in ("bare.git", ".git"):
-            with self.subTest(name=name):
+    def test_linked_worktree_without_a_matching_main_checkout_trusts_only_the_folder(self) -> None:
+        cases = (
+            ("bare-storage", "bare.git", "", ""),
+            ("bare-dot-git", ".git", "", ""),
+            ("continued-bare-setting", ".git", "\tbare = tr\\\nue\n", ""),
+            ("worktree-bare-setting", ".git", "[extensions]\n\tworktreeConfig = true\n", "[core]\n\tbare = true\n"),
+            ("different-worktree", ".git", "\tbare = false\n\tworktree = ../elsewhere\n", ""),
+        )
+        for case, name, config, worktree_config in cases:
+            with self.subTest(case=case):
+                storage = self.root / case
+                storage.mkdir()
                 bare = storage / name
                 self.git("clone", "-q", "--bare", str(self.main), str(bare))
-                folder = self.root / f"worktree-{name}"
+                folder = self.root / f"worktree-{case}"
                 self.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(folder))
+                (storage / "elsewhere").mkdir()
+                if config:
+                    _ = (bare / "config").write_text("[core]\n\trepositoryformatversion = 0\n" + config, encoding="utf-8")
+                if worktree_config:
+                    _ = (bare / "config.worktree").write_text(worktree_config, encoding="utf-8")
 
                 self.assert_trust(folder, folder)
+
+    def test_main_checkout_query_ignores_inherited_git_variables(self) -> None:
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / "missing-git-dir"),
+                                     "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
+                                     "GIT_CONFIG_VALUE_0": "true"}):
+            self.assert_trust(self.worktree, self.worktree, self.main)
+
+    def test_main_checkout_query_failure_trusts_only_the_launch_folder(self) -> None:
+        errors = (OSError("fixture Git start failed"), subprocess.TimeoutExpired("git", 10))
+        for error in errors:
+            with self.subTest(error=error), patch.object(subprocess, "run", side_effect=error) as query:
+                self.assert_trust(self.worktree, self.worktree)
+                query.assert_called_once()
 
     def test_unreadable_git_config_trusts_only_the_launch_folder(self) -> None:
         config = self.main / ".git" / "config"

@@ -195,28 +195,6 @@ def objects_in_git_directory(git_dir: Path, *, on_link: Callable[[Path], None] |
     return _common_directory(_folder(git_dir, git_dir, on_link=on_link), on_link).path / "objects"
 
 
-def core_bare(git_dir: Path) -> bool:
-    """Read core.bare from the local config. Ignore include directives."""
-    try:
-        config = _read_entry(git_dir / "config", errors="surrogateescape")
-    except FileNotFoundError:
-        return False
-
-    in_core_section = False
-    bare = False
-    for line in config.removeprefix("\ufeff").split("\n"):
-        setting = re.split(r"[#;]", line, maxsplit=1)[0].strip().lower()
-        if setting.startswith("["):
-            section, bracket, setting = setting.partition("]")
-            in_core_section = section == "[core" and bool(bracket)
-            setting = setting.lstrip()
-        if in_core_section:
-            key, equals, value = setting.partition("=")
-            if key.rstrip() == "bare":
-                bare = not equals or value.strip().removeprefix('"').removesuffix('"') in {"true", "yes", "on", "1"}
-    return bare
-
-
 def _git_file_location(path: Path, entry: str) -> str:
     prefix, separator, location = entry.strip().partition(":")
     if not separator or prefix != "gitdir" or not location.strip():

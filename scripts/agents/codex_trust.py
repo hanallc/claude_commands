@@ -1,5 +1,7 @@
 """Open Codex in its launch folder and pass trust for this process."""
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -15,9 +17,17 @@ def _trusted_folders(folder: Path) -> tuple[Path, ...]:
         main_checkout = git_files.locate(main_folder)
         if main_checkout.toplevel != main_folder or main_checkout.git_dir != checkout.common_dir:
             return (folder,)
-        if git_files.core_bare(checkout.common_dir):
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        result = subprocess.run(
+            ["git", "-C", str(main_folder), "rev-parse", "--show-toplevel"],
+            env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10,
+        )
+        if result.returncode != 0:
             return (folder,)
-    except (git_files.GitFilesError, OSError):
+        reported = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+        if not reported.is_absolute() or reported.resolve(strict=True) != main_folder:
+            return (folder,)
+    except (git_files.GitFilesError, OSError, subprocess.TimeoutExpired):
         return (folder,)
     return folder, main_folder
 

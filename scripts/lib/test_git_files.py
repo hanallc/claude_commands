@@ -110,29 +110,6 @@ class GitFilesTests(unittest.TestCase):
         with self.assertRaises(git_files.NotACheckout):
             _ = git_files.at(self.main / "sub")
 
-    def test_core_bare_reads_a_bare_repository(self) -> None:
-        bare = self.root / "bare.git"
-        _ = git(self.root, "init", "-q", "--bare", str(bare))
-        self.assertTrue(git_files.core_bare(bare))
-
-    def test_core_bare_recognizes_true_settings(self) -> None:
-        git_dir = self.main / ".git"
-        config = git_dir / "config"
-        for setting in ("Bare = TRUE", "bare = yes", "bare = on", "bare = 1", "bare"):
-            with self.subTest(setting=setting):
-                _ = config.write_text(f"[Core]\n\t{setting}\n", encoding="utf-8")
-                self.assertTrue(git_files.core_bare(git_dir))
-
-    def test_core_bare_defaults_to_false(self) -> None:
-        git_dir = self.main / ".git"
-        config = git_dir / "config"
-        for contents in ("[core]\n\tbare = false\n", "[core]\n\tfilemode = true\n", "[other]\n\tbare\n"):
-            with self.subTest(contents=contents):
-                _ = config.write_text(contents, encoding="utf-8")
-                self.assertFalse(git_files.core_bare(git_dir))
-        config.unlink()
-        self.assertFalse(git_files.core_bare(git_dir))
-
     def test_head_names_the_branch_or_the_detached_commit(self) -> None:
         checkout = git_files.at(self.main)
         self.assertEqual(git_files.head(checkout), git_files.OnBranch("trunk"))
