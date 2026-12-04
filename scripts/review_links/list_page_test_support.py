@@ -2202,8 +2202,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
         form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
                                             change_read=replies.read_data() if action == "read" else "")
-        fields = {key: html.unescape(value) for key, value in
-                  re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:

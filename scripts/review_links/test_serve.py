@@ -7863,7 +7863,7 @@ addEventListener('DOMContentLoaded', async () => {
         panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
         assert panel is not None
         self.assertIn('value="read">Mark read</button>', panel[1])
-        fields = {key: html.unescape(value) for key, value in re.findall(
+        fields = {match[1]: html.unescape(match[2]) for match in re.finditer(
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
