@@ -2657,6 +2657,10 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to the chip for its state and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
+The ETA column fits `No ETA yet` on one line.
+The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
+A Paused item shows a dash in each of these places.
+
 The **Sequence** shows the same linked group in each member's detail (List 2257).
 Each step has a left line and a **Step N** header.
 A step with two or more items adds **In parallel** to its header.
@@ -2910,7 +2914,7 @@ The same write saves the pending notice and its recipient for actions that send 
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
 For Tell, the recipient is the producer named when the page renders the form.
 For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
-Park, Unpark, and Make top priority send words from the box to the producer.
+Park, Unpark, Unpause, and Make top priority send words from the box to the producer.
 During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
@@ -3325,9 +3329,9 @@ It has three parts in this order: Working, Queued and New. An empty part does no
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
-**Start now** is one click (morty, Dec 1). An item with no date ETA starts with the ETA **No time yet**.
+**Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
-When the item has no time, the words also ask the owner to set an ETA with `the_list.py update`.
+When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 A failed save shows its reason in the queue head and reads the queue again.
 
 #### Question and answer inventory
@@ -3718,7 +3722,7 @@ It keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
 An answer clears the Needs me mark and keeps the work state.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.
-The answer clears a Waiting for nate ETA unless it approves a Delivered item.
+The answer keeps the existing ETA.
 The server sends the answer to the item's saved producer and the picture owner.
 One staff id receives one message if it serves both roles.
 The server resolves each recipient to its current session at each try.
@@ -3962,11 +3966,20 @@ An unregistered unit writes an empty cell and one named note.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
+The publication journal identifies the saved row independently of inferred items.
 Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
 Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
-If neither field names an item, use the first number in the recorded phase ID, such as `L123`, `l123b`, or `l123p2`.
+If neither field names an item, use the digits in the commit subject scope, such as `fix(123):`.
+Next use the item from the nearest recorded checkpoint on the commit's first-parent line in the merge range.
+A recorded outer merge starts its line at its second parent.
+Read the first number in its phase ID, such as `L123`, `l123b`, or `l123p2`.
+If unrelated checkpoints carry the same commit, publication names both in one warning and skips the phase item.
+An unavailable item gives a warning. Publication tries the next source, or creates a separate item.
 For a manual row, pass `change_review.py add --item L123`.
-With `--merged`, `add` uses the matching change row's item before the commit default.
+With `--merged`, `add` finds the merge that carries a supplied row commit.
+It searches `origin/main` if the production's merge branch lacks the commit.
+With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
 Fast-track writes `Change-Review-Item: L123` when its reason names one item.
 Examples include `List 123:`, `List item 123:`, `List 123 rows:`, `List 123 (...)`, and `List 123 part 2:`.
 Publication also reads these forms in older fast-track commits.

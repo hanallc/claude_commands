@@ -1252,7 +1252,10 @@ Batch lines refuse `--bump`, `--from-child`, and `--checkpoint` before any merge
 The outer command refuses positional item arguments.
 A batch can contain one item.
 
-1. Take the production merge lock once. While it holds the lock, `land_runs.landing` records every item's commit, so the units board says `waiting on running checkpoint`; a single land records its one commit the same way.
+1. Take the production merge lock once through `main_push_lock.merge_lock`.
+   `land_runs.landing` records each commit while the checkpoint holds the lock.
+   The units board shows `waiting on running checkpoint`.
+   A single checkpoint records its commit in the same way.
    Each item that lands or stops adds a row to `land_results.jsonl` (`land_runs.record_result`); the board shows the newest row of a checkpoint that has not landed.
 2. Fetch the merge branch and the unit branches from origin.
    If the merge branch fetch fails, ask each requester to send the checkpoint again when origin is available.
@@ -1266,6 +1269,8 @@ A batch can contain one item.
    Changed rows can start a new gate if the refreshed origin merge branch contains none of the saved checkpoints.
    Restore any missing drop result before retiring the old record.
    Keep the record if the batch cannot verify its state or restore the drop result.
+   If the batch cannot read the record or its drop owner, the error names the record path and gives the cause.
+   It tells the user to check that no batch runs, remove the file, and resend the batch.
    If origin contains a saved checkpoint, require the full saved row list in order.
 4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.
    Identify unpublished checkpoint merges by their subjects and second parents.
@@ -1280,6 +1285,7 @@ A batch can contain one item.
    Retire the batch record after completion.
    Stop cleanup keeps a pending record if the run started a push or the cached origin branch contains a saved checkpoint.
    Stop cleanup preserves the green tip and saved drop for a matching resend.
+   The direct Git push and the validation publisher inherit the descriptor from `main_push_lock.held_merge_lock_fds`.
    The publisher holds the merge lock until it exits, including after the batch process dies.
    The next batch checks refreshed origin before it retires a record for changed rows.
    If record removal fails, report a warning and continue.
