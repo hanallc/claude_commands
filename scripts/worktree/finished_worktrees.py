@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 import errno
+from enum import Enum
 import os
 from pathlib import Path
 import platform
@@ -150,7 +151,7 @@ def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.St
 def matches_repository(path: Path, common_dir: Path) -> bool:
     try:
         return git_files.at(path).common_dir == common_dir
-    except git_files.GitFilesError:
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
@@ -189,10 +190,41 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
                             read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                             = process_directories, paths: tuple[Path, ...] | None = None,
                             keep_unstarted: bool = False) -> tuple[Path, ...]:
-    """Return each finished worktree of the unit.
+    """Return each finished worktree of the unit."""
+    return tuple(row.path for row in assess_unit_worktrees(
+        source, unit_folder, unit, snapshot, read_directories=read_directories, paths=paths,
+        keep_unstarted=keep_unstarted) if isinstance(row, FinishedWorktree))
 
-    With keep_unstarted, a worktree with no commit made in it stays.
-    """
+
+class WorktreeKeepReason(Enum):
+    UNIT_HOME = "the worktree is a unit home"
+    UNSTARTED = "the worktree has no recorded commit of its own"
+    AWAITING_MAIN = "the worktree has commits outside origin/main"
+    ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
+    DIRTY = "the worktree has tracked or untracked changes"
+    STATUS_UNAVAILABLE = "Git could not check the worktree status"
+    PROCESS_SCAN_UNAVAILABLE = "the process scan is unavailable"
+    IN_USE = "a process works in the checkout"
+
+
+@dataclass(frozen=True)
+class KeptWorktree:
+    path: Path
+    reason: WorktreeKeepReason
+
+
+@dataclass(frozen=True)
+class FinishedWorktree:
+    path: Path
+
+
+def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                          read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
+                          = process_directories, paths: tuple[Path, ...] | None = None,
+                          keep_unstarted: bool = False,
+                          ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
+    """Run the finished-worktree checks and retain each reason a worktree stays."""
+    unit_folder = unit_folder.resolve()
     if paths is None:
         paths = tuple(tree.path for tree in worktrees.linked_trees(source))
     if not paths:
@@ -201,30 +233,47 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
              and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
-    own = [path for path in paths if path not in homes and matches_repository(path, common_dir)
-           and belongs_to_unit(path, unit_folder, unit, snapshot)]
+    rows: list[FinishedWorktree | KeptWorktree] = []
     clean_landed: list[Path] = []
-    for path in own:
+    for path in paths:
+        path = path.resolve()
+        if not matches_repository(path, common_dir):
+            continue
+        if not belongs_to_unit(path, unit_folder, unit, snapshot):
+            continue
+        if path in homes:
+            rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
+            continue
         if keep_unstarted and unstarted(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
             continue
         ancestor = worktree_records.git(path, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main",
                                  check=False)
         if ancestor.returncode:
+            reason = (WorktreeKeepReason.AWAITING_MAIN if ancestor.returncode == 1
+                      else WorktreeKeepReason.ANCESTRY_UNAVAILABLE)
+            rows.append(KeptWorktree(path, reason))
             continue
         status = worktree_records.git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
                                check=False)
-        if not status.returncode and not status.stdout and not status.stderr:
+        if status.returncode or status.stderr:
+            rows.append(KeptWorktree(path, WorktreeKeepReason.STATUS_UNAVAILABLE))
+        elif status.stdout:
+            rows.append(KeptWorktree(path, WorktreeKeepReason.DIRTY))
+        else:
             clean_landed.append(path)
     if not clean_landed:
-        return ()
+        return tuple(rows)
     directories = read_directories()
     if isinstance(directories, ProcessDirectoriesUnreadable):
-        return ()
+        return (*rows, *(KeptWorktree(path, WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE) for path in clean_landed))
     deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
                           for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
     occupied_paths = directories.paths + deleted_paths
-    return tuple(path for path in clean_landed if not any(
-        cwd.is_relative_to(path) for cwd in occupied_paths))
+    rows.extend(KeptWorktree(path, WorktreeKeepReason.IN_USE)
+                if any(cwd.is_relative_to(path) for cwd in occupied_paths) else FinishedWorktree(path)
+                for path in clean_landed)
+    return tuple(rows)
 
 
 def main(arguments: list[str]) -> int:

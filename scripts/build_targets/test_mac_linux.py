@@ -28,6 +28,7 @@ from types import CodeType
 from typing import ClassVar, Literal, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import uuid4
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
@@ -36,7 +37,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
-from scripts.buildlog import machine_facts, sample as machine_sample, store, treekey
+from scripts.buildlog import machine_facts, machine_watch, sample as machine_sample, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
@@ -158,6 +159,7 @@ if cleanup:
 if probe:
     assert 'mkdir' not in shell
     if 'FIXTURE_PROBED_MAIN' in os.environ:
+        print('mac-linux guest shell answered')
         print(os.environ['FIXTURE_PROBED_MAIN'])
         sys.exit(0)
     sys.exit(subprocess.call(['bash', '-c', shell], stdin=subprocess.DEVNULL, env=environment))
@@ -341,7 +343,7 @@ if [[ $host != fixture-mac ]]; then
     if [[ -z $identity && $stage == probe ]]; then
         [[ $shell != *mkdir* ]] || fail 'a probe makes a directory'
         if [[ -n ${FIXTURE_PROBED_MAIN+set} ]]; then
-            printf '%s\\n' "$FIXTURE_PROBED_MAIN"
+            printf '%s\\n' 'mac-linux guest shell answered' "$FIXTURE_PROBED_MAIN"
             exit 0
         fi
     fi
@@ -2203,11 +2205,17 @@ fi
             fcntl.flock(lock, fcntl.LOCK_EX)
             _ = lock.write(f'{os.getpid()} {armed.attempt}\n')
             lock.flush()
-            with patch.object(mac_linux, '_warn_guest_reconcile') as warn:
-                mac_linux.reconcile_guest_end(episode, 31)
-            warn.assert_called_once()
-            self.assertEqual(warn.call_args.args[1], 'The guest run lock is held.')
-            self.assertIsInstance(mac_linux.settlement(episode, 31), placement.Pending)
+            for expired_backoff in (False, True):
+                with self.subTest(expired_backoff=expired_backoff):
+                    expired = time.time() - 1
+                    if expired_backoff:
+                        offload.write_backoff(expired, mac_linux.TARGET, strict=True)
+                    with patch.object(mac_linux, '_warn_guest_reconcile') as warn:
+                        mac_linux.reconcile_guest_end(episode, 31)
+                    warn.assert_called_once()
+                    self.assertEqual(warn.call_args.args[1], 'The guest run lock is held.')
+                    self.assertIsInstance(mac_linux.settlement(episode, 31), placement.Pending)
+                    self.assertIs(eligibility.read_backoff(expired - 1, mac_linux.TARGET), eligibility.NO_BACKOFF)
         mac_linux.reconcile_guest_end(episode, 31)
         self.assertEqual(mac_linux.settlement(episode, 31), placement.Settled())
         path = self.root / 'target-state/mac-linux/end-proofs.jsonl'
@@ -2675,9 +2683,9 @@ fi
         self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
 
         failed = subprocess.CompletedProcess(['ssh'], 255, '', 'ssh: connect to host fixture-mac port 22: Connection timed out')
-        held = subprocess.CompletedProcess(['ssh'], mac_linux.GUEST_END_PENDING_STATUS, '',
+        held = subprocess.CompletedProcess(['ssh'], mac_linux.GUEST_END_PENDING_STATUS, 'mac-linux guest shell answered\n',
                                           'The guest run lock is still held.\n')
-        ended = subprocess.CompletedProcess(['ssh'], 0, 'ended\n', '')
+        ended = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\nended\n', '')
         with (patch.object(mac_linux, 'run_guest_ssh', side_effect=[failed, held, ended]) as ssh,
               patch.object(mac_linux, 'time', return_value=now) as clock, redirect_stderr(io.StringIO())):
             mac_linux.reconcile_guest_end(episode, attempt)
@@ -3572,8 +3580,8 @@ with (patch.object(conf, 'read', read_config),
 
     def test_guest_main_invalid_reply_does_not_start_backoff(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
-        invalid = subprocess.CompletedProcess(['ssh'], 0, 'invalid commit ID\n', '')
-        valid = subprocess.CompletedProcess(['ssh'], 0, 'a' * 40 + '\n', '')
+        invalid = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\ninvalid commit ID\n', '')
+        valid = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\n' + 'a' * 40 + '\n', '')
         with patch.object(mac_linux, 'run_guest_ssh', side_effect=[invalid, valid]) as ssh:
             with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'invalid commit ID'):
                 _ = mac_linux.read_guest_main(settings)
@@ -3586,7 +3594,7 @@ with (patch.object(conf, 'read', read_config),
         refused = subprocess.CompletedProcess(['ssh'], mac_linux.INNER_CONNECT_STATUS, '',
             f'{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n')
         launch_error = OSError('fixture retry did not launch')
-        healthy = subprocess.CompletedProcess(['ssh'], 0, '', '')
+        healthy = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\n', '')
         with (patch.object(mac_linux, 'run_guest_ssh', side_effect=[refused, launch_error, healthy]) as ssh,
               patch.object(mac_linux, 'sleep') as delay):
             with self.assertRaisesRegex(mac_linux.GuestTookNoRun, 'fixture retry did not launch') as result:
@@ -3604,13 +3612,36 @@ with (patch.object(conf, 'read', read_config),
         backoff = eligibility.backoff_path(mac_linux.TARGET)
         self.assertTrue(backoff.is_file())
         commit = 'a' * 40
-        good = subprocess.CompletedProcess(['ssh'], 0, commit + '\n', '')
+        good = subprocess.CompletedProcess(['ssh'], 0, 'mac-linux guest shell answered\n' + commit + '\n', '')
         with patch.object(mac_linux, 'run_guest_ssh', return_value=good) as ssh:
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain(commit))
             cleared_after_first = not backoff.exists()
             self.assertEqual(mac_linux.read_guest_main(settings), mac_linux.GuestMain(commit))
         self.assertEqual(ssh.call_count, 2, 'Both guest main reads must use SSH.')
         self.assertTrue(cleared_after_first, 'The first good answer left the backoff record.')
+
+        mac_shell = self.root / 'mac-without-ssh'
+        self.executable(mac_shell, '#!/bin/sh\nprintf "ssh: command not found\\n" >&2\nexit 127\n')
+        binaries = self.root / 'without-bwrap'
+        binaries.mkdir()
+        for name in ('bash', 'id'):
+            executable = shutil.which(name)
+            assert executable is not None
+            (binaries / name).symlink_to(executable)
+        for case, environment, expected in (
+            ('Mac SSH did not start', {'FIXTURE_MAC_SHELL': str(mac_shell)}, eligibility.ACTIVE_BACKOFF),
+            ('guest lacks bwrap', {'FIXTURE_GUEST_PATH': str(binaries)}, eligibility.NO_BACKOFF),
+        ):
+            with self.subTest(case=case), patch.dict(os.environ, environment):
+                expired = time.time() - 1
+                offload.write_backoff(expired, mac_linux.TARGET, strict=True)
+                if case == 'Mac SSH did not start':
+                    proof = mac_linux.recover_guest_launch(settings, 'fixture')
+                    self.assertEqual(proof, mac_linux.GuestEndPending('ssh: command not found'))
+                else:
+                    with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'bwrap is absent from the guest PATH'):
+                        _ = mac_linux.read_guest_main(settings)
+                self.assertIs(eligibility.read_backoff(expired - 1, mac_linux.TARGET), expected)
 
     def test_route_records_backoff_for_a_guest_outside_the_placement_lists(self) -> None:
         _ = write_config_fixture(self.registry, 'targets=hana-aws,mac,natedev\npinned_targets=hana-gpu\n')
@@ -4172,11 +4203,17 @@ with (patch.object(conf, 'read', read_config),
             fcntl.flock(held, fcntl.LOCK_EX)
             _ = held.write('-1 invalid-group-fixture\n')
             held.flush()
-            proof = mac_linux.prove_guest_end(settings, armed)
-        self.assertIsInstance(proof, mac_linux.GuestEndPending)
-        assert isinstance(proof, mac_linux.GuestEndPending)
-        self.assertIn('process group ID is invalid', proof.detail)
-        self.assertIn('run lock is still held', proof.detail)
+            for expired_backoff in (False, True):
+                with self.subTest(expired_backoff=expired_backoff):
+                    expired = time.time() - 1
+                    if expired_backoff:
+                        offload.write_backoff(expired, mac_linux.TARGET, strict=True)
+                    proof = mac_linux.prove_guest_end(settings, armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndPending)
+                    assert isinstance(proof, mac_linux.GuestEndPending)
+                    self.assertIn('process group ID is invalid', proof.detail)
+                    self.assertIn('run lock is still held', proof.detail)
+                    self.assertIs(eligibility.read_backoff(expired - 1, mac_linux.TARGET), eligibility.NO_BACKOFF)
 
     def test_reachable_guest_with_a_held_lock_retries(self) -> None:
         proofs: list[mac_linux.GuestEndProven | mac_linux.GuestEndPending] = []
@@ -4785,7 +4822,7 @@ with (patch.object(conf, 'read', read_config),
     def test_cleanup_error_timeout_or_unexpected_reply_is_pending(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         armed = mac_linux.arm_guest(settings, 'reachable-fixture')
-        for status, output in ((1, ''), (0, 'unexpected')):
+        for status, output in ((1, ''), (0, 'mac-linux guest shell answered\nunexpected')):
             with (self.subTest(status=status),
                   patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], status, output, ''))):
                 proof = mac_linux.prove_guest_end(settings, armed)
@@ -4834,14 +4871,153 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Is a directory', proof.detail)
         self.assert_guest_clean()
 
+    def test_managed_guest_launch_saves_the_mac_and_process_for_the_recorded_machine(self) -> None:
+        machine = 'f' * 32
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        process = '42 Tue Dec 3 12:00:00 2024'
+        settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'),
+                           checkout_identity=mac_linux.GuestCheckoutIdentity(machine, '/fixture'))
+        journal = target_config.mac_linux_end_proof_journal()
+        claim = claim_state.ClaimIdentity('fixture-claim', self.placed.episode, self.placed.attempt)
+        reply = subprocess.CompletedProcess(['ssh'], 0, f'managed guest {mac_uuid.upper()} {machine} {process}\n', '')
+        with (patch.object(mac_linux, 'run_guest_ssh', return_value=reply) as ssh,
+              patch.object(process_start, 'process_start', return_value=process_start.Started('123'))):
+            launch = mac_linux._record_guest_launch(self.placed, claim, settings)  # pyright: ignore[reportPrivateUsage]
+        ssh.assert_called_once()
+        self.assertEqual(launch.retirement_evidence, mac_linux.ManagedGuest(mac_uuid, mac_linux.ManagedGuestProcess(process)))
+        row = cast(dict[str, object], json.loads(journal.read_bytes()))
+        self.assertEqual(row['mac_hardware_uuid'], mac_uuid)
+        self.assertEqual(row['managed_process'], process)
+
+    def test_replacement_guest_requires_the_mac_manager_to_prove_retirement(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        other_mac = '87654321-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:00 2024'
+        fields: dict[str, str] = {'mac_hardware_uuid': mac_uuid, 'managed_process': f'42 {start}'}
+        for armed in (True, False):
+            for reason, pid, machine, observed_mac, old_present, retired in (
+                    ('machine ID changed in the same VM', 42, 'e' * 32, mac_uuid, False, False),
+                    ('replacement has the original machine ID', 43, 'f' * 32, mac_uuid, False, False),
+                    ('original process still exists', 43, 'e' * 32, mac_uuid, True, False),
+                    ('the SSH alias reaches a different Mac', 43, 'e' * 32, other_mac, False, False),
+                    ('replacement with a different machine ID', 43, 'e' * 32, mac_uuid, False, True)):
+                with self.subTest(armed=armed, reason=reason):
+                    processes = f'10 1 {start} manager\n'
+                    processes += self.managed_qemu(pid, 10, start)
+                    if old_present:
+                        processes += f'42 1 {start} /bin/other-command\n'
+                    self.check_guest_retirement(fields, processes, machine, observed_mac, armed=armed, retired=retired)
+
+    def test_replacement_guest_keeps_the_slot_without_saved_retirement_evidence(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
+        for armed in (True, False):
+            for fields, missing in (
+                    ({}, 'Mac identity'),
+                    ({'managed_process': f'42 {start}'}, 'Mac identity'),
+                    ({'mac_hardware_uuid': mac_uuid}, 'QEMU process identity'),
+                    ({'mac_hardware_uuid': mac_uuid, 'managed_process': 'invalid'}, 'QEMU process identity')):
+                with self.subTest(armed=armed, fields=fields):
+                    self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
+                                                retired=False, missing=missing)
+
+    def test_replacement_guest_warns_once_with_an_old_attempt_marker(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, '', 'e' * 32, mac_uuid,
+                                    armed=True, retired=False, missing='QEMU process identity', old_warning=True)
+
+    def test_impossible_qemu_start_keeps_the_guest_slot_held(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(42, 10, start)
+        for invalid in ('Tue Dec 3 99:00:00 2024', 'Tue Dec 3 12:99:00 2024',
+                        'Tue Dec 3 12:00:99 2024', 'Tue Nov 31 12:00:00 2024'):
+            with self.subTest(start=invalid):
+                fields = {'mac_hardware_uuid': mac_uuid, 'managed_process': f'42 {invalid}'}
+                self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=True,
+                                            retired=False, missing='QEMU process identity')
+
+    def test_replacement_guest_checks_the_current_manager_and_process(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        old_start = 'Tue Dec 3 11:59:59 2024'
+        later_start = 'Tue Dec 3 12:00:01 2024'
+        fields = {'mac_hardware_uuid': mac_uuid, 'managed_process': f'42 {old_start}'}
+        for reason, processes in (
+                ('two QEMU processes', self.managed_qemu(43, 10, later_start) + self.managed_qemu(44, 10, old_start)),
+                ('QEMU outside launchd job', self.managed_qemu(43, 1, later_start))):
+            with self.subTest(reason=reason):
+                self.check_guest_retirement(fields, f'10 1 {old_start} manager\n' + processes, 'e' * 32,
+                                            mac_uuid, armed=True, retired=False)
+
+    def managed_qemu(self, pid: int, parent: int, start: str) -> str:
+        return f'{pid} {parent} {start} /bin/qemu-system-aarch64 -netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
+
+    def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
+                               armed: bool, retired: bool, missing: str = '', old_warning: bool = False) -> None:
+        settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
+        guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
+        episode = self.placed.episode
+        attempt_id = uuid4().hex
+        key = execution_identity.attempt_key(episode, attempt_id)
+        journal = target_config.mac_linux_end_proof_journal()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        common: dict[str, object] = {'attempt': key, 'claim': 'fixture-claim', 'detail': '',
+                                     'written_at': 1733227200.0}
+        launch: dict[str, object] = {**common, 'result': 'awaiting arm', 'mac_host': 'mac', 'guest_host': 'linux-guest',
+            'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': guest.machine_id, 'path': guest.checkout},
+            'holder': {'pid': 42, 'start': '123'}, **fields}
+        saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': guest.to_record()}
+        rows = (launch, saved) if armed else (launch,)
+        _ = journal.write_text('\n'.join(map(json.dumps, rows)) + '\n')
+
+        def run(command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
+            remote = command[-1]
+            if 'launchctl print system/org.nixos.linux-builder' not in remote:
+                diagnostic = (mac_linux.GUEST_MACHINE_CHANGED if armed
+                              else 'A different guest answered the SSH request.')
+                return subprocess.CompletedProcess(command, 76, 'mac-linux guest shell answered\n', diagnostic + '\n')
+            shell = shlex.split(remote)[-1]
+            shell = (shell.replace('/bin/launchctl', 'fixture_manager')
+                     .replace('/bin/ps', 'fixture_processes').replace('/usr/bin/ssh', 'fixture_guest')
+                     .replace('/usr/sbin/ioreg', 'fixture_ioreg').replace('/usr/bin/awk', 'awk'))
+            hardware = shlex.quote(f'"IOPlatformUUID" = "{mac_uuid}"')
+            fixtures = ('fixture_manager() { printf "pid = 10\\n"; }\n'
+                        + f'fixture_processes() {{ printf %s {shlex.quote(processes)}; }}\n'
+                        + f'fixture_guest() {{ printf "%s\\n" {machine}; }}\n'
+                        + f'fixture_ioreg() {{ printf "%s\\n" {hardware}; }}\n')
+            return subprocess.run(['/bin/sh', '-c', fixtures + shell], capture_output=True,
+                                  text=True, timeout=5, check=False)
+
+        attempt = int(attempt_id, 16)
+        if old_warning:
+            folder = journal.parent / 'end-proof-warnings'
+            folder.mkdir()
+            unit = mac_linux._guest_reconcile_unit(episode, attempt)  # pyright: ignore[reportPrivateUsage]
+            (folder / unit).touch()
+        with (patch.object(mac_linux, 'read_settings', return_value=settings), redirect_stderr(io.StringIO()) as warnings,
+              patch.object(process_start, 'process_start', return_value=process_start.Gone()),
+              patch.object(mac_linux, 'run_guest_ssh', side_effect=run) as ssh):
+            mac_linux.reconcile_guest_end(episode, attempt)
+            if old_warning:
+                mac_linux.reconcile_guest_end(episode, attempt)
+        self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Settled if retired else placement.Pending)
+        if retired:
+            self.assertEqual(ssh.call_count, 2)
+        if missing:
+            warning = f'The slot stays held because the launch record has no valid saved {missing}'
+            self.assertEqual(warnings.getvalue().count(warning), 1, warnings.getvalue())
+            self.assertEqual(ssh.call_count, 2 if old_warning else 1)
+            self.assertEqual(journal.read_text().splitlines(), list(map(json.dumps, rows)))
+
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
         settings = mac_linux.read_settings(conf.read(self.registry))
         settings_user = settings.guest_user
         armed = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings_user, '/fixture/checkout')
         command = settings.command(mac_linux.cleanup_shell(settings, armed))
         for status, stdout, stderr, expected in (
-            (0, 'ended\n', '', mac_linux.GuestEndProven()),
-            (76, '', 'The guest run lock is still held.\n',
+            (0, 'mac-linux guest shell answered\nended\n', '', mac_linux.GuestEndProven()),
+            (76, 'mac-linux guest shell answered\n', 'The guest run lock is still held.\n',
              mac_linux.GuestEndAnsweredPending('The guest run lock is still held.')),
         ):
             with (self.subTest(status=status),
@@ -4854,6 +5030,43 @@ with (patch.object(conf, 'read', read_config),
                 ssh.assert_called_once_with(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                             errors='replace', timeout=settings.unreachable_wait_seconds,
                                             check=False, env=environment)
+
+        mac_shell = self.root / 'mac-with-lock-diagnostic'
+        self.executable(mac_shell, '#!/bin/sh\nprintf "The guest run lock is still held.\\n" >&2\nexit 76\n')
+        for index, case in enumerate(('kept cleanup', 'running cleanup', 'running cleanup with refusal',
+                                      'Mac lock diagnostic without guest answer')):
+            watch = self.root / f'machine-watch-{index}'
+            watch.mkdir()
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {
+                      'BUILD_TARGETS_STATE_DIR': str(self.root / f'cleanup-state-{index}'),
+                      'MACHINE_WATCH_STATE_DIR': str(watch),
+                  })):
+                armed = mac_linux.arm_guest(settings, f'cleanup-answer-{index}')
+                since = int(time.time()) - 60
+                _ = (watch / 'mac-linux.json').write_text(
+                    json.dumps({'since': since, 'sent': True, 'kind': 'push'}), encoding='utf-8')
+                self.assertFalse(machine_watch.cleared('mac-linux', since))
+                if case == 'running cleanup with refusal':
+                    with patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'offline'}):
+                        proof = mac_linux.prove_guest_end(settings, armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndTransportPending)
+                    self.assertFalse(machine_watch.cleared('mac-linux', since))
+                elif case == 'Mac lock diagnostic without guest answer':
+                    with patch.dict(os.environ, {'FIXTURE_MAC_SHELL': str(mac_shell)}):
+                        proof = mac_linux.prove_kept_guest_end(armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndPending)
+                    assert isinstance(proof, mac_linux.GuestEndPending)
+                    self.assertEqual(proof.detail, 'The guest run lock is still held.')
+                    self.assertFalse(machine_watch.cleared('mac-linux', since))
+                else:
+                    if case == 'kept cleanup':
+                        proof = mac_linux.prove_kept_guest_end(armed)
+                    else:
+                        offload.write_backoff(time.time() + 60, mac_linux.TARGET, strict=True)
+                        proof = mac_linux.prove_guest_end(settings, armed)
+                    self.assertIsInstance(proof, mac_linux.GuestEndProven)
+                    self.assertTrue(machine_watch.cleared('mac-linux', since))
 
     def test_keyboard_interrupt_proves_the_end_before_release(self) -> None:
         def interrupt_source(process: subprocess.Popen[bytes], bootstrap: bytes, _timeout: int,

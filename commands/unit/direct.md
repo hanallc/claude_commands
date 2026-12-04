@@ -105,6 +105,7 @@ it:
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
+| <TurnTraffic/> | `commands/message.md` | `/message` |
 | <FastTrack/> | `commands/unit/fast_track.md` | `/unit:fast_track` |
 
 Paths are under `~/.claude/`.
@@ -211,6 +212,7 @@ Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 <ProductionUnit>
 Your staff row identifies your unit and its parent showrunner.
 The parent row's `name` is your production name. Its `doc.path` gives the document.
+Apply <TurnTraffic/> before each message you send.
 Read `~/.claude/docs/production_format.md` → <ProductionUnit/> at <PrepareSession/> and after every compaction.
 Apply it throughout the run when your staff row has a parent showrunner. It changes six things in this command:
 - it adds one commit kind to <CoreContract/>: merging the production's merge

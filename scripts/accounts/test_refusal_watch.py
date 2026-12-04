@@ -497,7 +497,7 @@ class RefusalWatchTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
         blocked = ("units 1 → claude2 due, claude2's login expired, and a probe session on it failed "
-                   "(probe exited with status 7). Log in on claude2 by hand.")
+                   "(probe exited with status 7). Run claude2 login in a terminal.")
         self.assertIn(blocked, first)
         self.assertNotIn("login renewal failed:", "\n".join(later))
         self.assertEqual(stored_group_labels(path)["units"], "claude1")

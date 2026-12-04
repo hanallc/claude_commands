@@ -1,8 +1,9 @@
 {
   "accounts": {
-    "claude_credit_accounts": 45,
+    "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
-    "login_sitting_interval_days": 25
+    "login_sitting_interval_days": 25,
+    "next_move_percent": 82
   },
   "agent_notes": {
     "job.timeout_seconds": 61,
@@ -34,9 +35,9 @@
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
     "gpu_size_trial_spot_max_usd_per_hour": 80,
-    "hana_gpu_instance_types": 78,
+    "hana_gpu_instance_types": 92,
     "hana_gpu_route_enabled": 3,
-    "hana_gpu_spot_max_usd_per_hour": 77,
+    "hana_gpu_spot_max_usd_per_hour": 91,
     "instance_types.default": 62,
     "max_gate_minutes": 37
   },
@@ -67,6 +68,7 @@
     "account.claude2": 15,
     "account.claude6": 24,
     "account.claude7": 46,
+    "role.producer": 81,
     "role.worker": 12
   },
   "style_reader": {
