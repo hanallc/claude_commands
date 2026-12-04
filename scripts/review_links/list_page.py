@@ -802,14 +802,20 @@ def state_badge(state: the_list.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None, *, show_working: bool = True) -> str:
+class ItemBadgeLocation(Enum):
+    SUMMARY = "summary"
+    SEQUENCE = "Sequence"
+
+
+def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None, *,
+                      location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY) -> str:
     """Show the primary state and the other marks of the item."""
     primary = primary_mark(item.state, item.marks)
     if primary is not None:
         badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
     elif not item.marks and chip is not None and chip in QUESTION_PILLS:
         badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
-    elif show_working or item.state is not the_list.ItemState.WORKING:
+    elif location is ItemBadgeLocation.SUMMARY or not sequence_hides_working(item):
         badge = state_badge(item.state)
     else:
         badge = ''
@@ -817,7 +823,7 @@ def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None, *, 
     for mark in the_list.ordered_marks(item.marks):
         if mark is primary:
             continue
-        answer = ' data-new-answer' if mark is the_list.ItemMark.NEW_ANSWER else ''
+        answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
     return "".join(pills)
 
@@ -1927,7 +1933,7 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
                 + f'<span class="sequence-title" title="{title}">{title}</span>'
                 + '<div class="sequence-details"><span class="sequence-state">'
-                + item_state_badges(found, show_working=not hide_working) + '</span>'
+                + item_state_badges(found, location=ItemBadgeLocation.SEQUENCE) + '</span>'
                 + f'<span class="sequence-eta">ETA {eta}</span><span class="sequence-owner" title="Owner">{owner}</span>'
                 + '</div>' + delay + check + '</li>')
 
@@ -4929,6 +4935,7 @@ border-radius:6px;font-size:13px}
 .sequence-here{margin-left:auto;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
 color:var(--accent)}
 .sequence-title,.sequence-details{overflow-wrap:anywhere}
+.sequence-title{max-inline-size:70ch}
 .sequence-details{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;
 font-size:12px;color:var(--ink-2)}
 .sequence-state{display:flex;flex-wrap:wrap;align-items:center;gap:6px;grid-column:1/-1}

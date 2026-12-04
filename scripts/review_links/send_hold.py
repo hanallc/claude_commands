@@ -146,6 +146,13 @@ class HoldState(Enum):
     MISSING = "missing"
 
 
+class ReplayResultTiming(Enum):
+    """Choose when a replay result can leave the server."""
+
+    RELEASE_RESPONSE = "release response"
+    LIST_HANDLER_EXIT = "List handler exit"
+
+
 class UndoResult(Enum):
     UNDONE = "undone"
     ALREADY_SENT = "already sent"
@@ -202,7 +209,7 @@ class Holds:
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
         self._replay_proofs: dict[str, str] = {}
-        self._replay_handlers: set[str] = set()
+        self._replay_handlers: dict[str, ReplayResultTiming] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
@@ -331,7 +338,7 @@ class Holds:
             commit = self._list_commits.get(hold_id)
             if commit is not None and path == commit.path and secrets.compare_digest(proof.encode(), commit.proof.encode()):
                 del self._list_commits[hold_id]
-                self._replay_handlers.add(hold_id)
+                self._replay_handlers[hold_id] = ReplayResultTiming.LIST_HANDLER_EXIT
                 body = commit.body
         try:
             yield body
@@ -341,7 +348,7 @@ class Holds:
 
     def _finish_replay_handler(self, hold_id: str) -> None:
         with self._lock:
-            self._replay_handlers.remove(hold_id)
+            del self._replay_handlers[hold_id]
             if hold_id not in self._releasing:
                 del self._active[hold_id]
                 self._lock.notify_all()
@@ -355,7 +362,7 @@ class Holds:
             accepted = expected is not None and secrets.compare_digest(secret.encode(), expected.encode())
             if accepted:
                 del self._replay_proofs[hold_id]
-                self._replay_handlers.add(hold_id)
+                self._replay_handlers[hold_id] = ReplayResultTiming.RELEASE_RESPONSE
         try:
             yield accepted
         finally:
@@ -508,7 +515,8 @@ class Holds:
         """
         deadline = time.monotonic() + wait
         with self._lock:
-            while hold_id in self._timers or hold_id in self._releasing or hold_id in self._replay_handlers:
+            while (hold_id in self._timers or hold_id in self._releasing
+                   or self._replay_handlers.get(hold_id) is ReplayResultTiming.LIST_HANDLER_EXIT):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return HoldState.PENDING

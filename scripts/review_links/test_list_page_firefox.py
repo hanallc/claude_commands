@@ -1821,7 +1821,11 @@ frame.addEventListener('load',async()=>{
   check(!source.hidden && expanded(source) && selected('show')===originalShow,'the source starts open in the selected view');
   check(!!document.querySelector('.sidebar .nav-entry'),'the console navigator is visible');
   link.scrollIntoView({block:'center'});
-  if(scenario==='history') win.scrollTo(0,120);
+  if(scenario==='history'){
+   const bottom=link.getBoundingClientRect().bottom+win.scrollY;
+   win.scrollTo(0,Math.max(120,Math.ceil(bottom-win.innerHeight+16)));
+   check(inView(link) && win.scrollY>0,'The source link starts visible at a nonzero scroll position.');
+  }
   const unavailableProducer=scenario==='unavailable-producer';
   if(unavailableProducer){
    const saved=new URL(win.location.href),params=new URLSearchParams(saved.hash.slice(1));
