@@ -80,8 +80,23 @@ __PAGE_FRAME_STYLE__
 .build-limits-table tbody :is(th, td) { padding-block: 5px; vertical-align: middle; line-height: 20px; white-space: nowrap; }
 .build-limits-table tbody th { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .build-limits-table .quiet th { font-weight: 400; }
-.build-limit-cell { display: flex; align-items: center; gap: 8px; overflow: hidden; }
-.build-limit-cell .build-limit-marks { min-width: 0; overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap; }
+.build-limit-cell { display: flex; align-items: center; gap: 10px; }
+.build-limit-cell > .build-limit-marks { flex-wrap: nowrap; gap: 6px; }
+.build-limit-control {
+  display: inline-grid; flex: none; grid-template-columns: 24px 42px 24px; height: 26px;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--bg);
+}
+.build-limit-control > :is(button, span) {
+  display: grid; place-items: center; min-width: 0; padding: 0; border: 0; border-radius: 0;
+  font: inherit; line-height: 1; color: var(--ink); background: transparent;
+}
+.build-limit-control > button { color: var(--ink-2); cursor: pointer; }
+.build-limit-control > button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
+.build-limit-control > span { border-inline: 1px solid var(--line); font-weight: 600; }
+.build-limit-control > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.lanes-off .build-limit-control > span { opacity: .55; }
+#build-limit-status { display: block; margin-top: 8px; }
+#build-limit-status:empty { display: none; }
 .build-limit-state { display: inline-block; margin-left: .55em; color: var(--ink-2); font-size: .8em; font-weight: 400; }
 .build-limit-metric, .build-limit-count { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .build-limit-metric { margin-top: 5px; font-weight: 400; }
@@ -104,12 +119,21 @@ __PAGE_FRAME_STYLE__
 .build-limit-marks .lucide-loader-circle, .build-limit-legend .lucide-loader-circle { color: var(--used); }
 .build-limit-marks .lucide-git-merge, .build-limit-legend .lucide-git-merge { color: var(--floor); }
 .build-limit-chip { display: inline-flex; flex: none; gap: 4px; align-items: center; color: var(--ink-2); }
-.build-limit-gpu:not(:first-child) { border-inline-start: 1px solid var(--line); padding-inline-start: 8px; }
 .build-limit-metric .build-limit-marks { gap: 2px; }
 .build-limit-metric .build-limit-mark:not(.line) { width: 8px; height: 8px; }
 .build-limit-note, .build-limit-facts { color: var(--ink-2); font-size: .8rem; font-weight: 400; overflow-wrap: anywhere; }
-.build-limit-cell .build-limit-marks { gap: 3px; }
-.build-limit-cell .build-limit-mark:is(.free, .kept) { width: 9px; height: 9px; }
+.build-limit-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; }
+.build-limit-battery { display: inline-flex; align-items: center; gap: 5px; color: var(--ink); cursor: help; }
+.build-limit-battery.on-mains { opacity: .58; }
+.build-limit-battery-icon {
+  position: relative; width: 18px; height: 10px; padding: 1px; margin-right: 2px;
+  border: 1px solid currentColor; border-radius: 2px;
+}
+.build-limit-battery-icon > i { display: block; width: var(--charge); height: 100%; border-radius: 1px; background: currentColor; }
+.build-limit-battery-icon::after {
+  content: ""; position: absolute; inset-inline-start: 100%; top: 2px;
+  width: 3px; height: 4px; border-radius: 0 1px 1px 0; background: currentColor;
+}
 .build-limit-wait { margin-top: 5px; }
 .build-limit-cell .build-limit-wait { margin-top: 0; }
 .build-limit-legend { display: flex; flex-wrap: wrap; gap: 5px 16px; margin-top: 10px; color: var(--ink-2); font-size: .8rem; }
@@ -549,6 +573,23 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 .walk.beside :is(.wrow.wait-first, .walk-chart .queue-head)::before { width: calc(100% + var(--details)); }
 /* The table never moves under the chart: a pane too narrow for both scrolls the step chart sideways, never down. */
 .walk-scroll { overflow-x: auto; overflow-y: hidden; }
+.walk-scroll:has(> .walk.fits-width) { overflow: clip; --running-header-top: var(--page-top-height, 0px); }
+.walk-table:has(.running-header-held) { z-index: 2; }
+.walk-table thead.running-header-sticky {
+  position: sticky;
+  top: var(--running-header-top);
+  z-index: 2;
+  background: var(--card);
+}
+/* The card clips the band at both edges as the table moves. */
+.walk.fits-width .running-header-held th.place::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: -100vw;
+  z-index: -1;
+  background: var(--card);
+}
 /* The table is measured at its own width, not cut to the walk. */
 .walk.measuring .walk-table, .walk.measuring .walk-table table { max-width: none; }
 /* Narrow the column gaps to keep the chart beside the table. */
@@ -853,7 +894,7 @@ small .aws-point { cursor: help; }
     <div id="kill-results" role="status" aria-live="polite"></div>
     <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
-    <div class="walk-scroll"><div class="walk" id="walk"></div></div>
+    <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
     </div>
@@ -867,6 +908,7 @@ small .aws-point { cursor: help; }
   <details class="card legend-box" id="build-limits" hidden>
     <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
     <div id="build-limits-content"></div>
+    <output id="build-limit-status" class="build-limit-note" role="status"></output>
   </details>
 
   <section class="card" id="outside-queue" hidden aria-labelledby="outside-queue-heading">
@@ -2743,7 +2785,10 @@ function pageTooltipHtml(key, data) {
     const queueTip = key.startsWith("held:") || key.startsWith("wait:");
     return tooltipHtml(key, queueTip && displayedQueue ? displayedQueue : data);
   }
-  const rows = limitTooltipRows(key, data.build_limits);
+  return buildLimitTooltipHtml(key, data.build_limits);
+}
+function buildLimitTooltipHtml(key, limits) {
+  const rows = limitTooltipRows(key, limits);
   return rows.length ? tipRowsHtml(rows) : "";
 }
 function buildsTooltipHtml(key, data) {
@@ -2995,8 +3040,21 @@ function limitWaitFields(waits) {
     return count ? groupRows([staffField("Waiting", names.filter(Boolean)), field("Because", heading)]) : [];
   });
 }
-function limitGpuCount(gpu, words) {
-  return gpu?.used != null && gpu.limit != null ? limitWords(words, "count", gpu) : "";
+function buildLimitFacts({facts, battery}, machine, words) {
+  if (!facts && !battery) return "";
+  if (!battery) return `<div class="build-limit-facts">${esc(facts)}</div>`;
+  const {percent, mains} = battery;
+  const label = batteryText(battery, words);
+  return `<div class="build-limit-facts">${facts ? `<span>${esc(facts)}</span>` : ""}
+    <span class="build-limit-battery num${mains ? " on-mains" : ""}" data-tip="limit:battery:${machine}"
+          role="img" aria-label="${esc(label)}">
+      <span class="build-limit-battery-icon" style="--charge:${percent}%" aria-hidden="true"><i></i></span>
+      <span aria-hidden="true">${percent}%</span>
+    </span></div>`;
+}
+function batteryText({percent, mains}, words) {
+  const key = !mains ? "facts_battery_in_use" : percent === 100 ? "facts_battery_full" : "facts_battery_mains";
+  return limitWords(words, key, {percent});
 }
 function macClaimText(words, used, kept) {
   const working = used - kept;
@@ -3008,26 +3066,75 @@ function macHeadingCount(words, used, kept) {
   return `<div class="build-limit-count"><span class="build-limit-marks">${marks}</span>
     <span>${esc(macClaimText(words, used, kept))}</span></div>`;
 }
-function limitCell(cell, words, machine) {
-  const {limit, used, other_used, kept = 0, merge_above, waits, note, policy, show_marks = true} = cell;
-  const gpu = machine === "natedev" ? limitGpuCount(cell.gpu, words) : "";
-  const noLimit = limit == null && policy === "no_limit";
-  const onlyOther = limit == null && used == null;
+const laneSaves = new Map();
+const pendingLaneSaves = new Set();
+const hiddenLimitMetrics = new Set(["memory", "cloud", "money"]);
+
+function laneControl(value, setting, label) {
+  const pending = pendingLaneSaves.has(setting?.key);
+  const step = (delta, text, action, atBound) => `<button type="button" data-step="${delta}"
+    aria-label="${esc(action + " " + label)}"${!setting || atBound ? ' disabled="disabled"' : ""}
+    ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
+  return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
+    ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
+    <span class="build-limit-value" aria-label="${esc(label + " " + (value === "∞" ? "unlimited" : value))}">${value}</span>
+    ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
+  </span>`;
+}
+function laneUseMark(kind, count, label) {
+  if (!count) return "";
+  return `<span class="build-limit-chip" data-lane-mark="${kind}" aria-label="${count} ${label}">
+    ${limitMarks(kind)}${count > 1 ? `<span>${count}</span>` : ""}</span>`;
+}
+function laneValue(cell, setting = null, saved = null) {
+  return saved?.value ?? setting?.value ?? cell.limit ?? (cell.policy === "no_limit" ? "∞" : "—");
+}
+function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
+  const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
+  const value = laneValue(cell, setting, saved);
+  const attributed = machine === "aws" ? (used ?? 0) + other_used : used ?? other_used;
+  const running = Math.max(0, attributed - merge_above.length - kept);
+  const marks = show_marks ? laneUseMark("run", running, "running") + laneUseMark("kept", kept, "kept")
+    + laneUseMark("merge", merge_above.length, "merge runs above the limit") : "";
   const waiting = limitWaitCount(waits);
-  const count = limit == null ? (used || other_used || "")
-    : limitWords(words, used == null ? "limit" : "count", {used, limit});
-  const runs = onlyOther ? other_used : Math.max(0, (used ?? 0) - merge_above.length - kept);
-  const marks = (show_marks ? limitPlaceMarks(used, limit, runs, merge_above.length, kept) : "")
-    + (noLimit ? limitMarks("unlimited") : "");
-  const detail = count === "" && !marks && !waiting && !gpu && note;
-  if (count === "" && !marks && !waiting && !gpu && !detail) return "";
-  return `<span class="build-limit-cell num">
+  return `<span class="build-limit-cell num${String(value) === "0" ? " lanes-off" : ""}">${laneControl(value, setting, label)}
+    ${route ? `<span class="build-limit-note">${esc(route)}</span>` : ""}
     ${marks ? `<span class="build-limit-marks">${marks}</span>` : ""}
-    ${count !== "" ? `<span>${esc(count)}</span>` : ""}
-    ${gpu ? `<span class="build-limit-chip build-limit-gpu" aria-label="${esc(words.gpu)}">
-      ${limitMarks("gpu")}<span>${esc(gpu)}</span></span>` : ""}
     ${waiting ? limitWaitChip(waiting) : ""}
-    ${detail ? '<span class="build-limit-note">ⓘ</span>' : ""}</span>`;
+    ${!marks && !waiting && note ? '<span class="build-limit-note">ⓘ</span>' : ""}</span>`;
+}
+function machineLimitWaits(data) {
+  return [data.waits, ...data.shared.filter(metric => hiddenLimitMetrics.has(metric.label)).map(metric => metric.waits)];
+}
+function sharesAwsGate(limits, machine, identity) {
+  return machine === "aws" && limits.shared_aws_gate_repositories?.includes(identity);
+}
+function laneCell(limits, identity, machine, cell) {
+  if (limits[machine].off_repositories?.includes(identity)) return {...cell, limit:0};
+  if (sharesAwsGate(limits, machine, identity)) {
+    const cloud = limits.aws.shared.find(metric => metric.label === "cloud");
+    return {...cell, limit:cloud?.limit, policy:"configured"};
+  }
+  if (machine === "aws" && identity === "hana" && cell.policy === "configured") {
+    return {...cell, other_used:0, other:[], note:cell.note === limits.words.uses_cloud ? "" : cell.note};
+  }
+  return cell;
+}
+function sharesGpuLimit(limits, machine, identity) {
+  return identity === "hana GPU tests" && (machine === "natedev" || machine === "aws")
+    && limits.aws_hana_gpu?.limit > 0;
+}
+function laneReading(limits, machine, identity) {
+  const scope = sharesAwsGate(limits, machine, identity) ? "claude_commands" : identity;
+  const source = sharesGpuLimit(limits, machine, identity) ? "natedev" : machine;
+  const id = source + ":" + scope;
+  const setting = limits.lane_settings?.[source]?.[scope];
+  return {id, setting, saved:laneSaves.get(id)};
+}
+function gpuLimitCell(limits, machine) {
+  if (machine === "aws") return limits.aws_hana_gpu ?? {};
+  if (machine === "natedev") return limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  return {limit:0};
 }
 function limitTooltipRows(key, limits) {
   if (!limits) return [];
@@ -3038,25 +3145,40 @@ function limitTooltipRows(key, limits) {
   if (!data) return [];
   const name = {natedev: words.local, mac: words.mac, mac_linux: "mac-linux", aws: words.aws}[machine];
   const identity = parts.join(":");
+  if (kind === "battery") {
+    return data.battery ? [field("Battery", "", "title"), field("Status", batteryText(data.battery, words))] : [];
+  }
+  if (kind === "gpu") {
+    const gpu = gpuLimitCell(limits, machine);
+    const {setting, saved} = laneReading(limits, machine, identity);
+    if (machine !== "natedev" && machine !== "aws") return [];
+    const route = machine === "aws" ? [field("GPU runs", gpu.used ?? "—")] : [
+      field("In use", gpu.used ?? words.not_available), field("GPU limit", words.gpu_limit)];
+    return [field(identity, name, "title"), field("Limit", laneValue(gpu, setting, saved)),
+      ...route, ...limitWaitFields(gpu.waits ?? {})];
+  }
   if (kind === "machine") {
     return [...(data.unattributed_note ? [field("Repository counts", data.unattributed_note)] : []),
-      ...limitWaitFields(data.waits)];
+      ...machineLimitWaits(data).flatMap(limitWaitFields)];
   }
   if (kind === "metric") {
     const metric = data.shared.find(metric => metric.label === identity);
     return metric ? limitWaitFields(metric.waits) : [];
   }
-  const cell = limits.repositories.find(row => row.name === identity)?.[machine];
-  if (!cell) return [];
-  const {limit, used, runs, merge_above, other, other_used, waits, note, policy, verify_used, kept = 0} = cell;
-  const gpu = machine === "natedev" ? cell.gpu : null;
-  const policyText = limit != null ? (used == null ? limit : limitWords(words, "count", {used, limit}))
-    : policy === "no_limit" ? words.no_limit : policy === "configured" ? words.limit_set : "";
+  const rowCell = limits.repositories.find(row => row.name === identity)?.[machine];
+  if (!rowCell) return [];
+  const cell = laneCell(limits, identity, machine, rowCell);
+  const {setting, saved} = laneReading(limits, machine, identity);
+  const {used, runs, merge_above, other, other_used, waits, note, verify_used, kept = 0} = cell;
+  const limit = saved?.value ?? setting?.value ?? cell.limit;
+  const shared = sharesAwsGate(limits, machine, identity);
+  const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
+    : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
-  const rows = [field("Limit", policyText), count,
+  const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
+  const rows = [field(limitLabel, policyText), count,
     field("Verify runs", verify_used || ""),
-    ...(gpu ? [field(words.gpu, limitGpuCount(gpu, words)), field("GPU limit", words.gpu_limit)] : []),
     staffField("Running", runs.filter(Boolean)),
     staffField("Merge above limit", merge_above.filter(Boolean)),
     field("Other running", other_used || ""), staffField("Other names", other.filter(Boolean)), field("Status", note),
@@ -3064,7 +3186,16 @@ function limitTooltipRows(key, limits) {
   return rows.length ? [field(identity, name, "title"), ...rows] : [];
 }
 let lastBuildLimitsHtml = "";
+let shownBuildLimits = null;
 function renderBuildLimits(limits) {
+  shownBuildLimits = limits;
+  for (const [machine, settings] of Object.entries(limits?.lane_settings ?? {})) {
+    for (const identity of Object.keys(settings)) {
+      const key = machine + ":" + identity;
+      const saved = laneSaves.get(key);
+      if (saved && limits.lane_read_at > saved.at) laneSaves.delete(key);
+    }
+  }
   const section = $("build-limits");
   section.hidden = !limits;
   if (!limits) return;
@@ -3079,36 +3210,89 @@ function renderBuildLimits(limits) {
   const headings = machines.map(([key, name]) => {
     const data = limits[key];
     const {unattributed, unattributed_kept = 0} = data;
+    const waiting = machineLimitWaits(data).reduce((total, waits) => total + limitWaitCount(waits), 0);
     return `<th scope="col"${data.unattributed_note ? ` data-tip="limit:machine:${key}"` : ""}><span class="machine" data-machine="${key === "mac_linux" ? name : key}">${esc(name)}</span>
     ${data.state ? `<span class="build-limit-state">${esc(data.state)}</span>` : ""}
-    ${data.facts ? `<div class="build-limit-facts">${esc(data.facts)}</div>` : ""}
+    ${buildLimitFacts(data, key, words)}
     ${!unattributed ? "" : key === "mac"
       ? macHeadingCount(words, unattributed, unattributed_kept)
       : `<div class="build-limit-note">${esc(limitWords(words, "other_running", {count: unattributed}))}</div>`}
-    ${data.shared.map(metric => limitMetric(metric, words, `limit:metric:${key}:${metric.label}`)).join("")}
-    ${limitWaitBadge(data.waits, `limit:machine:${key}`)}</th>`;
+    ${data.shared.filter(metric => !hiddenLimitMetrics.has(metric.label))
+      .map(metric => limitMetric(metric, words, `limit:metric:${key}:${metric.label}`)).join("")}
+    ${waiting ? `<div data-tip="limit:machine:${key}">${limitWaitChip(waiting)}</div>` : ""}</th>`;
   }).join("");
-  const rows = limits.repositories.map(row =>
+  const limitRow = (row, kind = "cell") =>
     `<tr${row.quiet ? ' class="quiet"' : ""}><th scope="row">${esc(row.name)}</th>
-      ${machines.map(([key]) => {
-        const cell = limitCell(row[key], words, key);
-        return cell ? `<td data-tip="${esc(`limit:cell:${key}:${row.name}`)}">${cell}</td>` : "<td></td>";
-      }).join("")}</tr>`).join("");
-  const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["free", "legend_free"], ["line", "legend_line"],
-    ["merge", "merge_above"], ["wait", "legend_wait"], ["unlimited", "no_limit"], ["gpu", "gpu"]];
+      ${machines.map(([key, name]) => {
+        const cell = kind === "gpu" ? gpuLimitCell(limits, key) : laneCell(limits, row.name, key, row[key]);
+        const {id, setting, saved} = laneReading(limits, key, row.name);
+        const label = `${row.name} on ${name}`;
+        const shared = sharesAwsGate(limits, key, row.name) || sharesGpuLimit(limits, key, row.name);
+        const route = shared ? "Shared" : "";
+        return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
+          ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
+      }).join("")}</tr>`;
+  const rows = limits.repositories.map(row => limitRow(row)
+    + (row.name === "hana" ? limitRow({name:"hana GPU tests"}, "gpu") : "")).join("");
+  const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["merge", "merge_above"]]
+    .filter(([kind]) => rows.includes(`data-lane-mark="${kind}"`) || headings.includes(`lucide-${kind === "run" ? "loader-circle" : kind}"`)
+      || kind === "kept" && headings.includes("build-limit-mark kept"));
+  if (rows.includes("data-wait-count") || headings.includes("data-wait-count") || limitWaitCount(limits.unplaced))
+    legend.push(["wait", "legend_wait"]);
   const html = `<div class="build-limits-scroll"><table class="build-limits-table" aria-label="${esc(words.table)}">
     <thead><tr><th scope="col">${esc(words.repository)}</th>${headings}</tr></thead><tbody>${rows}</tbody></table></div>
     ${limitWaitBadge(limits.unplaced, "limit:unplaced")}
     ${limits.history_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
-    <div class="build-limit-legend">${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
+    <div class="build-limit-legend"><span>Lanes at one time · 0 is off</span>
+      ${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
   if (lastBuildLimitsHtml === html) return;
+  const focus = container.ownerDocument?.activeElement;
+  const focusCell = focus?.closest("td")?.dataset.tip;
   const scrollLeft = container.querySelector(".build-limits-scroll")?.scrollLeft ?? 0;
   container.innerHTML = html;
   container.querySelector(".build-limits-scroll").scrollLeft = scrollLeft;
+  if (focusCell) {
+    const control = container.querySelector(`[data-tip="${CSS.escape(focusCell)}"] .build-limit-control`);
+    const button = control?.querySelector(`[data-step="${focus.dataset.step}"]:enabled`) ?? control?.querySelector("button:enabled");
+    button?.focus({preventScroll:true});
+  }
   lastBuildLimitsHtml = html;
 }
 
+async function saveLane(cell, key, value, shownValue) {
+  const {response,result} = await requestSettingSave({page:"builds", key, value, shown_value:shownValue});
+  if (typeof result.live_value === "string" && /^[+-]?[0-9]+$/.test(result.live_value)
+      && Number.isFinite(result.live_read_at)) {
+    laneSaves.set(cell, {value:result.live_value, at:result.live_read_at});
+  }
+  if (!response.ok || result.state !== "saved") throw new Error(result.reason);
+  if (result.live_value == null) throw new Error("The live limit is unavailable.");
+}
 $("build-limits").addEventListener("toggle", () => renderBuildLimits(latest?.build_limits));
+$("build-limits-content").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-step]");
+  if (!button || button.disabled) return;
+  const control = button.closest(".build-limit-control");
+  const key = control.dataset.laneKey;
+  if (!key || pendingLaneSaves.has(key)) return;
+  const cell = control.closest("td").dataset.laneId;
+  const shownValue = control.dataset.value;
+  const value = String(BigInt(shownValue) + BigInt(button.dataset.step));
+  pendingLaneSaves.add(key);
+  const status = $("build-limit-status");
+  status.textContent = "";
+  renderBuildLimits(shownBuildLimits);
+  try {
+    await saveLane(cell, key, value, shownValue);
+  } catch (error) {
+    status.textContent = error.message || "The limit could not be saved.";
+  } finally {
+    pendingLaneSaves.delete(key);
+    renderBuildLimits(shownBuildLimits);
+    const tipKey = tips.key();
+    if (tipKey?.startsWith("limit:")) tips.refresh(buildLimitTooltipHtml(tipKey, shownBuildLimits));
+  }
+});
 
 const swapView = new Map();
 function renderSwap(d) {
@@ -4477,7 +4661,7 @@ function fitWalkDetails(reading) {
   // The measure passes write on the chart and the table; :root gets each final value once.
   const chart = walk.querySelector(".walk-chart");
   // Measure the table in the page flow, at the page width.
-  walk.classList.remove("beside", "tight");
+  walk.classList.remove("beside", "tight", "fits-width");
   walk.style.minWidth = "";
   walk.classList.add("measuring");
   const capFraction = capEnd(reading);
@@ -4629,7 +4813,50 @@ function fitWalkDetails(reading) {
     row.style.minHeight = `${heights[index]}px`;
     metadata.style.height = `${heights[index]}px`;
   });
+  const scroll = walk.parentElement;
+  walk.classList.toggle("fits-width", scroll.scrollWidth <= scroll.clientWidth);
 }
+
+let runningHeader = {kind: "in-flow"};
+function measureRunningHeader() {
+  const walk = $("walk");
+  const scroll = walk.parentElement;
+  const table = walk.querySelector(".walk-table table");
+  if (!table) return;
+  const header = table.tHead;
+  const inset = parseFloat(getComputedStyle(scroll).getPropertyValue("--page-top-height")) || 0;
+  const start = scroll.getBoundingClientRect().top;
+  const waiting = table.querySelector(".queue-head");
+  const runningEnd = waiting ? waiting.getBoundingClientRect().top : table.getBoundingClientRect().bottom;
+  runningHeader = {kind: "in-flow"};
+  if (walk.classList.contains("fits-width") && runningEnd - start > document.documentElement.clientHeight - inset) {
+    const height = header.offsetHeight;
+    runningHeader = {kind: "sticky", header, inset, heldFrom: scrollY + start - inset,
+      releaseFrom: scrollY + runningEnd - inset - height, releaseEnd: scrollY + runningEnd - inset};
+  }
+  header.classList.toggle("running-header-sticky", runningHeader.kind === "sticky");
+  if (runningHeader.kind === "sticky") {
+    updateRunningHeader();
+  } else {
+    header.classList.remove("running-header-held");
+    header.style.top = "";
+  }
+}
+
+function updateRunningHeader() {
+  if (runningHeader.kind !== "sticky") return;
+  const {header, inset, heldFrom, releaseFrom, releaseEnd} = runningHeader;
+  const scroll = scrollY;
+  const held = scroll > heldFrom && scroll < releaseEnd;
+  if (header.classList.contains("running-header-held") !== held) header.classList.toggle("running-header-held", held);
+  const top = scroll >= releaseEnd ? "auto" : scroll > releaseFrom ? `${inset + releaseFrom - scroll}px` : "";
+  if (header.style.top !== top) header.style.top = top;
+}
+window.addEventListener("scroll", updateRunningHeader, {passive:true});
+window.addEventListener("page-top-resize", measureRunningHeader);
+const runningHeaderResize = new ResizeObserver(measureRunningHeader);
+for (const area of document.querySelectorAll("main > .card:has(~ .running-card), .running-card > :has(~ .walk-scroll), .walk-scroll"))
+  runningHeaderResize.observe(area);
 
 function fitQueueEmphasis() {
   const walk = $("walk");
@@ -4892,6 +5119,7 @@ function fitLabels(before = beginCapUpdate()) {
   if (reading) placeMemoryBars(reading);
   fitQueueEmphasis();
   fitWaitNotes();
+  measureRunningHeader();
   const line = $("walk").querySelector(".walk-bud");
   if (line) cutCapLine(line, line.getBoundingClientRect());
   fitAxisLabels();
