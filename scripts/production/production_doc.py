@@ -304,7 +304,7 @@ def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.Li
 def local_production_documents() -> tuple[staff.StaffRow, ...]:
     """Read local showrunner rows with live production documents."""
     machine, bindings = _local_document_bindings()
-    return tuple(row for row, binding in bindings if _same_document_host(binding.machine, machine))
+    return tuple(row for row, binding in bindings if binding.machine == machine)
 
 
 def _notes_path(main: Path, owner: staff.StaffRow) -> Path:
