@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from collections.abc import Generator, Sequence
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import json
@@ -18,7 +19,7 @@ import unittest
 
 from scripts.aws_target import aws_target, config as aws_config, ledger, measurement
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
-from scripts.aws_target.ledger_test_support import account_reply, instant
+from scripts.aws_target.ledger_test_support import account_reply, charge_readings, instant
 from scripts.aws_target.control_test_support import AwsReplies
 
 from scripts.buildlog import aws_report, index, report, store
@@ -372,7 +373,12 @@ class MeasurementTests(MeasurementFixture):
         self.costs({"cost_explorer_read_usd": "0.01", "cost_explorer_interval_seconds": "172800"})
         start = MIDNIGHT - 86400
         self.seed_previous_day()
-        fetch = self.charge_fetch(Decimal(2))
+        fee = ledger.CostExplorerRequestFee(MIDNIGHT - 1, Decimal("0.01"))
+        with self.book().transaction() as state:
+            state.cost_explorer_reads.append(fee.at)
+            state.cost_explorer_request_fees.append(fee)
+        bill, = charge_readings(start, MIDNIGHT, Decimal(2), fee.usd)
+        fetch = mock.Mock(return_value=(replace(bill, request_fees_usd=fee.usd),))
 
         first = measurement.read_charges(self.settings, self.state, NOW, fetch)
         second = measurement.read_charges(self.settings, self.state, NOW + 1, fetch)
