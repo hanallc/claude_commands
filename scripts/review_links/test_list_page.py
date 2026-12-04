@@ -4023,18 +4023,28 @@ window.fetch=()=>new Promise(resolve=>{
                 self.studio_review_check(r"""
  const item=()=>row(ITEM_NUMBER);
  const detail=()=>recordDetails(item());
- detail().querySelector('[value="read"]').click();
- await until(()=>item()?.dataset.state==='Closed');
- check(item().hidden && item().dataset.unread==='false','The read Question leaves Answered.');
-""".replace("ITEM_NUMBER", str(item.number)))
-                self.open_studio_review_fixture(origin, "?show=closed")
-                self.studio_review_check(r"""
- const item=()=>row(ITEM_NUMBER);
- await until(()=>item() && !item().hidden);
- const detail=await openRow(item());
- check(detail.querySelector('[data-closed-note]'),'The Question opens as a Closed card.');
- check(!detail.querySelector('[data-kept-question-updates], [data-go-form]'),
-       'The Closed card has no update notice or Go form.');
+ const fetchPage=window.fetch.bind(window);
+ let releaseRefresh;
+ const refreshHeld=new Promise(held=>{
+  window.fetch=(url,options)=>url===location.pathname && options?.method!=='POST'
+   ? new Promise(resolve=>{releaseRefresh=()=>resolve(fetchPage(url,options));held();})
+   : fetchPage(url,options);
+ });
+ try{
+  detail().querySelector('[value="read"]').click();
+  await until(()=>item()?.dataset.state==='Closed');
+  await refreshHeld;
+  check(item().hidden && item().dataset.unread==='false','The read Question leaves Answered.');
+  document.querySelector('#filter-show-closed').click();
+  await paint();
+  item().querySelector('.list-toggle').click();
+  check(recordIsOpen(item()) && detail().querySelector('[data-closed-note]') &&
+        !detail().querySelector('[data-feedback-form], [data-kept-question-updates], [data-go-form]'),
+        'The saved Closed card opens before the page refresh.');
+ }finally{
+  window.fetch=fetchPage;
+  releaseRefresh?.();
+ }
 """.replace("ITEM_NUMBER", str(item.number)))
             saved = the_list.load(MORTY.id, item.id)
             self.assertIs(saved.state, the_list.ItemState.CLOSED)
@@ -4840,6 +4850,40 @@ window.fetch=()=>new Promise(resolve=>{
                          {f"{list_page.ListRecord(row.keeper, closed).key}/{replied_at.isoformat()}"})
         _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
         self.assertFalse(list_page.waiting_updates(request))
+
+    def test_mark_read_on_a_closed_question_reads_a_newer_withdrawal(self) -> None:
+        members = staff.snapshot()
+        key = "question/closed-withdrawal"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which width?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=members)
+        identity = f"L{row.number}"
+        ask = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                               what="Use the wide layout.", why="The labels fit.", config=False,
+                               requester=MORTY.id, source=MORTY.name)
+        _ = the_list.close(row.keeper, identity, "The width works.", source=OWNER.name,
+                           assigned_to=the_list.ListCloseCaller(OWNER, False))
+        key = "submission/question/closed-withdrawal"
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("It fits a phone.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question, linked=row, owner=OWNER.id, members=members)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        news = console.NewsRequest(status.root)
+        self.assertTrue(list_page.waiting_updates(news))
+        shown = self.rendered_list_read(the_list.load(row.keeper, identity), status)
+        the_list.withdraw_ask(row.keeper, identity, ask.ask_id, "The width is set.", caller=MORTY)
+        _ = list_page.submit(status.root, urlencode(shown), status)
+        saved = the_list.load(row.keeper, identity)
+        self.assertIs(saved.state, the_list.ItemState.CLOSED)
+        self.assertIs(saved.unread_at, the_list.NoTimestamp.UNSET)
+        read, = (change.what for change in saved.log if isinstance(change.what, the_list.MarkedRead))
+        self.assertIs(type(read), the_list.MarkedRead)
+        self.assertFalse(list_page.waiting_updates(news))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_evidence_opens_only_reviews_linked_to_the_item(self) -> None:

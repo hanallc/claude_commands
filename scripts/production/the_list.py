@@ -7945,18 +7945,18 @@ def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) ->
             yield log[index]
 
 
-def question_read_kept_changes(item: ListItem) -> tuple[ItemChange, ...]:
-    """Find the asks and parks that a Question read kept unread."""
+def question_read_kept_updates(item: ListItem) -> bool:
+    """Check if a Question read kept an ask or park unread."""
     if item.question_kind is NoQuestionItem.ORDINARY or not isinstance(item.unread_since, datetime):
-        return ()
-    for index in range(len(item.log) - 1, -1, -1):
-        event = item.log[index].what
+        return False
+    for change in reversed(item.log):
+        event = change.what
         if isinstance(event, MarkedReadKeepingUpdates):
-            return tuple(_kept_question_changes(item.log, event.first_unseen, index))
+            return True
         if (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
                 or isinstance(event, FieldChange) and event.action == "Closed"):
             break
-    return ()
+    return False
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
@@ -8082,8 +8082,6 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
-            if state is ItemState.CLOSED:
-                read_event = MarkedRead()
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if changed:
             return item
@@ -8091,8 +8089,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _with_marks(read, read.marks - {ItemMark.NEEDS_ME})
-    return _change(keeper, identity, edit, lambda _: read_event, source, unread=False, page_action=page_request,
-                   question_move=QuestionMove.READ,
+    return _change(keeper, identity, edit, lambda read: MarkedRead() if read.state is ItemState.CLOSED else read_event,
+                   source, unread=False, page_action=page_request, question_move=QuestionMove.READ,
                    action_words=page_request.words if isinstance(page_request, PageRequest) else "")
 
 

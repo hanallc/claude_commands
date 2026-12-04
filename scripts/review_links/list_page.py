@@ -399,7 +399,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
                 updates.add(f"{entry.key}/{moment.isoformat()}")
         elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
               and isinstance(item.unread_since, datetime)
-              and (not parked_for_delivery(item) or replies or the_list.question_read_kept_changes(item))):
+              and (not parked_for_delivery(item) or replies or the_list.question_read_kept_updates(item))):
             updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
         if changes and item.state is not the_list.ItemState.CLOSED:
             for key, answer in item_changes(entry, changes).unread_answers().items():
@@ -3155,8 +3155,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = review_records
     if read_closed:
-        saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
-                                             names, unread_answers, progress, reviews=reviews)
+        secret = form_secret(reading.root)
+        body = closed_detail(ListRecord(owner, item), local_today, secret, names, unread_answers, progress, reviews=reviews)
+        saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
         entry = ListRecord(owner, item)
@@ -3552,7 +3553,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                              not_fixed_request=request if action == the_list.ReportVerdict.NOT_FIXED else "",
                              include_detail=not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
-                             include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
+                             include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
+                             read_closed_detail=action == "read")
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -8297,7 +8299,7 @@ function bindFeedbackForm(form,view=tableView){
     if(closes){
      hold.restore();
      view.preserveRecordRowTop(()=>{
-      if((scheduleWrite || schedule?.scope) && result.detail_html && result.detail_revision)
+      if((scheduleWrite || schedule?.scope || result.detail_closed) && result.detail_html && result.detail_revision)
        presentListDetail(item,result,view);
       nextForm=applySavedState(result,{keepDetailFocus:changesParking,hasDetail:true});
       closeSavedCard();
