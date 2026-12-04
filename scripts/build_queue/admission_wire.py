@@ -793,9 +793,10 @@ class LocalPlacementGranted:
 
 @dataclass(frozen=True)
 class FirstAuthorization:
-    """The first launch authorization pairs an assignment with its provider claim."""
+    """Authorize the claim and give Hana GPU its saved sidecar, if supplied."""
     assignment: placement.PlacementAssignment
     claim: placement.ProviderClaimReference
+    sidecar: str = ""
 
 
 @dataclass(frozen=True)

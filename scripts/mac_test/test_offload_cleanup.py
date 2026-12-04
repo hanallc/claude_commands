@@ -873,9 +873,10 @@ class MacActivityShellTests(unittest.TestCase):
         marker = "select_leftovers() { return 1; }\n"
         root = MacMirrorRoot("saved/mirror")
         with mock.patch.object(offload, "mirror_selector_script", return_value=marker) as selector:
-            self.assertTrue(offload.leftover_check_script(HANA).startswith(marker))
+            self.assertTrue(offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            .startswith(marker))
             self.assertTrue(mac_test.mac_activity_script().startswith(marker))
-            observation = offload.leftover_check_script(HANA, observe=True, mirror_root=root)
+            observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
         self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
             mock.call(offload.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])

@@ -173,7 +173,8 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertEqual(arguments[-2], "retained-host")
         self.assertNotIn("current-host", arguments)
         self.assertIn("ConnectTimeout=7", arguments)
-        self.assertEqual(arguments[-1], offload.leftover_check_script(repository))
+        self.assertEqual(arguments[-1], offload.leftover_check_script(
+            repository, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES))
         self.assertEqual(run.call_args.kwargs["timeout"], 19)
 
     def test_connection_reader_ignores_execution_values_and_reads_changes_at_use(self) -> None:
