@@ -5193,7 +5193,7 @@ stroke-linejoin:round}
 .list-changes li:last-child .change-verdict-tip{top:calc(100% + 4px);bottom:auto}
 .change-verdict-choice:is(:hover,:focus-within)>.change-verdict-tip{display:block}
 @media(pointer:coarse){.link-order,.change-verdicts button{min-height:44px}}
-@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto auto}
+@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
 .studio-change-card .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--ink-3);font-size:13px}
