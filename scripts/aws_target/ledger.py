@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, machines, user_zone
+from scripts.lib import conf, machines, process_start, user_zone
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
@@ -3021,6 +3021,51 @@ def _read_hana_exclusions(state: LedgerEvidence, directory: Path) -> None:
         state.unstarted_hana_generations = journal.unstarted_exposures([row.generation for row in state.hana_compute])
 
 
+def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
+    try:
+        row = mapping(cast(object, json.loads(record.read_text())))
+        if row.get('region') == region and row.get('key') == key:
+            pid = nonnegative_integer(row, 'pid')
+            if pid > 0 and isinstance(process_start.process_start(pid), process_start.Started):
+                since = datetime.fromtimestamp(instant(row, 'since'), UTC)
+                return f'trial {text(row, "trial")} ({text(row, "action")} since {since:%Y-%m-%d %H:%M:%S UTC})'
+    except (OSError, ValueError, OverflowError):
+        pass
+    return 'an unknown holder'
+
+
+@contextmanager
+def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
+                       holder: Callable[[], str] = lambda: 'an unknown holder') -> Generator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as lock:
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            started = time.monotonic()
+            at = datetime.fromtimestamp(clock(), UTC)
+            print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder()}', file=sys.stderr, flush=True)
+            fcntl.flock(lock, mode)
+            elapsed = time.monotonic() - started
+            at = datetime.fromtimestamp(clock(), UTC)
+            print(f'{at:%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s', file=sys.stderr, flush=True)
+        yield
+
+
+@contextmanager
+def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial: str,
+                       action: Literal['copy', 'upload', 'setup'], region: str, key: str) -> Generator[None]:
+    record = path.with_suffix('.holder')
+    with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key)):
+        try:
+            row = {'trial': trial, 'action': action, 'region': region, 'key': key,
+                   'since': int(clock()), 'pid': os.getpid()}
+            write_text_atomic(record, json.dumps(row) + '\n')
+            yield
+        finally:
+            record.unlink(missing_ok=True)
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3338,44 +3383,40 @@ class CostLedger:
         return self._gpu_upload_directory.with_name('input-locks') / (name + '.lock')
 
     @contextmanager
+    def gpu_bucket_writes(self, label: str, clock: Callable[[], float]) -> Generator[None]:
+        """Keep teardown exclusive while workers write to buckets."""
+        with _gpu_transfer_lock(self._gpu_upload_directory / 'controller.lock', fcntl.LOCK_SH, label, clock):
+            yield
+
+    @contextmanager
+    def gpu_bucket_setup(self, region: str, bucket: str, *, trial: str,
+                         clock: Callable[[], float]) -> Generator[None]:
+        path = self._gpu_upload_directory.with_name('buckets') / region / 'controller.lock'
+        label = f'GPU input bucket {bucket} in {region}'
+        with (_gpu_recorded_lock(path, label, clock, trial, 'setup', region, bucket),
+              self.gpu_bucket_writes(label + ' controller', clock)):
+            yield
+
+    @contextmanager
     def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
                           clock: Callable[[], float]) -> Generator[None]:
         """Hold one input lock before the account lock."""
         path = self._gpu_input_lock_path(region, key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        record = path.with_suffix('.holder')
         label = f'GPU input {key} in {region}'
-        with path.open('a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                started = time.monotonic()
-                holder = 'an unknown holder'
-                with suppress(OSError):
-                    holder = record.read_text().strip() or holder
-                print(f'{datetime.fromtimestamp(clock(), UTC):%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder}',
-                      file=sys.stderr, flush=True)
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                elapsed = time.monotonic() - started
-                print(f'{datetime.fromtimestamp(clock(), UTC):%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s',
-                      file=sys.stderr, flush=True)
-            since = datetime.fromtimestamp(clock(), UTC)
-            try:
-                write_text_atomic(record, f'trial {trial} ({action} since {since:%Y-%m-%d %H:%M:%S UTC})\n')
-                if action == 'copy':
-                    with self._locked() as state:
-                        if self._settle_abandoned_gpu_closure_copies(state, int(clock()), held=(region, key)):
-                            self._save(state)
-                yield
-            finally:
-                record.unlink(missing_ok=True)
+        with (_gpu_recorded_lock(path, label, clock, trial, action, region, key),
+              self.gpu_bucket_writes(label + ' controller', clock)):
+            if action == 'copy':
+                with self._locked() as state:
+                    if self._settle_abandoned_gpu_closure_copies(state, int(clock()), held=(region, key)):
+                        self._save(state)
+            yield
 
     def reconcile_gpu_closure_copies(self, state: LedgerEvidence, now: int) -> bool:
         """Settle abandoned copy reservations in the supplied evidence."""
         return self._settle_abandoned_gpu_closure_copies(state, now)
 
     def _settle_abandoned_gpu_closure_copies(self, state: LedgerEvidence, now: int, *,
-                                           held: tuple[str, str] | None = None) -> bool:
+                                           held: tuple[str, str] | Literal['probe all'] = 'probe all') -> bool:
         pending = [(index, row) for index, row in enumerate(state.gpu_closure_copies)
                    if isinstance(row.state, GpuClosureCopyPending) and row.reserved_at <= now]
         if not pending:

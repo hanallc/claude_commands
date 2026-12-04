@@ -2447,8 +2447,23 @@ It skips the shared S3 checks when their saved validity covers the stop time.
 It limits each upload to the remaining time after that reserve.
 If a price or quota change makes an offer ineligible before launch, the worker tries the next offer or round.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
-Each `capacity-round-<number>.json` file records the offers and codes from one round.
+The worker writes `capacity-round-<number>.json` in the trial folder at the end of each capacity round.
+The fields are `round`, `offers`, `outcome`, and `ended_at` in epoch seconds.
+Each offer includes the region, zone, instance type, and result code.
+If the retry wait reaches the stop time, the worker updates the outcome and keeps the round end time.
+The worker keeps the record for manual removal with the trial folder.
 The worker logs the time, round number, offers tried, and outcome to stderr.
+The worker checks the regional bucket before it takes the bucket setup lock.
+For an input that needs transfer, the worker takes one lock for its region and S3 key.
+It checks S3 again after it also takes the shared controller lock.
+The worker releases the input lock after the transfer.
+The worker writes a JSON holder record next to the lock under the cost ledger's `gpu-size-trial/input-locks/` directory.
+The name is the SHA-256 of the region, a NUL byte, and the S3 key, with the suffix `.holder`.
+The fields are `trial`, `action` (`copy` or `upload`), `region`, `key`, `since` in epoch seconds, and `pid`.
+The bucket setup lock uses `gpu-size-trial/buckets/<region>/controller.holder` with action `setup` and the bucket name as `key`.
+The worker removes its holder record before it releases the lock.
+A crash can leave the record. A waiter reports an unknown holder if the recorded process has ended.
+The next lock holder replaces a stale record.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.

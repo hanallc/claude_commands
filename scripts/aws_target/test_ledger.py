@@ -21,6 +21,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
@@ -871,6 +872,7 @@ class LedgerTests(CostFixture):
             ('before first part', 0, None, destination, 'another.export'),
             ('lost part reply', 2_500_000_000, Decimal('.05'), 'us-west-2', crossing.key),
             ('retry the same copy', 2_500_000_000, Decimal('.05'), destination, crossing.key),
+            ('older copy still holds the controller', 2_500_000_000, Decimal('.05'), destination, crossing.key),
         ):
             with self.subTest(abandoned_copy=name):
                 abandoned = replace(crossing, copy_id=name, reserved_at=midnight + day)
@@ -884,7 +886,14 @@ class LedgerTests(CostFixture):
                         self.book.start_gpu_closure_copy_part(abandoned.identity, progress, abandoned.reserved_at + 1)
                     self.costs({'monthly_limit_usd': '.30'})
                     self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
-                action = 'copy' if name == 'retry the same copy' else 'upload'
+                if name == 'older copy still holds the controller':
+                    with control_lock(self.state / 'gpu-size-trial' / 'uploads'):
+                        decision = self.book.reserve_gate(self.settings, booking)
+                        self.assertEqual(decision, ledger.GateCapReached('monthly_limit'))
+                        pending, = (row for row in self.book.read_snapshot().gpu_closure_copies
+                                    if row.identity == abandoned.identity)
+                        self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                action = 'copy' if (lock_region, lock_key) == (destination, crossing.key) else 'upload'
                 with self.book.gpu_input_uploads(lock_region, lock_key, trial='another-trial', action=action,
                                                 clock=lambda: later):
                     self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)

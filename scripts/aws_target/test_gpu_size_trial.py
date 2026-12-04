@@ -2584,7 +2584,19 @@ class FakeGpuAws:
         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
 
 
-@final
+class TransferWaitLog(StringIO):
+    def __init__(self, waits: dict[str, Event]) -> None:
+        super().__init__()
+        self.waits: dict[str, Event] = waits
+
+    @override
+    def flush(self) -> None:
+        line = self.getvalue().rstrip('\n').rpartition('\n')[2]
+        for marker, event in self.waits.items():
+            if marker in line:
+                event.set()
+
+
 class GpuOnlineTests(CostFixture):
     folder: Path = Path()
     book: ledger.CostLedger = ledger.CostLedger(Path())
@@ -4320,6 +4332,8 @@ print('\n200', end='')
                     self.assertEqual([(row['instance_type'], row['zone'], row['code'])
                                       for row in ledger.rows(progress, 'offers')],
                                      [(size, zone, 'InsufficientInstanceCapacity') for size, zone in refused_offers])
+                    ended_at = datetime.fromtimestamp(ledger.instant(progress, 'ended_at'), UTC)
+                    self.assertIn(f'{ended_at:%Y-%m-%d %H:%M:%S UTC} {outcome}.', errors)
                     if retry_round:
                         progress = trial.read_json(trial_folder / 'capacity-round-2.json')
                         self.assertEqual([(row['instance_type'], row['zone'], row['code'])
@@ -4667,59 +4681,116 @@ print('\n200', end='')
         home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
         remote = trial.GpuTrialBucket('fixture-remote-bucket', 'us-west-2')
         self.fake.regional_objects[remote.name] = {}
-        wait_started = Event()
 
-        class UploadLog(StringIO):
-            @override
-            def flush(self) -> None:
-                if ' waits for trial holder ' in self.getvalue():
-                    wait_started.set()
-
-        def selection(owner: str, bucket: trial.GpuTrialBucket) -> dict[str, object]:
-            return {'trial': owner, 'bucket': bucket.name, 'bucket_region': bucket.region,
-                    'result_bucket': home.name, 'result_bucket_region': home.region}
-
-        def transfer(owner: str, bucket: trial.GpuTrialBucket, entry: trial.SharedGpuInput) -> tuple[str, ...]:
-            online = selection(owner, bucket)
-            with self.worker.verified_shared_uploads(self.folder, online, (entry,),
-                    last_stop_at=stop_at, timeout_s=5, daily_limit=COUNTED_IN_DAILY_LIMIT) as uploads:
-                self.worker.upload_trial_inputs(online, uploads, 5, before_upload=lambda: None)
-                return tuple(key for key, _ in uploads)
+        def transfer(owner: str, bucket: trial.GpuTrialBucket, *entries: trial.SharedGpuInput) -> None:
+            online: dict[str, object] = {'trial': owner, 'bucket': bucket.name, 'bucket_region': bucket.region,
+                'result_bucket': home.name, 'result_bucket_region': home.region, 'upload_started': True}
+            self.worker.transfer_shared_inputs(self.folder, online, entries, last_stop_at=stop_at, lifetime_s=5,
+                                               daily_limit=COUNTED_IN_DAILY_LIMIT)
 
         stop_at = int(self.fake.now) + 3600
         since = datetime.fromtimestamp(self.fake.now, UTC)
-        with (tempfile.TemporaryDirectory(dir=self.root) as directory, ThreadPoolExecutor(max_workers=2) as workers,
-              redirect_stderr(UploadLog()) as log):
-            source = self.folder / 'source.tar'
-            shared = trial.SharedGpuInput('source.tar', source, trial.digest(source))
-            path = Path(directory) / 'source.tar'
+        source = self.folder / 'source.tar'
+        shared = trial.SharedGpuInput('source.tar', source, trial.digest(source))
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            fixtures = Path(directory)
+            path = fixtures / 'source.tar'
             _ = path.write_bytes(b'other source')
             different = trial.SharedGpuInput('source.tar', path, trial.digest(path))
-            online = selection('holder', home)
-            with self.worker.verified_shared_uploads(self.folder, online, (shared,),
-                    last_stop_at=stop_at, timeout_s=5, daily_limit=COUNTED_IN_DAILY_LIMIT) as uploads:
-                for owner, bucket, entry in (('different key', home, different), ('different region', remote, shared)):
-                    with self.subTest(independent=owner):
-                        result = workers.submit(transfer, owner, bucket, entry).result(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertEqual(result, (entry.key,))
-                self.fake.pause(2)
-                waiting = workers.submit(transfer, 'same input', home, shared)
-                self.assertTrue(wait_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
-                self.assertFalse(waiting.done())
-                self.worker.upload_trial_inputs(online, uploads, 5, before_upload=lambda: None)
-                reusable = workers.submit(transfer, 'reusable input', home, shared)
-                self.assertEqual(reusable.result(timeout=TEST_HANG_GUARD_SECS), ())
-                self.assertFalse(waiting.done())
-            self.assertEqual(waiting.result(timeout=TEST_HANG_GUARD_SECS), ())
-            messages = log.getvalue().splitlines()
+            cargo = fixtures / 'cargo-home.tar'
+            _ = cargo.write_bytes(b'fixture Cargo home')
+            dependency = trial.SharedGpuInput(cargo.name, cargo, trial.digest(cargo))
+            source_started, allow_source, source_saved, allow_release = Event(), Event(), Event(), Event()
+            same_wait, cargo_wait = Event(), Event()
+            region_source = (home.region, home.name, shared.key)
 
-        at = datetime.fromtimestamp(self.fake.now, UTC)
-        label = f'{at:%Y-%m-%d %H:%M:%S UTC} GPU input {shared.key} in {home.region}'
-        self.assertIn(f'{label} waits for trial holder (upload since {since:%Y-%m-%d %H:%M:%S UTC})', messages)
-        elapsed, = (line for line in messages if ' waited ' in line)
-        self.assertRegex(elapsed, rf'^{re.escape(label)} waited \d+\.\d{{2}} s$')
-        self.assertCountEqual(self.fake.put_locations, [(home.region, home.name, different.key),
-            (remote.region, remote.name, shared.key), (home.region, home.name, shared.key)])
+            def start_upload(path: Path) -> None:
+                if path == source and region_source not in self.fake.put_locations and not source_started.is_set():
+                    source_started.set()
+                    self.assertTrue(allow_source.wait(TEST_HANG_GUARD_SECS))
+
+            def save_upload(key: str) -> None:
+                if key == shared.key and self.fake.put_locations[-1] == region_source:
+                    source_saved.set()
+                    self.assertTrue(allow_release.wait(TEST_HANG_GUARD_SECS))
+
+            self.fake.on_put_path = start_upload
+            self.fake.on_put = save_upload
+            log = TransferWaitLog({' waits for trial holder ': same_wait, ' waits for trial cargo-owner ': cargo_wait})
+            with (self.subTest(case='release source before waiting for Cargo home'),
+                  ThreadPoolExecutor(max_workers=3) as workers, redirect_stderr(log)):
+                with self.book.gpu_input_uploads(home.region, dependency.key, trial='cargo-owner',
+                                                 action='upload', clock=self.fake.clock):
+                    holder = workers.submit(transfer, 'holder', home, shared, dependency)
+                    try:
+                        self.assertTrue(source_started.wait(TEST_HANG_GUARD_SECS))
+                        for owner, bucket, entry in (('different key', home, different), ('different region', remote, shared)):
+                            with self.subTest(independent=owner):
+                                workers.submit(transfer, owner, bucket, entry).result(timeout=TEST_HANG_GUARD_SECS)
+                                self.assertIn((bucket.region, bucket.name, entry.key), self.fake.put_locations)
+                        self.fake.pause(2)
+                        waiting = workers.submit(transfer, 'same input', home, shared)
+                        self.assertTrue(same_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        self.assertFalse(waiting.done())
+                        allow_source.set()
+                        self.assertTrue(source_saved.wait(TEST_HANG_GUARD_SECS))
+                        workers.submit(transfer, 'reusable input', home, shared).result(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(waiting.done())
+                        allow_release.set()
+                        self.assertTrue(cargo_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        waiting.result(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(holder.done())
+                        self.fake.objects[dependency.key] = cargo.read_bytes()
+                    finally:
+                        allow_source.set()
+                        allow_release.set()
+                holder.result(timeout=TEST_HANG_GUARD_SECS)
+
+            at = datetime.fromtimestamp(self.fake.now, UTC)
+            label = f'{at:%Y-%m-%d %H:%M:%S UTC} GPU input {shared.key} in {home.region}'
+            messages = log.getvalue().splitlines()
+            self.assertIn(f'{label} waits for trial holder (upload since {since:%Y-%m-%d %H:%M:%S UTC})', messages)
+            elapsed, = (line for line in messages if line.startswith(label) and ' waited ' in line)
+            self.assertRegex(elapsed, rf'^{re.escape(label)} waited \d+\.\d{{2}} s$')
+            self.assertCountEqual(self.fake.put_locations, [(home.region, home.name, different.key),
+                (remote.region, remote.name, shared.key), region_source])
+
+            self.fake.on_put_path = None
+            self.fake.on_put = None
+            del self.fake.objects[shared.key]
+            controller_wait = Event()
+            controller_label = f'GPU input {shared.key} in {home.region} controller'
+            with (self.subTest(case='an older worker finishes the upload'), ThreadPoolExecutor(max_workers=1) as workers,
+                  redirect_stderr(TransferWaitLog({controller_label + ' waits': controller_wait})) as controller_log):
+                with control_lock(self.state / 'gpu-size-trial' / 'uploads'):
+                    retry = workers.submit(transfer, 'retry after older worker', home, shared)
+                    self.assertTrue(controller_wait.wait(TEST_HANG_GUARD_SECS), controller_log.getvalue())
+                    self.fake.objects[shared.key] = source.read_bytes()
+                retry.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(self.fake.put_locations.count(region_source), 1)
+            self.assertIn('upload skipped', controller_log.getvalue())
+
+            with self.subTest(case='ignore a stale holder record'):
+                lock_root = self.state / 'gpu-size-trial' / 'input-locks'
+                with self.book.gpu_input_uploads(home.region, shared.key, trial='stale', action='upload', clock=self.fake.clock):
+                    record, = lock_root.glob('*.holder')
+                    saved = trial.read_json(record)
+                    self.assertEqual(saved, {'trial': 'stale', 'action': 'upload', 'region': home.region, 'key': shared.key,
+                                             'since': int(self.fake.now), 'pid': os.getpid()})
+                with subprocess.Popen([sys.executable, '-c', 'pass']) as exited:
+                    self.assertEqual(exited.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                trial.write_json(record, {**saved, 'pid': exited.pid})
+                del self.fake.objects[shared.key]
+                stale_wait = Event()
+                with (ThreadPoolExecutor(max_workers=1) as workers,
+                      redirect_stderr(TransferWaitLog({' waits for ': stale_wait})) as stale_log):
+                    with exclusive(record.with_suffix('.lock'), wait=True) as locked:
+                        self.assertIs(locked, LockResult.ACQUIRED)
+                        retry = workers.submit(transfer, 'retry after crash', home, shared)
+                        self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
+                    retry.result(timeout=TEST_HANG_GUARD_SECS)
+                self.assertIn(f'{label} waits for an unknown holder', stale_log.getvalue())
+                self.assertEqual(self.fake.put_locations.count(region_source), 2)
 
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
@@ -4941,6 +5012,12 @@ print('\n200', end='')
                     self.assertNotIn('create-multipart-upload', self.fake.events[started:])
                     self.assertEqual(saved.gpu_closure_copies[charge_start:], [])
                     self.assertEqual(saved.gate_reservations[booking_start:], [])
+                    folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
+                    receipt = trial.read_json(folder / 'capacity-round-1.json')
+                    stamp = datetime.fromtimestamp(ledger.instant(receipt, 'ended_at'), UTC)
+                    self.assertEqual(receipt['outcome'], 'budget stop')
+                    line = f'{stamp:%Y-%m-%d %H:%M:%S UTC} GPU capacity round 1 ended with status budget stop.'
+                    self.assertIn(line + ' Offers tried none.', errors)
                     continue
                 if case == 'EC2 refusal after copy':
                     self.assertEqual(code, 0, errors)
@@ -4967,10 +5044,41 @@ print('\n200', end='')
                     self.assertEqual(self.fake.regional_buckets, buckets)
                     self.assertIn('head-bucket', events)
                     self.assertEqual('create-bucket' in events, copied or case == 'concurrent create')
+                    if case == 'next regional run':
+                        setup = self.fake.bucket_setup[input_bucket]
+                        tag_record = setup['put-bucket-tagging']
+                        tags = ledger.rows(trial.mapping(tag_record), 'TagSet')
+                        bucket = trial.GpuTrialBucket(input_bucket, region)
+                        prefix = f'GPU input bucket {input_bucket} in {region}'
+                        for ready in (True, False):
+                            with self.subTest(bucket_ready=ready):
+                                changed = Event()
+                                log = TransferWaitLog({f'{prefix} waits for trial setup': changed})
+                                call_start = len(self.fake.events)
+                                with ThreadPoolExecutor(max_workers=1) as workers, redirect_stderr(log):
+                                    with self.book.gpu_bucket_setup(region, input_bucket, trial='setup',
+                                                                    clock=self.fake.clock):
+                                        if not ready:
+                                            setup['put-bucket-tagging'] = {'TagSet': [tag for tag in tags if tag['Key'] != 'Name']}
+                                        try:
+                                            prepared = workers.submit(self.worker.prepare_input_bucket,
+                                                trial.GpuTrialBucket('fixture-bucket', home), 'd' * 32, region, trial='ready')
+                                            if ready:
+                                                self.assertEqual(prepared.result(timeout=TEST_HANG_GUARD_SECS), bucket)
+                                            else:
+                                                self.assertTrue(changed.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                                        finally:
+                                            setup['put-bucket-tagging'] = tag_record
+                                    self.assertEqual(prepared.result(timeout=TEST_HANG_GUARD_SECS), bucket)
+                                calls = ['get-caller-identity', 'head-bucket', 'get-bucket-tagging']
+                                self.assertEqual(self.fake.events[call_start:],
+                                                 calls if ready else [*calls, 'head-bucket', 'get-bucket-tagging'])
+                                if not ready:
+                                    self.assertRegex(log.getvalue(), rf'{re.escape(prefix)} waited \d+\.\d{{2}} s')
                     if case == 'concurrent create':
                         bucket_operations = {'head-bucket', 'create-bucket', 'get-bucket-tagging'}
                         self.assertEqual([event for event in events if event in bucket_operations],
-                                         ['head-bucket', 'create-bucket', 'head-bucket', 'get-bucket-tagging'])
+                                         ['head-bucket', 'head-bucket', 'create-bucket', 'head-bucket', 'get-bucket-tagging'])
                     objects = self.fake.regional_objects[input_bucket]
                     prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
                     manifest = ledger.mapping(cast(object, json.loads(objects[prefix + 'manifest.json'])))
