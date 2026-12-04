@@ -146,6 +146,26 @@ class ProviderConfiguration:
     def contents(self, path: Path) -> bytes:
         return self.snapshot(path).data
 
+    @cached_property
+    def scaler_switches(self) -> dict[str, bool]:
+        """Read each configured scaler switch once for the current pass."""
+        from scripts.build_targets.gate_targets import scaler_gate_exclusion
+
+        switches: dict[str, bool] = {}
+        registry = self.read("build_targets")
+        try:
+            targets = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+                                                            configuration=registry)
+        except conf.Unusable:
+            return switches
+        for target in targets:
+            if isinstance(target, target_config.ScalerTarget):
+                try:
+                    switches[target.name] = not scaler_gate_exclusion(registry, target, read_settings=self.read)
+                except conf.Unusable:
+                    continue
+        return switches
+
     def generation(self, name: str, settings: placement.ProviderSettings) -> str:
         key = name, settings
         if key not in self.generations:
@@ -1217,6 +1237,7 @@ class PendingAdmission:
     # The default exists only so that outbox entries saved before this field decode.
     passed: gate.PassedRows | gate.PassedNotRecorded = gate.PassedNotRecorded()
     memory_fit: AdmissionFit | None = None
+    aws_gate_refusal: records.AwsGateRefusal = records.NoAwsGateRefusal()
 
 
 @dataclass(frozen=True)
@@ -2446,6 +2467,8 @@ class PublishedReplies:
     wait_positions: dict[str, int]
     placement_waits: dict[str, PublishedPlacementWait]
     view_bytes: bytes
+    cloud_slots_used: int
+    providers: ProviderConfiguration
     explain_bytes: bytes = b""
     mine_bytes: bytes = b""
 
@@ -5065,6 +5088,7 @@ class AdmissionServer:
                                         if self.waiters.get(waiting.request.episode) is waiting)
         by_owner = {records.waiter_owner(waiting.row): episode for episode, waiting in self.waiters.items()}
         starts = [row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)]
+        slots_used = self._cloud_slots_used() if starts else 0
         # Each decision records room before its start. The loan comes from runs active before the pass.
         loan = None
         if self.host == "natedev" and starts and isinstance(room := result.policy.room, records.MemoryRoom):
@@ -5092,7 +5116,7 @@ class AdmissionServer:
             proposed = cast(gate.ProposedAdmission, decision.admission)
             self.spacing = proposed.spacing
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
-                        cargo_folder=cargo_folder, verify_slots=verify_slots,
+                        cargo_folder=cargo_folder, verify_slots=verify_slots, slots_used=slots_used,
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
@@ -5153,6 +5177,7 @@ class AdmissionServer:
         positions = published.wait_positions
         waiters = {records.waiter_owner(waiting.row): waiting for waiting in self.waiters.values()}
         decisions = {entry.owner: entry for entry in result.rows}
+        providers = _provider_configuration()
         head = result.policy.queued_head
         head_label, head_need = "", 0
         if isinstance(head, gate.QueuedHead):
@@ -5194,7 +5219,9 @@ class AdmissionServer:
                         blocker_phrase = ""
             reply = wire.Wait(reason, position, "" if floor_wait else label, text,
                 self._wait_snapshot(waiting, decision, inputs, config, reason, holder,
-                                    "" if floor_wait else head_label, 0 if floor_wait else head_need, blocker_phrase))
+                                    "" if floor_wait else head_label, 0 if floor_wait else head_need, blocker_phrase,
+                                    self._aws_gate_refusal(waiting.request.episode, waiting.request.identity.gate_targets,
+                                                           providers, published.cloud_slots_used)))
             if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
                 self._deliver(waiting, reply)
                 waiting.last_reply, waiting.last_sent = reply, inputs.now
@@ -5299,7 +5326,36 @@ class AdmissionServer:
 
     def _cloud_slots_full(self) -> bool:
         return (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
-                or self._cloud_slots_used() >= self.configuration.cloud_gate_slots)
+                or isinstance(self._cloud_gate_limit_refusal(self._cloud_slots_used()), records.AwsGateLimitReached))
+
+    def _cloud_gate_limit_refusal(self, slots_used: int
+                                 ) -> records.AwsGateLimitReached | records.NoAwsGateRefusal:
+        configuration = self.configuration
+        if isinstance(configuration, gate.UsableAdmissionConfiguration):
+            limit = configuration.cloud_gate_slots
+            if slots_used >= limit:
+                return records.AwsGateLimitReached(slots_used, limit)
+        return records.NoAwsGateRefusal()
+
+    def _aws_gate_refusal(self, episode: str, targets: placement.GateTargets | None,
+                          providers: ProviderConfiguration, slots_used: int) -> records.AwsGateRefusal:
+        """Read the AWS refusal for a step in local admission."""
+        candidates = tuple(item for item in self.placement_eligibility.get(episode, ())
+                           if item.destination.provider == "scaler")
+        off = ("off", placement.CLOUD_GATE_OFF_REASON)
+        eligible = {item.destination.target for item in candidates
+                    if not isinstance(item.eligibility, placement.FixedExclusion) or item.eligibility.reason in off}
+        # A saved switch refusal explains the original route. Read the current switch for reporting.
+        omitted = not candidates and targets is not None and dict(targets.exclusions).get("aws") in off
+        if not eligible and not omitted:
+            return records.NoAwsGateRefusal()
+        switches = {name: enabled for name, enabled in providers.scaler_switches.items() if omitted or name in eligible}
+        if switches and not any(switches.values()):
+            return records.AwsGateOff()
+        if any(switches.get(item.destination.target, False) and item.eligibility == CLOUD_SLOTS_FULL
+               for item in candidates):
+            return self._cloud_gate_limit_refusal(slots_used)
+        return records.NoAwsGateRefusal()
 
     def _cloud_pass(self, inputs: records.QueueInputs, configuration: gate.UsableAdmissionConfiguration,
                     waiting_cloud: list[tuple[CloudQueueOrder, WaitingAdmission]],
@@ -5325,7 +5381,7 @@ class AdmissionServer:
             if not blocked:
                 if (disconnected is None or order < disconnected) and len(members) == size and used + size <= slots:
                     self._admit(members, config, configuration.peak_history_share_percent,
-                                cargo_folder=placement.NoCargoFolder(), verify_slots={})
+                                cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
                     started = True
                     continue
@@ -5342,11 +5398,11 @@ class AdmissionServer:
         return started
 
     def _cloud_reading(self, reading: records.QueueRead, configuration: gate.UsableAdmissionConfiguration,
-                       waiting_cloud: Iterable[WaitingAdmission]
+                       waiting_cloud: Iterable[WaitingAdmission], used: int
                        ) -> records.QueueRead | wire.CloudQueueRead:
         rows: list[wire.CloudRow] = []
         reservations = [record for record in self.reservations.values() if isinstance(record.place, wire.CloudPlace)]
-        used, slots = self._cloud_slots_used(), configuration.cloud_gate_slots
+        slots = configuration.cloud_gate_slots
         recorded_launch = False
         for record in reservations:
             place = record.place
@@ -5613,6 +5669,8 @@ class AdmissionServer:
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
                 or not isinstance(self.last_result, gate.PassResult)):
             return NoPass()
+        slots_used = self._cloud_slots_used()
+        providers = _provider_configuration()
         hidden = self._hidden_speculative_waits()
         ordered = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         reading = replace(gate.queue_read_from_pass(self.last_inputs, self.last_policy, self.last_result),
@@ -5634,8 +5692,14 @@ class AdmissionServer:
             took_place = took_places.get(owner, "")
             row_id = row.get("move_id", "")
             restored = row_id in hidden
+            request = routed.get(row_id)
             if path in local and not restored:
-                visible.append(replace(local[path], took_place=took_place) if took_place else local[path])
+                step = local[path]
+                aws = self._aws_gate_refusal(request.episode if request is not None else "", step.gate_targets,
+                                             providers, slots_used)
+                if took_place or not isinstance(aws, records.NoAwsGateRefusal):
+                    step = replace(step, took_place=took_place, aws_gate_refusal=aws)
+                visible.append(step)
                 continue
             if restored:
                 visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
@@ -5646,7 +5710,6 @@ class AdmissionServer:
                     job=row.get("job", GATE_JOB_NOT_RECORDED), what=row.get("what", ""),
                     gate_targets=row.get("gate_targets")))
                 continue
-            request = routed.get(row_id)
             candidates = self.placement_eligibility.get(request.episode, ()) if request is not None else ()
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
@@ -5663,7 +5726,10 @@ class AdmissionServer:
                 placement_candidates=candidates if "gate_targets" in row else (),
                 gate_targets=row.get("gate_targets"),
                 speculative_copy=request is not None and isinstance(request.purpose, placement.SpeculativeCopy),
-                took_place=took_place, what=row.get("what", "")))
+                took_place=took_place, what=row.get("what", ""),
+                aws_gate_refusal=(self._aws_gate_refusal(request.episode, row.get("gate_targets"), providers, slots_used)
+                                  if request is not None and isinstance(reason, records.HomeHeld)
+                                  else records.NoAwsGateRefusal())))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
         reading = self._placement_reading(self._placement_wait_reading(reading, routed))
         positions = wait_positions(reading)
@@ -5671,14 +5737,14 @@ class AdmissionServer:
         reading = replace(reading, view=replace(reading.view, move_line=move_line))
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
-        reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
+        reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud, slots_used),
                           held_places=numbered_kept(self.held_places, move_line))
         occupancy = self._local_occupancy(self.last_inputs)
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
         view_bytes = wire.encode_reply(view).encode()
         waits = self.published.placement_waits if isinstance(self.published, PublishedReplies) else {}
-        return PublishedReplies(view, explain, positions, waits, view_bytes)
+        return PublishedReplies(view, explain, positions, waits, view_bytes, slots_used, providers)
 
     def _publish_replies(self, published: PublishedReplies | NoPass, *,
                          placement_keys: PlacementEvidenceKeys | None = None) -> None:
@@ -5831,12 +5897,12 @@ class AdmissionServer:
     def _wait_snapshot(self, waiting: WaitingAdmission, decision: records.AdmissionDecision,
                        inputs: records.QueueInputs, config: records.MemoryConfig,
                        reason: records.WaitReason, holder: WaitHolder, head_label: str,
-                       head_need: int, blocker_phrase: str) -> AdmissionWaitSnapshot:
+                       head_need: int, blocker_phrase: str, aws: records.AwsGateRefusal) -> AdmissionWaitSnapshot:
         return AdmissionWaitSnapshot(decision, waiting.request.profile.peak, inputs.running,
             inputs.host.available if isinstance(inputs.host, records.HostMemory) else 0,
             waiting.request.profile.repo, waiting.request.profile.step, config.policy, config.diagnostics,
             head_need if not isinstance(decision.order_hold, records.NoOrderHold) else 0, head_label, reason, holder,
-            blocker_phrase=blocker_phrase)
+            blocker_phrase=blocker_phrase, aws_gate_refusal=aws)
 
     def _drain_lifecycle(self) -> None:
         """Publish saved lifecycle facts after each durable state transition."""
@@ -5856,6 +5922,8 @@ class AdmissionServer:
                     event["passed"] = pending.passed
                 if (memory_fit := pending.memory_fit) is not None:
                     event.update(room=memory_fit.room, loan=memory_fit.loan, fit=memory_fit.fit)
+                if not isinstance(pending.aws_gate_refusal, records.NoAwsGateRefusal):
+                    event["aws_gate_state"] = records.aws_gate_state_text(pending.aws_gate_refusal)
                 gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
                 self.fault("after_admitted_append")
             else:
@@ -5971,12 +6039,13 @@ class AdmissionServer:
                 f"{older.run.pid}:{older.run.start_time} for {older.repository} on {self.host}")
 
     def _admit(self, waiters: list[WaitingAdmission], config: records.MemoryConfig, share_percent: int, *,
-               cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
+               cargo_folder: placement.CargoFolder | placement.NoCargoFolder, slots_used: int,
                verify_slots: Mapping[str, VerifyRunSlot], room: int | None = None, loan: int | None = None) -> None:
         now = self.clock.now()
         prepared = [self._prepare_admission(waiting, now, config, share_percent, cargo_folder) for waiting in waiters]
         replies: list[wire.Admitted | wire.LaunchAdmitted] = []
         gap_starts: list[str] = []
+        providers = _provider_configuration()
         for waiting, admission in zip(waiters, prepared, strict=True):
             request = waiting.request
             if isinstance(admission, wire.LaunchAdmitted):
@@ -5995,9 +6064,11 @@ class AdmissionServer:
                 memory_fit = None
                 if room is not None and loan is not None:
                     memory_fit = AdmissionFit(room, loan, "free" if admission.need <= room - loan else "loan")
+                aws = (self._aws_gate_refusal(request.episode, request.identity.gate_targets, providers, slots_used)
+                       if isinstance(admission.place, wire.LocalPlace) else records.NoAwsGateRefusal())
                 self.lifecycle_outbox = (*self.lifecycle_outbox, PendingAdmission(request.episode, source,
                     isinstance(candidate, gate.QueuedHead) and records.waiter_owner(candidate.waiter) == started,
-                    max(0.0, now - waiting.row["since"]), passed, memory_fit))
+                    max(0.0, now - waiting.row["since"]), passed, memory_fit, aws))
                 if (line := self._gate_gap_start(admission, now)) is not None:
                     gap_starts.append(line)
                 self._save_gate_rank(admission, waiting.row.get("move_id", ""))
@@ -7854,7 +7925,8 @@ done
                                   and attempt.retry == placement.DoNotRetry(placement.HANA_IMAGE_STALE)
                                   for attempt in self.assignments.values()))
         owner = records.run_owner(request.owner.pid, request.owner.start_time)
-        position = self.published.wait_positions.get(owner, 0) if isinstance(self.published, PublishedReplies) else 0
+        published = self.published
+        position = published.wait_positions.get(owner, 0) if isinstance(published, PublishedReplies) else 0
         guest_waiting = False
         for key, guest in self.assignments.items():
             if guest.assignment.episode != request.episode or not is_mac_linux_guest(guest.assignment.destination):
@@ -7998,8 +8070,13 @@ done
                 holder = self.provider_hold_holders.get(request.episode, {}).get(
                     candidate.destination, placement.ResourceHolderUnknown())
             assert isinstance(candidate.eligibility, placement.TemporaryExclusion)
+            aws = (self._aws_gate_refusal(request.episode, request.identity.gate_targets,
+                                         published.providers, published.cloud_slots_used)
+                   if candidate.destination.provider == "local" and isinstance(published, PublishedReplies)
+                   else records.NoAwsGateRefusal())
             return wire.PlacementWait(request.episode, request.since, position, reading,
-                wire.PlacementResourceWait(candidate.destination.target, candidate.eligibility.reason, holder), diagnostics, disk_exclusions, retry_notices)
+                wire.PlacementResourceWait(candidate.destination.target, candidate.eligibility.reason, holder,
+                                           aws_gate_refusal=aws), diagnostics, disk_exclusions, retry_notices)
         if isinstance(wait, wire.Wait):
             return wire.PlacementWait(request.episode, request.since, position,
                 reading, wait, diagnostics, disk_exclusions, retry_notices)

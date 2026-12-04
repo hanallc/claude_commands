@@ -6934,6 +6934,91 @@ const refresh = createPageRefresh(tick);
         row = cast(memory_feed.MemoryWaitRow, page["waiters"][0])
         self.assertEqual(row["why"], "2 of 2 claude_commands runs on natedev")
 
+    def aws_state_during_local_gate(self, mode: Literal["full", "off", "local"]
+                                   ) -> tuple[str, str, dict[str, object]]:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, placement_request, publish_candidate, register_scaler,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=8)
+            path = fixture.root / "build_admission.conf"
+            host = conf.host_key_name(fixture.server.host)
+            with path.open("a") as settings:
+                _ = settings.write(f"\nmax_runs.{host}.claude_commands=1\nmax_runs.exempt_unit=natemerge\n")
+            scaler = register_scaler(fixture)
+            _ = write_config_fixture(fixture.root / "cloud_gate.conf",
+                f"enabled={'off' if mode == 'off' else 'on'}\n# whole: 1..\nslots=1\n")
+            for _slot in range(8):
+                cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+                _ = only_admitted(fixture.server.handle_request(cloud))
+            blocker = fixture.request(step="test-affected")
+            blocker = replace(blocker, profile=replace(blocker.profile, repo="claude_commands"))
+            grant = only_admitted(fixture.server.handle_request(blocker))
+            fixture.allow_next_start()
+
+            request = placement_request(fixture)
+            assert isinstance(request.profile, admission_records.StepProfile)
+            local = local_candidate(fixture)
+            exclusions = (("aws", placement.CLOUD_GATE_OFF_REASON if mode == "off"
+                           else placement.GATE_CALLER_EXCLUSION),)
+            candidates = (scaler, local) if mode == "full" else (local,)
+            request = replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
+                constraints=replace(request.constraints, candidates=candidates),
+                identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
+                    gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
+                        () if mode == "full" else exclusions, caller_supplied=mode == "local")))
+            if mode == "full":
+                _ = publish_candidate(fixture, request)
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
+            reason = reply.wait.reason
+            self.assertEqual(reason.cause if isinstance(reason, admission_records.HeadAdmissionStatus) else reason,
+                admission_records.RunLimitWait(1, 1, "claude_commands", fixture.server.host))
+            output = io.StringIO()
+            with redirect_stderr(output):
+                admission_client.WaitOutput()(reply.wait, since=reply.since)
+            published = queue_snapshot.read_view_snapshot(fixture.state_dir)
+
+            fixture.release(grant)
+            fixture.allow_next_start()
+            answer, = fixture.connect(request).replies()
+            assert isinstance(answer, wire.LocalPlacementGranted), answer
+            self.assertEqual(answer.assignment.destination.target, "natedev")
+            with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
+                event, = (row for row in gate.queue_times_backward(stream)
+                    if row.get("kind") == "admitted" and row.get("reservation_id") == answer.grant.reservation)
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published):
+            page = memory_feed.reading()
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        _, table = self.render_assignment_table(payload)
+        return output.getvalue().strip(), table, event
+
+    def test_aws_full_is_named_when_a_gate_waits_and_starts_on_natedev(self) -> None:
+        line, table, event = self.aws_state_during_local_gate("full")
+        detail = "AWS claude_commands: 8 of 8"
+        self.assertIn(f"; {detail};", line)
+        self.assertIn(detail, table)
+        self.assertEqual(event["aws_gate_state"], detail)
+
+    def test_aws_off_is_named_when_a_gate_waits_on_natedev(self) -> None:
+        line, table, event = self.aws_state_during_local_gate("off")
+        detail = "AWS: off"
+        self.assertIn(f"; {detail};", line)
+        self.assertIn(detail, table)
+        self.assertEqual(event["aws_gate_state"], detail)
+
+    def test_only_a_gate_that_allows_aws_reports_its_full_limit(self) -> None:
+        local_line, local_table, local_event = self.aws_state_during_local_gate("local")
+        aws_line, aws_table, aws_event = self.aws_state_during_local_gate("full")
+        detail = "AWS claude_commands: 8 of 8"
+        self.assertNotIn("AWS", local_line)
+        self.assertNotIn(detail, local_table)
+        self.assertNotIn("aws_gate_state", local_event)
+        self.assertIn(detail, aws_line)
+        self.assertIn(detail, aws_table)
+        self.assertEqual(aws_event["aws_gate_state"], detail)
+
     def test_mac_idle_alert_reaches_the_feed_and_clears_with_the_watch_state(self) -> None:
         _ = write_config_fixture(self.root / "mac_test.conf", "stale_seconds=300\n")
         _ = write_idle_config(self.root)
