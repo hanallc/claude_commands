@@ -21,7 +21,7 @@ from scripts.agents import shutdown
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
 from scripts.production import staff
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
@@ -680,13 +680,6 @@ def _account_login_title(login: str) -> str:
     return login or fallback
 
 
-def _credit_switch(label: str, on: bool) -> str:
-    label = html.escape(label, quote=True)
-    checked = "true" if on else "false"
-    return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
-            f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
-
-
 def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
     if isinstance(credits, agent_accounts.NoClaudeCreditReading):
         return "—"
@@ -969,7 +962,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
-        enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
+        enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
+                    binding=setting_controls.SwitchData(setting_controls.SwitchHook.CREDIT_ACCOUNT, label))
+                   if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
@@ -1129,15 +1124,19 @@ def _role_pause_switch(role: str, order: shutdown.RoleOrder | None, available: b
                     and (incomplete or role == order.role and bool(order.incomplete_roles)))
     label = ("Resume incomplete" if retry_resume else "Pause incomplete") if incomplete or retry_resume else ""
     title = f"Paused with {paused_role}" if inherited else "" if available else "The studio role order is unavailable."
-    state = (' disabled' if inherited or not available else "") + (' data-inherited' if inherited else "")
-    if title:
-        state += f' title="{title}"'
     resume = paused or retry_resume
-    message = html.escape(shutdown.studio_role_message("resume" if resume else "pause", role), quote=True)
-    return _cell('<button type="button" class="credit-switch role-pause-switch" role="switch" '
-                 + f'aria-checked="{str(resume).lower()}" aria-label="Pause {role}"{state} '
-                 + f'data-role-order-message="{message}" '
-                 + f'data-role-pause-request="{role}" aria-haspopup="dialog" aria-controls="role-pause-confirm"></button>'
+    attributes: dict[str, str | None] = {
+        "data-role-order-message": shutdown.studio_role_message("resume" if resume else "pause", role),
+        "aria-haspopup": "dialog",
+        "aria-controls": "role-pause-confirm",
+    }
+    if inherited:
+        attributes["data-inherited"] = None
+    if title:
+        attributes["title"] = title
+    return _cell(setting_controls.switch(f"Pause {role}", on=resume, disabled=inherited or not available,
+                 binding=setting_controls.SwitchData(setting_controls.SwitchHook.ROLE_PAUSE_REQUEST, role),
+                 attributes=attributes)
                  + (f'<span class="role-order-incomplete">{label}</span>' if label else ""))
 
 
@@ -2009,7 +2008,7 @@ def main() -> int:
     return 0
 
 
-STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + """
+STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
@@ -2147,17 +2146,8 @@ color-mix(in srgb,var(--room) 75%,var(--ink)));
 .weekly-reset-ready{color:var(--reset-green)}
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}
-.credit-switch{position:relative;width:30px;height:16px;padding:0;border:0;border-radius:999px;
-vertical-align:middle;background:var(--ink-3);cursor:pointer}
-.credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
-background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
-.credit-switch[aria-checked=true]{background:var(--accent)}
-.credit-switch[aria-checked=true]::before{transform:translateX(14px)}
-.credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.credit-switch:disabled{cursor:wait}
-.role-pause-switch:disabled{cursor:default}
-.role-pause-switch[data-inherited]{opacity:.55}
-@media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
+button.setting-switch[data-role-pause-request]:disabled{opacity:1;cursor:default}
+button.setting-switch[data-role-pause-request][data-inherited]{opacity:.55}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;
