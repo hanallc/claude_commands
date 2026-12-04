@@ -5057,7 +5057,9 @@ class AdmissionServer:
 
     def _send_local_waits(self, published: PublishedReplies, inputs: records.QueueInputs,
                           result: gate.PassResult, config: records.MemoryConfig) -> None:
-        waiting_steps = published.view.reading.view.waiting
+        reading = published.view.reading
+        waiting_steps = reading.view.waiting
+        blocker_places = reading.blocker_places()
         positions = published.wait_positions
         waiters = {records.waiter_owner(waiting.row): waiting for waiting in self.waiters.values()}
         decisions = {entry.owner: entry for entry in result.rows}
@@ -5090,9 +5092,11 @@ class AdmissionServer:
             if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead):
                 blocker_owner = records.waiter_owner(order.waiter)
                 if blocker_owner in waiters and (blocker := decisions.get(blocker_owner)) is not None:
-                    if blocker_position := positions.get(blocker_owner):
+                    blocker_position = positions.get(blocker_owner, records.BLOCKER_EVIDENCE_UNAVAILABLE)
+                    if isinstance(blocker_position, int):
                         text = f"behind #{blocker_position}"
-                    blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps)
+                    blocker_phrase = records.blocking_wait_phrase(blocker.reason, waiting_steps,
+                        follower_place=blocker_position, blocker_places=blocker_places)
                     if text == "behind #1" and blocker_phrase == records.FREE_MEMORY_WAIT:
                         blocker_phrase = ""
             reply = wire.Wait(reason, position, label, text,
