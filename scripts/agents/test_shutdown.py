@@ -25,7 +25,7 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, git_exclude, waiting_rows
+from scripts.lib import atomic_file, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, sessions
@@ -111,7 +111,8 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         ):
             with self.subTest(branch=branch):
                 retiring = shutdown.RetiringUnit(production, unit.name, target, branch, unit)
-                with redirect_stderr(io.StringIO()) as notices:
+                with (redirect_stderr(io.StringIO()) as notices,
+                      patch.object(finished_output, "submit_unused_folder_sweep") as submit):
                     checked = shutdown.retirement_check(retiring, settings=settings)
                     if kept:
                         with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
@@ -120,6 +121,9 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                         self.assertEqual(shutdown.retirement_remove(retiring, checked, settings=settings), [])
                 if kept:
                     self.assertEqual(notices.getvalue(), "")
+                    submit.assert_not_called()
+                else:
+                    submit.assert_called_once_with(production.checkout)
                 self.assertEqual(target.exists(), kept)
                 self.assertEqual(bool(self.git("branch", "--list", branch)), kept)
                 self.assertEqual(bool(self.git("ls-remote", "--heads", "origin", branch)), keep_origin)
