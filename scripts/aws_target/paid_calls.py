@@ -1,11 +1,14 @@
-"""Count the paid S3 requests that natedev makes in each UTC day (List 947).
+"""Count paid S3 and Cost Explorer requests in each UTC day (List 947).
 
 Each counted request adds one byte to the file of its UTC day, so the file size is the count.
 The folder keeps today and the day before. The box writes S3 from its own side; those requests are not counted.
-A count failure never stops the AWS call.
+An S3 count failure never stops the AWS call.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 import os
 from pathlib import Path
@@ -13,6 +16,31 @@ import sys
 
 # S3 bills each request except a delete and a stopped multipart upload.
 FREE_S3_OPERATIONS = ('delete-', 'abort-multipart-upload')
+
+
+class CostExplorerAttempts:
+    """Reserve each CLI attempt against the ledger for this Cost Explorer read."""
+
+    def __init__(self, reserve: Callable[[bool], None]) -> None:
+        self._reserve: Callable[[bool], None] = reserve
+        self.count: int = 0
+
+    def start(self) -> None:
+        self._reserve(self.count == 0)
+        self.count += 1
+
+
+cost_explorer_attempts: ContextVar[CostExplorerAttempts | None] = ContextVar('cost_explorer_attempts', default=None)
+
+
+@contextmanager
+def count_cost_explorer_attempts(reserve: Callable[[bool], None]) -> Generator[CostExplorerAttempts]:
+    attempts = CostExplorerAttempts(reserve)
+    token = cost_explorer_attempts.set(attempts)
+    try:
+        yield attempts
+    finally:
+        cost_explorer_attempts.reset(token)
 
 
 def count_folder() -> Path:

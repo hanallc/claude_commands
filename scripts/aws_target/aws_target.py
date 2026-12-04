@@ -32,11 +32,11 @@ from typing import Literal, cast, final
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_spend, key_refusal, ledger, machines, price_days, quota_requests, run_cost
+from scripts.aws_target import hana_spend, key_refusal, ledger, machines, paid_calls, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
 from scripts.aws_target.config import (
-    AwsOff, AwsOn, MeasurementUnavailable, aws_switch, default_gate_types,
+    AwsOff, AwsOn, MeasurementUnavailable, aws_switch, default_gate_types, read_settings,
 )
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
@@ -763,6 +763,9 @@ class AccountRefresh:
                            ) -> subprocess.CompletedProcess[str]:
         remaining = min(timeout, _account_refresh_seconds_left())
         if remaining <= 0:
+            attempts = paid_calls.cost_explorer_attempts.get()
+            if attempts is not None:
+                attempts.count -= 1
             raise _CostReadNotStarted(arguments, timeout)
         return self.execute(arguments, capture_output=capture_output, text=text, timeout=remaining, check=check, env=env)
 
@@ -770,11 +773,15 @@ class AccountRefresh:
                         request_clock: Callable[[], float] | Literal['use supplied time'] = 'use supplied time'
                         ) -> ledger.ChargeRead | MeasurementUnavailable:
         """Use the request clock when the caller supplies one."""
+        settings = read_settings(self.settings_path)
 
         def fetch(start: int, end: int, request_at: int, read_usd: Decimal) -> tuple[ledger.ChargeRead, ...] | None:
             try:
                 return fetch_account_charges(api, start, end, request_at, read_usd)
             except _CostReadNotStarted:
+                attempts = paid_calls.cost_explorer_attempts.get()
+                if attempts is not None and attempts.count:
+                    raise
                 return None
             except Exception as error:
                 code = refused_key_code(error)
@@ -784,7 +791,8 @@ class AccountRefresh:
 
         clock = request_clock if callable(request_clock) else lambda: now
         return ledger.CostLedger(self.directory).refresh_account_charges(self.settings_path, now,
-            clock=clock, fetch=fetch, seconds_left=_account_refresh_seconds_left)
+            clock=clock, fetch=fetch, seconds_left=_account_refresh_seconds_left,
+            settings=settings, request_clock=request_clock if callable(request_clock) else self.clock)
 
 
 def refused_key_code(error: Exception) -> str:

@@ -21,6 +21,9 @@ from typing import Protocol, cast, final, get_args
 from scripts.aws_target import ledger, paid_calls
 
 
+COST_EXPLORER_READ = ('ce', 'get-cost-and-usage')
+
+
 class AwsExecutor(Protocol):
     def __call__(self, arguments: Sequence[str], *, capture_output: bool, text: bool,
                  timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]: ...
@@ -204,10 +207,38 @@ def _classic_s3_config(argv: list[str], env: dict[str, str]) -> RawConfigParser:
     return config
 
 
+def _run_counted_cost_explorer(argv: list[str], attempts: paid_calls.CostExplorerAttempts, *,
+                               capture_output: bool, text: bool, timeout: float, check: bool,
+                               env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pipe = subprocess.PIPE if capture_output else None
+    try:
+        child: subprocess.Popen[str] = subprocess.Popen(argv, stdout=pipe, stderr=pipe, text=text, env=env)
+    except BaseException:
+        attempts.count -= 1
+        raise
+    with child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            child.kill()
+            raise
+        result = subprocess.CompletedProcess(argv, child.wait(), stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
     argv = command_arguments(arguments)
+    if command == COST_EXPLORER_READ:
+        env = dict(os.environ if env is None else env, AWS_MAX_ATTEMPTS='1')
+        if '--no-paginate' not in argv:
+            argv.append('--no-paginate')
+        if (attempts := paid_calls.cost_explorer_attempts.get()) is not None and attempts.count:
+            return _run_counted_cost_explorer(argv, attempts, capture_output=capture_output, text=text,
+                                              timeout=timeout, check=check, env=env)
     if command is None or (command[0] != 's3api' and command != ('s3', 'cp')):
         return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
     # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.
@@ -281,6 +312,26 @@ class AwsCli:
         return self if region == self.region else AwsCli(self.profile, region, self.timeout_s, self.execute)
 
     def _run(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
+        attempts = paid_calls.cost_explorer_attempts.get() if (service, operation) == COST_EXPLORER_READ else None
+        if attempts is not None:
+            attempts.start()
+            started_attempt = attempts.count
+            try:
+                return self._run_once(service, operation, arguments, timeout_s)
+            except AwsUnavailable as error:
+                code = aws_error_code(error, allow_status=True, operation='GetCostAndUsage')
+                if not (code in ('LimitExceededException', 'RequestLimitExceeded', 'InternalError',
+                                 'InternalFailure', 'ServiceUnavailable', '429')
+                        or code.startswith(('Throttl', 'TooManyRequests', 'RequestTimeout'))
+                        or len(code) == 3 and code.startswith('5') and code.isdecimal()):
+                    raise
+            except subprocess.TimeoutExpired:
+                if attempts.count < started_attempt:
+                    raise
+            attempts.start()
+        return self._run_once(service, operation, arguments, timeout_s)
+
+    def _run_once(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
         result = self.execute(['aws', '--profile', self.profile, '--region', self.region,
                                service, operation, *arguments, '--output', 'json'], capture_output=True, text=True,
                               timeout=timeout_s, check=False)

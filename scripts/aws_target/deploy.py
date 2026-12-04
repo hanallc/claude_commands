@@ -174,11 +174,13 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            if isinstance(error, ledger.CostExplorerDailyLimit):
-                code = 'not run. The Cost Explorer daily read limit is reached'
-                advice = str(error)
+            cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
+            if isinstance(cause, ledger.CostExplorerDailyLimit):
+                code = 'The Cost Explorer daily read limit is reached'
+                if not isinstance(cause, ledger.CostExplorerReadStoppedAtLimit):
+                    code = 'not run. ' + code
+                advice = str(cause)
             else:
-                cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
                 code = aws_error_code(cause, allow_status=show_codes) if isinstance(cause, AwsUnavailable) else ''
                 code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL

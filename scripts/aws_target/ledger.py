@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
@@ -27,11 +27,11 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.lib import atomic_file, conf, machines, process_start, user_zone
 from scripts.alerts import active, switch
-from scripts.aws_target import hana_result, machines as aws_machines, remote
+from scripts.aws_target import hana_result, machines as aws_machines, paid_calls, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
     AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings,
@@ -808,6 +808,12 @@ class CostReconciliation:
     source: str
     query_usd: Decimal = Decimal(0)
     established_days: tuple[EstablishedDayCost, ...] = field(default=(), compare=False)
+    request_fees_usd: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ReconciliationWithBilledRequests(CostReconciliation):
+    billed_request_usd: Decimal
 
 
 @dataclass(frozen=True)
@@ -830,6 +836,7 @@ class ChargeRead:
     usage_types: tuple[UsageTypeCost, ...] = ()
     provisional: bool = True
     account_bill: bool = True
+    request_fees_usd: Decimal = Decimal(0)
 
     @property
     def difference_usd(self) -> Decimal:
@@ -838,18 +845,35 @@ class ChargeRead:
 
 @dataclass(frozen=True)
 class ChargeReadFailure:
-    """A Cost Explorer read that failed. The pages AWS answered still count in the daily spend."""
+    """A failed Cost Explorer read and the fees for its attempts."""
     at: int
     reason: str
     query_usd: Decimal
+    request_fees_usd: Decimal = Decimal(0)
 
 
 class ChargeReadError(ValueError):
-    """A Cost Explorer read failed after AWS answered pages that cost query_usd."""
+    """A failed Cost Explorer read with a known fee."""
 
     def __init__(self, reason: str, query_usd: Decimal) -> None:
         super().__init__(reason)
         self.query_usd: Decimal = query_usd
+
+
+@dataclass(frozen=True)
+class CostExplorerProbeFee:
+    """The fee from a setup probe saved before fees moved to the request records."""
+
+    at: int
+    usd: Decimal
+
+
+@dataclass(frozen=True)
+class CostExplorerRequestFee:
+    """The fee saved when the ledger reserves a Cost Explorer request."""
+
+    at: int
+    usd: Decimal
 
 
 class CostExplorerDailyLimit(ValueError):
@@ -857,6 +881,20 @@ class CostExplorerDailyLimit(ValueError):
         reset = datetime.fromtimestamp(reset_at, UTC)
         super().__init__(f'Cost Explorer reached its daily read limit ({limit}). '
                          + f'The limit resets at {reset:%Y-%m-%d %H:%M} UTC.')
+
+
+class CostExplorerReadStoppedAtLimit(CostExplorerDailyLimit):
+    """The cap stopped a read after at least one request started."""
+
+
+class _CostExplorerReadDeferred(Exception):
+    """The tick cannot start the read."""
+
+
+class FirstCostExplorerRequest(Enum):
+    RESERVE_AT_SEND = 'reserve at send'
+    SLOT_RESERVED = 'slot reserved'
+    FEE_RESERVED = 'slot and fee reserved'
 
 
 class InvalidChargeFilePolicy(Enum):
@@ -869,6 +907,11 @@ class CompleteDayAmount:
     start: int
     end: int
     usd: Decimal
+
+
+@dataclass(frozen=True)
+class _CompleteDayWithBilledRequests(CompleteDayAmount):
+    billed_request_usd: Decimal
 
 
 @dataclass(frozen=True)
@@ -1098,10 +1141,12 @@ class LedgerEvidence:
     gate_quota_refusals: list[GateQuotaRefusal] = field(default_factory=list)
     unstarted_hana_generations: frozenset[int] = frozenset()
     charge_read_failures: list[ChargeReadFailure] = field(default_factory=list)
+    cost_explorer_probe_fees: list[CostExplorerProbeFee] = field(default_factory=list)
+    cost_explorer_request_fees: list[CostExplorerRequestFee] = field(default_factory=list)
     charge_read_notice: ChargeReadNotice = NoChargeReadNotice()
     # A missing UTC day has no cap notice.
     charge_read_limit_notices: dict[int, ChargeReadLimitPending | ChargeReadNoticeDelivered] = field(default_factory=dict)
-    # The start time of each Cost Explorer read in the current UTC day, good or failed.
+    # The reservation time of each Cost Explorer request in the current UTC day.
     cost_explorer_reads: list[int] = field(default_factory=list)
     gpu_closure_copies: list[GpuClosureCopy] = field(default_factory=list)
 
@@ -1350,6 +1395,18 @@ class _LedgerRows:
     reservations: dict[str, tuple[str, GateReservation]] = field(default_factory=dict)
 
 
+def _decode_reconciliation(row: dict[str, object]) -> CostReconciliation:
+    established_days = tuple(EstablishedDayCost(date.fromisoformat(text(day, 'day')).isoformat(), money(text(day, 'usd')))
+                             for day in rows(row, 'established_days')) if 'established_days' in row else ()
+    values = (instant(row, 'at'), instant(row, 'period_start'), instant(row, 'period_end'),
+              conf.decimal(text(row, 'usd')), text(row, 'source'), money(str(row.get('query_usd', '0'))),
+              established_days, money(str(row.get('request_fees_usd', '0'))))
+    billed_request_usd = money(str(row.get('billed_request_usd', '0')))
+    if billed_request_usd:
+        return _ReconciliationWithBilledRequests(*values, billed_request_usd=billed_request_usd)
+    return CostReconciliation(*values)
+
+
 def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> LedgerEvidence:
     if row.get("version") not in (1, LEDGER_VERSION):
         raise LedgerUnavailable("unsupported ledger version")
@@ -1373,11 +1430,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         [ResourceInventory(instant(r, "at"), tuple(PricedResource(text(p, "name"), money(text(p, "usd_per_month")))
                                                  for p in rows(r, "resources")), text(r, "source"), r.get("builder_removed") is True)
          for r in rows(row, "inventories")],
-        [CostReconciliation(instant(r, "at"), instant(r, "period_start"), instant(r, "period_end"),
-                            conf.decimal(text(r, "usd")), text(r, "source"), money(str(r.get("query_usd", "0"))),
-                            tuple(EstablishedDayCost(date.fromisoformat(text(d, "day")).isoformat(), money(text(d, "usd")))
-                                  for d in rows(r, "established_days")) if "established_days" in r else ())
-         for r in rows(row, "reconciliations")],
+        [_decode_reconciliation(r) for r in rows(row, 'reconciliations')],
         _decode_limit_events(row),
         instant(row, "price_refresh_at"), mapping(row["decision"]),
         instant(row, "charge_refresh_at") if "charge_refresh_at" in row else 0)
@@ -1523,8 +1576,16 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         if len({r.copy_id for r in copies}) != len(copies):
             raise LedgerUnavailable('duplicate GPU closure copy')
     if 'charge_read_failures' in row:
-        evidence.charge_read_failures = [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
-                                         for item in rows(row, 'charge_read_failures')]
+        evidence.charge_read_failures = [
+            ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')),
+                              money(str(item.get('request_fees_usd', '0'))))
+            for item in rows(row, 'charge_read_failures')]
+    if 'cost_explorer_probe_fees' in row:
+        evidence.cost_explorer_probe_fees = [CostExplorerProbeFee(instant(item, 'at'), money(text(item, 'usd')))
+                                             for item in rows(row, 'cost_explorer_probe_fees')]
+    if 'cost_explorer_request_fees' in row:
+        evidence.cost_explorer_request_fees = [CostExplorerRequestFee(instant(item, 'at'), money(text(item, 'usd')))
+                                               for item in rows(row, 'cost_explorer_request_fees')]
     if 'charge_read_notice' in row:
         if row['charge_read_notice'] is not None:
             notice = mapping(row['charge_read_notice'])
@@ -1621,6 +1682,9 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
                         for r in state.inventories],
         "reconciliations": [{"at": r.at, "period_start": r.period_start, "period_end": r.period_end,
                              "usd": str(r.usd), "source": r.source, "query_usd": str(r.query_usd),
+                             **({"request_fees_usd": str(r.request_fees_usd)} if r.request_fees_usd else {}),
+                             **({"billed_request_usd": str(r.billed_request_usd)}
+                                if isinstance(r, _ReconciliationWithBilledRequests) else {}),
                              "established_days": [{"day": d.day, "usd": str(d.usd)} for d in r.established_days]}
                             for r in state.reconciliations],
         "events": [{"event_id": r.event_id, "at": r.at, "period": r.period, "estimate_usd": str(r.estimate_usd),
@@ -1646,9 +1710,14 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
             {'region': row.pool.region, 'quota_class': row.pool.quota_class.value,
              'live_vcpus_at_refusal': row.live_vcpus_at_refusal, 'at': row.at} for row in state.gate_quota_refusals]}
            if state.gate_quota_refusals else {}),
-        **({'charge_read_failures': [{'at': row.at, 'reason': row.reason, 'query_usd': str(row.query_usd)}
+        **({'charge_read_failures': [{'at': row.at, 'reason': row.reason, 'query_usd': str(row.query_usd),
+                                     **({'request_fees_usd': str(row.request_fees_usd)} if row.request_fees_usd else {})}
                                      for row in state.charge_read_failures]}
            if state.charge_read_failures else {}),
+        **({'cost_explorer_probe_fees': [{'at': row.at, 'usd': str(row.usd)} for row in state.cost_explorer_probe_fees]}
+           if state.cost_explorer_probe_fees else {}),
+        **({'cost_explorer_request_fees': [{'at': row.at, 'usd': str(row.usd)} for row in state.cost_explorer_request_fees]}
+           if state.cost_explorer_request_fees else {}),
         **({'charge_read_notice': None if isinstance(notice, NoChargeReadNotice) else {
             'at': notice.at, 'delivery': 'pending' if isinstance(notice, ChargeReadNoticePending) else 'delivered',
             **({'sent_to': notice.sent_to} if isinstance(notice, ChargeReadNoticeDelivered) and notice.sent_to else {})}}
@@ -1742,22 +1811,25 @@ def _charge_window(state: LedgerEvidence, now: int, window_start: int
     return window_start, [r for r in state.reconciliations if r.period_end > window_start and r.period_start < now]
 
 
-def _explorer_charges(state: LedgerEvidence, settings: SpendingSettings, window_start: int, pricing_end: int,
-                      inventory_at: int, readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
-    interval = settings.cost_explorer_interval_seconds
-    # The next scheduled read follows the last read, good or failed.
-    last_read = state.last_cost_read_at()
-    origin = last_read + interval if last_read else inventory_at
-    first_read = origin + max(0, (window_start - origin + interval - 1) // interval) * interval
-    for at in range(first_read, pricing_end, interval):
-        yield ChargedInterval(at, at, settings.cost_explorer_read_usd, "scheduled Cost Explorer read", "explorer")
+_COST_EXPLORER_REQUEST_SOURCE = 'Cost Explorer request'
+
+
+def _explorer_charges(state: LedgerEvidence, window_start: int, pricing_end: int,
+                      readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
     if state.charge_refresh_at:
         for reading in readings:
-            yield ChargedInterval(reading.period_start, reading.period_start, reading.query_usd,
-                                             "confirmed Cost Explorer read", "explorer")
+            legacy_fee = reading.query_usd - reading.request_fees_usd
+            yield ChargedInterval(reading.period_start, reading.period_start, legacy_fee,
+                                  "confirmed Cost Explorer read", "explorer")
     for failure in state.charge_read_failures:
-        if failure.query_usd:
-            yield ChargedInterval(failure.at, failure.at, failure.query_usd, "failed Cost Explorer read", "explorer")
+        legacy_fee = failure.query_usd - failure.request_fees_usd
+        if legacy_fee:
+            yield ChargedInterval(failure.at, failure.at, legacy_fee, "failed Cost Explorer read", "explorer")
+    for probe in state.cost_explorer_probe_fees:
+        yield ChargedInterval(probe.at, probe.at, probe.usd, "Cost Explorer setup probe", "explorer")
+    for request in state.cost_explorer_request_fees:
+        if request.usd and window_start <= request.at <= pricing_end:
+            yield ChargedInterval(request.at, request.at, request.usd, _COST_EXPLORER_REQUEST_SOURCE, "explorer")
 
 
 def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
@@ -1863,22 +1935,28 @@ def _charges(state: LedgerEvidence, settings: SpendingSettings, now: int, *,
                 intervals.append(replace(charge, start=left, end=right, usd=_overlap(charge, left, right)))
     intervals.extend(charge for row in state.gpu_closure_copies for charge in row.charge(pricing_end, reserve=False)
                      if charge.start >= window_start)
-    intervals.extend(_explorer_charges(state, settings, window_start, pricing_end, inventories[0].at, relevant_readings))
+    intervals.extend(_explorer_charges(state, window_start, pricing_end, relevant_readings))
     established_reconciliations: list[CostReconciliation] = []
     for reading in relevant_readings:
         if reading.period_end <= reading.period_start:
             raise LedgerUnavailable("invalid Cost Explorer period")
         estimated = period_cost((r for r in intervals if r.kind != "explorer"), reading.period_start, reading.period_end)
         extra = max(Decimal(0), reading.usd - estimated)
+        covered = (_covered_request_usd(reading.billed_request_usd, intervals, reading.period_start, reading.period_end)
+                   if isinstance(reading, _ReconciliationWithBilledRequests) else Decimal(0))
         established_days: list[EstablishedDayCost] = []
         previous = {d.day: d.usd for d in reading.established_days}
         for start, end in _days(reading.period_start, reading.period_end, settings.accounting_zone):
             day = datetime.fromtimestamp(start, settings.accounting_zone).date().isoformat()
             base = period_cost((r for r in intervals if r.kind != "explorer"), start, end)
-            computed = base + extra * Decimal(end - start) / Decimal(reading.period_end - reading.period_start)
+            seconds = Decimal(end - start)
+            duration = Decimal(reading.period_end - reading.period_start)
+            computed = base + extra * seconds / duration
             established = max(computed, previous.get(day, Decimal(0)))
             established_days.append(EstablishedDayCost(day, established))
-            intervals.append(ChargedInterval(start, end, established - base, reading.source, "reconciliation"))
+            # Keep the gross floor. The request intervals already carry the covered fee.
+            adjustment = max(Decimal(0), established - base - covered * seconds / duration)
+            intervals.append(ChargedInterval(start, end, adjustment, reading.source, "reconciliation"))
         established_reconciliations.append(replace(reading, established_days=tuple(established_days)))
     if window is not None or pricing_end > now:
         intervals = [replace(r, start=max(r.start, requested_start), end=min(r.end, now),
@@ -1909,7 +1987,9 @@ def costs_from_evidence(state: LedgerEvidence, settings: SpendingSettings, now: 
         hana_storage=[r for r in state.hana_storage if r.at <= pricing_end],
         unstarted_hana_generations=state.unstarted_hana_generations,
         gpu_closure_copies=state.gpu_closure_copies,
-        charge_read_failures=[r for r in state.charge_read_failures if r.at <= pricing_end])
+        charge_read_failures=[r for r in state.charge_read_failures if r.at <= pricing_end],
+        cost_explorer_probe_fees=[r for r in state.cost_explorer_probe_fees if r.at <= pricing_end],
+        cost_explorer_request_fees=state.cost_explorer_request_fees)
     return _charges(snapshot, settings, now, current_window=current_window, require_fresh=False,
                     window=window, pricing_end=pricing_end)
 
@@ -1919,6 +1999,14 @@ def period_cost(intervals: Sequence[ChargedInterval] | Iterator[ChargedInterval]
     # A charge outside the period adds zero, so the integer test skips its Decimal arithmetic.
     return sum((_overlap(charge, start, end) for charge in intervals
                 if charge.start < end and (charge.end > start or charge.start == charge.end >= start)), Decimal(0))
+
+
+def _covered_request_usd(billed_usd: Decimal, intervals: Sequence[ChargedInterval], start: int, end: int) -> Decimal:
+    if not billed_usd:
+        return Decimal(0)
+    saved_usd = period_cost((row for row in intervals if row.kind == 'explorer'
+                             and row.source == _COST_EXPLORER_REQUEST_SOURCE), start, end)
+    return min(billed_usd, saved_usd)
 
 
 def _complete_day_adjustments(complete_days: Sequence[CompleteDayAmount], intervals: Sequence[ChargedInterval],
@@ -1932,7 +2020,9 @@ def _complete_day_adjustments(complete_days: Sequence[CompleteDayAmount], interv
                  for row in open_gates}
     preserved.update(gate_charge_source(row.attempt) for row in open_gates)
     usage = tuple(row for row in intervals if row.kind != 'explorer' and row.source not in preserved)
-    return tuple((day.start, day.usd - period_cost(usage, day.start, day.end)) for day in covered)
+    return tuple((day.start, day.usd - period_cost(usage, day.start, day.end)
+                  - (_covered_request_usd(day.billed_request_usd, intervals, day.start, day.end)
+                     if isinstance(day, _CompleteDayWithBilledRequests) else Decimal(0))) for day in covered)
 
 
 def complete_day_adjustment(complete_days: Sequence[CompleteDayAmount], intervals: Sequence[ChargedInterval],
@@ -1954,7 +2044,8 @@ def _decode_charge(record: object) -> ChargeRead:
                          tuple(UsageTypeCost(text(item, 'usage_type'), conf.decimal(text(item, 'usd')),
                                              conf.decimal(str(item.get('quantity', '0'))), str(item.get('unit', '')))
                                for item in rows(row, 'usage_types')) if 'usage_types' in row else (),
-                         row.get('provisional', True) is True, row.get('excludes_credits') is True)
+                         row.get('provisional', True) is True, row.get('excludes_credits') is True,
+                         request_fees_usd=money(str(row.get('request_fees_usd', '0'))))
     if reading.period_end <= reading.period_start or reading.period_end > reading.at:
         raise LedgerUnavailable('invalid charge reconciliation')
     return reading
@@ -2117,6 +2208,7 @@ def charge_record(reading: ChargeRead) -> dict[str, object]:
     return {'day': reading.day, 'at': reading.at, 'period_start': reading.period_start,
             'period_end': reading.period_end, 'actual_usd': str(reading.actual_usd),
             'estimated_usd': str(reading.estimated_usd), 'query_usd': str(reading.query_usd),
+            **({'request_fees_usd': str(reading.request_fees_usd)} if reading.request_fees_usd else {}),
             **({'usage_types': [{'usage_type': item.usage_type, 'usd': str(item.usd),
                                 'quantity': str(item.quantity), 'unit': item.unit} for item in reading.usage_types],
                 'provisional': reading.provisional, 'excludes_credits': True} if reading.account_bill else {})}
@@ -2340,6 +2432,18 @@ def spend_group(usage_type: str) -> str:
 
 def _cost_explorer_request_usage(usage_type: str) -> bool:
     return usage_type.rsplit('-', 1)[-1] == 'APIRequest'
+
+
+def _billed_request_usd(reading: ChargeRead) -> Decimal:
+    return max(Decimal(0), sum((row.usd for row in reading.usage_types
+                                if _cost_explorer_request_usage(row.usage_type)), Decimal(0)))
+
+
+def _complete_day_amount(reading: ChargeRead) -> CompleteDayAmount:
+    values = (reading.period_start, reading.period_end, reading.actual_usd)
+    if billed := _billed_request_usd(reading):
+        return _CompleteDayWithBilledRequests(*values, billed)
+    return CompleteDayAmount(*values)
 
 
 def _run_related_usage(usage_type: str) -> bool:
@@ -2843,7 +2947,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups[spend_group(row.usage_type)] -= kept
                     groups['kept-machine compute'] += kept
             groups['other'] += bill.actual_usd - sum(groups.values(), Decimal(0))
-            include(ChargedInterval(start, end, bill.actual_usd, 'AWS bill', 'reconciliation'))
+            covered = _covered_request_usd(_billed_request_usd(bill), intervals, start, end)
+            include(ChargedInterval(start, end, bill.actual_usd - covered, 'AWS bill', 'reconciliation'))
             source = 'AWS bill'
         else:
             source = 'estimated from the newest bill' if newest is not None else 'estimated from configured prices'
@@ -3556,7 +3661,7 @@ class CostLedger:
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
         readings = self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP)
-        return tuple(CompleteDayAmount(history.latest.period_start, history.latest.period_end, history.latest.actual_usd)
+        return tuple(_complete_day_amount(history.latest)
                      for history in _bill_day_reads(readings, now)
                      if _bill_is_complete(history, settings, now))
 
@@ -3710,7 +3815,7 @@ class CostLedger:
             read = history.latest
             day = date.fromisoformat(read.day)
             if _bill_is_complete(history, settings, now):
-                complete_days.append(CompleteDayAmount(read.period_start, read.period_end, read.actual_usd))
+                complete_days.append(_complete_day_amount(read))
                 if read.day + '.json' in final_bill_names:
                     final_days.add(day)
             else:
@@ -4233,17 +4338,22 @@ class CostLedger:
         key = (reading.period_start, reading.period_end, 'Cost Explorer')
         established: dict[str, Decimal] = {}
         query_usd = reading.query_usd
+        request_fees_usd = reading.request_fees_usd
         for saved in state.reconciliations:
             if (saved.period_start, saved.period_end, saved.source) == key:
                 if saved.at != reading.at:
                     query_usd += saved.query_usd
+                    request_fees_usd += saved.request_fees_usd
                 else:
                     query_usd = saved.query_usd
+                    request_fees_usd = saved.request_fees_usd
                 for day in saved.established_days:
                     established[day.day] = max(established.get(day.day, Decimal(0)), day.usd)
-        reconciliation = CostReconciliation(reading.at, reading.period_start, reading.period_end,
-                                             reading.actual_usd, 'Cost Explorer', query_usd,
-                                             tuple(EstablishedDayCost(day, usd) for day, usd in sorted(established.items())))
+        values = (reading.at, reading.period_start, reading.period_end, reading.actual_usd, 'Cost Explorer', query_usd,
+                  tuple(EstablishedDayCost(day, usd) for day, usd in sorted(established.items())), request_fees_usd)
+        billed = _billed_request_usd(reading)
+        reconciliation = (_ReconciliationWithBilledRequests(*values, billed_request_usd=billed) if billed
+                          else CostReconciliation(*values))
         if reconciliation in state.reconciliations and state.charge_refresh_at >= reading.at:
             return
         state.reconciliations = [r for r in state.reconciliations
@@ -4293,39 +4403,58 @@ class CostLedger:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def refresh_charges(self, settings_path: Path, now: int,
-                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
+    def refresh_charges(self, source: Path | SpendingSettings, now: int,
+                        fetch: Callable[[int, int], Sequence[ChargeRead]], *,
+                        request_clock: Callable[[], float] | None = None) -> ChargeRead | MeasurementUnavailable:
         """Refresh account bills at a time supplied by the caller."""
-        return self.refresh_account_charges(settings_path, now, clock=lambda: now,
-                                            fetch=lambda start, end, _at, _fee: fetch(start, end))
+        clock = request_clock or _notice_clock(now, time.monotonic)
+        first_request = (FirstCostExplorerRequest.RESERVE_AT_SEND if request_clock is not None
+                         else FirstCostExplorerRequest.SLOT_RESERVED)
+        settings_path = source if isinstance(source, Path) else None
+        return self._refresh_account_charges(settings_path, source, now, clock=lambda: now, request_clock=clock,
+            fetch=lambda start, end, _at, _fee: fetch(start, end), first_request=first_request, seconds_left=lambda: inf)
 
     def refresh_account_charges(self, settings_path: Path, notice_at: int, *, clock: Callable[[], float],
                                 fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead] | None],
                                 seconds_left: Callable[[], float] = lambda: inf,
+                                settings: SpendingSettings | None = None,
+                                request_clock: Callable[[], float] | None = None,
                                 ) -> ChargeRead | MeasurementUnavailable:
         """Refresh account bills. A fetch result of None means the command did not start."""
+        return self._refresh_account_charges(settings_path, settings or settings_path, notice_at,
+            clock=clock, request_clock=request_clock or clock, fetch=fetch,
+            first_request=FirstCostExplorerRequest.RESERVE_AT_SEND, seconds_left=seconds_left)
+
+    def _refresh_account_charges(self, settings_path: Path | None, source: Path | SpendingSettings, notice_at: int, *,
+                                 clock: Callable[[], float], request_clock: Callable[[], float],
+                                 fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead] | None],
+                                 first_request: FirstCostExplorerRequest, seconds_left: Callable[[], float],
+                                 ) -> ChargeRead | MeasurementUnavailable:
         def send_spending_notice(event: LimitEvent) -> bool | None:
             timeout = _notice_timeout(event.timeout_s, seconds_left)
             return send_limit_event(replace(event, timeout_s=timeout)) if timeout else None
 
-        delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_spending_notice)
-        if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
-            return self.saved_charges(settings_path)
-        settings = read_settings(conf.read(settings_path))
+        prioritize_notices = settings_path is not None
+        if prioritize_notices:
+            delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_spending_notice)
+            if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
+                return self.saved_charges(settings_path)
+        settings = read_settings(source) if isinstance(source, Path) else source
+
         with self._account_refresh_lock():
             # Use the sender's lock order to check notices and count the read together.
-            with exclusive(self.directory / 'cost-notice.lock', wait=False) as notice_lock, self._locked() as state:
-                # Reconcile saved days before checking when the next read is due.
+            notice_lock = (exclusive(self.directory / 'cost-notice.lock', wait=False) if prioritize_notices
+                           else nullcontext(LockResult.ACQUIRED))
+            with notice_lock as access, self._locked() as state:
                 last_good, complete = self._recover_saved_bills(state, settings)
                 now = int(clock())
-                if seconds_left() <= 0 or notice_lock is LockResult.BUSY or any(
-                        event.delivery is DeliveryState.PENDING and event.retry_after <= now for event in state.events):
+                if seconds_left() <= 0 or access is LockResult.BUSY or (prioritize_notices and any(
+                        event.delivery is DeliveryState.PENDING and event.retry_after <= now for event in state.events)):
                     return last_good
                 due = not (complete and isinstance(last_good, ChargeRead)
                            and now < last_good.at + settings.cost_explorer_interval_seconds)
-                prior_reads = state.cost_explorer_reads
-                prior_notices = state.charge_read_limit_notices
-                now, can_read = self._count_read(state, settings, now, clock) if due else (now, False)
+                can_read = due and (first_request is FirstCostExplorerRequest.RESERVE_AT_SEND
+                                    or self._count_read(state, settings, now))
                 if not can_read:
                     _ = self._write_cost_read_status(state)
                 pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
@@ -4337,33 +4466,33 @@ class CostLedger:
             start, end = period_bounds(day, ZoneInfo('UTC'))
             lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
             start -= (settings.cost_explorer_watch_days - 1) * 86400
-            with self._read_cost_explorer(settings, now, last_good, pending_limits,
-                                         lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
-                                         seconds_left=seconds_left) as result:
-                if result is None:
-                    # The deadline passed between saving the count and starting the CLI.
-                    with self._locked() as state:
-                        state.cost_explorer_reads = prior_reads
-                        state.charge_read_limit_notices = prior_notices
-                        self._save(state)
-                        _ = self._write_cost_read_status(state)
-                    return last_good
-                state, readings = result
-                estimate_state = replace(state)
-                saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
-                                for reading in readings if reading.day >= lookback_day]
-                for reading in saved_recent:
-                    self._reconcile_charge(state, reading)
-                saved_older: list[ChargeRead] = []
-                for reading in readings:
-                    if reading.day >= lookback_day:
-                        continue
-                    try:
-                        saved = self._save_account_charge(estimate_state, settings, now, reading)
-                        self._reconcile_charge(state, saved)
-                        saved_older.append(saved)
-                    except (OSError, ValueError, ArithmeticError) as error:
-                        print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)
+            try:
+                with self._read_cost_explorer(settings, now, request_clock, last_good, pending_limits,
+                                             lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
+                                             first_request=first_request, seconds_left=seconds_left,
+                                             prioritize_notices=prioritize_notices) as result:
+                    if result is None:
+                        return last_good
+                    state, readings = result
+                    estimate_state = replace(state)
+                    saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
+                                    for reading in readings if reading.day >= lookback_day]
+                    for reading in saved_recent:
+                        self._reconcile_charge(state, reading)
+                    saved_older: list[ChargeRead] = []
+                    for reading in readings:
+                        if reading.day >= lookback_day:
+                            continue
+                        try:
+                            saved = self._save_account_charge(estimate_state, settings, now, reading)
+                            self._reconcile_charge(state, saved)
+                            saved_older.append(saved)
+                        except (OSError, ValueError, ArithmeticError) as error:
+                            print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)
+            except CostExplorerReadStoppedAtLimit:
+                raise
+            except CostExplorerDailyLimit:
+                return last_good
         self._notify_settled_changes(settings, now, seconds_left)
         saved_days = saved_recent or saved_older
         return saved_days[-1] if saved_days else MeasurementUnavailable('No account bills were saved')
@@ -4380,41 +4509,112 @@ class CostLedger:
                     previous if previous is not None and previous.account_bill
                     else MeasurementUnavailable('No account bill was read'))
                 now = int(clock())
-                now, can_read = self._count_read(state, settings, now, clock)
+                can_read = self._count_read(state, settings, now, charge_request=True)
                 pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
                                        if isinstance(cap, ChargeReadLimitPending))
             today = now - now % 86400
             if not can_read:
                 self._retry_read_limit_notices(settings, now, last_good, pending_limits, lambda: inf)
                 raise CostExplorerDailyLimit(settings.cost_explorer_daily_limit, today + 86400)
-            with self._read_cost_explorer(settings, now, last_good, pending_limits,
-                                         lambda: fetch(today - 86400, today, now, settings.cost_explorer_read_usd)):
+            with self._read_cost_explorer(settings, now, clock, last_good, pending_limits,
+                                         lambda: fetch(today - 86400, today, now, settings.cost_explorer_read_usd),
+                                         first_request=FirstCostExplorerRequest.FEE_RESERVED):
                 pass
 
     @contextmanager
-    def _read_cost_explorer(self, settings: SpendingSettings, now: int,
+    def _read_cost_explorer(self, settings: SpendingSettings, now: int, clock: Callable[[], float],
                             last_good: ChargeRead | MeasurementUnavailable,
                             pending_limits: tuple[ChargeReadLimitPending, ...],
                             fetch: Callable[[], Sequence[ChargeRead] | None], *,
-                            seconds_left: Callable[[], float] = lambda: inf,
+                            first_request: FirstCostExplorerRequest, seconds_left: Callable[[], float] = lambda: inf,
+                            prioritize_notices: bool = False,
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
-        """Read without the ledger lock. Hold it while saving a result from a started read."""
-        started = True
+        """Reserve each request before sending it. Hold the ledger lock while saving the result."""
+        attempt_at = now
+        first_reserved = first_request is not FirstCostExplorerRequest.RESERVE_AT_SEND
+        first_fee_saved = first_request is FirstCostExplorerRequest.FEE_RESERVED
+        reserved_attempts = 0
+
+        def release_reservation(state: LedgerEvidence, at: int, *, fee_saved: bool) -> None:
+            state.cost_explorer_reads.remove(at)
+            if fee_saved:
+                state.cost_explorer_request_fees.remove(CostExplorerRequestFee(at, settings.cost_explorer_read_usd))
+            day_start = at - at % 86400
+            if state.charge_read_limit_notices.get(day_start) == ChargeReadLimitPending(at, settings.cost_explorer_daily_limit):
+                del state.charge_read_limit_notices[day_start]
+
+        def reserve_attempt(first: bool) -> None:
+            nonlocal attempt_at, first_fee_saved, pending_limits, reserved_attempts
+            check_notices = first and prioritize_notices and not first_reserved
+            notice_lock = (exclusive(self.directory / 'cost-notice.lock', wait=False) if check_notices
+                           else nullcontext(LockResult.ACQUIRED))
+            with notice_lock as access, self._locked() as state:
+                attempt_at = int(clock())
+                if first and not first_reserved and (seconds_left() <= 0 or access is LockResult.BUSY
+                        or (check_notices and any(event.delivery is DeliveryState.PENDING
+                            and event.retry_after <= attempt_at for event in state.events))):
+                    raise _CostExplorerReadDeferred
+                request_day = attempt_at - attempt_at % 86400
+                moving_reservation = first and first_reserved
+                if moving_reservation and first_fee_saved and attempt_at == now:
+                    reserved_attempts += 1
+                    return
+                if moving_reservation:
+                    release_reservation(state, now, fee_saved=first_fee_saved)
+                    first_fee_saved = False
+                try:
+                    allowed = self._count_read(state, settings, attempt_at, charge_request=True,
+                                               replaces_reservation=moving_reservation)
+                finally:
+                    pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
+                                           if isinstance(cap, ChargeReadLimitPending))
+                if moving_reservation and not allowed:
+                    self._publish(state)
+                    _ = self._write_cost_read_status(state)
+                if not allowed:
+                    limit = CostExplorerDailyLimit if first else CostExplorerReadStoppedAtLimit
+                    raise limit(settings.cost_explorer_daily_limit, request_day + 86400)
+                reserved_attempts += 1
+
+        def release_unstarted(count: int) -> None:
+            nonlocal pending_limits
+            if count < reserved_attempts:
+                with self._locked() as state:
+                    release_reservation(state, attempt_at, fee_saved=True)
+                    self._publish(state)
+                    _ = self._write_cost_read_status(state)
+                    pending_limits = tuple(cap for cap in state.charge_read_limit_notices.values()
+                                           if isinstance(cap, ChargeReadLimitPending))
+
+        deferred = False
         clear_alert = False
         try:
-            try:
-                readings = fetch()
-            except Exception as error:
+            with paid_calls.count_cost_explorer_attempts(reserve_attempt) as attempts:
                 try:
-                    self._record_read_failure(settings, now, last_good, error, seconds_left)
-                except Exception as record_error:
-                    print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
-                          file=sys.stderr)
-                raise
+                    readings = fetch()
+                except _CostExplorerReadDeferred:
+                    readings = None
+                except BaseException as error:
+                    try:
+                        release_unstarted(attempts.count)
+                        if isinstance(error, Exception) and (
+                                reserved_attempts or first_reserved and not isinstance(error, CostExplorerDailyLimit)):
+                            paid_requests = attempts.count if reserved_attempts else int(first_fee_saved)
+                            request_fees_usd = settings.cost_explorer_read_usd * paid_requests
+                            self._record_read_failure(settings, now, last_good, error, seconds_left,
+                                                      request_fees_usd=request_fees_usd)
+                    except Exception as record_error:
+                        print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
+                              file=sys.stderr)
+                    raise
             if readings is None:
-                started = False
+                deferred = True
+                release_unstarted(attempts.count)
                 yield None
                 return
+            if attempts.count and readings:
+                fee = settings.cost_explorer_read_usd * attempts.count
+                readings = (*readings[:-1], replace(readings[-1], query_usd=fee, request_fees_usd=fee))
             with self._locked() as state:
                 if not isinstance(state.charge_read_notice, NoChargeReadNotice):
                     state.charge_read_notice = NoChargeReadNotice()
@@ -4428,8 +4628,8 @@ class CostLedger:
                     active.clear(COST_READ_FAILED_ALERT)
                 except OSError as error:
                     print(f'ledger: cannot clear the cost read alert: {error}', file=sys.stderr)
-            if started:
-                self._retry_read_limit_notices(settings, now, last_good, pending_limits, seconds_left)
+            if not deferred:
+                self._retry_read_limit_notices(settings, attempt_at, last_good, pending_limits, seconds_left)
 
     def _retry_read_limit_notices(self, settings: SpendingSettings, now: int,
                                  last_good: ChargeRead | MeasurementUnavailable,
@@ -4455,11 +4655,12 @@ class CostLedger:
 
     def _record_read_failure(self, settings: SpendingSettings, now: int,
                              last_good: ChargeRead | MeasurementUnavailable, error: Exception,
-                             seconds_left: Callable[[], float]) -> None:
-        query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
+                             seconds_left: Callable[[], float], *,
+                             request_fees_usd: Decimal) -> None:
+        query_usd = request_fees_usd or (error.query_usd if isinstance(error, ChargeReadError) else Decimal(0))
         reason = str(error) or type(error).__name__
         with self._locked() as state:
-            state.charge_read_failures.append(ChargeReadFailure(now, reason, query_usd))
+            state.charge_read_failures.append(ChargeReadFailure(now, reason, query_usd, request_fees_usd))
             notice = state.charge_read_notice
             new_streak = False
             if isinstance(notice, NoChargeReadNotice):
@@ -4514,34 +4715,40 @@ class CostLedger:
             if sent_to != previous_recipient:
                 record_alert(sent_to)
 
-    def _count_read(self, state: LedgerEvidence, settings: SpendingSettings, now: int,
-                    clock: Callable[[], float]) -> tuple[int, bool]:
-        """Save the daily count before the read. Use the new day if the write crosses midnight."""
+    def _count_read(self, state: LedgerEvidence, settings: SpendingSettings, now: int, *,
+                    charge_request: bool = False, replaces_reservation: bool = False) -> bool:
+        """Save the daily count before the read. Refuse a read past the daily limit."""
+        day_start = now - now % 86400
         previous_reads = state.cost_explorer_reads
         previous_notices = state.charge_read_limit_notices
+        state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= day_start]
         limit = settings.cost_explorer_daily_limit
-        published = False
-        while True:
-            day_start = now - now % 86400
-            reads = [at for at in previous_reads if at >= day_start]
-            can_read = len(reads) < limit
-            state.cost_explorer_reads = reads
+        if len(state.cost_explorer_reads) >= limit:
+            return False
+        state.cost_explorer_reads.append(now)
+        if charge_request:
+            state.cost_explorer_request_fees.append(CostExplorerRequestFee(now, settings.cost_explorer_read_usd))
+        state.charge_read_limit_notices = {day: notice for day, notice in state.charge_read_limit_notices.items()
+                                           if day >= day_start or isinstance(notice, ChargeReadLimitPending)}
+        if len(state.cost_explorer_reads) == limit and day_start not in state.charge_read_limit_notices:
+            state.charge_read_limit_notices[day_start] = ChargeReadLimitPending(now, limit)
+        try:
+            self._publish(state)
+        except OSError as error:
+            state.cost_explorer_reads = previous_reads
             state.charge_read_limit_notices = previous_notices
-            if can_read:
-                reads.append(now)
-                state.charge_read_limit_notices = {
-                    day: notice for day, notice in previous_notices.items()
-                    if day >= day_start or isinstance(notice, ChargeReadLimitPending)}
-                if len(reads) == limit and day_start not in state.charge_read_limit_notices:
-                    state.charge_read_limit_notices[day_start] = ChargeReadLimitPending(now, limit)
-            if can_read or published:
-                self._publish(state)
-                _ = self._write_cost_read_status(state)
-                published = True
-            request_at = int(clock())
-            if request_at - request_at % 86400 == day_start:
-                return now, can_read
-            now = request_at
+            if charge_request:
+                _ = state.cost_explorer_request_fees.pop()
+            if replaces_reservation or isinstance(error, AtomicDurabilityUnconfirmed):
+                try:
+                    self._publish(state)
+                    _ = self._write_cost_read_status(state)
+                except OSError as release_error:
+                    print(f'aws_target: cannot confirm the Cost Explorer reservation release: {release_error}',
+                          file=sys.stderr)
+            raise
+        _ = self._write_cost_read_status(state)
+        return True
 
     def _save_account_charge(self, state: LedgerEvidence, settings: SpendingSettings, now: int,
                              reading: ChargeRead) -> ChargeRead:
@@ -4938,7 +5145,7 @@ class _GatePricing:
         start, reconciliations = _charge_window(state, now, 0)
         if any(row.period_end <= row.period_start for row in reconciliations):
             raise LedgerUnavailable("invalid Cost Explorer period")
-        explorer = tuple(_explorer_charges(state, settings, start, now, inventory_at, reconciliations))
+        explorer = tuple(_explorer_charges(state, start, now, reconciliations))
         key = _ClosedBuilderUsage(state.observations, state.prices, tuple(state.compute_requests),
                                   inventory_at, start, settings, self.bill_key[0])
         saved = self.builder
@@ -5241,7 +5448,7 @@ class GateSpendingReader:
             pricing.minimum_seconds = settings.box_minimum_seconds
         index = snapshot.launch_history.index
         self._book.price_gates(state, readings, now, launch_index=index, memory=pricing)
-        complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
+        complete = tuple(_complete_day_amount(row.latest)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
         breach = self._book.priced_reservation_breach(state, settings, now, fixed, readings, complete, pricing,
                                                      daily_limit=request.daily_limit)
