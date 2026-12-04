@@ -3080,16 +3080,57 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
 
     def test_top_priority_command_names_a_producers_own_item_and_morty_names_any(self) -> None:
-        own = self.add(changes={"producer": OTHER.id})
+        own = self.add("Review the page", changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+            "eta": date(2026, 11, 20), "latest_status": "The page is ready.", "next_step": "Check the page."})
+        first = self.add("First item", changes={"producer": OTHER.id})
         other = self.add("Bob item", changes={"producer": BOB.id})
+        own_summary = f"{own.id} Review the page\nState: Working\nETA: 2026-11-20\nOwner: show\nLatest status: The page is ready.\n"
+        first_summary = f"{first.id} First item\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
+        other_summary = f"{other.id} Bob item\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            self.assertEqual(self.command("top-priority", "--id", str(own.number)),
-                             (0, f"{own.id} is the top priority item of dwight\n", ""))
+            cases = (
+                ("no priority", (), "dwight has no top priority item.\n"),
+                ("saved priority", (), first_summary),
+                ("set priority", ("--id", str(own.number)), own_summary),
+                ("read after set", (), own_summary),
+            )
+            for case, arguments, expected in cases:
+                with self.subTest(case=case):
+                    if case == "saved priority":
+                        _ = the_list.make_top_priority(MORTY.id, first.id)
+                    self.assertEqual(self.command("top-priority", *arguments), (0, expected, ""))
             refused, _, errors = self.command("top-priority", "--id", other.id)
         self.assertEqual((refused, errors), (1, f"the_list: {other.id} is assigned to another producer\n"))
-        self.assertEqual(self.command("top-priority", "--id", other.id),
-                         (0, f"{other.id} is the top priority item of bob\n", ""))
+        with self.subTest(case="morty sets another producer's priority"):
+            self.assertEqual(self.command("top-priority", "--id", other.id), (0, other_summary, ""))
         self.assertEqual(self.top_items(), (own.number, other.number))
+        with (self.subTest(case="non-producer reads priority"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session})):
+            self.assertEqual(self.command("top-priority"), (1, "", "the_list: the current session must be a producer\n"))
+
+        _ = the_list.close(MORTY.id, own.id, "Done", source="fixture")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            for number, expected in ((own.number, f"dwight's top priority item {own.id} is Closed.\n"),
+                                     (999, "Cannot load dwight's top priority item L999.\n")):
+                with self.subTest(number=number):
+                    if number != own.number:
+                        _ = staff.set_producer_top_item(OTHER.id, staff.TopItem(number))
+                    self.assertEqual(self.command("top-priority"), (0, expected, ""))
+
+            remote = self.add("Item in Bob's List", changes={"producer": OTHER.id})
+            bob_folder = the_list.folder(BOB.id)
+            bob_folder.mkdir(parents=True)
+            _ = (the_list.folder(MORTY.id) / f"{remote.id}.md").rename(bob_folder / f"{remote.id}.md")
+            remote_summary = f"{remote.id} Item in Bob's List\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
+            for case, keeper, item, expected in (
+                ("priority in Bob's List", BOB.id, remote, remote_summary),
+                ("priority reassigned to Bob", MORTY.id, first, f"dwight's top priority item {first.id} now belongs to bob.\n"),
+            ):
+                with self.subTest(case=case):
+                    _ = the_list.make_top_priority(keeper, item.id)
+                    if case == "priority reassigned to Bob":
+                        _ = the_list.update(keeper, item.id, {"producer": BOB.id}, source="morty")
+                    self.assertEqual(self.command("top-priority"), (0, expected, ""))
 
     def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
