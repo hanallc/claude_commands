@@ -297,15 +297,19 @@ buildlog_sample_anon() {
                             while IFS= read -r membership; do
                                 while IFS= read -r pid; do
                                     [[ "$pid" =~ ^[0-9]+$ ]] || continue
-                                    # Cargo's new layout puts test binaries in each unit's out directory.
-                                    # Nextest passes --exact to run a test. It also opens these binaries to list tests.
-                                    if (( nextest )) && {
-                                        IFS= read -r -d '' executable &&
-                                            [[ "$executable" =~ /build/[^/]+/[[:xdigit:]]{16}/out/[^/]+-[[:xdigit:]]{16}$ ]] &&
-                                            IFS= read -r -d '' test_flag && [[ "$test_flag" == --exact ]]
-                                    } 2>/dev/null < "$proc/$pid/cmdline"; then
-                                        phase_started=$sampled_at
-                                        break 2
+                                    if (( nextest )); then
+                                        # Nextest uses --exact to run a test. Listing also opens the test binary.
+                                        if ! {
+                                            IFS= read -r -d '' executable &&
+                                                IFS= read -r -d '' test_flag && [[ "$test_flag" == --exact ]]
+                                        } 2>/dev/null < "$proc/$pid/cmdline"; then
+                                            continue
+                                        fi
+                                        # Cargo's new layout puts test binaries in each unit's out directory.
+                                        if [[ "$executable" =~ /build/[^/]+/[[:xdigit:]]{16}/out/[^/]+-[[:xdigit:]]{16}$ ]]; then
+                                            phase_started=$sampled_at
+                                            break 2
+                                        fi
                                     fi
                                     executables+=("$proc/$pid/exe")
                                 done < "$membership"

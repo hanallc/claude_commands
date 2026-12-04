@@ -26,7 +26,7 @@ from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
-from scripts.build_queue.snapshot_codec import parse_snapshot_value, select_queue_name, snapshot_value
+from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
 
@@ -1868,6 +1868,40 @@ def kept_place_order(held: tuple[HeldPlace, ...], rows: Iterable[Waiter],
 
 
 @dataclass(frozen=True)
+class BlockerAtPlace:
+    """The blocker is visible at this place."""
+    place: int
+
+
+class BlockerAbsentFromView(_FieldlessTag):
+    """The blocker has no row in the view."""
+
+
+class BlockerLinkNotRecorded(_FieldlessTag):
+    """The decision did not record a blocker for this row."""
+
+
+class BlockerEvidenceUnavailable(_FieldlessTag):
+    """The lookup has no follower place."""
+
+
+@dataclass(frozen=True)
+class BlockerPlaces:
+    """Find the recorded blocker by the follower's place."""
+    places: Mapping[int, BlockerAtPlace | BlockerAbsentFromView]
+
+    def for_follower(self, place: int | BlockerEvidenceUnavailable
+                     ) -> BlockerAtPlace | BlockerAbsentFromView | BlockerLinkNotRecorded | BlockerEvidenceUnavailable:
+        if isinstance(place, BlockerEvidenceUnavailable):
+            return place
+        return self.places.get(place, BlockerLinkNotRecorded())
+
+
+NO_BLOCKER_PLACES = BlockerPlaces(MappingProxyType({}))
+BLOCKER_EVIDENCE_UNAVAILABLE = BlockerEvidenceUnavailable()
+
+
+@dataclass(frozen=True)
 class QueueRead:
     """The queue reading holds its view, explanation, ordered waiters, and diagnostics."""
     view: QueueView
@@ -1875,6 +1909,24 @@ class QueueRead:
     ordered: list[tuple[Path, RankedWaiter]]
     diagnostics: tuple[ConfigurationDiagnostic, ...] = ()
     held_places: tuple[HeldPlace, ...] = field(default=(), kw_only=True)
+
+    def blocker_places(self) -> BlockerPlaces:
+        """Find current blocker places from the captured decisions."""
+        places = {(step.pid, step.since): place for place, step in enumerate(self.view.waiting, 1)}
+        current = {waiter_owner(row): place for _, row in self.ordered
+                   if (place := places.get((row["pid"], row["since"]))) is not None}
+        captured = {(row["pid"], row["since"]): waiter_owner(row) for row in self.explanation.ordered}
+        head = self.explanation.head
+        decisions = self.explanation.line.steps
+        rows = (head, *decisions) if isinstance(head, HeadExplanation) else decisions
+        blockers: dict[int, BlockerAtPlace | BlockerAbsentFromView] = {}
+        for row in rows:
+            hold = row.decision.order_hold
+            owner = captured.get((row.waiter.pid, row.waiter.since))
+            if isinstance(hold, HeldBehindHead) and owner is not None and (place := current.get(owner)) is not None:
+                blocker = current.get(waiter_owner(hold.waiter))
+                blockers[place] = BlockerAtPlace(blocker) if blocker is not None else BlockerAbsentFromView()
+        return BlockerPlaces(blockers)
 
     def waiting_with_order_times(self) -> Iterator[tuple[WaitingStep, float]]:
         """Return waiting steps in view order with the times used to rank them."""
@@ -2644,19 +2696,51 @@ def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:
                 if not isinstance(step.reason, TokenWaitingWaiter))
 
 
-def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep]) -> int:
+def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
+                 follower_place: int | BlockerEvidenceUnavailable = BLOCKER_EVIDENCE_UNAVAILABLE,
+                 blocker_places: BlockerPlaces = NO_BLOCKER_PLACES) -> BlockerAtPlace | BlockerAbsentFromView:
     """Find the captured position of the step that holds this waiter."""
-    return next((place for place, step in enumerate(waiting, 1)
-                 if step.session_id == reason.head_session_id and step.since == reason.joined_at), 0)
+    recorded = blocker_places.for_follower(follower_place)
+    if isinstance(recorded, (BlockerAtPlace, BlockerAbsentFromView)):
+        return recorded
+    return next((BlockerAtPlace(place) for place, step in enumerate(waiting, 1)
+                 if step.session_id == reason.head_session_id and step.since == reason.joined_at),
+                BlockerAbsentFromView())
 
 
 FREE_MEMORY_WAIT = "free memory"
 
 
-def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
-    """Use the memory phrase for each blocker that waits for room."""
-    cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
-    return FREE_MEMORY_WAIT if isinstance(cause, NeedsMemory) else reason_phrase(reason, waiting)
+def blocking_waiter_text(label: str, phrase: str = "") -> str:
+    """Name the blocking step and give its recorded wait reason."""
+    return f"behind {label}, which waits for {phrase}" if phrase else f"behind {label}"
+
+
+def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep], *,
+                         follower_place: int | BlockerEvidenceUnavailable = BLOCKER_EVIDENCE_UNAVAILABLE,
+                         blocker_places: BlockerPlaces = NO_BLOCKER_PLACES) -> str:
+    """Use the same wait reason for the blocker and the follower."""
+    names: list[str] = []
+    seen: set[int] = set()
+    while True:
+        cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
+        if not isinstance(cause, BehindHead):
+            phrase = reason_phrase(reason, waiting)
+            break
+        link = behind_place(cause, waiting, follower_place=follower_place, blocker_places=blocker_places)
+        if isinstance(link, BlockerAbsentFromView) or link.place in seen:
+            phrase = blocking_waiter_text(select_queue_name(cause.head_name))
+            break
+        place = link.place
+        seen.add(place)
+        blocker = waiting[place - 1]
+        names.append(wait_line_name(blocker.unit, blocker.session_name, blocker.folder,
+                                    row_what(blocker.what, blocker.step), fallback_name=cause.head_name))
+        reason = blocker.reason
+        follower_place = place
+    for name in reversed(names):
+        phrase = blocking_waiter_text(name, phrase)
+    return phrase
 
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
@@ -2692,8 +2776,8 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case RunLimitWait():
             return run_limit_text(reason)
         case BehindHead():
-            place = behind_place(reason, waiting)
-            return f"behind #{place}" if place else "behind the first step"
+            blocker = behind_place(reason, waiting)
+            return f"behind #{blocker.place}" if isinstance(blocker, BlockerAtPlace) else "behind the first step"
         case ReadyForAdmission():
             return "starts at the next check"
         case HeadAdmissionStatus():

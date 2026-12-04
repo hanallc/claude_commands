@@ -10,7 +10,6 @@ import math
 import os
 import argparse
 import json
-import re
 import select
 import socket
 import shlex
@@ -1791,33 +1790,39 @@ def _deliver_move_prompt(identity: str, message: str) -> None:
     address = f"session:{identity}"
     sender = "shutdown"
     summary = "account move resume"
+    acceptance = send.MovePromptAcceptance()
+
     try:
+        operation_deadline.check()
         options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
-        try:
-            result = send.send(options._replace(timeout=operation_deadline.remaining(options.timeout)))
-        except send.RecipientNameMissing as error:
-            reason = error.reason
-        else:
-            if result.outcome == "sent":
-                return
-            if result.outcome in ("queued", "kept"):
-                print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
-                return
-            reason = result.detail
-            # send.py returns plain results for these routing failures.
-            routing_failure = reason in (
-                "the Claude registry is unreadable", "the current Claude registry record is unreadable",
-                "cannot list session records", "one or more session records could not be read",
-                f"recipient lookup failed for {address!r}",
-            ) or re.fullmatch(r"the session record of pid [0-9]+ could not be read", reason) is not None
-            if type(result) is not send.Result or result.outcome != "failed" or not routing_failure:
-                print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
-                return
-        saved = send.Message(address, sender, summary, message, None, stamp=send.sender_stamp(), sent_header="")
-        send.enqueue(saved, reason, send.now(), mailbox=send.ConversationRecipient(send.machine(), identity))
+        timeout = operation_deadline.remaining(options.timeout)
+        result = send.send(options._replace(timeout=timeout, acceptance=acceptance))
+    except send.RecipientResolutionFailed as error:
+        result = send.Result("failed", error.reason)
     except SystemExit as error:
-        reason = f"send.py exited with status {error.code}"
+        result = send.Result("failed", f"send.py exited with status {error.code}")
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        result = send.Result("failed", str(error))
+    if result.outcome == "sent":
+        return
+    if result.outcome in ("queued", "kept"):
+        print(f"{identity}: prompt anomaly: resume message {result.outcome}: {result.detail}", file=sys.stderr)
+        return
+    reason = result.detail
+    if not isinstance(result, send.RecipientNotReached) and (
+            acceptance.may_have_started or result.outcome not in ("failed", "refused", "absent", "closed")
+            or isinstance(result, (send.UncertainRelayDelivery, send.UncertainBatchDelivery, send.WorkerMessageUnconfirmed))):
+        print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
+        return
+    try:
+        stamp = send.sender_stamp()
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError):
+        stamp = send.UnavailableSender()
+    try:
+        saved = send.Message(address, sender, summary, message, None, stamp=stamp, sent_header="")
+        send.enqueue(saved, reason, send.now(), membership=staff.StaffSnapshot(()),
+                     mailbox=send.ConversationRecipient(send.machine(), identity))
+    except (OSError, ValueError) as error:
         reason = str(error)
     else:
         print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)
@@ -2994,20 +2999,36 @@ def _record_move_outcome(request: moves.RequestedMove, result: ClaudeUp | StopFa
         print(f"{identity}: move log anomaly: {error}", file=sys.stderr)
 
 
+def _process_absence_proved(pid: int, deadline: float) -> bool:
+    """Check for an absent PID before the deadline."""
+    if time.monotonic() >= deadline:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return time.monotonic() < deadline
+    except PermissionError:
+        pass
+    return False
+
+
 def _confirm_move_stay(result: ClaudeUp, live: sessions.LiveSessionProcess, deadline: float,
                        requester: str, why: str) -> ClaudeUp | ResumeFailed:
     """Check whether the confirmed process stays live."""
     identity = result.session_id
     try:
         started = live.started if isinstance(live.started, str) else session_records.process_start_before(live.pid, deadline)
-        if not started:
+        if started:
+            failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
+            return ResumeFailed(identity, failure) if failure else result
+        if not _process_absence_proved(live.pid, deadline):
             print(f"{identity}: move confirmation anomaly: process start is unavailable for pid {live.pid}", file=sys.stderr)
             return result
-        failure = _check_stay(identity, result.pane_id, result.account, live.pid, started, requester, why)
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"{identity}: move confirmation anomaly: {error}", file=sys.stderr)
         return result
-    return ResumeFailed(identity, failure) if failure else result
+    failure = _early_exit(identity, result.pane_id, result.account, 0.0, requester=requester, why=why)
+    return ResumeFailed(identity, failure)
 
 
 def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp | ResumeFailed:

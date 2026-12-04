@@ -65,7 +65,7 @@ from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -94,7 +94,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import console_theme, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -358,7 +358,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET + '</head>', 1)
 
 
 page_html = page_document
@@ -705,10 +705,9 @@ class PageOwnerLabels(TypedDict):
     worker: str
 
 
-# The machine names that rows show in the Machine column, and the words for them in "can run on" text.
+# The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-TARGET_WORDS = {MAC_TARGET: "Mac"}
 HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
 AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
@@ -1063,7 +1062,7 @@ class RunsOn:
 
     def text(self) -> str:
         """Name the allowed machines without the reason."""
-        words = " or ".join(TARGET_WORDS.get(target, target) for target in self.targets)
+        words = " or ".join(self.targets)
         words += " only" if len(self.targets) == 1 else ""
         return words
 
@@ -1217,13 +1216,8 @@ def step_target_notes(step: admission_records.WaitingStep | admission_records.Ru
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
-    if step.started_at <= 0 or not step.assignment_host:
-        return None
-    for candidate in step.placement_candidates:
-        destination = candidate.destination
-        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
-            return {"target": destination.target}
-    return None
+    target = limits_view.running_scaler_target(step)
+    return {"target": target} if target else None
 
 
 def mac_only_route(route: target_config.StepRoute, routes: target_availability.MacRoutes) -> bool:
@@ -1665,6 +1659,7 @@ class MemoryWaitRow(WaitRow):
     order_since: float
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
+    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -3325,6 +3320,27 @@ def tool_group_children(path: Path) -> list[Path]:
         return []
 
 
+def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Reuse the cell map until the live file changes."""
+    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    stamp = conf.file_stamp(path)
+    if isinstance(stamp, conf.ConfigurationStamp):
+        try:
+            return configured_lane_settings(path, stamp)
+        except conf.Unusable:
+            pass
+    return {}
+
+
+@lru_cache(maxsize=1)
+def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Build the map from the stamped version of the live file."""
+    config = conf.read(path, load=conf.read_bytes)
+    if config.stamp != stamp or not isinstance(config.settings, dict):
+        raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
+    return limits_view.lane_settings(config)
+
+
 def direct_test_time_limit_seconds() -> float | None:
     """Check the live configuration stamp before reading the CPU limit."""
     path = conf.path("test_times")
@@ -4792,10 +4808,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
-    order_holds = {row.waiter.pid: row.decision.order_hold for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-        order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
@@ -4803,7 +4817,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    wait_reason_places: set[int] = set()
+    blocker_places = parsed.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
@@ -4818,16 +4833,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
-            order = order_holds.get(waiter.pid)
-            blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
-            if blocker:
-                ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, fallback_name=cause.head_name)
-                phrase = admission_records.blocking_wait_phrase(ahead.reason, waiting)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB, phrase)
-            else:
-                reason = f"behind {codec.select_queue_name(cause.head_name)}"
+            wait_reason_places.add(place)
+            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+                                                     blocker_places=blocker_places)
+            if isinstance(blocker, admission_records.BlockerAtPlace):
+                wait_reason_places.add(blocker.place)
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+                                                            blocker_places=blocker_places)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -4873,6 +4885,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+    for place in wait_reason_places & waiters.keys():
+        waiters[place]["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
@@ -5054,7 +5068,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"
             elif "machine_name" not in running_row:
-                running_row["machine_name"] = "Mac" if host_label in (MAC_TARGET, MAC_LINUX_TARGET) else host_label
+                running_row["machine_name"] = host_label
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -5115,9 +5129,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
     if limit_source is not None:
+        lane_read_at = time.time()
+        settings = read_lane_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
+            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
