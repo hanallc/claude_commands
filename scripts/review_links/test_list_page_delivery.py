@@ -364,8 +364,8 @@ class ListPageDeliveryTests(ListPageFixture):
  answer.querySelector('[value="answer"]').click();
  const undo=()=>document.querySelector('[data-send-undo] button');
  await until(undo);
- check(undo().textContent==='Undo' && undo().previousElementSibling.textContent==='Saved.',
-  'Answer shows the usual saved message and Undo.');
+ check(undo().textContent==='Undo' && undo().previousElementSibling.textContent==='Saving.',
+  'A held answer shows Saving and Undo.');
  await until(()=>!recordIsOpen(item));
  const status=document.querySelector('[data-hidden-action-status]');
  check(status.hidden,'The closed row shows no pending delivery line.');
