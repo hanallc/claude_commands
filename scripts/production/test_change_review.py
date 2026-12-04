@@ -527,18 +527,27 @@ class NativeVerdictTests(unittest.TestCase):
         self.assertEqual(run(*args, '--validation', attempt)[0], 0)
         self.assertFalse(case.status.slots(page, row).validation_requested)
         record = case.status.path(page, row)
-        before = listing.read_bytes(), record.read_bytes()
-        code, output, errors = run(*args, '--validation', attempt)
-        self.assertEqual((code, errors), (0, ''))
-        self.assertIn('already has this verdict', output)
-        self.assertEqual(run(*args, '--validation', 'another-check')[0], 1)
+        reviewed = next(fields for fields in change_review.review_snapshot(listing).reviewed if fields['#'] == row)
+        item = reviewed['Item']
+        self.assertTrue(item)
         batch = case.fixture.temporary / 'batch.json'
         _ = batch.write_text(json.dumps([{'op': 'verdict', 'production': 'page-owner', 'list': str(listing),
                                           'row': row, 'verdict': verdict, 'validation': attempt}]))
-        code, output, errors = run('batch', '--file', str(batch))
-        self.assertEqual((code, errors), (0, ''))
-        self.assertIn('already has this verdict', output)
-        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                if cleared:
+                    self.assertEqual(run('clear-item', '--list', str(listing), '--row', row, '--item', item)[::2], (0, ''))
+                    saved = next(fields for fields in change_review.review_snapshot(listing).reviewed if fields['#'] == row)
+                    self.assertEqual(saved, {**reviewed, 'Item': ''})
+                before = listing.read_bytes(), record.read_bytes()
+                code, output, errors = run(*args, '--validation', attempt)
+                self.assertEqual((code, errors), (0, ''))
+                self.assertIn('already has this verdict', output)
+                self.assertEqual(run(*args, '--validation', 'another-check')[0], 1)
+                code, output, errors = run('batch', '--file', str(batch))
+                self.assertEqual((code, errors), (0, ''))
+                self.assertIn('already has this verdict', output)
+                self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
 
     def test_native_verdict_keeps_validation_when_a_second_question_is_refused(self) -> None:
         from scripts.review_links import change_page, question_record, review_page, test_review_page
@@ -4155,6 +4164,47 @@ class ActionTest(unittest.TestCase):
         inputs = ("--owner", "change-review=demo")
         plan, _ = self._backfill_preview(*inputs)
         return args, self._backfill_backup(plan, *inputs)
+
+    def test_clear_item_removes_only_the_expected_review_cell(self) -> None:
+        original = r"""## To review
+
+| # | Change | Item | Check |
+| --- | --- | --- | --- |
+| C76 | Panels keep shields | L825 | Run A \| B |
+| C77 | Fonts redraw | L346 | Change a font |
+
+## Reviewed
+
+| # | Change | Verdict | Date | Item |
+| --- | --- | --- | --- | --- |
+| C70 | Older | works | 2026-10-13 | L335 |
+"""
+        base = ("clear-item", "--list", str(self.path))
+        duplicate = original.replace("| Item | Check |", "| Item | Item | Check |").replace(
+            "| --- | --- | --- | --- |\n", "| --- | --- | --- | --- | --- |\n", 1).replace(
+            "| L825 | Run", "| L346 | L825 | Run").replace("| L346 | Change a font", "| L346 |  | Change a font")
+        for fixture, row, item, old, new, refusal in (
+            (original, "C76", "L825", "| L825 | Run", "|  | Run", ""),
+            (original, "C70", "L335", "| L335 |", "|  |", ""),
+            (duplicate, "C76", "L825", "", "", f"{self.path}: `## To review` has more than one Item column\n"),
+        ):
+            with self.subTest(row=row, duplicate_item=bool(refusal)):
+                _ = self.path.write_bytes(fixture.replace("\n", "\r\n").encode())
+                before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+                args = (*base, "--row", row)
+                if refusal:
+                    self.assertEqual(run(*args, "--item", item), (1, "", refusal))
+                    self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+                    continue
+                self.assertEqual(run(*args, "--item", "L99"),
+                                 (1, "", f"change-review/{row}: the Review Item cell contains {item}, expected L99\n"))
+                self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+                self.assertEqual(run(*args, "--item", item), (0, f"change-review/{row}: cleared {item}\n", ""))
+                expected = before[0].replace(old.encode(), new.encode(), 1)
+                self.assertEqual(self.path.read_bytes(), expected)
+                modified = self.path.stat().st_mtime_ns
+                self.assertEqual(run(*args, "--item", item), (0, f"change-review/{row}: the Item cell is already empty\n", ""))
+                self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), (expected, modified))
 
     def test_backfill_skips_the_internal_review_verdict(self) -> None:
         closed = "| C43 | Test timing | showrunner vet: closed as internal | 2026-10-29 |\n"

@@ -3532,7 +3532,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(unlinked.log[-1].what, the_list.ReviewLinksChanged("Unlinked reviews", (keys[1],)))
         before = path.read_bytes(), path.stat().st_mtime_ns
         with patch.object(review_items, "read", return_value=[]):
-            self.assertEqual(self.command("unlink", item.id, "--review", "missing/C9", "--source", "morty"), (0, "", ""))
+            self.assertEqual(self.command("unlink", item.id, "--review", "missing/C9", "--source", "morty"),
+                             (1, "", "the_list: unknown review id: missing/C9\n"))
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         with patch.object(review_items, "read", return_value=[]):
             self.assertEqual(self.command("link", item.id, "--review-key", keys[0], "--review", "missing/C9",
@@ -3540,10 +3541,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         _ = the_list.close(MORTY.id, item.id, "Stop tracking", source="nate")
         before = path.read_bytes(), path.stat().st_mtime_ns
-        for command in ("link", "unlink"):
+        for command, hint in (("link", ""), ("unlink", ". Use --review-key to remove a review link.")):
             with self.subTest(command=command):
                 self.assertEqual(self.command(command, item.id, "--review", identities[0], "--source", "morty"),
-                    (1, "", f"the_list: {item.id}: reopen the Closed item before changing it\n"))
+                    (1, "", f"the_list: {item.id}: reopen the Closed item before changing it{hint}\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_change_verdict_report_moves_the_saved_item_to_working(self) -> None:
@@ -3687,17 +3688,32 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(the_list.load(MORTY.id, second.id).reviews, (key,))
 
     def test_unlink_removes_the_primary_change_item_link(self) -> None:
-        item = self.add()
         reviews = self.root / "change-review"
         reviews.mkdir()
         path = reviews / "change-review - runner.md"
-        _ = path.write_text("## To review\n\n| # | Change | Item |\n| --- | --- | --- |\n"
-                            + f"| C11 | Primary change | {item.id} |\n| C12 | Another change | L99 |\n")
         keys = ("runner/C11", "runner/C12")
-        item = the_list.link(MORTY.id, item.id, keys, source="test")
-        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(reviews)}):
-            self.assertEqual(self.command("unlink", item.id, "--review-key", keys[0], "--source", "morty"), (0, "", ""))
-        self.assertEqual(the_list.load(MORTY.id, item.id).reviews, (keys[1],))
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                item = self.add()
+                _ = path.write_text("## To review\n\n| # | Change | Item |\n| --- | --- | --- |\n"
+                                    + f"| C11 | Primary change | {item.id} |\n| C12 | Another change | L99 |\n")
+                item = the_list.link(MORTY.id, item.id, keys, source="test")
+                if closed:
+                    item = the_list.close(MORTY.id, item.id, "Stop tracking", source="nate")
+                before = path.read_bytes()
+                with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(reviews)}):
+                    self.assertEqual(self.command("unlink", item.id, "--review-key", keys[0], "--source", "morty"),
+                                     (0, "", ""))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(saved.reviews, (keys[1],))
+                self.assertEqual(saved.log[:-1], item.log)
+                self.assertEqual(saved.log[-1].what, the_list.ReviewLinksChanged("Unlinked reviews", (keys[0],)))
+                self.assertEqual(saved.state, item.state)
+                self.assertEqual(saved.closed, item.closed)
+                self.assertEqual(saved.closing_words, item.closing_words)
+                if closed:
+                    self.assertEqual(saved.unread_since, item.unread_since)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_review_link_ignores_a_producer_directory(self) -> None:
         folder = self.root / "producer"
@@ -4292,6 +4308,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         first = replace(base, id="natedev/C1", key="natedev/C1")
         second = replace(base, id=first.id, key="hanadocs/C1", type=review_items.ReviewType.PROPOSAL,
                          source=review_items.ProposalLedgerSource(self.root / "proposals.md"))
+        third = replace(base, id="natedev/C2", key="natedev/C2")
         ambiguous = (1, "", "the_list: ambiguous review id: natedev/C1; "
                      + "natedev/C1 (investigation), hanadocs/C1 (proposal)\n")
         cases = (
@@ -4301,6 +4318,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("link", "--review-key", second.key, (), (0, "", ""), (second.key,)),
             ("unlink", "--review-key", second.key, (first.key, second.key), (0, "", ""), (first.key,)),
             ("unlink", "--review", first.id, (first.key, second.key), ambiguous, (first.key, second.key)),
+            ("unlink", "--review", second.key, (second.key,),
+             (1, "", f"the_list: unknown review id: {second.key}; use --review-key {second.key}\n"), (second.key,)),
+            ("unlink", "--review", third.id, (first.key,),
+             (1, "", f"the_list: review id is not linked to this item: {third.id}\n"), (first.key,)),
         )
         for command, option, value, linked, expected, keys in cases:
             with self.subTest(command=command, option=option, linked=linked):
@@ -4309,7 +4330,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     item = the_list.link(MORTY.id, item.id, linked, source="morty")
                 path = the_list.folder(MORTY.id) / f"{item.id}.md"
                 before = path.read_bytes(), path.stat().st_mtime_ns
-                with patch.object(review_items, "read", return_value=[first, second]):
+                with patch.object(review_items, "read", return_value=[first, second, third]):
                     self.assertEqual(self.command(command, item.id, option, value, "--source", "morty"), expected)
                 self.assertEqual(the_list.load(MORTY.id, item.id).reviews, keys)
                 if expected[0]:
