@@ -1771,10 +1771,17 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     return (records.reason_phrase(cause, ()),)
 
 
-def blocking_waiter_text(place: str, label: str, need_gib: float) -> str:
-    """Show the blocking step's position and memory need."""
-    if place == "behind #1":
-        label = f"head {label} needs {need_gib:.1f} GiB"
+def blocking_waiter_text(place: str, label: str, need_gib: float, phrase: str = "") -> str:
+    """Show the blocking step's position and wait cause."""
+    from scripts.build_queue.admission_records import FREE_MEMORY_WAIT
+
+    head = place == "behind #1"
+    if head:
+        label = f"head {label}"
+    if phrase == FREE_MEMORY_WAIT or (head and not phrase):
+        label += f" needs {need_gib:.1f} GiB"
+    elif phrase:
+        label += f": {phrase}"
     return " · ".join(part for part in (place, label) if part)
 
 
@@ -1995,7 +2002,7 @@ class WaitOutput:
             what = snapshot_codec.row_what(blocker.get("what", ""), blocker.get("step", ""))
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
-            reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB),)
+            reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB, snapshot.blocker_phrase),)
         else:
             reasons = wait_reasons(snapshot)
         behind = isinstance(cause, records.BehindHead)

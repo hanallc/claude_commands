@@ -4813,8 +4813,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                        else admission_records.behind_place(cause, waiting))
             if blocker:
                 ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, labels=labels, fallback_name=cause.head_name)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB)
+                name = blocking_step_name(ahead, fallback_name=cause.head_name)
+                phrase = admission_records.blocking_wait_phrase(ahead.reason, waiting)
+                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB, phrase)
             else:
                 reason = f"behind {codec.select_queue_name(cause.head_name)}"
         else:

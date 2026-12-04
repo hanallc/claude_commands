@@ -2591,6 +2591,7 @@ class AdmissionWaitSnapshot:
     head_label: str = ""
     head_reason: WaitReason = ReadyForAdmission()
     holder: WaitHolder = field(default_factory=NoHolder)
+    blocker_phrase: str = field(default="", kw_only=True)
 
 
 def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:
@@ -2603,6 +2604,15 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep]) -> int:
     """Find the captured position of the step that holds this waiter."""
     return next((place for place, step in enumerate(waiting, 1)
                  if step.session_id == reason.head_session_id and step.since == reason.joined_at), 0)
+
+
+FREE_MEMORY_WAIT = "free memory"
+
+
+def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
+    """Use the memory phrase for each blocker that waits for room."""
+    cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
+    return FREE_MEMORY_WAIT if isinstance(cause, NeedsMemory) else reason_phrase(reason, waiting)
 
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
@@ -2630,7 +2640,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return "free memory"
+            return FREE_MEMORY_WAIT
         case placement.CargoFolderWait():
             return placement.CARGO_FOLDER_WAIT_REASON
         case GpuSlotWait():
