@@ -1939,7 +1939,7 @@ _retained_local_reads: ContextVar[dict[Path, str] | None] = ContextVar("retained
 
 @contextmanager
 def retain_local_staff_read() -> Generator[None]:
-    """Reuse the local staff file contents during one guard call."""
+    """Reuse the local staff file contents during one guard read phase."""
     token = _retained_local_reads.set({})
     try:
         yield

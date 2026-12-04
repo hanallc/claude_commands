@@ -22,10 +22,13 @@ The Mac skips the guard and its staff lookup because no showrunner is enrolled t
 On the staff host, both clients use the 5 s hook I/O allowance to check the local staff record and the showrunner's document.
 A confirmed unenrolled session skips the full staff snapshot.
 Claude also skips the guard child and its capture files.
-Codex shares one staff file read between enrollment and protected root discovery.
+Codex reads the staff file once for enrollment and again when protected checkout discovery starts.
 Its enrollment check uses the production resolver to read the document.
-Codex also uses the same deadline when it reads other protected roots.
-A read timeout sends PreToolUse to the guard fault rule and produces a report from PostToolUse.
+Both phases use one deadline.
+`scripts/hooks/showrunner_guard_deadline.py` installs and restores the alarm handler.
+If discovery reaches the deadline, the guard applies policy to the roots it found.
+A denial takes precedence over an unknown target.
+An enrollment timeout sends PreToolUse to the guard fault rule and produces a report from PostToolUse.
 
 `production_lifecycle.py move-files --production <name>` uses the lifecycle move approval.
 Only the named executor can use the approval for the two recorded destinations during its open window.

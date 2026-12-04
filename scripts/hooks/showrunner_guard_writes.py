@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
@@ -15,17 +14,15 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from enum import Enum
 from pathlib import Path
-from threading import current_thread, main_thread
 from typing import TypedDict, cast
 from uuid import uuid4
 
+from scripts.hooks import showrunner_guard_deadline
 from scripts.lib import git_files
 from scripts.lib.showrunner_state import state_root
 
 GUARD_REPORT_PREFIX = "showrunner guard report: "
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
-ENROLLMENT_TIMEOUT = "The local enrollment check exceeded its deadline."
-HOOK_IO_OVERHEAD_SECONDS = 5
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _RUNTIME_FOLDERS = frozenset(("debug", "telemetry", "cache", "backups", "jobs"))
 _RUNTIME_FILES = frozenset(("stats-cache.json", "daemon.log"))
@@ -47,62 +44,22 @@ class GuardEnrollmentCheck(Enum):
     TIMED_OUT = "timed out"
 
 
-class EnrollmentDeadline(BaseException):
-    """Send an expired read deadline past the handlers for staff and document errors."""
-
-
-def _can_set_alarm() -> bool:
-    return current_thread() is main_thread() and not any(signal.getitimer(signal.ITIMER_REAL))
-
-
-@contextmanager
-def enrollment_read_limit(deadline: float) -> Generator[None]:
-    """Bound enrollment reads without changing an active caller timer."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
-    if not _can_set_alarm():
-        yield
-        return
-
-    active = True
-
-    def expire(signum: int, frame: object) -> None:
-        del signum, frame
-        if active:
-            raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
-
-    handler = signal.signal(signal.SIGALRM, expire)
-    try:
-        try:
-            _ = signal.setitimer(signal.ITIMER_REAL, remaining)
-            yield
-        finally:
-            active = False
-    finally:
-        # Discard an alarm that arrives before the previous handler is restored.
-        _ = signal.signal(signal.SIGALRM, signal.SIG_IGN)
-        try:
-            _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        finally:
-            _ = signal.signal(signal.SIGALRM, handler)
-
-
 def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
     """Skip only when the local record proves the session has no enrollment."""
     if not guard_applies_here():
         return GuardEnrollmentCheck.UNENROLLED
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return GuardEnrollmentCheck.NEEDS_GUARD
-    if not _can_set_alarm():
+    if not showrunner_guard_deadline.can_set_alarm():
         return GuardEnrollmentCheck.NEEDS_GUARD
     try:
-        with enrollment_read_limit(time.monotonic() + HOOK_IO_OVERHEAD_SECONDS):
+        deadline = time.monotonic() + showrunner_guard_deadline.HOOK_IO_OVERHEAD_SECONDS
+        with showrunner_guard_deadline.enrollment_read_limit(deadline):
             from scripts.production import staff
 
             if staff.local_proves_guard_unenrolled(session):
                 return GuardEnrollmentCheck.UNENROLLED
-    except EnrollmentDeadline:
+    except showrunner_guard_deadline.EnrollmentDeadline:
         return GuardEnrollmentCheck.TIMED_OUT
     except Exception:
         return GuardEnrollmentCheck.NEEDS_GUARD

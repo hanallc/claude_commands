@@ -184,6 +184,7 @@ from scripts.hooks import showrunner_guard as guard
 front, fixtures, fault = sys.argv[1:]
 paths = json.loads(fixtures)
 stalled_once = False
+discovery_attempts = 0
 
 class ProductionPathsError(ValueError):
     pass
@@ -193,10 +194,23 @@ class UnreadableRoot(type(Path())):
         raise TypeError("fixture root cannot be read")
 
 def resolve(document):
-    global stalled_once
+    global stalled_once, discovery_attempts
     if fault == "stalled document" and document.name == "owner-production-live.md" and not stalled_once:
         stalled_once = True
         document.read_text()
+    if fault == "stalled discovery" and document.name == "other-production-live.md":
+        discovery_attempts += 1
+        document.read_text()
+    if fault == "fresh discovery" and document.name == "owner-production-live.md":
+        import os
+
+        record = Path(os.environ["STAFF_FILE"])
+        fields = json.loads(record.read_text())
+        other = next(row for row in fields["rows"] if row["name"] == "other")
+        other["doc"]["path"] = str(Path.cwd() / "discovered" / "production.md")
+        replacement = record.with_suffix(".new")
+        replacement.write_text(json.dumps(fields))
+        replacement.replace(record)
     fields = paths.get(str(document))
     if fields == "unusable":
         raise ProductionPathsError("fixture checkout is unusable")
@@ -256,7 +270,21 @@ if fault == "file target":
     guard._path = unreadable_file
 if fault == "branch deadline":
     signal.setitimer(signal.ITIMER_REAL, guard.policy_timeout())
-raise SystemExit(main(**dependencies))
+if fault == "staff import":
+    import builtins
+
+    original_import = builtins.__import__
+
+    def unavailable_staff(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scripts.production" and "staff" in fromlist:
+            raise ImportError("fixture staff import failed")
+        return original_import(name, globals, locals, fromlist, level)
+
+    builtins.__import__ = unavailable_staff
+code = main(**dependencies)
+if fault == "stalled discovery":
+    assert discovery_attempts == 1, discovery_attempts
+raise SystemExit(code)
 """
 FRONT_DRIVER = compile(DRIVER, "<showrunner guard fixture>", "exec")
 
@@ -348,7 +376,8 @@ class GuardFixture(unittest.TestCase):
         return row
 
     def run_front(self, front: str, tool: str, tool_input: Mapping[str, object], *,
-                  session_id: str = "", cwd: Path | None = None, fault: str = "") -> subprocess.CompletedProcess[str]:
+                  session_id: str = "", cwd: Path | None = None, fault: str = "",
+                  timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
         payload = {
             "session_id": session_id or self.session_id, "cwd": str(cwd or self.main),
             "transcript_path": str(self.transcript), "hook_event_name": "PreToolUse",
@@ -357,7 +386,7 @@ class GuardFixture(unittest.TestCase):
         arguments = [front, json.dumps(self.fixtures), fault]
         if fault or front.startswith("dispatch") or front not in self.started_fronts:
             self.started_fronts.add(front)
-            return self.run_fixture(["-c", DRIVER, *arguments], payload)
+            return self.run_fixture(["-c", DRIVER, *arguments], payload, timeout=timeout)
 
         payload_text = json.dumps(payload)
 
@@ -365,7 +394,7 @@ class GuardFixture(unittest.TestCase):
             sys.stdin = io.StringIO(payload_text)
             exec(FRONT_DRIVER, {"__name__": "__main__"})
 
-        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
+        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=timeout)
 
     def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None, *,
                     timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
@@ -374,8 +403,8 @@ class GuardFixture(unittest.TestCase):
                               timeout=timeout)
 
     @contextmanager
-    def stalled_document(self) -> Generator[None]:
-        path = self.main / "owner-production-live.md"
+    def stalled_document(self, path: Path | None = None) -> Generator[None]:
+        path = path if path is not None else self.main / "owner-production-live.md"
         saved = path.with_suffix(".saved")
         _ = path.rename(saved)
         try:
@@ -779,9 +808,34 @@ class ShowrunnerGuardTests(GuardFixture):
                                     session_id="unregistered-session")
             self.assert_unknown(result, "identity")
             self.assertIn("staff row must be an object", result.stderr)
+        with self.subTest(front="Codex", fault="staff import"):
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"}, fault="staff import")
+            self.assert_unknown(result, "identity")
+            self.assertIn("fixture staff import failed", result.stderr)
         with self.subTest(fault="unavailable cwd", tool="Agent"):
             result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, fault="unavailable cwd")
             self.assertIn(AGENT_REASON, self.assert_deny(result))
+
+    def test_codex_discovery_timeout_preserves_known_targets(self) -> None:
+        with self.stalled_document(self.other_main / "other-production-live.md"):
+            known = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                   fault="stalled discovery", timeout=8)
+            self.assertIn("Git add changes a protected checkout", self.assert_deny(known))
+            unresolved = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                        cwd=self.other_main, fault="stalled discovery", timeout=8)
+            self.assert_unknown(unresolved, "target")
+            self.assertIn("Protected checkout discovery exceeded its deadline.", unresolved.stderr)
+
+    def test_codex_discovery_reads_a_new_staff_binding(self) -> None:
+        checkout = self.root / "discovered"
+        checkout.mkdir()
+        document = checkout / "production.md"
+        self.fixtures[str(document)] = [str(path) for path in (
+            checkout, document, checkout / "LOG.md", checkout / "notes", self.root / "other-integration",
+        )]
+        result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                cwd=checkout, fault="fresh discovery")
+        self.assertIn("Git add changes a protected checkout", self.assert_deny(result))
 
     def test_move_files_uses_the_executor_window_and_destinations_from_the_approval(self) -> None:
         self.environment["USER_ZONE"] = "UTC"

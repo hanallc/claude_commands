@@ -564,13 +564,14 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
         results: list[HookResult] = []
         for spec in hooks:
             if isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook)):
+                from scripts.hooks import showrunner_guard_deadline
                 from scripts.hooks import showrunner_guard_writes as guard_writes
 
                 enrollment = guard_writes.check_local_enrollment(session)
                 if enrollment is guard_writes.GuardEnrollmentCheck.UNENROLLED:
                     continue
                 if enrollment is guard_writes.GuardEnrollmentCheck.TIMED_OUT:
-                    detail = guard_writes.ENROLLMENT_TIMEOUT
+                    detail = showrunner_guard_deadline.ENROLLMENT_TIMEOUT
                     if isinstance(spec, ShowrunnerGuardHook):
                         results.append(_showrunner_result(HookResult(spec.filename, 1, "", detail), payload))
                     else:

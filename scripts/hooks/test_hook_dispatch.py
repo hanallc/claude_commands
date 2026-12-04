@@ -1212,6 +1212,7 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             driver = textwrap.dedent("""
                 import json, signal, sys
                 from scripts.hooks import showrunner_guard_writes as guard
+                from scripts.hooks.showrunner_guard_deadline import can_set_alarm
 
                 setitimer = signal.setitimer
                 previous_calls = []
@@ -1234,6 +1235,7 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                 assert signal.getsignal(signal.SIGALRM) is previous
                 assert disarms == [signal.ITIMER_REAL], disarms
                 assert not previous_calls, previous_calls
+                assert can_set_alarm()
             """)
             self.assert_allow(self.run_fixture(["-c", driver], {"session_id": self.legacy_session}))
 

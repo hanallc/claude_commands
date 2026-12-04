@@ -199,18 +199,19 @@ if front in ("dispatch",""")
         self.assertEqual((line["event"], line["reason"]), ("partial coverage", "report budget expired"))
 
     def test_codex_reuses_slow_enrollment_reads(self) -> None:
-        driver = DRIVER.replace('raise SystemExit(main(**dependencies))', dedent("""
+        driver = DRIVER.replace('code = main(**dependencies)', dedent("""
             import os
             from scripts.production import staff
 
             read_text = Path.read_text
-            staff_reads = 0
+            staff_reads = {"enrollment": 0, "discovery": 0}
+            phase = "enrollment"
             document_reads = 0
 
             def slow_read(path, *args, **kwargs):
-                global staff_reads, document_reads
+                global document_reads
                 if path == Path(os.environ["STAFF_FILE"]):
-                    staff_reads += 1
+                    staff_reads[phase] += 1
                     time.sleep(0.3)
                 if path.name == "owner-production-live.md":
                     document_reads += 1
@@ -218,16 +219,21 @@ if front in ("dispatch",""")
                 return read_text(path, *args, **kwargs)
 
             def read_document(document):
+                global phase
                 if document.name == "owner-production-live.md":
                     document.read_text()
+                    staff.local_snapshot()
+                    phase = "discovery"
+                elif str(document) in paths:
                     staff.local_snapshot()
                 return resolve(document)
 
             Path.read_text = slow_read
             dependencies["resolver"] = read_document
             code = main(**dependencies)
-            assert (staff_reads, document_reads) == (1, 1), (staff_reads, document_reads)
-            raise SystemExit(code)
+            expected_discovery_reads = int(Path(front).name.startswith("pre-"))
+            assert staff_reads == {"enrollment": 1, "discovery": expected_discovery_reads}, staff_reads
+            assert document_reads == 1, document_reads
         """))
         self.assert_allow(self.hook("slow-reads", codex=True, driver=driver, timeout=8))
         _ = self.tracked.write_text("# changed\n")
