@@ -6,6 +6,16 @@ description: Read agent message rules and delivery.
 
 ## Sending
 
+<TurnTraffic>
+nate approved List 1671–1673 on 2026-12-02 at 18:23 EST. He said, "i think all of the turn traffic is using our agents too fast".
+
+1. Only the showrunner sends a fact to a producer. A unit does not also send it to the producer.
+2. Reply only with a new fact, a question, or a refusal. Skip replies that only say "recorded", "accepted", "relayed", or "thanks".
+3. Skip messages about time changes under 30 minutes unless they affect a producer's top priority item.
+
+Send faults, blocks, and nate's own words at once.
+</TurnTraffic>
+
 - **Use `send.py` for peer messages.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py`.
   A `Remote Control` row is on another machine.
   The sender hook refuses native `SendMessage` to another session, including urgent messages.
@@ -89,7 +99,12 @@ Filing a question alone never sends a push.
 
 When results are partly missing, roster still prints every row it read. `could not read: <host>: not reached: <why>` on stderr (exit 1) names a missing machine; use the rows and report which machine is missing. Other roster problems are also on stderr and in JSON `problems`.
 
-Broadcast prints `<name> - <role> - sent`, `<name> - <role> - no live session: <reason>`, or `<name> - <role> - NOT sent: <why>`. Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is not a failure. Report delivery only from `sent` lines. It ends with `<N> sent in <S> s` and a line naming the groups and machines. `--here` keeps roster, send and broadcast to this machine, including `--of` resolution.
+Broadcast prints `<name> [<address>] - <outcome>[: <detail>]` for each session. The outcomes are `sent`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
+Report delivery only from `sent` lines. A `skipped` line gives the reason and leaves the exit status unchanged.
+For an announcement, `Sessions not reached - ` lists each session the announcement missed and gives the reason.
+Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is informational.
+The report ends with `<N> sent in <S> s` and a line naming the groups and machines.
+`--here` keeps roster, send and broadcast on this machine, including `--of` resolution.
 
 ## Receiving
 

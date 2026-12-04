@@ -4131,6 +4131,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
                      for target in targets)
         return the_list.load(MORTY.id, item.id), asks
 
+    def test_go_keeps_the_reply_after_a_partial_mark_read(self) -> None:
+        item, (ask,) = self.read_with_go_asks(the_list.ItemState.WORKING, OWNER.id,
+                                            marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask-first", "question", "Ready?"), status)
+        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
+        shown = the_list.load(MORTY.id, item.id)
+        change_read = list_page.unread_item_replies(shown, list_page.ItemChangesSection()).read_data()
+        request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, shown),
+                                                      list_page.form_secret(self.root), change_read=change_read)
+        body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request, "token": token,
+                          "action": "read", "words": "", "until": "", "change_read": change_read})
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask-next", "question", "Checked?"), status)
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
+            self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "Checked.")[0], 0)
+        _ = list_page.save_action(self.root, body, status)
+        self.assertEqual(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)), {"Q2"})
+
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
+
+        self.assertEqual(the_list.open_asks(given), ())
+        self.assertEqual(the_list.unread_answer_ids(given), {"Q2"})
+
     def test_go_keeps_a_waiting_item_waiting_while_another_ask_stays_open(self) -> None:
         item, (first, second) = self.read_with_go_asks(the_list.ItemState.WORKING, OWNER.id, OWNER.id, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         given = the_list.give_go(MORTY.id, item.id, first.ask_id, "0" * 32, source="nate").item
@@ -5334,10 +5357,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
         answered = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
+        change_read = list_page.unread_item_replies(answered, list_page.ItemChangesSection()).read_data()
         request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, answered),
-                                                      list_page.form_secret(self.root))
+                                                      list_page.form_secret(self.root), change_read=change_read)
         body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request, "token": token,
-                          "action": "read", "words": "", "until": ""})
+                          "action": "read", "words": "", "until": "", "change_read": change_read})
 
         delivery, state = list_page.save_action(self.root, body, status, include_detail=True)
 

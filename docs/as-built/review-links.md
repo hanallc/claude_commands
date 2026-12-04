@@ -139,7 +139,9 @@ A choice changes the shell and every open console page at once, without a reload
 High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 Below **Undo time**, the macOS-style switch **Show closed items in The Studio** is off by default (item 1009).
 The server saves it in `.review-link-studio-closed.json` in the store folder. The switch moves at once; a refused save moves it back.
-When off, the Studio hides closed items, has no Closed chip, and counts no closed item. A link to a closed item in an open item still opens it.
+When the switch is off, the Studio hides the Closed chip and its rows.
+A closed question with an unread reply stays under Answered and counts there.
+A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
@@ -237,8 +239,8 @@ The saved confirmation shows the List number, start, repeat, and any assignment 
 If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
 A retry of a filed Scheduled draft returns the same List number.
 
-The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
-If a stored unit value is a staff ID, the List shows the staff name when the snapshot has that row.
+The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
+The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -891,7 +893,7 @@ Changes use Validating while the showrunner checks the change.
 Records use Waiting while they await an answer or action.
 List and Review use the queue rule in `question_path.py`.
 An active Later value hides the item in Review and puts it in Parked on the List.
-An unread answer puts the item in Open on Review and Needs me on the List.
+An unread answer puts the item in Open on Review and Answered on the List.
 The row shows **New answer** while the answer is unread.
 Review uses the saved answer time or the latest Answer event time.
 An answer is unread if its time is after the last Mark read or Later.
@@ -2067,15 +2069,15 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, Item, State, Next step, ETA, and Tags (List 1088).
-The Tags column has no sort control.
+The columns are #, Owner, Producer, ETA, Item, State, and Next step (List 2263).
 The Producer cell shows the name of the record's producer.
+The item title in the row omits the unit name (List 2265).
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
 For a pending run, Next step shows the instruction and ETA shows the start.
 The ETA cell shows a time only for a Working item or a scheduled run; other rows show —, and — sorts last.
 A row shows the state pill and a pill for each mark.
-A row with Needs me shows **You:** and the item's sentence below its state.
+A work item with the Needs me mark shows **You:** and its sentence below the state pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
@@ -2107,7 +2109,7 @@ The last chip, No type, has no icon and counts the items with no type. It shows 
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
-Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
+Owner and Producer list staff in name order and omit each trailing `-unit` from names.
 If the resulting name is empty, the choice shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
 The words box aligns with the right edge of the Top priority band.
@@ -2121,25 +2123,34 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
-The Tags cell of each row shows the item's tags as small filled pills, for example `proposal` (List 1088).
-The Tag pop-up counts open items that match the words and the other filters. The most used tag comes first.
-The server applies the `tag` query before the first paint.
-The server and browser ignore query tags that contain control characters or lone surrogates.
-Select a tag in the Tag pop-up or in a Tags cell to filter the items.
-Each item must have every selected tag.
-Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
-Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
+The item row shows tags as low pills below the title.
+Select × on a row pill to remove the tag.
+Open the item to add tags.
 
-The Tags cell of each row also holds the tag field. The open item has no Tags section.
-The field binds at its first focus, and a click in the field does not open or close the row.
+The menu shows the most used tag first when the query is empty.
+The server applies the \`tag\` query before the first paint.
+The server and browser ignore query tags that contain control characters or lone surrogates.
+Select tags in the Tag menu to filter the items.
+Each item must have every selected tag.
+Select × on a filter pill to remove that tag from the filter.
+
+On an open item, the tag editor shows below the title.
+The pencil stays beside the last word.
+Focus the editor to see existing tags.
+Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight.
+Press Enter or select a suggestion to add the tag.
+Selecting a tag clears the query.
+The suggestions offer Create for a new tag and scroll when they exceed the available space.
+Select × on a pill or press Backspace in the empty field to remove a tag.
+The editor keeps focus after each edit.
+A refresh keeps the editor's query, menu state, and highlighted choice.
+The suggestions move under the cursor when a pill leaves.
+
 The editor reuses signed List action data when the item has it.
-Otherwise, it requests signed data for the keeper and item when the field gets focus.
-Type a tag in the field and press Enter, or select a suggestion.
-The suggestions show matching tags first and offer Create for a new tag.
-The field keeps focus after a save.
+Otherwise, the editor requests signed data for the keeper and item when the user edits a tag.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -2147,23 +2158,38 @@ The same signed List action path uses `the_list.add_tag` and `the_list.remove_ta
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
+If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
-Each item shows under one Show chip.
-New, Working, Delivered and Closed follow the saved state. Needs me, Blocked and Paused follow the marks.
+An item with an open Go or approval ask and an open agent question shows under Needs me and Question.
+All counts that item once.
+New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
-Answered includes items with New answer and Answered Question items.
+The List shows New answer on each row in Answered.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-A question item has the type Question or is a native question (item 1037).
-It shows under one of three question chips until it closes, and not under the state chips:
-1. Question holds items with the Needs me mark or an open Go request.
+A question item has the type Question or comes from a saved question exchange (item 1037).
+The question and reply chips use the saved exchanges, asks, and answers (List 2235).
+
+1. Question holds items with an open question from an agent to nate.
 2. Answering holds items that wait for the producer's answer.
-3. Answered holds a question item in the Answered or Delivered state, or with an unread answer, open or closed.
-A question item with an open follow-up shows under Answering, because the producer has the next move.
+3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
+
+The Answered count and the New answer mark use the same unread reply check.
+New answer leaves the State label and its search and sort values unchanged.
+The Answering label stays while another question waits for a reply.
+Delivered holds completed questions after Mark read clears the last reply.
+An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
+An item with an open ask and an open agent question appears under Needs me and Question.
+On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
+A closed item with an unread linked reply stays in Answered even if an agent question is open.
+A closed item returns to Closed after Mark read clears its replies.
+The closed detail shows each unread List reply and each unread reply from a linked Change.
+Mark read clears its unread List and linked Change replies.
 A parked question item shows under Parked, unless it has an unread answer.
-An open question without a mark shows a pill for its question chip.
-A work item with New answer appears under Answered. An open Go request or an unread change answer can put it under Needs me.
+The row shows one pill for the question item or open ask. State sort and search use that pill.
+The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.
+Needs me also holds the remaining marked work items.
 Mark read clears New answer and applies the chip for the saved state and remaining marks.
 Parked holds items with an active park, no unread answer, and no open Go request.
 A parked item with New answer shows under Answered until Mark read returns it to Parked.
@@ -2185,7 +2211,7 @@ So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
-The row shows no unread dot (List 1088). An unread answer shows **New answer** under the state.
+The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
@@ -2201,7 +2227,9 @@ In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.
 A zero-count chip stays visible and dimmed, except the Question and Answering chips.
 They show only when they hold an item, so the Show row of a List without question items does not change.
-With Type Question, the Show row has only All, Question, Answering, Answered, Closed, and Parked, with each count. Closed shows only when the Settings switch shows closed items.
+With Type Question, the Show row has All, Question, Answering, Answered, Closed, and Parked.
+Needs me and Delivered also show when they count items.
+Closed shows only when the Settings switch shows closed items.
 The selected Show chip always shows, also after a refresh brings its count to zero.
 A selected Show chip that the question rule does not hide falls back to All when it hides, as on the other pages.
 When filters hide every row, the empty row names the filters and offers a reset.
@@ -2356,7 +2384,7 @@ Linked counts use only the selected cards, including selected parked cards.
 The List number column and the Review ID column use the shared no-wrap rule.
 
 On desktop, the List sizes the Owner column to the widest owner name within the available space.
-The #, Producer, ETA and Tags columns have fixed narrow widths (List 1088).
+The #, Producer and ETA columns have fixed narrow widths.
 Above 960 px, Owner takes at most a quarter of the room that these columns leave.
 State takes 24% and Next step 36% of the rest, and Item takes the remainder, so Item is the widest column at each width.
 On desktop and phone, owner names wrap at hyphens first.
@@ -2392,7 +2420,8 @@ If the status card is absent, the creation time appears at the top of the detail
 Hover over the item number or give it keyboard focus to see the same time in a tooltip.
 Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
-The open item shows the newest question card and each question that waits for nate; the log holds the others (List 1087).
+The detail shows the newest question card, each question that waits for nate, and each unread reply.
+The other cards stay in the folded Log (List 1087).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -2918,9 +2947,10 @@ Closed items show no check text in the page or CLI.
 
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
-An open ask whose target has a staff row puts the item in Needs me, also during an active park.
+An open ask with a staff row puts the item in Needs me, also during an active park.
+An unread reply moves the item to Answered.
 An open ask whose target has no staff row shows no box and does not hold the item.
-`the_list.answerable_asks` is the one rule for both: the page boxes, Needs me, Mark read and the Go use it.
+`the_list.answerable_asks` supplies the asks for Needs me, the page boxes, Mark read and Go.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open ask, above the item fields.
@@ -3027,11 +3057,23 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-One Filter line follows the Producer picture tabs (List 1018). It holds the Owner pill and the Tag pill.
-Each pill shows its name, the selected value and the count of items.
-A click on a pill opens a pop-up with a box to type and each choice with its count.
-A choice closes the pop-up. Escape, a click outside the pop-up and Tab away also close it.
-A selected pill shows an X that clears it. The Studio has no row of owner chips.
+The Filter line follows the Producer picture tabs.
+The Owner and Tag filters share the same picker as the item tags.
+Click or tab to a filter to open its menu.
+Type letters to find choices with those letters in order.
+The menu marks the matching letters and shows the item count for each choice.
+Use the arrow keys to move the highlight.
+Press Enter to select the highlighted choice, or click a choice to select it.
+Scroll to reach more choices.
+The Owner picker keeps one owner.
+Select × on the owner pill to restore All.
+The Tag picker keeps each selected tag and opens the menu for the next tag.
+Escape, a click outside the menu, or Tab away closes the menu.
+When a filter loses focus, it clears the typed text.
+A refresh keeps the focused filter's text, menu state and highlighted choice.
+If a refresh removes the highlighted choice, move the highlight before you press Enter.
+**Show all items** clears the filter text and focuses Owner with its menu closed.
+The Tag menu counts items that match all current filters.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
 Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
@@ -3042,7 +3084,7 @@ Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
 The page has one title editor template. Each editable row supplies its signed request when the row expands.
 Rows omit inactive flags when the browser uses absence as false. Rows omit empty request words.
-The Tags cell adds the tag group when the item has tags.
+The item tags appear below the title.
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
 Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.
@@ -3347,10 +3389,10 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-An open follow-up keeps an unparked question item under **Working** until it gets a reply.
-A question item in **Working** that waits for its first reply also stays under **Working**.
+An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
+A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item with no open follow-up under **Answered**.
+An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
@@ -3367,7 +3409,7 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
-If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If a new reply arrives before a question can close, Studio asks you to read it before you press **Mark read** again.
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
@@ -3445,8 +3487,7 @@ Publishing a row clears the marker so an initialized folder cannot accept a seco
 Source recovery checks the complete List before it writes the reserved row.
 The writer saves pending exchanges before it writes the List item.
 A new unread Review answer adds one log entry with its words, time, and author in the same save.
-The Studio shows **New answer** under **Answered** while the reply mark remains.
-An ordinary item uses **Needs me**.
+The Studio shows **New answer** on the row and includes the item in **Answered** while a reply is unread.
 Mark read clears the mark and keeps the log entry.
 A reply to a question asked on the List keeps its existing route.
 A retry uses the recorded destination and pending exchanges.
@@ -3882,7 +3923,14 @@ The blue check icon stays visible until the showrunner saves a verdict.
 **Ask question** keeps the question and answer with the change.
 The question and answer appear between the Review log and **Your words**.
 A new question keeps the previous answer unread.
-**Mark read** on the List item clears the linked answers that the page showed.
+The open or closed List detail shows each unread reply before the folded Log.
+The unread reply block includes linked Change replies before you expand a Change.
+The **Answered** filter and **New answer** mark use the same unread replies as the block.
+**Mark read** clears replies through the newest reply time in the block.
+Replies with a later time stay unread.
+If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
+Giving a Go keeps unread replies unread.
+If the Change receipt saves before a List write fails, the detail shows the copy saved in the List.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
