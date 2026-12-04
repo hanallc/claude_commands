@@ -45,6 +45,7 @@ from scripts.build_queue.admission_wire import (
     Identity as Identity,
     CallerCode as CallerCode,
     AdmitRequest as AdmitRequest,
+    EndStepPlanRequest as EndStepPlanRequest,
     ScopeTraceSampling as ScopeTraceSampling,
     ProcessTreeTraceSampling as ProcessTreeTraceSampling,
     TraceSampling as TraceSampling,

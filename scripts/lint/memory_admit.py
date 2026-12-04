@@ -291,6 +291,7 @@ class AdmittedEvent(QueueLifeIdentity):
     room: NotRequired[int]
     loan: NotRequired[int]
     fit: NotRequired[Literal["free", "loan"]]
+    aws_gate_state: NotRequired[str]
 
 
 class LeftEvent(QueueLifeIdentity):
@@ -1941,16 +1942,37 @@ class NoReservation:
 
 @dataclass(frozen=True)
 class NoEndedStepSlot:
-    """The ended step has no live caller run."""
+    """The ended step leaves no memory hold."""
+
+
+@dataclass(frozen=True)
+class LegacyGapUnavailable:
+    """The service has no legacy gap timing."""
 
 
 def ended_step_slot(row: Reservation, ended_at: float,
-                    policy: AdmissionPolicy) -> BetweenStepsSlot | NoEndedStepSlot:
+                    timing: AdmissionPolicy | LegacyGapUnavailable, *,
+                    retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
     """Keep a live caller's accepted need during the gap after its step ends."""
+    if row.get("step_plan_ended"):
+        return NoEndedStepSlot()
     origin = row.get("run_origin", FoundRun(row.get("build_run", NoLiveBuildRun())))
     if not isinstance(origin, CallerRun) or not isinstance(origin.run, LiveBuildRun):
         return NoEndedStepSlot()
+    plan = row.get("step_plan", records.NoStepPlan())
+    if isinstance(plan, records.StepPlan) and plan.number == plan.count and not retry:
+        return NoEndedStepSlot()
     waiter = row.get("queue_waiter", {})
+    queue_place: records.HoldQueuePlace | records.HoldQueuePlaceNotRecorded = records.HoldQueuePlaceNotRecorded()
+    if isinstance(plan, records.StepPlan):
+        since = waiter.get("since", ended_at)
+        queue_place = records.HoldQueuePlace(waiter.get("unit", ""), waiter.get("order_since", since),
+                                           since, row["pid"])
+        lifetime = records.PlannedHold(ended_at, plan)
+    elif isinstance(timing, AdmissionPolicy):
+        lifetime = records.TimedHold(ended_at + timing.timing.slot_gap_seconds)
+    else:
+        return NoEndedStepSlot()
     identity = reservation_identity(row)
     absent = records.EndedStepFactNotRecorded()
     job = row.get("job", GATE_JOB_NOT_RECORDED)
@@ -1960,9 +1982,9 @@ def ended_step_slot(row: Reservation, ended_at: float,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
     finalization = row.get("finalization")
-    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts,
-                            ended_peak=finalization["peak"] if finalization is not None else 0)
+    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], lifetime, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0,
+                            queue_place=queue_place)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -1972,7 +1994,14 @@ def between_steps(slot: RunSlot) -> BetweenStepsSlot:
 
 def slot_in_force(slot: RunSlot, now: float) -> bool:
     """Keep a claimed slot until its waiter leaves or its run ends."""
-    return isinstance(slot, ContinuationSlot) or now < slot.expires_at
+    if isinstance(slot, ContinuationSlot):
+        return True
+    lifetime = slot.lifetime
+    return isinstance(lifetime, records.PlannedHold) or now < lifetime.expires_at
+
+
+def return_slot_claims(slots: tuple[RunSlot, ...], returned: set[str] | frozenset[str]) -> tuple[RunSlot, ...]:
+    return tuple(state for state in slots if between_steps(state).reservation not in returned)
 
 
 def test_phase_charge(phase: TestPhaseStarted) -> int:
@@ -2165,6 +2194,63 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
     return memory_room(inputs.host, run_memories(inputs), policy, ci_use=ci_use)
 
 
+def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
+                             admissions: list[WaiterAdmission], now: float, policy: AdmissionPolicy,
+                             next_start: NextStartAt) -> set[str]:
+    """Release the planned holds that let an earlier step start now."""
+    planned = [(state, slot, lifetime) for state in inputs.slots
+               if isinstance(lifetime := (slot := between_steps(state)).lifetime, records.PlannedHold)]
+    if not planned:
+        return set()
+    positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
+    captured = inputs.planned_hold_order
+    context = QueueOrderContext(inputs.priority, {})
+
+    def admits_after_release(position: int, released: set[str]) -> bool:
+        remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
+        room = inputs_room(remaining, policy)
+        if not isinstance(room, MemoryRoom):
+            return False
+        walk = admission_walk(remaining, ordered, room, now, policy, room.kept, room.used,
+                              policy.safety_bytes, next_start)
+        return walk[position].decision.state == "admit"
+
+    for entry in admissions:
+        row, decision = entry.waiter, entry.decision
+        owner = records.waiter_owner(row)
+        if (not isinstance(entry.state, QueuedWaiter) or not isinstance(decision.room.basis, DoesNotFit)
+                or not isinstance(decision.order_hold, NoOrderHold) or owner in inputs.stopped_clients
+                or not can_use_natedev(row) or owner in inputs.pending_remote_starts):
+            continue
+        eligible: list[BetweenStepsSlot] = []
+        for state, slot, lifetime in planned:
+            successor = captured.successor_positions.get(slot.reservation)
+            if successor is not None and owner in captured.waiter_positions:
+                earlier = captured.waiter_positions[owner] < successor
+            elif isinstance(state, ContinuationSlot) and state.owner in positions:
+                earlier = positions[owner] < positions[state.owner]
+            elif isinstance(place := slot.queue_place, records.HoldQueuePlace):
+                order = unit_order(place.unit, "", context, run=slot.run)
+                earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
+            else:
+                earlier = row.get("order_since", row["since"]) < lifetime.ended_at
+            if earlier:
+                eligible.append(slot)
+
+        position = positions[owner]
+        eligible.sort(key=lambda slot: slot.bytes)
+        for slot in eligible:
+            released = {slot.reservation}
+            if admits_after_release(position, released):
+                return released
+        combined: set[str] = set()
+        for slot in reversed(eligible):
+            combined.add(slot.reservation)
+            if len(combined) > 1 and admits_after_release(position, combined):
+                return combined
+    return set()
+
+
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
     safety = policy.safety_bytes
@@ -2175,15 +2261,19 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start)
         if not inputs.slots:
             break
-        held_owners = {records.waiter_owner(entry.waiter) for entry in admissions
+        held_owners = {records.waiter_owner(entry.waiter)
+                       for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
-        if not held_owners:
+        returned = {slot.slot.reservation for slot in inputs.slots
+                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
+                    and isinstance(slot.slot.lifetime, records.TimedHold)}
+        if not returned and isinstance(room, MemoryRoom):
+            returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
+        if not returned:
             break
         # Return the claim before checking the earlier row's room again.
-        returned_claims.update(slot.slot.reservation for slot in inputs.slots
-                               if isinstance(slot, ContinuationSlot) and slot.owner in held_owners)
-        inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
-            if not isinstance(slot, ContinuationSlot) or slot.owner not in held_owners))
+        returned_claims.update(returned)
+        inputs = replace(inputs, slots=return_slot_claims(inputs.slots, returned))
     candidate = first_queued_waiter((entry.waiter for entry in admissions
         if records.waiter_owner(entry.waiter) not in inputs.stopped_clients
         and not ("gpu_claim" in entry.waiter and isinstance(entry.state, QueuedWaiter)

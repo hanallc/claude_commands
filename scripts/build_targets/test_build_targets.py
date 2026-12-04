@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import time
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
@@ -425,6 +427,40 @@ class StatusTests(IsolatedBuildTargetTest):
         with redirect_stdout(output), redirect_stderr(errors):
             code = build_targets.command_status(probe)
         return code, output.getvalue(), errors.getvalue()
+
+    def test_status_names_a_guest_slot_held_without_a_claim_file(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service
+        from scripts.build_queue.execution_identity import SourceKeyKnown, attempt_key
+
+        _ = (self.root / "mac_linux.conf").write_text("ssh.hops=test-mac linux-guest\n")
+        config = self.write_config(
+            "targets=mac,mac-linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n")
+        destination = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", claim_state.WholeMacScope())
+        source = SourceKeyKnown("fixture-source")
+        owner = placement.SubmittingOwner("fixture-local", 123, "fixture-start")
+        session = NoOwningSession()
+        timestamp = SINCE.timestamp()
+        assignment = placement.PlacementAssignment("07983b58-episode", "attempt", destination, source, owner, session, timestamp)
+        constraints = placement.PlacementConstraints(source, ("test",), "devtools", "", session,
+                                                      (placement.PlacementCandidate(destination),))
+        profile = records.StepProfile("devtools", "test", "tree", records.ExpectedPeak(1, "measured", 5))
+        request = wire.PlacementRequest(assignment.episode, owner, timestamp, profile, constraints,
+                                        wire.Identity("", "", "test", "tree", what="devtools: test named"))
+        key = attempt_key(assignment.episode, assignment.attempt)
+        row_id = hashlib.sha256(key.encode()).hexdigest()[:8]
+        saved = records.SavedPlacementAssignment(assignment, permission=placement.PermissionConsumed(timestamp))
+        state = admission_service.ServiceState({}, {}, {}, records.ReadyToStart(),
+            placement_requests={assignment.episode: request}, assignments={key: saved})
+        path = store.root() / "admission" / "state.json"
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(wire.encode_record(state))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            self.assertEqual(self.capture_status(), (
+                0, f"mac: free\nmac-linux: busy · devtools: test named [{row_id}] since 13:05 PDT\n", ""))
+            state.assignments[key] = replace(saved, state=placement.ClosedAssignment("lost"))
+            _ = path.write_text(wire.encode_record(state))
+            self.assertEqual(self.capture_status(), (0, "mac: free\nmac-linux: free\n", ""))
 
     def test_status_names_the_stale_hana_image_once(self) -> None:
         from scripts.aws_target import hana_box, hana_placement

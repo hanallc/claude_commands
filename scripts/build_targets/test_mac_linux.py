@@ -1759,10 +1759,11 @@ fi
                 proof = cast(dict[str, object], json.loads(line))
                 self.assertEqual(proof['claim'], self.consumed[0][0].claim.claim_id)
                 self.assertEqual(proof['result'], 'proven')
+                self.assertEqual(mac_linux.guest_cleanup_notice(self.placed.episode, 16), mac_linux.EndProofSaved())
                 self.assertIsInstance(mac_linux.settlement(self.placed.episode, 16), placement.Pending)
                 return pending
             with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                mac_linux.reconcile_unproven(self.placed.episode, 16)
+                _ = mac_linux.reconcile_unproven(self.placed.episode, 16)
             submit.assert_not_called()
             mac_linux.reconcile_guest_end(self.placed.episode, 16)
             self.assertIsInstance(mac_linux.settlement(self.placed.episode, 16), placement.Pending)
@@ -2087,7 +2088,7 @@ fi
         self.assertIsInstance(mac_linux.settlement(episode, 23), placement.Pending)
 
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 23)
+            _ = mac_linux.reconcile_unproven(episode, 23)
         submit.assert_called_once()
         command = cast(list[str], submit.call_args.args[0])
         self.assertEqual(command[-3:], ['--reconcile-end', episode, '23'])
@@ -2147,7 +2148,7 @@ fi
                     self.assertEqual(outcome, mac_linux.GuestNotStarted(reason, settlement_required=True))
                 report.assert_not_called()
                 with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                    mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                    _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                 submit.assert_called_once()
                 mac_linux.reconcile_guest_end(self.placed.episode, attempt)
                 self.assertEqual(mac_linux.settlement(self.placed.episode, attempt), placement.Settled())
@@ -2165,7 +2166,7 @@ fi
 
         self.assertIsInstance(mac_linux.settlement(episode, 29), placement.Pending)
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 29)
+            _ = mac_linux.reconcile_unproven(episode, 29)
         submit.assert_called_once()
         mac_linux.reconcile_guest_end(episode, 29)
         self.assertEqual(mac_linux.settlement(episode, 29), placement.Settled())
@@ -2309,10 +2310,10 @@ fi
                 report.assert_not_called()
                 self.assertIsInstance(mac_linux.settlement(self.placed.episode, attempt), placement.Pending)
                 with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                    mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                    _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                     submit.assert_not_called()
                     with patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                        mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                        _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                     submit.assert_called_once()
 
     def test_direct_affected_retries_after_a_consumed_guest_takes_no_run(self) -> None:
@@ -2528,10 +2529,10 @@ fi
         launch, _ = path.read_bytes().splitlines(keepends=True)
         _ = path.write_bytes(launch)
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 43)
+            _ = mac_linux.reconcile_unproven(episode, 43)
             submit.assert_not_called()
             with patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                mac_linux.reconcile_unproven(episode, 43)
+                _ = mac_linux.reconcile_unproven(episode, 43)
                 submit.assert_called_once()
                 self.assertIsInstance(mac_linux.settlement(episode, 43, legacy_holder_ended=True), placement.Pending)
                 mac_linux.reconcile_guest_end(episode, 43)
@@ -2542,7 +2543,7 @@ fi
         episode = self.placed.episode
         with (patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit,
               patch.object(mac_linux, 'recover_guest_launch') as fence):
-            mac_linux.reconcile_unproven(episode, 44)
+            _ = mac_linux.reconcile_unproven(episode, 44)
             mac_linux.reconcile_guest_end(episode, 44)
         submit.assert_not_called()
         fence.assert_not_called()
@@ -2562,7 +2563,7 @@ fi
 
         with (patch.object(Path, 'resolve', finish_recovery),
               patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit):
-            mac_linux.reconcile_unproven(episode, 40)
+            self.assertFalse(mac_linux.reconcile_unproven(episode, 40))
         submit.assert_not_called()
         self.assertEqual(mac_linux.settlement(episode, 40), placement.Settled())
         self.assert_guest_clean('fence')
@@ -2575,7 +2576,7 @@ fi
         path = self.root / 'target-state/mac-linux/end-proofs.jsonl'
         history = path.read_bytes()
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 37)
+            _ = mac_linux.reconcile_unproven(episode, 37)
         submit.assert_not_called()
         mac_linux.reconcile_guest_end(episode, 37)
         self.assertEqual(path.read_bytes(), history)
@@ -2606,7 +2607,7 @@ fi
         with chdir(self.root), patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': 'target-state'}):
             self.assertEqual(mac_linux.settlement(episode, 23), placement.Settled())
             with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as reconcile:
-                mac_linux.reconcile_unproven(episode, 24)
+                _ = mac_linux.reconcile_unproven(episode, 24)
             reconcile.assert_called_once()
             with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as watcher:
                 mac_test.start_claim_watcher(claim_state.state_paths('mac'))
@@ -2654,11 +2655,11 @@ fi
               redirect_stderr(io.StringIO()) as errors):
             for _index in range(3):
                 self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
-                mac_linux.reconcile_unproven(episode, attempt)
+                _ = mac_linux.reconcile_unproven(episode, attempt)
                 self.assertEqual(prove.call_count, _index)
                 mac_linux.reconcile_guest_end(episode, attempt)
             self.assertEqual(mac_linux.settlement(episode, attempt), placement.Settled())
-            mac_linux.reconcile_unproven(episode, attempt)
+            _ = mac_linux.reconcile_unproven(episode, attempt)
             self.assertEqual(start.call_count, 3)
             mac_linux.reconcile_guest_end(episode, attempt)
         for launch in start.call_args_list:
@@ -2722,9 +2723,14 @@ fi
         with (patch.object(subprocess, 'run', side_effect=duplicate) as start,
               patch.object(mac_linux, 'prove_kept_guest_end', return_value=mac_linux.GuestEndPending('guest unavailable')),
               redirect_stderr(io.StringIO()) as errors):
-            mac_linux.reconcile_unproven(episode, attempt)
+            self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
             start.assert_called_once()
             self.assertEqual(errors.getvalue(), '')
+            with patch('scripts.aws_target.cloud_gate.start_reconcile_service', side_effect=OSError('no bus')):
+                self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
+            self.assertIn('no bus', errors.getvalue())
+            _ = errors.seek(0)
+            _ = errors.truncate()
             mac_linux.reconcile_guest_end(episode, attempt)
             self.assertEqual(errors.getvalue(), 'Mac Linux guest reconcile failed: guest unavailable\n')
 
@@ -4910,7 +4916,7 @@ with (patch.object(conf, 'read', read_config),
 
     def test_replacement_guest_keeps_the_slot_without_saved_retirement_evidence(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
-        start = 'Tue Dec 3 12:00:01 2024'
+        start = 'Tue Dec 3 11:59:59 2024'
         processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
         for armed in (True, False):
             for fields, missing in (
@@ -4920,12 +4926,60 @@ with (patch.object(conf, 'read', read_config),
                     ({'mac_hardware_uuid': mac_uuid, 'managed_process': 'invalid'}, 'QEMU process identity')):
                 with self.subTest(armed=armed, fields=fields):
                     self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
-                                                retired=False, missing=missing)
+                                                retired=False, missing=missing,
+                                                checks_manager='mac_hardware_uuid' in fields and 'managed_process' not in fields)
 
     def test_replacement_guest_warns_once_with_an_old_attempt_marker(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
         self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, '', 'e' * 32, mac_uuid,
-                                    armed=True, retired=False, missing='QEMU process identity', old_warning=True)
+                                    armed=True, retired=False, missing='QEMU process identity',
+                                    checks_manager=True, old_warning=True)
+
+    def test_legacy_guest_retirement_requires_one_managed_qemu_newer_than_the_arm_row(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        before = 'Tue Dec 3 11:59:59 2024'
+        after = 'Tue Dec 3 12:00:01 2024'
+        replacement = self.managed_qemu(43, 10, after)
+        for armed in (True, False):
+            for reason, processes, retired in (
+                    ('one newer process', replacement, True),
+                    ('older process', self.managed_qemu(43, 10, before), False),
+                    ('two processes', replacement + self.managed_qemu(44, 10, before), False),
+                    ('unreadable start', self.managed_qemu(43, 10, 'Tue Dec 3 12:99:00 2024'), False),
+                    ('process outside launchd job', self.managed_qemu(43, 1, after), False)):
+                with self.subTest(armed=armed, reason=reason):
+                    self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, f'10 1 {before} manager\n' + processes,
+                                                'e' * 32, mac_uuid, armed=armed, retired=retired)
+
+    def test_legacy_guest_retirement_requires_a_mac_uuid_saved_for_the_attempt(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        other_mac = '87654321-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
+        for armed in (True, False):
+            for known_macs, observed, retired in (
+                    ((), mac_uuid, False),
+                    (((mac_uuid, 'other-route'),), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), other_mac, False),
+                    (((mac_uuid, 'mac'), (other_mac, 'mac')), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), mac_uuid, False)):
+                with self.subTest(armed=armed, known_macs=known_macs, observed=observed):
+                    self.check_guest_retirement({}, processes, 'e' * 32, observed,
+                                                armed=armed, retired=retired, known_macs=known_macs)
+
+    def test_legacy_guest_launch_has_an_explicit_mac_identity_state(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        for fields, expected in (({}, mac_linux.LegacyMacIdentityUnknown()),
+                                 ({'mac_hardware_uuid': mac_uuid}, mac_linux.LegacyMacIdentityKnown(mac_uuid))):
+            with self.subTest(fields=fields):
+                self.check_guest_retirement(fields, '', 'e' * 32, mac_uuid, armed=False, retired=False)
+                row = cast(dict[str, str], json.loads(target_config.mac_linux_end_proof_journal().read_text()))
+                attempt = int(row['attempt'][-32:], 16)
+                launch = mac_linux._read_guest_end(self.placed.episode, attempt)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(launch, mac_linux.GuestLaunchRecovery)
+                evidence = launch.retirement_evidence
+                assert isinstance(evidence, mac_linux.LegacyGuestRetirement)
+                self.assertEqual(evidence.mac_identity, expected)
 
     def test_impossible_qemu_start_keeps_the_guest_slot_held(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
@@ -4954,7 +5008,8 @@ with (patch.object(conf, 'read', read_config),
         return f'{pid} {parent} {start} /bin/qemu-system-aarch64 -netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
 
     def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
-                               armed: bool, retired: bool, missing: str = '', old_warning: bool = False) -> None:
+                               armed: bool, retired: bool, missing: str = '', checks_manager: bool = False,
+                               old_warning: bool = False, known_macs: tuple[tuple[str, str], ...] = ()) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
         episode = self.placed.episode
@@ -4968,7 +5023,10 @@ with (patch.object(conf, 'read', read_config),
             'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': guest.machine_id, 'path': guest.checkout},
             'holder': {'pid': 42, 'start': '123'}, **fields}
         saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': guest.to_record()}
-        rows = (launch, saved) if armed else (launch,)
+        anchors = tuple({**launch, 'attempt': execution_identity.attempt_key(episode, uuid4().hex),
+                         'mac_hardware_uuid': known_mac, 'mac_host': host}
+                        for known_mac, host in known_macs)
+        rows = (*anchors, launch, saved) if armed else (*anchors, launch)
         _ = journal.write_text('\n'.join(map(json.dumps, rows)) + '\n')
 
         def run(command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
@@ -5007,7 +5065,7 @@ with (patch.object(conf, 'read', read_config),
         if missing:
             warning = f'The slot stays held because the launch record has no valid saved {missing}'
             self.assertEqual(warnings.getvalue().count(warning), 1, warnings.getvalue())
-            self.assertEqual(ssh.call_count, 2 if old_warning else 1)
+            self.assertEqual(ssh.call_count, (2 if old_warning else 1) * (2 if checks_manager else 1))
             self.assertEqual(journal.read_text().splitlines(), list(map(json.dumps, rows)))
 
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:

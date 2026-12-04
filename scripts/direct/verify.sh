@@ -1195,14 +1195,34 @@ finish_verify_verb_list() {
     # Use the interrupted status when Bash reports no signal status to EXIT.
     if (( status == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then status=128; fi
     if [[ -n "$child" && "$child" != "$VERIFY_VERB_PREVIOUS_JOB" ]]; then collect_child "$child" TERM; fi
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then
+        if [[ -s "$VERIFY_PLAN_PROGRESS" && -n "${BUILDLOG_RUN:-}" && -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+            verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" end-step-plan --run "$BUILDLOG_RUN" || true
+        fi
+        rm -f -- "$VERIFY_PLAN_PROGRESS"
+    fi
     finish_verify_run "$status"
+    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     finish_verify_script_pin
     exit "$status"
 }
 
+verify_step_count() {
+    local count=0
+    case "$1" in
+        lint)
+            if lint_config_enabled mend; then count=$((count + 1)); fi
+            if lint_config_enabled clippy; then count=$((count + 1)); fi
+            ;;
+        final) count=2 ;;
+        *) count=1 ;;
+    esac
+    printf '%s\n' "$count"
+}
+
 run_verify_verbs() {
-    local verb length offset=0 status step_list=0
-    local -a session_args=() words=()
+    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0
+    local -a session_args=() words=() counts=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
         step_list=1
@@ -1215,15 +1235,25 @@ run_verify_verbs() {
         VERIFY_STEP_LENGTHS+=("${#words[@]}")
         VERIFY_STEP_WORDS+=("${words[@]}")
     done
-    # Close the startup helper before the children open their own helpers.
-    exec 70>&- 71<&-
-    unset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
+    for length in "${VERIFY_STEP_LENGTHS[@]}"; do
+        local count
+        count=$(verify_step_count "${VERIFY_STEP_WORDS[offset]}")
+        counts+=("$count")
+        plan_remaining=$((plan_remaining + count))
+        offset=$((offset + length))
+    done
+    offset=0
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
+    VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    plan_total=$plan_remaining
+    # Keep the parent helper for plan cleanup. Each child opens its own helper.
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
-        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 bash "$VERIFY_START_DIR/verify.sh" \
-            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 &
+        plan_remaining=$((plan_remaining - counts[index]))
+        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
+            VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
+            bash "$VERIFY_START_DIR/verify.sh" \
+            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 70>&- 71<&- &
         status=0
         wait "$!" || status=$?
         VERIFY_VERB_PREVIOUS_JOB=$!
@@ -1237,6 +1267,8 @@ run_verify_verbs() {
         (( status == 0 )) || exit "$status"
         # A request probe prepares only the first step for its caller.
         [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || break
+        if [[ -s "$VERIFY_PLAN_PROGRESS" ]]; then read -r plan_offset plan_total < "$VERIFY_PLAN_PROGRESS"; fi
+        index=$((index + 1))
         offset=$((offset + length))
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
         unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID
@@ -1281,7 +1313,9 @@ verify_helper() {
         *) set -- --normal "$@" ;;
     esac
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
-        if [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
+        # Plan cleanup has no wait output. The helper can capture its diagnostics.
+        if [[ "${3:-}" != end-step-plan ]] &&
+                [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
             export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
         fi
         # Read caller values before local variables can replace them.
@@ -1598,6 +1632,8 @@ run_step() {
     local -x BUILDLOG_VERIFY_VERB="${CMD:-}" BUILDLOG_VERIFY_CALL="${VERIFY_CALL_TEXT:-}"
     local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
     export BUILDLOG_VERIFY_POSITION
+    local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
+    local verify_step_numbered=0
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if buildlog_step_compiles "$@"; then
             local STEP_WRITES_TREE=0
@@ -2348,8 +2384,7 @@ format_verify_call() {
     done
 }
 format_verify_call "${VERIFY_ORIGINAL_ARGS[@]}"
-VERIFY_STEP_COUNT=1
-if [[ "$CMD" == final ]]; then VERIFY_STEP_COUNT=2; fi
+VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
@@ -3903,6 +3938,22 @@ publish_placement_wait() {
     mv -- "$pending_wait" "${pending_wait%.pending}-$PLACEMENT_CALL_NUMBER" || true
 }
 
+record_verify_step_plan() {
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" && -s "$VERIFY_PLAN_PROGRESS" ]]; then
+        read -r VERIFY_PLAN_NUMBER VERIFY_PLAN_TOTAL < "$VERIFY_PLAN_PROGRESS"
+    fi
+    VERIFY_PLAN_NUMBER=$((${VERIFY_PLAN_NUMBER:-${VERIFY_PLAN_OFFSET:-0}} + 1))
+    local steps_left=$((${VERIFY_STEP_COUNT:-1} - ${BUILDLOG_VERIFY_POSITION:-1} + ${VERIFY_PLAN_FOLLOWUP:-0}))
+    if (( steps_left < 0 )); then steps_left=0; fi
+    local needed_total=$((VERIFY_PLAN_NUMBER + ${VERIFY_PLAN_REMAINING:-0} + steps_left))
+    if (( ${VERIFY_PLAN_TOTAL:-0} < needed_total )); then VERIFY_PLAN_TOTAL=$needed_total; fi
+    BUILDLOG_STEP_PLAN="$VERIFY_PLAN_NUMBER/$VERIFY_PLAN_TOTAL"
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then
+        printf '%s %s\n' "$VERIFY_PLAN_NUMBER" "$VERIFY_PLAN_TOTAL" > "$VERIFY_PLAN_PROGRESS" || return $?
+    fi
+    verify_step_numbered=1
+}
+
 placement_once() {
     local repository="${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}"
     local token=none reply line route="" status=0 monitor=0 refresh_source=${1:-0}
@@ -3980,6 +4031,7 @@ placement_once() {
     [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
             --token none --request-file "$BUILDLOG_FIRST_STEP_REQUEST" -- "${PLACEMENT_COMMAND[@]}"
         return $?
@@ -3996,6 +4048,7 @@ placement_once() {
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || return $?
         IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
+        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
         return 0
     fi
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
@@ -4005,6 +4058,7 @@ placement_once() {
     [[ -d "$pending_wait" ]] || mkdir -- "$pending_wait" || return $?
     # An empty file means the client did not return a measurement.
     : > "$wait_result" || return $?
+    if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
     # A builtin wait lets the parent handle signals during a service outage.
     local placement_previous_job_pid=${!:-}
     PLACEMENT_CLIENT_ACTIVE=1
@@ -5530,6 +5584,10 @@ verify_cleanup() {
         EXIT_STATUS=$release_status
         status=error
     fi
+    if [[ -n "${VERIFY_PLAN_NUMBER:-}" && -n "${BUILDLOG_RUN:-}" &&
+            -z "${VERIFY_PLAN_PROGRESS:-}" && -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" end-step-plan --run "$BUILDLOG_RUN" >/dev/null 2>&1 || true
+    fi
     finish_run "${status}" || true
     # finish_run notes only a run with a record log; every other call is noted
     # here (note_event notes a call once). Its build time is unknown.
@@ -5807,7 +5865,10 @@ run_lint_judgment() {
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
-        if invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
+        # A repair can follow this judgment. A later batch step already keeps the hold.
+        local judgment_followup=0
+        if (( ${VERIFY_PLAN_REMAINING:-0} == 0 )); then judgment_followup=1; fi
+        if VERIFY_PLAN_FOLLOWUP=$judgment_followup invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
             :
         else
             clippy_status=$?
@@ -5829,6 +5890,7 @@ run_lint_judgment() {
             fi
             lint_copy_begin
             clippy_tree_before="$(lint_fix_tree_key)"
+            local saved_followup=${VERIFY_PLAN_FOLLOWUP:-0} VERIFY_PLAN_FOLLOWUP=1
             for ((clippy_fix_pass=1; HOLD_LINT == 0 && clippy_fix_pass<=clippy_fix_limit; clippy_fix_pass++)); do
                 lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
                 lint_rewrite fmt_cargo "${FMT_SCOPE[@]}"
@@ -5842,6 +5904,7 @@ run_lint_judgment() {
                 fi
                 clippy_tree_before="$clippy_tree_after"
             done
+            VERIFY_PLAN_FOLLOWUP=$saved_followup
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0
@@ -6131,10 +6194,6 @@ case "$CMD" in
         parse_lint_arguments "$@"
         if [[ -n "$PKG" ]]; then require_member "$PKG"; fi
         require_taplo
-        # Only mend and clippy take queue steps. Repairs reuse their positions.
-        VERIFY_STEP_COUNT=0
-        if lint_config_enabled mend; then VERIFY_STEP_COUNT=$((VERIFY_STEP_COUNT + 1)); fi
-        if lint_config_enabled clippy; then VERIFY_STEP_COUNT=$((VERIFY_STEP_COUNT + 1)); fi
         run_lint_sequence
         ;;
     doc)

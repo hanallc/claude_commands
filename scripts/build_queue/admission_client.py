@@ -429,7 +429,7 @@ def _waits_for_live_service(request: wire.Request) -> bool:
 
 def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
-           | wire.CancelPlacement | wire.SettlementRequest
+           | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
@@ -518,6 +518,11 @@ def _print_placement_status(episode: str, attempt: str) -> int:
 def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = True
                       ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus:
     """Request a durable destination without selecting a fallback in the caller."""
+    from scripts.build_queue.admission_records import NoStepPlan
+
+    if (isinstance(request.plan, NoStepPlan) and isinstance(request.run, wire.RunIdentity)
+            and isinstance(request.purpose, placement.NormalStep)):
+        request = replace(request, plan=caller_step_plan())
     reply = _call(request, lambda _wait: None, report_refusal=report_refusal)
     if isinstance(reply, LeftQueue):
         raise _QueueLeft()
@@ -1981,6 +1986,7 @@ class WaitOutput:
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
         from scripts.build_queue import placement
+        from scripts.build_queue.admission_records import aws_gate_state_text
 
         previous = self.last_resource
         changed = not isinstance(previous, wire.PlacementResourceWait) or (
@@ -1997,11 +2003,14 @@ class WaitOutput:
                       if isinstance(reply.holder, placement.ResourceHolderUnit) else {"kind": "none"})
             self.on_event("resource " + json.dumps({"resource": reply.resource, "reason": reply.reason,
                 "holder": holder}, separators=(",", ":")))
-            if self.local_reason:
-                self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif (reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+            aws = aws_gate_state_text(reply.aws_gate_refusal)
+            aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
+            if (self.local_reason or aws or aws_changed
+                  or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
-                self.status(f"waiting for {reply.resource}: {reply.reason}")
+                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
+                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
 
@@ -2069,9 +2078,11 @@ class WaitOutput:
                        {"kind": "unit", "unit": holder.unit} if isinstance(holder, records.UnitHolder) else {"kind": "none"})
             self.on_event("holder " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
             self.last_holder = reply.snapshot.holder
-        if not first and reasons == self.last_reasons and reply.position == self.last_position:
+        aws = records.aws_gate_state_text(snapshot.aws_gate_refusal)
+        reported_reasons = (*reasons, aws) if aws else reasons
+        if not first and reported_reasons == self.last_reasons and reply.position == self.last_position:
             return
-        self.last_reasons, self.last_position = reasons, reply.position
+        self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
             prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
@@ -2090,7 +2101,7 @@ class WaitOutput:
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
-                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head,
+                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
@@ -2189,6 +2200,41 @@ def verify_call() -> records.VerifyStep:
     return records.NotVerifyCall()
 
 
+STEP_PLAN_ENV = "BUILDLOG_STEP_PLAN"
+STEP_PLAN: ContextVar[records.StepPlan] = ContextVar("step_plan")
+
+
+def caller_step_plan() -> records.StepPlan | records.NoStepPlan:
+    from scripts.build_queue.admission_records import NoStepPlan, StepPlan
+
+    try:
+        return STEP_PLAN.get()
+    except LookupError:
+        pass
+    if value := os.environ.get(STEP_PLAN_ENV):
+        number, _, count = value.partition("/")
+        return StepPlan(int(number), int(count))
+    return NoStepPlan()
+
+
+@contextmanager
+def declared_step(plan: records.StepPlan) -> Generator[None]:
+    token = STEP_PLAN.set(plan)
+    try:
+        yield
+    finally:
+        STEP_PLAN.reset(token)
+
+
+def end_step_plan(run: wire.RunIdentity) -> None:
+    """Tell the service that the caller has no more steps."""
+    try:
+        _ = _query(wire.EndStepPlanRequest(run), wait_for_service=False)
+    except (OSError, ValueError, conf.Unusable, wire.AdmissionUnavailable):
+        # A service from before step plans has no planned hold.
+        pass
+
+
 def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sidecar: str,
                  episode: str, profile: records.InferFromArgv | wire.Profile | InferProfileAtUse = INFER_PROFILE_AT_USE,
                  *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
@@ -2198,6 +2244,9 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
 
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+    plan = caller_step_plan()
+    if isinstance(run, wire.NoRun) and isinstance(plan, records.StepPlan) and sys.platform != "darwin":
+        run = wire.RunIdentity(owner.pid, owner.start_time)
     if isinstance(profile, InferProfileAtUse):
         profile = records.INFER_FROM_ARGV
     config = records.read_memory_config()
@@ -2218,7 +2267,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
         identity,
         records.CallRecord(call) if call else records.NoCallRecord(), width_value_typed, estimate.profile,
         isinstance(estimate.cache, records.FreshTest), float(os.environ.get("BUILDLOG_MEM_TOKEN_BACK_AT", "0")), run,
-        route=records.direct_cargo_route(), session=owning_session.owning_session())
+        route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
 def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
@@ -2492,7 +2541,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
-            identity=identity, run=local.run,
+            identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                 local.test_width, local.fresh_test, local.token_back_at,
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
@@ -2618,6 +2667,8 @@ def main(argv: list[str] | None = None) -> int:
     subcommands = parser.add_subparsers(dest="command", required=True)
     for name in ("view", "explain", "down-alert", "code-version", "check-nested"):
         _ = subcommands.add_parser(name)
+    end_plan_parser = subcommands.add_parser("end-step-plan")
+    _ = end_plan_parser.add_argument("--run", default="")
     status_parser = subcommands.add_parser("placement-status")
     _ = status_parser.add_argument("--episode", required=True)
     _ = status_parser.add_argument("--attempt", required=True)
@@ -2688,6 +2739,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if args.command == "code-version":
         print(LOADED_ADMISSION_CODE_VERSION)
+        return 0
+    if args.command == "end-step-plan":
+        if isinstance(run := parse_run_identity(args.run), wire.RunIdentity):
+            end_step_plan(run)
         return 0
     output = WaitOutput(on_event=(lambda event: print(event, flush=True))
                         if args.wait_events else lambda _event: None)
