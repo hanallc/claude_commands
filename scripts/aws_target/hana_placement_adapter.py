@@ -938,8 +938,9 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             permission = admission_client.consume_permission(consume)
         if not isinstance(permission, wire.FirstAuthorization):
             raise ValueError('The queue did not authorize the Hana GPU step')
+        sidecar = Path(permission.sidecar) if permission.sidecar else gpu_size_trial.NO_GPU_PROGRESS_SIDECAR
         result = gpu_size_trial.run_nextest(repo, commit, request,
-            launch=gpu_size_trial.AssignedHanaGpuLaunch(reference.claim_id, before_service))
+            launch=gpu_size_trial.AssignedHanaGpuLaunch(reference.claim_id, before_service, sidecar))
     except (OSError, ValueError, KeyError, wire.AdmissionUnavailable, subprocess.SubprocessError, copies.CopyError,
             GateRefused) as error:
         source_changed |= isinstance(error, copies.PreparationError) and str(error).startswith('SourceChanged:')

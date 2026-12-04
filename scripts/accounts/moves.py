@@ -432,6 +432,13 @@ class MemberMoveFailed:
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
 
 
+@dataclass(frozen=True, kw_only=True)
+class MemberRetainedOnAccount(MemberMoveFailed):
+    """The live replacement stayed on its current account."""
+
+    account: str
+
+
 @dataclass(frozen=True)
 class MemberWaiting:
     """A move by hand waits for the task that holds the group lock, then starts."""
@@ -458,6 +465,8 @@ class MoveMemberProgress:
     source_account: str | None = None
 
     def account_if_skipped(self, previous_group_account: str) -> str:
+        if isinstance(self.state, MemberRetainedOnAccount):
+            return self.state.account
         return previous_group_account if self.source_account is None else self.source_account
 
 
@@ -1069,9 +1078,13 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if state == "already on target" and isinstance(destination, str):
         return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account)
     if state == "failed" and isinstance(reason := fields.get("reason"), str):
-        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, move_failure_reason(reason), destination,
-                                                            stopped=fields.get("stopped") is True,
-                                                            failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
+        failure = move_failure_reason(reason)
+        if isinstance(account := fields.get("retained_account"), str) and account:
+            return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
+                                                                      account=account), kind, source_account)
+        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
+                                                           stopped=fields.get("stopped") is True,
+                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
     raise ValueError("invalid move member state")
 
 
@@ -1094,6 +1107,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
             {"later": True} if state.later else {})
     if isinstance(state, MemberAlreadyOnTarget):
         return fields | {"state": "already on target"}
+    if isinstance(state, MemberRetainedOnAccount):
+        fields["retained_account"] = state.account
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
                      "stopped": state.stopped, "failure_kind": state.failure_kind.value}
 
@@ -1229,7 +1244,8 @@ def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> T
                                      stopped=(isinstance(state, MemberMoving) and state.stopped or admitted),
                                      failure_kind=MoveFailureKind.USER_STOP)
             row = replace(row, state=state)
-        if isinstance(state, MemberMoveFailed) and (state.stopped or admitted):
+        if (isinstance(state, MemberMoveFailed) and not isinstance(state, MemberRetainedOnAccount)
+                and (state.stopped or admitted)):
             row = replace(row, state=replace(state, stopped=True))
             if admission is not None:
                 recovery[admission.identity] = admission.target
@@ -1383,6 +1399,7 @@ class ClaudeMoveTarget:
 def _failed_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
     if (row.kind is not MoveMemberKind.REQUEST and isinstance(state, MemberMoveFailed)
+            and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):
         return state.target
     return None
@@ -1873,11 +1890,14 @@ class MoveRetryAllowed:
 def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
                             batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
     """Check retry eligibility on the machine that ran the move."""
-    from scripts.agents import shutdown_record
+    class RestartRows(Protocol):
+        def active(self) -> bool: ...
+        def read(self) -> list[str]: ...
 
     failed = _failed_move_retries(history, batch_ids)
     if not failed:
         return {}
+    shutdown_record = cast(RestartRows, cast(object, import_module("scripts.agents.shutdown_record")))
     try:
         try:
             record = staff.local_snapshot()
