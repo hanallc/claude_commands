@@ -1923,7 +1923,9 @@ A value of zero holds new runs on that machine.
 A run limit holds only candidates on that machine.
 A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
 The head keeps its place for natedev.
-When no candidate can take the step, the wait reply can name the natedev run limit.
+A local run limit lets the head check its other candidates while the local token check or reading is pending.
+The wait reply shows a known Mac resource wait before the natedev run limit.
+If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
 `max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
 `max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.

@@ -374,6 +374,7 @@ The line says that the last probe failed.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
 The outage clock starts when the watch first reads an unreachable or unreadable state.
+The first failed reading after an upgrade resets an outage clock from an older version.
 The watch keeps this time across failed readings until a good reading ends the outage.
 The unreadable state sends no message or phone push.
 

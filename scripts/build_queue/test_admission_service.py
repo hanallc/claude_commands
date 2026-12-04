@@ -13405,10 +13405,9 @@ class VerifyRunSlotTests(unittest.TestCase):
             peer = replace(peer, constraints=replace(peer.constraints, candidates=(*peer.constraints.candidates, mac)))
             reply, = fixture.connect(peer).replies()
             self.assertIsInstance(reply, wire.PlacementWait)
-            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            reason = reply.wait.reason
-            self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
-                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+            assert isinstance(reply, wire.PlacementWait)
+            self.assertEqual(reply.wait, wire.PlacementResourceWait(
+                "mac", "busy", placement.ResourceHolderUnknown()))
 
             fixture.clock.advance(1)
             _ = publish_candidate(fixture, mac_request)
@@ -13418,6 +13417,39 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(reply.assignment.destination, mac.destination)
             self.assertNotIn(peer.episode, fixture.server.reservations)
             self.assertEqual(len(fixture.server.verify_run_slots), 1)
+
+    def test_a_capped_head_with_an_unchecked_token_takes_the_mac_first(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            fixture.release(self.grant(fixture, first).grant)
+            fixture.allow_next_start()
+
+            head = self.verify_step(fixture)
+            local, = head.constraints.candidates
+            mac, = placement_request(fixture).constraints.candidates
+            _ = publish_candidate(fixture, head, placement.EvidenceNeeded("local reading pending"))
+            head_mac = replace(head, constraints=replace(head.constraints, candidates=(mac,)))
+            _ = publish_candidate(fixture, head_mac, placement.TemporaryExclusion("busy"))
+            head = replace(head, constraints=replace(head.constraints, candidates=(local, mac)),
+                           prerequisite=placement.TokenRequired(placement.TokenReadinessUnchecked()))
+            reply, = fixture.connect(head).replies()
+            assert isinstance(reply, wire.PlacementWait)
+            self.assertEqual(reply.position, 1)
+            self.assertEqual(reply.eligibility[0].eligibility, placement.EvidenceNeeded("local reading pending"))
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, head_mac)
+            follower = placement_request(fixture)
+            _ = publish_candidate(fixture, follower)
+            reply, = fixture.connect(follower).replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+            granted, = fixture.connect(head).replies()
+            assert isinstance(granted, wire.Assignment), granted
+            self.assertEqual(granted.assignment.destination, mac.destination)
+            self.assertNotIn(head.episode, fixture.server.reservations)
 
     def test_a_run_behind_a_natedev_run_limit_wait_can_take_the_mac(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate

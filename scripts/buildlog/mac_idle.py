@@ -40,6 +40,13 @@ else:
     from scripts.direct import step_record
     from scripts.buildlog import mac_idle_alert
 
+
+class SavedWatchAlert(mac_idle_alert.SavedAlert, total=False):
+    """Mark outage rows that start at the first failed reading."""
+
+    since_first_failure: Literal[True]
+
+
 @dataclass(frozen=True)
 class MacIdlePaths:
     state: Path
@@ -541,16 +548,18 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
         settings = mac_idle_alert.read_idle_config()
         calls = calls_past_wait_limit(paths, calls, now, settings.alert_seconds)
         previous = mac_idle_alert.read_alert(paths.state / "alert.json")
-        saved: mac_idle_alert.SavedAlert = {"version": 1, "written": now, "state": "busy", "since": 0.0, "changed": 0.0,
+        saved: SavedWatchAlert = {"version": 1, "written": now, "state": "busy", "since": 0.0, "changed": 0.0,
             "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
         if isinstance(mirror_busy, eligibility.MirrorBusyBackoff):
             saved["mirror_busy"] = {"repository": mirror_busy.repository, "until": mirror_busy.until}
         if isinstance(reading, MacUnreachable | MacStateUnreadable):
-            if isinstance(previous, dict) and previous["state"] in ("unreachable", "unreadable"):
+            if (isinstance(previous, dict) and previous.get("since_first_failure") is True
+                    and previous["state"] in ("unreachable", "unreadable")):
                 kept = previous
             saved["since"] = kept["since"] if kept is not None else now
+            saved["since_first_failure"] = True
             if isinstance(reading, MacUnreachable):
                 saved["state"], saved["until"] = "unreachable", reading.until
             else:

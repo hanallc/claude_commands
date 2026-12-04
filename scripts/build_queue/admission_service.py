@@ -7617,25 +7617,28 @@ done
                 placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
         waiting = self.waiters.get(request.episode)
         wait = waiting.last_reply if waiting is not None else NO_WAIT_REPLY
+        available_candidates = candidates
         if isinstance(wait, wire.Wait):
             if wait.position != position:
                 wait = replace(wait, position=position)
             reason = wait.reason
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
-            # Placement checks remote candidates before it reports these local waits.
-            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired | records.RunLimitWait):
+            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired):
                 return wire.PlacementWait(request.episode, request.since, position, candidates,
                     wait, diagnostics, disk_exclusions, retry_notices)
-        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates):
+            if isinstance(cause, records.RunLimitWait):
+                available_candidates = tuple(candidate for candidate in candidates
+                    if candidate.destination.host != cause.machine)
+        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in available_candidates):
             return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
-        blocked = [candidate for candidate in candidates
+        blocked = [candidate for candidate in available_candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
             and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
                  or waits_for_hana_gpu_region(candidate))]
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
-            for candidate in candidates)
+            for candidate in available_candidates)
         if blocked and (blocked[0].destination.provider == "local" or not local_possible):
             candidate = blocked[0]
             if candidate.destination.provider == "local":
@@ -7774,10 +7777,13 @@ done
         choices = {owner: self._placement_choices(request) for owner, request in owners.items()}
         preview_inputs, deferred = self._placement_preview_inputs(inputs, owners, choices)
         local_starts: set[str] = set()
+        local_run_limited: set[str] = set()
         if preview_inputs.ordered:
             preview_with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
             preview = gate.admission_pass(preview_with_returns, inputs.now, policy)
             local_starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
+            local_run_limited = {row.owner for row in preview.rows
+                                 if isinstance(row.decision.run_limit, records.RunLimitWait)}
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copy_destinations = [saved.assignment.destination
             for episode, key in self.current_assignments.items()
@@ -7818,7 +7824,8 @@ done
             waiting_for_mac_busy: list[MacBusyHold] = []
             for candidate in choices[owner]:
                 destination = candidate.destination
-                if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
+                if destination.provider == "local" and (
+                        owner in local_run_limited or request.constraints.cargo_folder in local_occupied):
                     continue
                 if (initial_readiness_unchecked and destination.provider == "local"
                         and isinstance(inputs.build_space, records.NoBuildSpaceHold)

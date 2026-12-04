@@ -421,6 +421,21 @@ done
         self.assertEqual([since for _, since in readings[:3]], [1180, 1180, 1180])
         self.assertEqual(readings[-1][1], 1420)
 
+    def test_legacy_outage_clock_starts_again_at_the_next_failed_reading(self) -> None:
+        alert = self.paths.state / "alert.json"
+        mac_idle.write_record(alert, {"version": 1, "written": 1180, "state": "unreachable",
+            "since": 1000, "changed": 1000, "waiting": 1, "cause": "", "holder": "",
+            "detail": "", "until": 1500, "messaged": True})
+        self.unreachable()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
+            mac_idle.watch_once(self.paths, 1240)
+            migrated = mac_idle.read_record(alert)
+            self.assertEqual((migrated["since"], migrated["changed"], migrated["messaged"]),
+                             (1240, 1240, False))
+            mac_idle.watch_once(self.paths, 1300)
+            self.assertEqual(mac_idle.read_record(alert)["since"], 1240)
+            notify.assert_not_called()
+
     def test_failed_probe_keeps_the_mac_unreachable_after_backoff(self) -> None:
         _ = (self.paths.mac_state / "failed_probe").write_text("failed\n")
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")
