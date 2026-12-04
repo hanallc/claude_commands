@@ -1040,7 +1040,8 @@ New answers mark the navigation entry until the user visits the page.
   `OUTSTANDING` is `<SHOWRUNNER_STATE_DIR>/outstanding/<showrunner staff id>.json`.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
-  A supplied body must match the open question with that title. Conflicting bodies refuse the submission.
+  When a title occurs more than once, the command uses its first entry.
+  If that entry supplies a body for an open question, the body must match the stored body.
   A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
   The `questions` command uses the same fast check and model review as `ask`.
 

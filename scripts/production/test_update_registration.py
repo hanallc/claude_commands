@@ -1201,15 +1201,13 @@ class QuestionIdentityTests(RegistrationFixture):
         rows = self.question_rows()
         reminders = self.outstanding().read_bytes()
         with mock.patch.object(review, "review_question") as reader:
-            for entries, reason in (([{"text": title, "question": "Remove the layout?"}], "another open item"),
-                                    ([{"text": reminder, "question": body}], "another open item"),
-                                    ([{"text": "New layout", "question": body},
-                                      {"text": "New layout", "question": "Remove the layout?"}], "conflicting entries")):
-                with self.subTest(reason=reason, entries=entries):
+            for entries in ([{"text": title, "question": "Remove the layout?"}],
+                            [{"text": reminder, "question": body}]):
+                with self.subTest(entries=entries):
                     state = self.question_state([*entries])
                     held = self.run_command("questions", "--state", str(state))
                     self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
-                    self.assertIn(reason, held.stdout)
+                    self.assertIn("another open item", held.stdout)
                     self.assertEqual(self.question_rows(), rows)
                     self.assertEqual(self.outstanding().read_bytes(), reminders)
             state = self.question_state([title, {"text": title, "question": body}, reminder])

@@ -3150,16 +3150,14 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     held: list[tuple[str, console_text.ConsoleRefusal]] = []
     items_by_text: dict[str, OpenForUserItem] = {}
     for item in replacement.items:
-        first = items_by_text.setdefault(item.text, item)
+        if item.text not in items_by_text:
+            items_by_text[item.text] = item
+    # Validate the selected entries before starting any review.
+    for item in items_by_text.values():
         if isinstance(item, QuestionForReview):
             existing = previous.get(item.text)
-            if existing is not None:
-                if isinstance(existing, OutstandingReminder) or existing.question != item.question:
-                    raise RegistrationFailure("questions", f"{item.text!r} belongs to another open item.")
-            elif not isinstance(first, QuestionForReview) or first.question != item.question:
-                raise RegistrationFailure("questions", f"The submission has conflicting entries for {item.text!r}.")
-    # Validate all new object questions before starting any review.
-    for item in items_by_text.values():
+            if existing is not None and (isinstance(existing, OutstandingReminder) or existing.question != item.question):
+                raise RegistrationFailure("questions", f"{item.text!r} belongs to another open item.")
         if item.text not in previous and isinstance(item, OpenQuestionWithoutText):
             raise RegistrationFailure("questions", f"{item.text}: a new question needs its full text in `question`")
     # Name stored title problems without blocking the replacement.
