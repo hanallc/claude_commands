@@ -41,6 +41,7 @@
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Use --kill-remote-shot with an output PNG path to capture the Running rows.
+// Use --step-count-shot with an output PNG path to capture the planned hold.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -113,6 +114,7 @@ const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
+const stepCountShot = previousPage === '--step-count-shot';
 // List 1010: each running row kind shows Kill when its run has a stop route.
 const killRemoteShot = previousPage === '--kill-remote-shot';
 const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot;
@@ -121,7 +123,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || runningHeaderShot || laneLimitsProof || outsideQueueProof || killProof || newItemProof || swapFocusProof
-  || parentSpaceProof || capMotionProof || waitingReasonsProof;
+  || parentSpaceProof || capMotionProof || stepCountShot || waitingReasonsProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -1579,6 +1581,38 @@ try {
             console.log(JSON.stringify({pass:true,proof:'Cap motion',checks}));
             break browserProof;
           }
+        }
+        if (stepCountShot) {
+          servedReading = readings.step_count;
+          const held = servedReading.walk.find(row => row.between_steps);
+          assert.equal(held.reserved, 10);
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            document.querySelector('.legend-box:not(#build-limits)').open = false;
+            const walk = document.querySelector('#walk');
+            const tip = 'row:' + ${JSON.stringify(held.key)};
+            const row = walk.querySelector('tr[data-tip="' + CSS.escape(tip) + '"]');
+            const bar = walk.querySelector('.wrow[data-tip="' + CSS.escape(tip) + '"]');
+            const name = bar.querySelector('.name');
+            const done = row.querySelector('.done');
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const {left, top, right, bottom} = walk.closest('.running-card').getBoundingClientRect();
+            const x = Math.floor(left + scrollX), y = Math.floor(top + scrollY);
+            return {stage:row.querySelector('.place').textContent, reserve:bar.querySelector('.reserved-amount').textContent.trim(),
+              name:name.textContent, done:done.textContent, width:innerWidth,
+              dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              clip:{x,y,width:Math.ceil(right+scrollX)-x,height:Math.ceil(bottom+scrollY)-y,scale:1}};
+          })()`);
+          assert.equal(result.stage, 'step 2 of 4');
+          assert.equal(result.reserve, '10.0 GiB');
+          assert.equal(result.width, 1440);
+          assert.ok(result.dark);
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:result.clip});
+          const path = comparison ? resolve(comparison) : join(folder, 'step-count.png');
+          await writeFile(path, Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,path,...result}));
+          break browserProof;
         }
         if (laneLimitsProof) {
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});

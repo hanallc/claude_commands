@@ -2487,9 +2487,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     module_number = 0
     hold_check = hold if hold is not None else NoBuildHoldCheck()
     cpu_pool_scope = _shared_cpu_pool if source == "checkpoint" else shared_cpu_pool
+    plan = admission_client.caller_step_plan()
+    if isinstance(plan, admission_records.NoStepPlan):
+        plan = admission_records.StepPlan(1, 1)
     with ((gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
+          admission_client.declared_step(plan),
           (nullcontext(local_grant.suite_place()) if placed else
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
@@ -4589,6 +4593,7 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         yield "natedev"
         return
     with gate_cleanup_scope() as cleanup:
+        _ = cleanup.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
         admitted = cleanup.enter_context(first_step.admitted_run(args.command, source, targets=targets))
         grant = admitted.grant
         if not isinstance(grant, first_step.GatePlacement):
@@ -4849,7 +4854,9 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         if (not type_dirs or outcome.time_limit_report
                 or any(job.kind is GateJobKind.TYPE_CHECK for job in outcome.jobs)):
             return outcome
-        local = run_local_subset((), type_dirs)
+        number = 1 if outcome.tests_reused or not outcome.jobs else 2
+        with admission_client.declared_step(admission_records.StepPlan(number, number)):
+            local = run_local_subset((), type_dirs)
         return combine_gate_runs(outcome, local, seconds=outcome.seconds + local.seconds)
 
     def run_cloud(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,

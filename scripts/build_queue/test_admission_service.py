@@ -8910,6 +8910,293 @@ class CloudAdmissionTests(unittest.TestCase):
 
 class RoomAndSlotTests(unittest.TestCase):
 
+    def test_an_earlier_waiter_uses_memory_from_a_planned_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            later = fixture.request(need=8 * GIB)
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.Wait)
+            self.assertIn(grant.reservation, fixture.server.slots)
+            head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+            _ = only_admitted(fixture.server.handle_request(head))
+            self.assertFalse(fixture.server.slots)
+
+            successor = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(2, 2))
+            _ = fixture.server.handle_request(successor)
+            self.assertIn(head.episode, fixture.server.reservations)
+            self.assertIn(successor.episode, fixture.server.waiters)
+            self.assertFalse(fixture.server.slots)
+
+    def test_an_earlier_waiter_uses_the_hold_while_the_successor_waits_for_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
+            _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+            head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+            _ = only_admitted(fixture.server.handle_request(head))
+            self.assertFalse(fixture.server.planned_slots)
+            self.assertNotIn(successor.episode, fixture.server.reservations)
+
+    def test_a_queue_move_releases_the_hold_while_the_successor_waits_for_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+        from scripts.build_queue.test_queue_order import move_line
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
+            _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
+
+            local = fixture.request(need=8 * GIB, since=successor.since + 1)
+            self.assertIsInstance(fixture.server.handle_request(local)[0], wire.Wait)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+            line = move_line(fixture)
+            remote_row, local_row = line.members
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest("move-local-ahead", local_row.row_id,
+                line.revision, wire.QueueDrop(remote_row.row_id, "before")))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual(moved.line.members, (local_row, remote_row))
+
+            _ = fixture.run_pass()
+            self.assertIn(local.episode, fixture.server.reservations)
+            self.assertNotIn(grant.reservation, fixture.server.planned_slots)
+            self.assertNotIn(successor.episode, fixture.server.reservations)
+
+    def test_an_earlier_waiter_releases_only_the_planned_hold_it_needs(self) -> None:
+        cases = ((14, (2, 6), (2,)), (18, (2, 6), (6,)), (15, (2, 4, 6), (2,)))
+        for available, holds, retained in cases:
+            with self.subTest(available=available, holds=holds), AdmissionFixture() as fixture:
+                grants: dict[int, str] = {}
+                for need in holds:
+                    request = replace(fixture.request(run=fixture.run_owner(), need=need * GIB),
+                                      plan=records.StepPlan(1, 2))
+                    grant = only_admitted(fixture.server.handle_request(request))
+                    fixture.release(grant)
+                    fixture.allow_next_start()
+                    grants[need] = grant.reservation
+                _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+                fixture.allow_next_start()
+                fixture.free(available * GIB)
+                self.assertEqual(set(fixture.server.planned_slots), set(grants.values()))
+
+                head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+                _ = only_admitted(fixture.server.handle_request(head))
+                self.assertEqual(set(fixture.server.planned_slots), {grants[need] for need in retained})
+
+    def test_restart_finishes_a_saved_release_with_its_planned_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = replace(fixture.request(run=fixture.run_owner()), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(request))
+            release = wire.ReleaseRequest("release-crash", grant.reservation, 0)
+            fixture.fault.stage = "after_finalization_intent"
+            with self.assertRaises(InjectedCrash):
+                _ = fixture.server.handle_request(release)
+            fixture.restart()
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            self.assertNotIn(request.episode, fixture.server.reservations)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+            lifetime = fixture.server.planned_slots[grant.reservation].lifetime
+            assert isinstance(lifetime, records.PlannedHold)
+            self.assertEqual(lifetime.plan, request.plan)
+
+    def test_a_retry_release_after_plan_end_creates_no_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(request))
+            self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+            fixture.restart()
+            release = wire.ReleaseRequest("release-after-end", grant.reservation, 137)
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            self.assertFalse(fixture.server.slots)
+
+    def test_a_queued_step_after_plan_end_creates_no_hold(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart), AdmissionFixture() as fixture:
+                run = fixture.run_owner()
+                request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+                fixture.hold_starts()
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+                self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+                if restart:
+                    fixture.restart()
+                write_pressure_reading(fixture.root / "pressure")
+                grant = only_admitted(fixture.server.handle_request(request))
+                fixture.release(grant)
+                self.assertFalse(fixture.server.slots)
+
+    def test_a_cloud_grant_ends_the_planned_local_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.release(grant)
+            self.assertIn(grant.reservation, fixture.server.slots)
+            cloud = replace(fixture.request(run=run), plan=records.StepPlan(2, 2), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(cloud))
+            self.assertFalse(fixture.server.slots)
+
+    def test_planned_hold_lasts_until_the_next_grant_and_final_release_frees_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = fixture.request(run=run, need=6 * GIB)
+            request = wire.encode_request(first).replace('"data":{',
+                '"data":{"plan":{"kind":"StepPlan","number":1,"count":2},', 1)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(request)))
+            fixture.release(grant)
+            fixture.clock.advance(11)
+            _ = fixture.run_pass()
+            self.assertIn(grant.reservation, fixture.server.slots)
+
+            second = fixture.request(run=run, need=6 * GIB)
+            request = wire.encode_request(second).replace('"data":{',
+                '"data":{"plan":{"kind":"StepPlan","number":2,"count":2},', 1)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(request)))
+            self.assertFalse(fixture.server.slots)
+            fixture.release(grant)
+            self.assertFalse(fixture.server.slots)
+
+    def test_caller_exit_and_early_plan_end_free_the_hold(self) -> None:
+        for end in ("exit", "early"):
+            with self.subTest(end=end), AdmissionFixture() as fixture:
+                run = fixture.run_owner()
+                request = replace(fixture.request(run=run), plan=records.StepPlan(1, 3))
+                grant = only_admitted(fixture.server.handle_request(request))
+                fixture.release(grant)
+                self.assertIn(grant.reservation, fixture.server.slots)
+                if end == "exit":
+                    fixture.end_run(run)
+                else:
+                    self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+                self.assertFalse(fixture.server.slots)
+
+    def test_older_request_keeps_the_timed_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(slot_gap_seconds=10)
+            request = fixture.request(run=fixture.run_owner())
+            raw = wire.encode_request(request)
+            self.assertNotIn('"plan"', raw)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(raw)))
+            fixture.release(grant)
+            fixture.clock.advance(9)
+            _ = fixture.run_pass()
+            self.assertIn(grant.reservation, fixture.server.slots)
+            fixture.clock.advance(1)
+            _ = fixture.run_pass()
+            self.assertFalse(fixture.server.slots)
+
+    def test_the_plan_can_grow_after_a_service_restart(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            first = only_admitted(fixture.server.handle_request(request))
+            fixture.release(first)
+            fixture.clock.advance(11)
+            fixture.restart()
+            self.assertIn(first.reservation, fixture.server.slots)
+            request = replace(fixture.request(run=run), plan=records.StepPlan(2, 3))
+            second = only_admitted(fixture.server.handle_request(request))
+            self.assertNotIn(first.reservation, fixture.server.slots)
+            fixture.release(second)
+            self.assertIn(second.reservation, fixture.server.slots)
+
+    def test_remote_permission_frees_the_planned_local_hold(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run), plan=records.StepPlan(1, 3))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.release(grant)
+            request = replace(mac_linux_and_natedev_request(fixture), run=run, plan=records.StepPlan(2, 3))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            self.assertIn(grant.reservation, fixture.server.slots)
+            granted, = consume_guest_permission(fixture, assignment, holder)
+            self.assertIsInstance(granted, wire.FirstAuthorization)
+            self.assertFalse(fixture.server.slots)
+
+    def test_hana_gpu_lint_keeps_the_planned_hold_until_local_admission(self) -> None:
+        from scripts.aws_target import hana_placement_adapter
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
+        )
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        commands = (
+            ("mend", ("env", "RUSTC_WRAPPER=", "cargo", "mend", "--all-targets")),
+            ("clippy", (*hana_placement_adapter.GPU_CLIPPY_REPAIR_PREFIX, "cargo", "clippy", "--fix")),
+        )
+        for step, command in commands:
+            with self.subTest(step=step), PlacementFixture() as fixture:
+                _ = (fixture.root / "build_targets.conf").write_text(
+                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                    + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                    + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
+                _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\nexecution_transport=hana-gpu\n")
+                run = fixture.run_owner()
+                first = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+                grant = fixture.finish_step(first)
+                fixture.allow_next_start()
+                self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+                request = placement_request(fixture)
+                owner = wire.Owner(request.owner.pid, request.owner.start_time)
+                lint = replace(fixture.request(owner=owner, episode="local-lint", need=9 * GIB, step=step, run=run),
+                               plan=records.StepPlan(2, 2))
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+                request = replace(request, run=run, plan=lint.plan, profile=lint.profile, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        command=command, command_kind="lint", candidates=(placement.PlacementCandidate(destination),)))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                claim = adopt_assignment(fixture, request, assignment)
+                permission, = fixture.server.handle_request(consume_permission("gpu-lint", assignment, claim))
+                self.assertIsInstance(permission, wire.FirstAuthorization)
+
+                fixture.free(11 * GIB)
+                with mock.patch.object(hana_placement_adapter, "gpu_claim_is_held", return_value=True):
+                    waiting, = fixture.server.handle_request(lint)
+                    assert isinstance(waiting, wire.Wait), waiting
+                    self.assertIsInstance(waiting.reason, records.NeedsMemory)
+                    self.assertEqual(waiting.position, 0)
+                    self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+                    fixture.free(12 * GIB)
+                    _ = fixture.run_pass()
+                self.assertIn(lint.episode, fixture.server.reservations)
+                self.assertNotIn(grant.reservation, fixture.server.planned_slots)
+
     def test_an_oversized_head_starts_alone_but_unreadable_host_or_pressure_holds_it(self) -> None:
         for blocked in ("clear", "pressure", "unreadable pressure", "unreadable host"):
             with self.subTest(blocked=blocked), AdmissionFixture() as fixture:
@@ -8976,7 +9263,9 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.reservations)
             self.assertIsInstance(fixture.server.slots[first.reservation], records.ContinuationSlot)
 
-            fixture.clock.advance(other_slot.expires_at - fixture.clock.now())
+            lifetime = other_slot.lifetime
+            assert isinstance(lifetime, records.TimedHold)
+            fixture.clock.advance(lifetime.expires_at - fixture.clock.now())
             alone = fixture.run_pass()
             self.assertEqual(alone.rows[0].decision.room.basis, records.StartsAlone())
             self.assertEqual(fixture.server.reservations[head.episode].need, 16 * GIB)

@@ -40,7 +40,7 @@ from typing import BinaryIO, Literal, cast
 
 from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
-from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
@@ -797,7 +797,7 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
         replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
-        local=queue_place.local_context(local))
+        local=queue_place.local_context(local), plan=local.plan)
 
 
 @contextmanager
@@ -807,7 +807,9 @@ def placement_line(request: Request) -> Generator[Line]:
         with queue_place.place_setup(HAND_MADE.step, request.repo) as setup:
             refresh = setup.request
             assert refresh is not None, "a named place takes a reservation"
-            yield PlacementLine(placement_request(request, refresh()), setup)
+            with admission_client.declared_step(admission_records.StepPlan(1, 1)):
+                local = refresh()
+            yield PlacementLine(placement_request(request, local), setup)
     except wire.AdmissionUnavailable as error:
         raise Refused(f"queue place: {error.reason}") from error
 

@@ -5739,7 +5739,7 @@ const refresh = createPageRefresh(tick);
                 self.assertIsInstance(ended, admission_records.BetweenStepsSlot)
                 assert isinstance(ended, admission_records.BetweenStepsSlot)
                 legacy = admission_records.BetweenStepsSlot(LiveBuildRun(102, "102", run.started_at),
-                    "legacy", gib, ended.expires_at, admission_records.HoldPredatesStepFacts())
+                    "legacy", gib, ended.lifetime, admission_records.HoldPredatesStepFacts())
                 read = with_converted_executions(gate.queue_read_from(replace(inputs, slots=(ended, legacy)), policy))
                 read = with_wait_reason(read, admission_records.NeedsMemory())
                 wait = replace(read.view.waiting[0], step=step, project=repository, folder=folder)
@@ -9108,6 +9108,10 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_stage_shows_the_next_planned_step(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--step-count-shot")
+        self.assertEqual(verdict.get("stage"), "step 2 of 4")
+
     def test_builds_saves_one_lane_limit_and_disables_cells_without_settings(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--lane-limits")
         self.assertEqual(verdict.get("proof"), "Build limits")
@@ -9269,6 +9273,16 @@ def page_proof_fixture() -> Path:
     return _page_proof_fixture[0]
 
 
+def planned_hold_reading() -> admission_records.QueueRead:
+    inputs = captured_reading().explanation.decided_from
+    run = LiveBuildRun(101, "retained-run", inputs.now - 240)
+    facts = admission_records.EndedStepFacts("test hana", admission_records.PackageNotRecorded(),
+        "hana", "/fixture/hana", admission_records.NoEndedStepStaff(), caller_name="queue")
+    lifetime = admission_records.PlannedHold(inputs.now - 20, admission_records.StepPlan(1, 4))
+    slot = admission_records.BetweenStepsSlot(run, "previous", 10 * admission_records.GIB, lifetime, facts)
+    return gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
+
+
 def write_browser_fixture(folder: Path) -> None:
     """Publish private feed readings for the browser proof."""
     fixture = MemoryFeedTests()
@@ -9297,6 +9311,7 @@ def write_browser_fixture(folder: Path) -> None:
             leftover_step(19 * 60, small=True), leftover_step(2 * 24 * 60, small=True), live, compiler))
         base = gate.queue_read_from(inputs, admission_policy_fixture())
         readings: dict[str, admission_records.QueueRead] = {"good": base}
+        readings["step_count"] = planned_hold_reading()
         for name, available, swapped in (("head_memory", 8, 0), ("head_shortfall", 2, 0), ("head_swap_shortfall", 4, 6)):
             held = gate.queue_read_from(replace(inputs, pressure=admission_records.NoPressureHold(),
                 host=admission_records.HostMemory(available * admission_records.GIB, 60 * admission_records.GIB,

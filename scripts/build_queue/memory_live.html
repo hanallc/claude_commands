@@ -4508,7 +4508,9 @@ function renderWalk(d) {
     const display = runningRows.displays.get(r.key);
     const target = targetCell(r.machine) +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
-    cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
+    const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
+      ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
+    cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
