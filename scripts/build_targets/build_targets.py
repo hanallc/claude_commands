@@ -655,9 +655,13 @@ def constraint_target_result(target: LocalTarget | SshTarget, candidate: placeme
             repository = eligibility.KnownRepository(scope.name, scope.key)
         else:
             repository = eligibility.UNKNOWN_REPOSITORY
-        if isinstance(repository, eligibility.KnownRepository) and isinstance(
-                target_config.lane_limit(registry, target.name, repository.policy_name), target_config.ClosedLane):
-            return ExcludedTarget(target, "repo")
+        if isinstance(repository, eligibility.KnownRepository):
+            key = target_config.lane_key(target.name, repository.policy_name)
+            if target_config.lane_key_is_missing(registry, key):
+                return ExcludedTarget(target, target_config.MissingLane(key).reason())
+            limit = target_config.lane_limit(registry, target.name, repository.policy_name, required=True)
+            if isinstance(limit, target_config.ClosedLane):
+                return ExcludedTarget(target, "repo")
     except conf.Unusable as error:
         return ExcludedTarget(target, f"state unreadable: {error}")
     if isinstance(candidate.eligibility, placement.FixedExclusion):

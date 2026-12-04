@@ -392,6 +392,14 @@ class EligibilityTests(IsolatedTargetTest):
             "any_target", f"mac\texcluded\trepo\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
         ])
 
+    def test_constraints_name_the_missing_mac_lane_key(self) -> None:
+        registry = self.root / "build_targets.conf"
+        _ = registry.write_text(registry.read_text().replace("lanes.mac.hana=1\n", ""))
+        reason = "The lane is missing. Set lanes.mac.hana in build_targets.conf."
+        self.assertEqual(self.constraint_rows(), [
+            "any_target", f"mac\texcluded\t{reason}\t{self.settings}\tmacos", "natedev\teligible\t-\t-\t-",
+        ])
+
     def test_constraints_exclude_a_second_mac_with_its_switch_off(self) -> None:
         settings = self.root / "mac2.conf"
         _ = write_config_fixture(settings, "host=test-mac2\n", template="mac_test")

@@ -754,6 +754,7 @@ class HanaSetupFailureTests(CostFixture):
 
     def test_hana_setup_reports_another_host_override_that_blocks_tune(self) -> None:
         key = 'spot_max_usd_per_hour'
+        _ = write_config_fixture(conf.path('machines'), 'aliases=other-host\n')
         text_setting(self.workload, key, '0.15')
         text_setting(self.workload, f'{key}.other-host', '0.20')
         subject = self.subject(FakeEc2(), spot_prices=(('us-east-2b', '0.18'),))
