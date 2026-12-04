@@ -11,7 +11,7 @@ from typing import Literal
 
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
-from scripts.lib import claude_flags, models_registry, session_footer
+from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
@@ -208,18 +208,23 @@ class _AdmissionUnconfirmed(RuntimeError):
 def run(reference: str, name: str) -> int:
     staff.validate_name("session", name)
     producer_creation.check_name(name)
-    with producer_creation.operation(name):
+    record = staff.initial_snapshot()
+    producer_lifecycle.require_free_name(name, record)
+    source, client = _source(reference, record)
+    checkout = Path(source.launch.cwd).resolve()
+    with build_folders.hold_checkout_publication(checkout), producer_creation.operation(name):
         record = staff.initial_snapshot()
         producer_lifecycle.require_free_name(name, record)
         if producer_creation.record_path(name).exists():
             raise ValueError(f"{name}: producer creation is pending")
-        source, client = _source(reference, record)
         home = _account_home(source.kind, source.launch.process)
         environment = _account_environment(source.kind, source.launch.process)
         unset = _ACCOUNT_KEYS[source.kind].difference(environment)
         prepared = herdr.prepare_agent_environment(source.launch.cwd, environment, unset)
         if isinstance(prepared, herdr.nix_env.Refused):
             raise ValueError(prepared.reason)
+        if prepared.directory != checkout:
+            raise ValueError(f"{reference}: source folder changed before the fork")
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))

@@ -252,12 +252,15 @@ class PromoteShowrunnerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
         self.staff = StaffTestCase()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
             "CONF_DIR": str(configuration),
@@ -462,10 +465,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
             before = self.staff.staff_file.read_bytes()
 
             def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
-                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog,
+                            previous: staff.PresentWorktree | staff.WorktreeUnfilled) -> staff.StaffRow:
                 self.assertEqual(identity, unit.id)
                 if after:
-                    _ = original(identity, name=name, parent=parent, doc=doc, showrunner_log=showrunner_log)
+                    _ = original(identity, name=name, parent=parent, doc=doc,
+                                 showrunner_log=showrunner_log, previous=previous)
                 raise RuntimeError("stopped at native promotion")
 
             with mock.patch.object(staff, "promote_unit", side_effect=interrupted):

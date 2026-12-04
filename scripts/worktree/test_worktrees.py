@@ -807,6 +807,26 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     record = self.record(self.trees / name)
                     self.assertEqual(record["merge_branch"], expected)
 
+    def test_cargo_liner_retarget_keeps_a_replaced_record(self) -> None:
+        path = self.trees / "cargo"
+        target = f"{CARGO_LINER_PRODUCTION}-merges-integration"
+        record = worktrees.new_record(path, "cargo", self.repository, self.base, "cargo", "main")
+        receipt = self.root / "retarget.json"
+        lock = worktrees.move_lock
+
+        @contextmanager
+        def replace_before_lock() -> Generator[None]:
+            worktrees.write_record(record)
+            with lock():
+                yield
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "cargo_liner_main", return_value=self.repository)):
+            worktrees.write_record(record)
+            with patch.object(worktrees, "move_lock", side_effect=replace_before_lock):
+                self.assertEqual(worktrees.retarget_cargo_liner_records(self.repository, target, receipt), 0)
+            self.assertEqual(worktrees.checkout_record(path), record)
+
     def make(self, tree: Path, branch: str) -> None:
         result = self.legacy_fixture(tree, branch)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1104,6 +1124,38 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with lock.open("x+b") as descriptor:
             build_folder_lock.mark_lock(descriptor.fileno())
         return lease, lock
+
+    def test_managed_move_journal_protects_both_ends_before_the_staff_write(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        new = old.with_name("new")
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "_update_worktree_staff", side_effect=InterruptedError("before staff write")),
+              self.assertRaisesRegex(InterruptedError, "before staff write")):
+            _ = worktrees.move_worktree(old, "origin", "demo", "new")
+        self.assertTrue(new.is_dir())
+        self.assertFalse(old.exists())
+
+        check = """
+from pathlib import Path
+import sys
+from scripts.lib import build_folders
+paths = tuple(Path(value) for value in sys.argv[1:])
+for path in paths:
+    print(build_folders.publication_removal_use(build_folders.publication_names((path,))))
+"""
+        build = self.root / "build/origin/demo"
+        tested = (old, new, build / "old", build / "new")
+        recovered = self.command(self.root, [sys.executable, "-c", check, *map(str, tested)])
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(len(recovered.stdout.splitlines()), len(tested))
+        for line in recovered.stdout.splitlines():
+            self.assertIn("worktree move", line)
+        moved = self.command(self.root, [sys.executable, str(WORKTREES), "move", str(old), "demo", "new"])
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        cleared = self.command(self.root, [sys.executable, "-c", check, *map(str, tested)])
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertEqual(cleared.stdout.strip(), "")
 
     def test_managed_move_clears_the_ended_worktree_pair_and_empty_output(self) -> None:
         self.layout_fixture()
@@ -3068,13 +3120,31 @@ class WorktreeLifecycleTests(unittest.TestCase):
         lock = staff_file.with_suffix(".json.lock")
         with patch.dict(os.environ, self.environment, clear=True):
             previous = staff.PresentWorktree(host_name(), self.repository)
-            row = staff.snapshot().unit_by_worktree(previous.machine, previous.path)
+            snapshot = staff.snapshot()
+            row = snapshot.unit_by_worktree(previous.machine, previous.path)
             assert row is not None
-            _ = staff.set_worktree(row.id, staff.PresentWorktree("mac", old), expected=previous)
+            migrated = replace(row, worktree=staff.PresentWorktree("mac", old))
+            _ = staff_file.write_text(replace(snapshot, rows=tuple(
+                migrated if member.id == row.id else member for member in snapshot.rows)).encode())
 
         commands: list[str] = []
 
-        def run_owner(arguments: list[str]) -> object:
+        def run_owner(arguments: list[str], *, machine: str = staff.OWNER_MACHINE) -> object:
+            if arguments[0] == "publication-proof":
+                self.assertEqual(machine, "mac")
+                proof = staff.PeerStaffPublication.decode(arguments[1])
+                name = build_folders.PublicationName(proof.root, proof.destination)
+                names = tuple(affected for path in proof.locations
+                              for affected in build_folders.checkout_publication_names(path))
+                return str(build_folders.publication_proof(proof.operation, arguments[2], name, names).operation)
+            if arguments[0] == "--publication":
+                commands.append(arguments[2])
+                with (patch.object(staff, "is_owner", return_value=True),
+                      patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE),
+                      redirect_stdout(reply := StringIO()), redirect_stderr(errors := StringIO())):
+                    status = staff.main([*arguments, "--json"])
+                self.assertEqual(status, 0, errors.getvalue())
+                return cast(object, json.loads(reply.getvalue()))
             commands.append(arguments[0])
             result = self.command(CHECKOUT, [sys.executable, "-m", "scripts.production.staff", *arguments, "--json"])
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -5676,12 +5746,14 @@ raise SystemExit(2)
                         _ = staff.set_worktree(unit.id, parked, expected=unit.worktree)
                     reason = "fixture-unit uses this unit branch"
                 elif case == "remote unit":
+                    from scripts.production.staff_test_support import private_publication_peer
+
                     unit_tree = self.root / "remote-unit"
                     remote_state = self.root / "remote-records"
                     _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(unit_tree))
                     _ = self.git(unit_tree, "switch", "-c", "different-branch")
-                    with patch.dict(os.environ, {**self.environment, "WORKTREES_STATE_DIR": str(remote_state)},
-                                    clear=True):
+                    with (patch.dict(os.environ, {**self.environment, "WORKTREES_STATE_DIR": str(remote_state)},
+                                     clear=True), private_publication_peer(self.root)):
                         unit, = staff.snapshot().find(kind="unit")
                         _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.other_machine(), unit_tree),
                                                expected=unit.worktree)

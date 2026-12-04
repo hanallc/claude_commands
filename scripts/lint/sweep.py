@@ -5868,18 +5868,27 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
 
 
 def remove_finished_worktree(row: FinishedWorktree) -> int:
-    """Check the worktree again with a new staff record, then remove it with git worktree remove.
-
-    git worktree remove refuses a changed worktree. The staff record is read again because a unit can take the
-    worktree as its home after the list is made.
-    """
+    """Exclude staff publication through the final check and Git removal."""
     try:
-        still = finished_worktrees.finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, staff.snapshot(), keep_unstarted=True)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffAbsent,
+        names = build_folders.publication_names((row.path,))
+        if not names:
+            raise ValueError("the worktree is outside the publication roots")
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                raise ValueError(reason)
+            snapshot = staff.authority_snapshot()
+            if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+                raise ValueError("the staff authority snapshot is incomplete")
+            return _remove_checked_finished_worktree(row, snapshot)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffUnreadable,
             staff.StaffRefused) as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
         return 1
+
+
+def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
+    still = finished_worktrees.finished_unit_worktrees(
+        row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
     if row.path not in still:
         print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0

@@ -230,9 +230,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     if not paths:
         return ()
     common_dir = git_files.at(source).common_dir
-    machine = local_machine()
-    homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
-             and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
+    homes = {path.resolve() for path in snapshot.published_folders(local_machine())}
     rows: list[FinishedWorktree | KeptWorktree] = []
     clean_landed: list[Path] = []
     for path in paths:
@@ -241,7 +239,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
             continue
         if not belongs_to_unit(path, unit_folder, unit, snapshot):
             continue
-        if path in homes:
+        if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
         if keep_unstarted and unstarted(path):

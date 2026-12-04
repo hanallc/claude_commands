@@ -2116,12 +2116,14 @@ source_check_seconds=1
 
         with self.subTest(holder="implicit Mac clone has a natedev owner"):
             from scripts.agents import remote
+            from scripts.production.staff_test_support import private_publication_peer
 
             row = staff.by_id(staff.StaffId(self.owner_id))
             assert row is not None
             staff_file = Path(os.environ["STAFF_FILE"])
             saved = staff_file.read_bytes()
-            _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
+            with private_publication_peer(self.base):
+                _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
             try:
                 with mock.patch.object(remote, "local_machine", return_value="mac"):
                     result = self.cli(*arguments, "--name", "peer-owner")

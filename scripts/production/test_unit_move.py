@@ -119,6 +119,70 @@ class UnitFolderMoveTests(FolderRenameFixture):
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         write_codex_account(self.home / ".codex1", note_file.notes_dir(), "codex1")
 
+    def test_lost_reply_keeps_output_after_restart_with_stale_local_staff(self) -> None:
+        from scripts.lib import finished_output
+
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        moved = staff.PresentWorktree(remote.local_machine(), destination)
+        old = self.owner.worktree
+        local_replica = staff.local_snapshot()
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def stop_after_commit(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
+            raise staff.StaffUnreadable("staff owner reply was lost")
+
+        with mock.patch.object(staff, "_store", side_effect=stop_after_commit):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "reply was lost"):
+                _ = staff.set_worktree(self.owner.id, moved, expected=old)
+        name = build_folders.PublicationName(root, destination)
+        with (mock.patch.object(staff, "local_snapshot", return_value=local_replica),
+              build_folders.hold_publication_names((name,))):
+            self.assertIn("remains unresolved", finished_output.staff_home_output_use(destination, root))
+        check = """
+from pathlib import Path
+import sys
+from scripts.lib import finished_output
+path, root = map(Path, sys.argv[1:])
+print(finished_output.staff_home_output_use(path, root))
+"""
+        restarted = subprocess.run([sys.executable, "-c", check, str(destination), str(root)],
+                                   cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15)
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.assertIn("remains unresolved", restarted.stdout)
+        self.assertEqual(staff.set_worktree(self.owner.id, moved, expected=old).worktree, moved)
+        self.assertEqual(build_folders.publication_removal_use((name,)), "")
+        self.assertEqual(finished_output.staff_home_output_use(destination, root), finished_output.STAFF_HOME_OUTPUT)
+
+    def test_moves_recheck_the_source_after_the_row_lock(self) -> None:
+        root = build_folders.build_root()
+        original = staff.snapshot()
+        replaced = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "other"))
+        stale = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "old"))
+        snapshots = tuple(replace(original, rows=tuple(row if row.id != self.owner.id else member
+                                  for row in original.rows)) for member in (stale, replaced))
+        for move in (unit_move.move_idle_folder, unit_move.move_folder):
+            with self.subTest(move=move.__name__):
+                with (mock.patch.object(staff, "snapshot", side_effect=(snapshots[0], *snapshots)),
+                      self.assertRaisesRegex(unit_move.RenameRefused, "changed during move lock acquisition")):
+                    _ = move(self.owner.id, self.destination, branch=unit_move.KeepBranch.CURRENT)
+                self.assertEqual(staff.by_id(self.owner.id), self.owner)
+                self.assertTrue(self.source.is_dir())
+                self.assertFalse(self.destination.exists())
+
+    def test_managed_set_worktree_requires_proof_on_both_hosts(self) -> None:
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        peer = "mac" if remote.local_machine() != "mac" else "natedev"
+        with self.assertRaisesRegex(staff.StaffRefused, "each checkout host"):
+            _ = staff.set_worktree(self.owner.id, staff.PresentWorktree(peer, destination), expected=self.owner.worktree)
+        self.assertEqual(staff.by_id(self.owner.id), self.owner)
+
     def configured_backend(self, family: Literal["claude", "codex"]) -> member_launch.ConfiguredLaunch:
         # Supply a launch policy to test a Codex folder move.
         if family == "codex":

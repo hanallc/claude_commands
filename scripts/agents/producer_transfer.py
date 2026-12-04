@@ -7,7 +7,7 @@ from pathlib import Path
 from scripts.accounts import accounts
 from scripts.agents import member_account, pane_record, remote, restart, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import models_registry
+from scripts.lib import build_folders, models_registry
 from scripts.production import staff
 
 
@@ -18,10 +18,7 @@ def _producer(record: staff.StaffSnapshot, name: str) -> staff.StaffRow:
     return owners[0]
 
 
-def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.StaffRow:
-    """Run the transfer steps under the row lock. Each step is safe to run again."""
-    record = staff.initial_snapshot()
-    row = _producer(record, name)
+def _require_take(record: staff.StaffSnapshot, row: staff.StaffRow, caller: str) -> None:
     # The row id can be the caller's own id: the first conversation of a producer takes its role back.
     member = next((other for other in record.rows
                    if other.id != row.id and caller in (other.id, other.current_session)), None)
@@ -29,8 +26,16 @@ def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.Staff
         raise ValueError(f"this conversation is the {member.kind} {member.name}; a staff member cannot take a producer role")
     machine, _folder = shutdown_record.row_folder(row, record)
     if machine != remote.local_machine():
-        raise ValueError(f"{name} runs on {machine}; run the transfer there")
-    entry = stop_resume.producer_adoption_launch(caller, pane, client)
+        raise ValueError(f"{row.name} runs on {machine}; run the transfer there")
+
+def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
+          entry: pane_launch.CurrentLaunch) -> staff.StaffRow:
+    """Run the transfer steps under the row lock. Each step is safe to run again."""
+    record = staff.initial_snapshot()
+    row = _producer(record, name)
+    if (row.id, row.current_session, row.worktree) != (expected.id, expected.current_session, expected.worktree):
+        raise ValueError(f"{name}: the producer changed during transfer lock acquisition")
+    _require_take(record, row, caller)
     if not entry["pane_id"]:
         raise ValueError("this conversation has no herdr pane")
     native = staff.native_id(entry["session_id"])
@@ -76,12 +81,17 @@ def transfer(name: str) -> int:
     caller, pane = staff.runtime_id(), os.environ.get("HERDR_PANE_ID", "")
     if not caller or not pane:
         raise ValueError("run the transfer in the conversation that takes the role, in its herdr pane")
-    with staff.slot_operation("producer-first-" + name, name):
-        row = _producer(staff.initial_snapshot(), name)
+    record = staff.initial_snapshot()
+    row = _producer(record, name)
+    _require_take(record, row, caller)
+    client = herdr.Herdr(herdr.shared_session())
+    entry = stop_resume.producer_adoption_launch(caller, pane, client)
+    folder = Path(entry["cwd"])
+    paths = ((row.worktree.path, folder) if isinstance(row.worktree, staff.PresentWorktree) else (folder,))
+    with (build_folders.hold_checkout_publication(*paths),
+          staff.slot_operation("producer-first-" + name, name), staff.row_operation(str(row.id))):
         if stop_resume.producer_admission_record(row.name).exists():
             raise ValueError(f"{name}: producer admission is pending. Run agents resume {name} first.")
-        client = herdr.Herdr(herdr.shared_session())
-        with staff.row_operation(str(row.id)):
-            row = _take(name, caller, pane, client)
+        row = _take(name, caller, client, row, entry)
     # The restart takes the row lock in a process outside this conversation.
     return restart.restart(stop_all=True, only=(str(row.id),), why=f"agents transfer {name} ran")

@@ -52,7 +52,7 @@ from scripts.production.production_lifecycle_test_support import LifecycleFixtur
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.lib import conf, finished_output, land_main, origin_deletion
+from scripts.lib import build_folders, conf, finished_output, land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -1782,6 +1782,19 @@ esac
         self.assert_step(result, "failed")
         self.assertIn("alpha", result.stdout)
         self.assertTrue(self.alpha.exists())
+
+    def test_wrap_retains_checkouts_and_rows_when_publication_is_held(self) -> None:
+        self.merged_units()
+        before = self.staff.staff_file.read_bytes()
+        with mock.patch.object(build_folders, "hold_checkout_publication",
+                               side_effect=BlockingIOError("publication name is held")) as hold:
+            result = self.run_lifecycle("wrap", "--no-ci")
+        hold.assert_called_once()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("publication name is held", result.stdout + result.stderr)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertTrue(self.beta.is_dir())
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
 
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

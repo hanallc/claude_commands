@@ -20,11 +20,15 @@ import tempfile
 import threading
 import time
 import unittest
+from uuid import uuid4
 from typing import Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
+from scripts.build_hold import cargo_folder
+from scripts.direct import verify_temp
+from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
@@ -66,6 +70,131 @@ class FolderFormTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
         _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
+
+    def test_cargo_refuses_a_held_assignment_before_opening_the_output_lock(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        output = folders.build_root() / "repo/unit/output"
+        workspace = cargo_folder.CargoWorkspace(checkout, str(self.root), checkout, checkout)
+        with (folders.hold_publication_names(folders.publication_names((output,))),
+              mock.patch.object(cargo_folder, "_workspace", return_value=workspace),
+              mock.patch.object(cargo_folder, "assigned_output", return_value=cargo_folder.LinkedOutput(output)),
+              ExitStack() as locks):
+            with self.assertRaises(folders.PublicationNameHeld):
+                _ = Context().run(cargo_folder.check_step, ["check"], checkout, locks, {}, enforce=True)
+        self.assertFalse(output.parent.exists())
+        self.assertFalse(os.path.lexists(checkout / "target"))
+
+    def test_verify_refuses_a_held_assignment_before_restoring_output(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        output = folders.build_root() / "repo/unit/output"
+        target = checkout / "target"
+        target.symlink_to(output)
+        with (folders.hold_publication_names(folders.publication_names((output,))),
+              mock.patch.object(worktrees, "worktree_output", return_value=worktrees.output_record("repo", "unit", "output")),
+              mock.patch.object(worktrees, "checked_output", return_value=output)):
+            with self.assertRaises(folders.PublicationNameHeld):
+                _ = Context().run(verify_temp.restore_output, checkout)
+        self.assertEqual(target.readlink(), output)
+        self.assertFalse(output.parent.exists())
+
+    def test_case_variants_share_existing_ancestor_lock(self) -> None:
+        root = self.root / "output"
+        (root / "Repo" / "Unit").mkdir(parents=True)
+        with mock.patch.object(folders, "publication_case_sensitive", return_value=False):
+            with folders.hold_publication_names((folders.PublicationName(root, root / "Repo" / "Unit"),)):
+                with self.assertRaises(BlockingIOError):
+                    with folders.hold_publication_names(
+                            (folders.PublicationName(root, root / "repo" / "unit" / "new"),), borrow=False):
+                        self.fail("the unit prefix is held")
+
+    def test_case_variants_contend_before_leaf_creation(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        leaf = root / "Repo" / "Unit" / "Leaf"
+        variant = root / "repo" / "unit" / "leaf"
+        with mock.patch.object(folders, "publication_case_sensitive", return_value=False):
+            with folders.hold_publication_names((folders.PublicationName(root, leaf),)):
+                with self.assertRaises(BlockingIOError):
+                    with folders.hold_publication_names((folders.PublicationName(root, variant),), borrow=False):
+                        self.fail("the leaf prefix is held")
+                self.assertFalse(leaf.exists())
+                self.assertFalse(variant.exists())
+
+    def test_restored_gate_case_uses_its_private_home_for_publication_state(self) -> None:
+        cases = self.root / "cases"
+        case = cases / "case"
+        root = case / "build"
+        home = case / "home"
+        names = (folders.PublicationName(root, root / "repo"),)
+        root.mkdir(parents=True)
+        home.mkdir()
+        with mock.patch.dict(os.environ, {"GATE_FIXTURE_TMP": str(cases), "HOME": str(home),
+                                          folders.GATE_MODULE_TEMP_DIR: str(self.root / "gate-state")}):
+            with folders.hold_publication_names(names):
+                pass
+            _ = case.rename(cases / "old-case")
+            root.mkdir(parents=True)
+            home.mkdir()
+            with folders.hold_publication_names(names):
+                self.assertTrue(root.is_dir())
+
+    def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        with folders.hold_publication_names(names):
+            pass
+        _ = root.rename(self.root / "old-output")
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "publication root identity changed"):
+            with folders.hold_publication_names(names):
+                self.fail("the prior root still owns the publication namespace")
+
+    def test_unsettled_publication_protects_the_saved_name_after_release(self) -> None:
+        root = self.root / "output"
+        leaf = root / "repo" / "unit" / "leaf"
+        leaf.mkdir(parents=True)
+        name = folders.PublicationName(root, leaf)
+        names = (name,)
+        operation = uuid4()
+        with folders.hold_publication_names(names):
+            pending = folders.reserve_publication(operation, "adopt unit", names, name)
+        with folders.hold_publication_names(names):
+            self.assertIn(str(operation), folders.publication_removal_use(names))
+            folders.settle_publication(pending)
+            self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_a_new_process_indexes_original_and_staged_names_and_refuses_an_unreadable_journal(self) -> None:
+        root = self.root / "output"
+        original = root / "repo/unit/original"
+        staged = root / "repo/unit/.saved-stage"
+        original.mkdir(parents=True)
+        staged.mkdir()
+        names = (folders.PublicationName(root, original), folders.PublicationName(root, staged))
+        with folders.hold_publication_names(names):
+            pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+        check = """
+from pathlib import Path
+import socket
+import sys
+from scripts.lib import build_folders as folders
+socket.gethostname = lambda: "natedev"
+root, original, staged = map(Path, sys.argv[1:])
+for path in (original, staged, original.parent, staged / "child"):
+    print(folders.publication_removal_use((folders.PublicationName(root, path),)))
+"""
+        command = [sys.executable, "-c", check, str(root), str(original), str(staged)]
+        recovered = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+        self.assertEqual(len(recovered.stdout.splitlines()), 4)
+        for line in recovered.stdout.splitlines():
+            self.assertIn(str(pending.operation), line)
+        journal = cast(Callable[[object], Path], getattr(folders, "_publication_journal"))(pending.operation)
+        _ = journal.with_name(f"{uuid4()}.json").write_text("invalid recovery state")
+        refused = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("JSONDecodeError", refused.stderr)
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(

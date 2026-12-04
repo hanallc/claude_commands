@@ -13,13 +13,15 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_copies, build_folders, conf, finished_output, machines, removal_guard
+from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, machines, removal_guard
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
@@ -125,6 +127,36 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def test_root_sessions_and_producers_protect_verified_main_output_without_a_link(self) -> None:
+        checkout = self.base / "proof-main"
+        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                            "git@example.invalid:group/proof.git"], check=True, timeout=30)
+        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(config, f"roots.workspace={self.worktrees}\nmain_checkout.proof={checkout}\n")
+        main = self.build / "proof/main"
+        main.mkdir(parents=True)
+        (main / build_folders.COPY_USE_STAMP).touch()
+        os.utime(main / build_folders.COPY_USE_STAMP, (0, 0))
+        home = staff.SessionHome(self.base)
+        for kind in ("session", "producer"):
+            with self.subTest(kind=kind):
+                identity = str(uuid4())
+                if kind == "session":
+                    _ = staff.create_session("root-fixture", identity,
+                                            staff.SessionLaunchFolder(local_machine(), checkout), home)
+                else:
+                    _ = staff.ensure("producer", name="producer-fixture", runtime_id=identity,
+                                     worktree=staff.PresentWorktree(local_machine(), checkout))
+                self.assertIn(build_folders.PublicationName(self.build, main),
+                              build_folders.checkout_publication_names(checkout))
+                self.assertEqual(finished_output.staff_home_output_use(main, self.build),
+                                 finished_output.STAFF_HOME_OUTPUT)
+                self.assertNotIn(f"{main} (sweep, expired build folder)", self.sweep())
+                self.assertFalse((checkout / "target").exists())
+                _ = Path(os.environ["STAFF_FILE"]).write_text(staff.StaffSnapshot(()).encode())
 
     def test_expired_output_with_a_live_child_cwd_stays(self) -> None:
         _source, path = self.old_output()
@@ -251,9 +283,9 @@ class FinishedFolderTests(unittest.TestCase):
         source, path = self.old_output()
         mac = next(machine for machine in machines.workstations() if machine.platform == "darwin")
         hostname = next(name for name in mac.host_names if name.casefold() != mac.alias.casefold())
-        self.register_home(source, mac.alias)
         with (mock.patch("scripts.agents.remote.local_machine", return_value=hostname),
               mock.patch.object(tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+            self.register_home(source, mac.alias)
             self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
 
     def register_home(self, source: Path, machine: str) -> None:
@@ -560,6 +592,32 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
         self.assertTrue((units / "landed/.git").exists())
 
+    def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
+        from scripts.worktree import worktree_records
+
+        path = self.workspace / "proof/unit/landed"
+        row = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        git = worktree_records.git
+        observed = False
+
+        def adopt() -> None:
+            _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
+
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def call_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+                nonlocal observed
+                if args == ("worktree", "remove", str(path)):
+                    with self.assertRaises(build_folders.PublicationNameHeld):
+                        tasks.submit(adopt).result(timeout=5)
+                    observed = True
+                return git(repo, *args, check=check)
+
+            with mock.patch.object(worktree_records, "git", side_effect=call_git):
+                printed = self.sweep("remove")
+        self.assertTrue(observed, printed)
+        self.assertFalse(path.exists())
+
 
     def test_repository_sweep_keeps_a_home_recorded_through_a_symlink_in_remove_mode(self) -> None:
         unit = self.workspace / "proof/unit"
@@ -630,6 +688,72 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     def records(self) -> str:
         return "".join(path.read_text() for path in (self.root / "buildlog").rglob("*.jsonl"))
+
+    def test_adoption_during_child_lease_scan_keeps_copy(self) -> None:
+        path = self.idle_copy(1)
+        scan = build_folders.hold_child_leases
+        location = staff.PresentWorktree(local_machine(), path)
+        row = fixture_member("producer", name="adopter")
+
+        def adopt() -> staff.StaffRow:
+            return staff.set_worktree(row.id, location, expected=row.worktree)
+
+        _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def adopt_after_scan(*args: object, **kwargs: object) -> build_folders.RemovalLockHeld:
+                _ = cast(Callable[..., object], scan)(*args, **kwargs)
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    _ = tasks.submit(adopt).result(timeout=5)
+                return build_folders.RemovalLockHeld(path / "fixture.lock")
+
+            with (mock.patch.object(build_folders, "hold_child_leases", side_effect=adopt_after_scan),
+                  self.assertRaisesRegex(build_copies.BuildFolderInUse, "a lease lock or owner is active")):
+                _ = build_copies.remove_numbered_copy(path)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(adopt().worktree, location)
+        with self.assertRaisesRegex(build_copies.BuildFolderInUse, finished_output.STAFF_HOME_OUTPUT):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertTrue(path.is_dir())
+
+    def test_adoption_after_final_read_waits_for_removal_lease(self) -> None:
+        path = self.idle_copy(1)
+        row = fixture_member("producer", name="adopter")
+        snapshot = staff.authority_snapshot
+
+        def try_to_adopt() -> None:
+            _ = staff.set_worktree(row.id, staff.PresentWorktree(local_machine(), path), expected=row.worktree)
+
+        with (ThreadPoolExecutor(1) as tasks,
+              mock.patch.object(build_folders, "_probe_timing", return_value=build_folder_lock.NO_WAIT)):
+            def read_staff() -> staff.StaffSnapshot:
+                current = snapshot()
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    tasks.submit(try_to_adopt).result(timeout=5)
+                return current
+
+            _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+            with mock.patch.object(staff, "authority_snapshot", side_effect=read_staff) as final_read:
+                _ = build_copies.remove_numbered_copy(path)
+            final_read.assert_called()
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertFalse(path.exists())
+
+    def test_incomplete_authority_keeps_the_saved_copy_and_stage(self) -> None:
+        original = self.idle_copy(1)
+        path = self.idle_copy(2)
+        stage = interrupt_copy_after_staging(path)
+        fields = {"schema": 2, "rows": [{"id": str(uuid4()), "kind": "future"}]}
+        _ = Path(os.environ["STAFF_FILE"]).write_text(json.dumps(fields))
+        self.assertIs(staff.authority_snapshot().completeness, staff.StaffCompleteness.INCOMPLETE)
+        _ = write_config_fixture(self.settings, "removal.mode=remove\n")
+        for candidate in (original, path):
+            with self.subTest(path=candidate):
+                with self.assertRaisesRegex(build_copies.BuildFolderInUse, "staff authority snapshot is incomplete"):
+                    _ = build_copies.remove_numbered_copy(candidate)
+        self.assertTrue(original.is_dir())
+        self.assertTrue(stage.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
 
     def test_report_lists_an_idle_numbered_copy_without_removing_it(self) -> None:
         path = self.idle_copy(1)

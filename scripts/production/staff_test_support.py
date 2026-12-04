@@ -470,6 +470,26 @@ class ClaudeBackendFixture:
 
 
 @contextmanager
+def private_publication_peer(root: Path) -> Generator[None]:
+    """Answer peer checks when a fixture uses a different SSH transport."""
+    from scripts.production.fake_ssh import publication_reply
+
+    send = cast(Callable[..., object], getattr(staff, "_remote"))
+
+    def route(arguments: list[str], *, input_text: str | None = None, machine: str = staff.OWNER_MACHINE) -> object:
+        if arguments[0] != "publication-unmanaged":
+            options = {} if input_text is None else {"input_text": input_text}
+            return send(arguments, machine=machine, **options)
+        reply = publication_reply([*arguments, "--json"], machine, root)
+        if reply.status:
+            raise staff.StaffRefused(reply.stderr.strip().removeprefix("StaffRefused: "))
+        return cast(object, json.loads(reply.stdout))
+
+    with mock.patch.object(staff, "_remote", side_effect=route):
+        yield
+
+
+@contextmanager
 def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)

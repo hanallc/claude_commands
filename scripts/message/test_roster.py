@@ -38,7 +38,7 @@ from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.usage import agents_log
 from scripts.production.staff_test_support import (
-    isolated_staff_file, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
+    isolated_staff_file, private_publication_peer, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
     fixture_worker, fixture_runtime_id, fixture_session, recorded_unit, fixture_member, recorded_showrunner,
 )
 from scripts.astra import design_roles
@@ -238,6 +238,7 @@ class RosterTests(unittest.TestCase):
         self.environment["HERDR_PROC"] = str(self.root / "herdr-proc")
         os.environ["HERDR_PROC"] = self.environment["HERDR_PROC"]
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = unit_membership("alpha", "unit-one")
         self.pane_world.add(unit_membership("alpha", "unit-one"), "w1:p0")
         native_process = herdr.native_process

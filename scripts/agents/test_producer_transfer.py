@@ -6,6 +6,7 @@ import os
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
@@ -15,6 +16,8 @@ from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
+from scripts.lib import build_folders
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -115,6 +118,20 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
 
 
 class ProducerTransferTests(unittest.TestCase):
+    def test_transfer_refuses_a_held_checkout_before_stopping_the_producer(self) -> None:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
+            row = fixture.producer()
+            folder = fixture.world.folder
+            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+            _ = write_config_fixture(config, f"roots.workspace={folder.parent}\n")
+            before = pane_record.read("agents")
+            with build_folders.hold_checkout_publication(folder):
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    _ = Context().run(producer_transfer.transfer, "dwight")
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertEqual(pane_record.read("agents"), before)
+            self.assertEqual(fixture.steps, [])
+
     def test_a_producer_moves_to_a_session_of_the_profile_family(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (
             ("claude", "claude:opus:high"), ("codex", "codex:gpt-test:medium"))

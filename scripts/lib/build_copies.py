@@ -287,7 +287,7 @@ def _copy_order(parent: Path) -> Generator[int]:
 def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: str,
               purpose: str, selection: CopySelection = LOWEST_FREE_COPY) -> Generator[LeasedCopy]:
     """Take the assigned number or the first free copy."""
-    with ExitStack() as sources, ExitStack() as unit_claim:
+    with ExitStack() as sources:
         def hold_source(path: Path) -> None:
             for descriptor in sources.enter_context(build_folders.git_source_claims(path)):
                 _ = sources.enter_context(build_folders.inherit_build_lock(descriptor))
@@ -308,20 +308,31 @@ def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: st
         checkout = build_folders.CopyCheckout(repository, revision)
         numbers = (selection.number,) if isinstance(selection, ExactCopyRequest) else _copy_order(parent)
         _ = sources.enter_context(_copy_commit(repository, source, revision))
-        _ = unit_claim.enter_context(build_folders.unit_allocation_lock(parent, exclusive=False))
         for number in numbers:
             spec = build_folders.BuildFolderSpec(kind="copy", parent=build_folders.build_root(),
                 suffix_length=0, repository=name, number=number, showrunner=showrunner, unit=unit,
                 work=work, purpose=purpose, copy_checkout=checkout, machine=host_name())
             candidate = build_folders.build_folder_path(spec)
-            with ExitStack() as held:
+            with ExitStack() as held, ExitStack() as publication, ExitStack() as unit_claim:
                 try:
+                    names = build_folders.checkout_publication_names(candidate)
+                    _ = publication.enter_context(build_folders.hold_publication_names(names, borrow=False))
+                    if build_folders.checkout_publication_names(candidate) != names:
+                        continue
+                    try:
+                        _ = unit_claim.enter_context(build_folders.unit_allocation_lock(parent, exclusive=False))
+                    except BlockingIOError as error:
+                        raise build_folders.CopySourceBusy(str(error)) from error
                     claims = held.enter_context(build_folders.build_folder_creation(candidate))
                     for claim in claims:
                         _ = held.enter_context(build_folders.inherit_build_lock(claim))
                     path = held.enter_context(build_folders.copy_build_folder(spec))
                 except build_folders.CopySourceBusy:
                     raise
+                except build_folders.PublicationNameHeld as error:
+                    if error.key.root == spec.parent.resolve() and len(error.key.components) < 3:
+                        raise build_folders.CopySourceBusy(str(error)) from error
+                    continue
                 except build_folders.BuildFolderClaimHeld as error:
                     if error.path != candidate and error.path != candidate.resolve():
                         raise
@@ -351,6 +362,7 @@ def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: st
                          f"--exclude=/{build_folders.COPY_USE_STAMP}")
                 target.mkdir(exist_ok=True)
                 build_folders.record_numbered_copy_source(path, repository, revision)
+                publication.close()
                 yield LeasedCopy(path, name, number, MappingProxyType({
                     "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
                     build_folders.NUMBERED_COPY_LOCK_ENV: str(descriptor),
@@ -581,6 +593,16 @@ class ClaimedBuildFolder:
     missing_alternates: frozenset[Path]
 
 
+def _copy_publication_names(path: Path, root: Path, parent: build_folders.AuthorizedRemovalParent | None,
+                            ) -> tuple[build_folders.PublicationName, ...]:
+    location = path.resolve() if parent is None else parent.canonical(path)
+    original = build_folders.PublicationName(root.resolve(), location)
+    record = build_folders.numbered_copy_record(path, parent=parent)
+    if isinstance(record, build_folders.NumberedCopyRemovalPending) and record.checkout_stage is not None:
+        return original, build_folders.PublicationName(original.root, location.with_name(record.checkout_stage.name))
+    return (original,)
+
+
 @contextmanager
 def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
                          parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[ClaimedBuildFolder]:
@@ -593,6 +615,9 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
                 numbered = isinstance(parent.form(path), build_folders.BuildCopy)
                 if not numbered or not stat.S_ISDIR(parent.check_entry(path.name).st_mode):
                     raise BuildFolderInUse(f"{path}: the numbered copy cannot be verified")
+            if numbered:
+                _ = claim.enter_context(build_folders.hold_publication_names(
+                    _copy_publication_names(path, root, parent)))
             _ = claim.enter_context(build_folders.build_folder_claim_lock(
                 path, root, exclusive=True, create=snapshot is None))
             keep = build_folders.copy_keep_file(path)
@@ -762,7 +787,9 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
         return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
     try:
-        with build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True):
+        names = _copy_publication_names(path, parent.build_root, parent)
+        with (build_folders.hold_publication_names(names),
+              build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True)):
             completed = build_folders.NumberedRegistrationRemoval.REMOVED
             if record.registration is not completed or record.checkout_stage is not None:
                 with (build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True,
@@ -979,12 +1006,18 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
     with ExitStack() as opened:
         if parent is None:
             parent = opened.enter_context(build_folders.authorized_removal_parent(path))
+        try:
+            _ = opened.enter_context(build_folders.hold_publication_names(
+                _copy_publication_names(path, parent.build_root, parent)))
+        except (OSError, ValueError) as error:
+            raise BuildFolderInUse(f"{path}: {error}") from error
         def verify_owner() -> None:
             if require_owner is not None:
                 require_owner(build_folders.folder_lease_fields(path, parent=parent))
 
         def log_pair(path: Path) -> None:
             verify_owner()
+            _require_no_staff_home(parent.canonical(path), parent.build_root)
             if not sweeping:
                 _record_copy_removal(path)
 

@@ -12,7 +12,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster, send, sessions
 from scripts.message.review_hold import SessionMessageKind
@@ -56,6 +56,7 @@ class CloneCommandTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -409,6 +410,17 @@ class CloneCommandTests(StaffTestCase):
         call = cast(Mock, self.launch).call_args
         assert call is not None
         self.assertEqual(cast(list[str], call.args[4])[:3], ["--resume", THIRD, "--fork-session"])
+
+    def test_clone_refuses_a_held_checkout_before_launch_or_admission(self) -> None:
+        self.source("claude", self.clone_scratch / ".claude4", ["claude"], footer="Opus 4.8 high")
+        with (patch.object(build_folders, "hold_checkout_publication",
+                           side_effect=BlockingIOError("publication name is held")) as hold,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertNotEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        hold.assert_called_once_with(self.folder)
+        self.assertIn("publication name is held", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
+        self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
 
     def test_clone_refuses_an_existing_staff_name_before_launch(self) -> None:
         self.assertEqual(shutdown.main(["clone", SOURCE, "ALPHA"]), 2)

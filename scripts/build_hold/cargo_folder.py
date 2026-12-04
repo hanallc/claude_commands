@@ -17,7 +17,7 @@ import re
 import stat
 import sys
 
-from scripts.lib import build_folder_lock, build_folders, cargo_target_config, git_files
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, finished_output, git_files
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.worktree import worktree_records, worktrees
 
@@ -128,12 +128,8 @@ def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWo
         return LocalOutput(checkout / "target")
     if isinstance(form, build_folders.CiOutput):
         return LocalOutput(checkout)
-    try:
-        word = build_folders.repo_word(checkout)
-        if worktree_records.main_checkout_for_word(word) == checkout:
-            return LinkedOutput(build_folders.main_output_path(word))
-    except ValueError:
-        pass
+    if (main := finished_output.main_checkout_output(checkout)) is not None:
+        return LinkedOutput(main)
     return UnassignedWorkspace(f"{checkout}: no build folder. Use worktrees.py make <repo> <unit> <short-name>")
 
 
@@ -154,6 +150,15 @@ def _check_paths(workspace: CargoWorkspace, argv: list[str], output: Path, envir
 
 def _use_linked_output(workspace: CargoWorkspace, output: Path,
                        locks: ExitStack) -> int:
+    names = build_folders.checkout_publication_names(workspace.checkout, output)
+    with build_folders.hold_publication_names(names):
+        if (assigned_output(workspace.checkout) != LinkedOutput(output)
+                or build_folders.checkout_publication_names(workspace.checkout, output) != names):
+            raise ValueError(f"{workspace.checkout}: the Cargo assignment changed during publication lock acquisition")
+        return _lock_linked_output(workspace, output, locks)
+
+
+def _lock_linked_output(workspace: CargoWorkspace, output: Path, locks: ExitStack) -> int:
     target = workspace.checkout / "target"
     if not target.is_symlink() and target.exists():
         raise OutsideBuildFolders(f"{target}: expected a link to {output}; retain the existing path")
@@ -177,8 +182,8 @@ def _use_linked_output(workspace: CargoWorkspace, output: Path,
                 continue
             if not build_folder_lock.lock_current(output, directory, descriptor):
                 break
-            worktrees.ensure_target_link(workspace.checkout, output, save_existing=False, output_parent=directory)
             if mode == fcntl.LOCK_EX:
+                worktrees.ensure_target_link(workspace.checkout, output, save_existing=False, output_parent=directory)
                 fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 if (not build_folders.allocation_parent_current(output, directory)
                         or not build_folder_lock.lock_current(output, directory, descriptor) or not output.is_dir()):
