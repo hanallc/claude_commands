@@ -75,6 +75,7 @@ class SavedAlert(TypedDict):
     admission_error: NotRequired[str]
     kept_claims: NotRequired[int]
     mirror_busy: NotRequired[SavedMirrorBusy]
+    since_first_failure: NotRequired[Literal[True]]
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,8 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert("invalid mirror_busy")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
+    if row.get("since_first_failure") is not True:
+        _ = row.pop("since_first_failure", None)
     return cast(SavedAlert, cast(object, row))
 
 

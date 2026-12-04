@@ -429,7 +429,9 @@ done
         self.unreachable()
         with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
             mac_idle.watch_once(self.paths, 1240)
-            migrated = mac_idle.read_record(alert)
+            migrated = mac_idle_alert.read_alert(alert)
+            assert isinstance(migrated, dict)
+            self.assertIs(migrated.get("since_first_failure"), True)
             self.assertEqual((migrated["since"], migrated["changed"], migrated["messaged"]),
                              (1240, 1240, False))
             mac_idle.watch_once(self.paths, 1300)

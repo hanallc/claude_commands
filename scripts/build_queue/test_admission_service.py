@@ -13439,6 +13439,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             assert isinstance(reply, wire.PlacementWait)
             self.assertEqual(reply.position, 1)
             self.assertEqual(reply.eligibility[0].eligibility, placement.EvidenceNeeded("local reading pending"))
+            self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
 
             fixture.clock.advance(1)
             _ = publish_candidate(fixture, head_mac)
