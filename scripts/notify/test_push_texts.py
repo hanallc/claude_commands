@@ -17,9 +17,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from scripts.notify import gpu_xid
-from scripts.notify import push_texts
 from scripts.message import session_send
+from scripts.notify import gpu_xid, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
 from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, SessionLine
 from scripts.production import nightly_schedule
@@ -218,6 +217,7 @@ class PushTextTests(unittest.TestCase):
         for example in entry.examples:
             with self.subTest(example=example.name):
                 title, body = cases[example.name]
+                body += "\nFor you: http://console.example:8765/console/?page=for-you"
                 push = push_texts.render_entry(entry, example.values)
                 self.assertEqual(push.posted_title, title)
                 self.assertEqual(push.message, f"{action}\n{body}")
@@ -225,8 +225,37 @@ class PushTextTests(unittest.TestCase):
 
     def test_aws_snapshot_refuses_a_read_without_a_region(self) -> None:
         for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
-            with self.subTest(failures=failures), self.assertRaises(ValueError):
-                _ = push_texts.render("aws.snapshot_failed", failures=failures)
+            with self.subTest(failures=failures), self.assertRaisesRegex(ValueError, "refused read"):
+                _ = push_texts.render("aws.snapshot_failed", failures=failures,
+                                      for_you_url="http://console.test:8769/console/?page=for-you")
+
+    def test_aws_snapshot_requires_failures_and_accepts_an_optional_url(self) -> None:
+        failures = '[{"region": "us-east-2", "read": "price"}]'
+        for values in ({}, {"for_you_url": ""}):
+            with self.subTest(values=values):
+                push = push_texts.render("aws.snapshot_failed", failures=failures, **values)
+                self.assertNotIn("For you:", push.phone_message)
+                self.assertIn("us-east-2", push.phone_message)
+        with self.assertRaisesRegex(ValueError, "supply failures"):
+            _ = push_texts.render("aws.snapshot_failed", for_you_url="http://console.test:8769/console/?page=for-you")
+
+    def test_aws_snapshot_push_uses_the_supplied_for_you_url(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        for link in (url, ""):
+            with self.subTest(link=link):
+                command = [
+                    "--text-id", "aws.snapshot_failed",
+                    "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+                ]
+                if link:
+                    command.extend(("--value", f"for_you_url={link}"))
+                push = pushover.parse(command)
+                assert push is not None
+                if link:
+                    self.assertEqual(push["message"].splitlines()[-1], f"For you: {link}")
+                else:
+                    self.assertNotIn("For you:", push["message"])
+                    self.assertTrue(push["message"].endswith("test runs on AWS can pick a region that costs more."))
 
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():

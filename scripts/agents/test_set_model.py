@@ -27,9 +27,6 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 REGISTRY = """[producer_defaults]
 model=claude:fable:high
-[producers]
-brain=claude:fable:high
-morty=claude:opus:medium
 [assignments]
 production=claude
 direct=codex
@@ -296,9 +293,10 @@ class SetModelTests(unittest.TestCase):
     def assert_panes(self, result: tuple[int, str, str], expected_code: int, expected_output: str) -> None:
         code, out, err = result
         self.assertEqual((code, out), (expected_code, expected_output))
-        for label in ("role default", "producer profiles"):
-            err = err.removeprefix(f"{label}: saved locally\n{label}: publication disabled\n")
-        self.assertEqual(err, "")
+        self.assertEqual(err.removeprefix("role default: saved locally\nrole default: publication disabled\n"), "")
+
+    def saved_profile(self) -> str:
+        return models_registry.parse_registry(self.registry.read_text())["producer_defaults"]["model"]
 
     def test_each_harness_verifies_the_selected_model_in_idle_and_working_panes(self) -> None:
         for family, model, initial, commands in (
@@ -316,7 +314,7 @@ class SetModelTests(unittest.TestCase):
                         for _ in range(2):
                             self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
                         writer.assert_called_once()
-                    self.assertEqual(models_registry.producer_defaults().value(), f"{family}:{model}:high")
+                    self.assertEqual(self.saved_profile(), f"{family}:{model}:high")
                     submitted = commands if family == "claude" else commands * 2
                     self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command) for command in submitted])
 
@@ -538,7 +536,7 @@ class SetModelTests(unittest.TestCase):
 
     def test_no_running_session_changes_only_the_default(self) -> None:
         self.assert_panes(self.invoke("producers", "opus"), 0, "100 percent\n")
-        self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")
+        self.assertEqual(self.saved_profile(), "claude:opus:high")
         self.assertEqual(FakeHerdr.calls, [])
 
     def test_f014_default_save_failure_suppresses_success_with_no_running_sessions(self) -> None:
@@ -562,7 +560,7 @@ class SetModelTests(unittest.TestCase):
     def test_other_harness_is_named_and_receives_no_input(self) -> None:
         pane = self.row("brain", FakePane("codex", "Fixture history"))
         self.assert_panes(self.invoke("producers", "opus", "high", panes=(pane,)), 1, "brain: the session runs Codex. opus requires Claude.\n")
-        self.assertEqual(models_registry.producer_defaults().value(), "claude:opus:high")
+        self.assertEqual(self.saved_profile(), "claude:opus:high")
         self.assertEqual(FakeHerdr.calls, [])
 
     def test_f003_worktree_host_does_not_hide_a_remote_conversation(self) -> None:
@@ -587,15 +585,14 @@ class SetModelTests(unittest.TestCase):
         with patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(DAEMON, threads)]):
             self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 1, "brain: the live session has no herdr pane\n")
 
-    def test_f005_keep_existing_overrides_and_seed_only_confirmed_rows(self) -> None:
-        live = tuple(self.row(name, FakePane("claude", "Fixture history")) for name in ("brain", "new"))
-        absent = (self.member("morty"), self.member("stopped"))
-        self.assert_panes(self.invoke("producers", "opus", panes=live, absent=absent), 0, "100 percent\n")
-        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"], {
-            "brain": "claude:fable:high",
-            "morty": "claude:opus:medium",
-            "new": "claude:opus:high",
-        })
+    def test_a_producer_start_reads_the_value_that_set_model_wrote(self) -> None:
+        # List 2350: a row for one producer must not bring back an old model at the next start.
+        _ = self.registry.write_text(REGISTRY + "[producers]\nbrain=claude:fable:high\n")
+        self.assert_panes(self.invoke("producers", "opus", "medium"), 0, "100 percent\n")
+        started = models_registry.producer_launch_settings()
+        self.assertEqual((started.kind, started.model, started.effort), ("claude", "opus", "medium"))
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"],
+                         {"brain": "claude:fable:high"})
 
     def test_f006_refresh_catalog_and_confirm_the_exact_version(self) -> None:
         self.write_cache("gpt-6.3-sol")
@@ -683,9 +680,8 @@ class SetModelTests(unittest.TestCase):
                       for name, refuses in (("new", False), ("morty", True)))
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *,
-                             preserve_producer_rows: bool) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, preserve_producer_rows=preserve_producer_rows)
+        def fail_publication(path: Path, before: str, after: str, description: str) -> models_registry.SavedRegistry:
+            saved = save(path, before, after, description)
             return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="fixture SSH failure")
 
         with patch.object(models_registry, "save_registry", side_effect=fail_publication):
@@ -693,10 +689,8 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((code, out), (1, "morty: unconfirmed\n"))
         self.assertEqual(err.splitlines(), [
             "role default: saved locally", "role default: publication unconfirmed: fixture SSH failure",
-            "producer profiles: saved locally", "producer profiles: publication unconfirmed: fixture SSH failure",
         ])
-        self.assertEqual(models_registry.producer_defaults().value(), "codex:sol:high")
-        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["producers"]["new"], "codex:sol:high")
+        self.assertEqual(self.saved_profile(), "codex:sol:high")
 
     def test_f011_use_the_production_resolver_for_claude_showrunners(self) -> None:
         self.assert_panes(self.invoke("showrunners", "fable"), 0, "100 percent\n")

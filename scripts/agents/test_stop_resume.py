@@ -142,6 +142,19 @@ class ProducerAdmissionWorld:
                                        "argv": [self.kind, *(self.arguments[-1] if self.arguments else [])]}]}}
 
 
+def set_producer_profile(profile: str) -> None:
+    """Write the one producer profile of the test configuration."""
+    _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": profile}}, update=True)
+
+
+def resume_dwight() -> stop_resume.ResumeResult:
+    """Resume dwight by name. Before staff admission, run the first start of `agents add-producer`."""
+    if any(row.name == "dwight" for row in staff.initial_snapshot().rows):
+        return stop_resume.resume("dwight")
+    first_start = cast(Callable[..., stop_resume.ResumeResult], getattr(stop_resume, "_locked_first_producer_resume"))
+    return first_start(stop_resume.ProducerFirstStart("dwight", stop_resume.producer_folder("dwight")), to="")
+
+
 @contextmanager
 def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[ProducerAdmissionWorld]:
     """Exercise first admission through fixture staff and a fake herdr."""
@@ -154,7 +167,7 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
         staff_configuration = case.root / "configuration/staff.conf"
         _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
         configuration = case.root / "configuration/models.conf"
-        _ = write_registry(configuration, {"producers": {"dwight": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
+        _ = write_registry(configuration, {"producer_defaults": {"model": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
         result = case.client.result
         command = case.client.run
         program = herdr.run_program
@@ -261,10 +274,7 @@ def write_stop_resume_configuration(configuration: Path) -> None:
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
     _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-    _ = write_registry(configuration / "models.conf", {"producers": {
-        "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
-        "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
-        "own-codex": "codex:gpt-test:high"}})
+    _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
 
 
 @cache
@@ -525,16 +535,16 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(case.client, "start_agent", side_effect=launch)):
-                    first = stop_resume.resume("dwight")
+                    first = resume_dwight()
                     self.assertIsInstance(first, stop_resume.ClaudeUp, first)
                     old_row = staff.initial_snapshot().rows[0]
                     old_pane = world.pane
                     registry = root / "configuration/models.conf"
                     if previous != configured:
                         setting = "claude:opus:high" if configured == "claude" else "codex:gpt-test:high"
-                        _ = write_registry(registry, {"producers": {"dwight": setting}}, update=True)
+                        _ = write_registry(registry, {"producer_defaults": {"model": setting}}, update=True)
                     if previous == configured:
-                        repeated = stop_resume.resume("dwight")
+                        repeated = resume_dwight()
                         self.assertIsInstance(repeated, stop_resume.ClaudeUp, repeated)
                         assert isinstance(repeated, stop_resume.ClaudeUp)
                         self.assertEqual(repeated.start_state, ClaudeStartState.ALREADY_RUNNING)
@@ -549,7 +559,7 @@ class StopResumeTests(unittest.TestCase):
                         retained = pane_record.read_strict("agents")
                         self.assertFalse(retained[old_pane].get("ended", False))
                         with patch.object(herdr, "check_native_target", return_value=False):
-                            refused = stop_resume.resume("dwight")
+                            refused = resume_dwight()
                         self.assertEqual(refused, stop_resume.ResumeFailed("dwight", "process identity changed; no signal sent"))
                         self.assertEqual(pane_record.read_strict("agents"), retained)
                         self.assertEqual(case.client.closed, [])
@@ -558,7 +568,7 @@ class StopResumeTests(unittest.TestCase):
                     elif interruption not in ("complete", "registry changed after selection"):
                         with (patch.object(case.client, "close_tab_of", side_effect=close),
                               self.assertRaises(InterruptedResume)):
-                            _ = stop_resume.resume("dwight")
+                            _ = resume_dwight()
                         self.assertEqual(staff.initial_snapshot().rows, (old_row,))
                         self.assertNotIn(old_identity, case.launched)
                     if interruption == "before ended write":
@@ -579,29 +589,27 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(case.launched, {new_identity})
                     if interruption == "registry changed after selection":
                         _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
-                        launch_settings = models_registry.launch_settings
+                        launch_settings = models_registry.producer_launch_settings
 
-                        def change_registry(section: str, name: str,
-                                            family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                                            configuration: models_registry.LaunchModelConfiguration
+                        def change_registry(*, configuration: models_registry.LaunchModelConfiguration
                                             | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                                             ) -> models_registry.LaunchSettings:
-                            selected = launch_settings(section, name, family, configuration=configuration)
-                            _ = write_registry(registry, {"producers": {name: "codex:gpt-test:high"},
+                            selected = launch_settings(configuration=configuration)
+                            _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
                                                          "compact_windows": {"producer": "100000"}}, update=True)
                             return selected
 
-                        with (patch.object(models_registry, "launch_settings", side_effect=change_registry),
+                        with (patch.object(models_registry, "producer_launch_settings", side_effect=change_registry),
                               patch.object(models_registry, "launch_snapshot",
                                            wraps=models_registry.launch_snapshot) as snapshot):
-                            result = stop_resume.resume("dwight")
+                            result = resume_dwight()
                         snapshot.assert_called_once()
                         self.assertIsInstance(result, stop_resume.ClaudeUp, result)
                         arguments = world.arguments[-1]
                         window = arguments.index("--autocompact")
                         self.assertEqual(arguments[window + 1], "300000")
                     else:
-                        result = stop_resume.resume("dwight")
+                        result = resume_dwight()
                     self.assertIsInstance(result, stop_resume.ClaudeUp, result)
                     assert isinstance(result, stop_resume.ClaudeUp)
                     self.assertEqual(result.start_state, ClaudeStartState.STARTED)
@@ -655,7 +663,7 @@ class StopResumeTests(unittest.TestCase):
                     registry = world.case.root / "configuration/models.conf"
                     _ = write_registry(registry, {"producer_creations": {"dwight": f"{machine}:{'1' * 32}"}}, update=True)
                     reason = f"the creation record is on {machine}"
-                result = stop_resume.resume("dwight")
+                result = stop_resume.resume("dwight") if missing == "creation record" else resume_dwight()
                 self.assertIsInstance(result, stop_resume.ResumeFailed)
                 assert isinstance(result, stop_resume.ResumeFailed)
                 self.assertIn(reason, result.reason)
@@ -688,7 +696,7 @@ class StopResumeTests(unittest.TestCase):
                     _ = restart.start_row(row, staff.StaffSnapshot((row,)), world.case.client)
                 self.assertEqual(str(refused.exception), reason)
                 launch.assert_not_called()
-                self.assertEqual(stop_resume.resume("dwight"), stop_resume.ResumeFailed("dwight", reason))
+                self.assertEqual(resume_dwight(), stop_resume.ResumeFailed("dwight", reason))
             self.assertEqual(world.arguments, [])
             self.assertEqual(staff.initial_snapshot().rows, ())
 
@@ -703,14 +711,14 @@ class StopResumeTests(unittest.TestCase):
                        ) -> herdr.PromptSubmissionNotRequired:
                 outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                             claude_pane=claude_pane)
-                _ = write_registry(registry, {"producers": {"dwight": "codex:gpt-test:high"},
+                _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
                                              "compact_windows": {"producer": "100000"}}, update=True)
                 return outcome
 
             with (patch.object(world.case.client, "start_agent", side_effect=launch),
                   patch.object(models_registry, "launch_snapshot", wraps=models_registry.launch_snapshot) as snapshot,
                   patch.object(producer_creation, "require_record", wraps=producer_creation.require_record) as marker):
-                result = stop_resume.resume("dwight")
+                result = resume_dwight()
             snapshot.assert_called_once()
             marker.assert_called_once()
             self.assertIsInstance(result, stop_resume.ClaudeUp, result)
@@ -746,7 +754,7 @@ class StopResumeTests(unittest.TestCase):
                 if existing:
                     world.case.client.rows[0]["label"] = "dwight"
                     world.case.tab_titles["w1:t9"] = "dwight"
-                result = stop_resume.resume("dwight")
+                result = resume_dwight()
                 self.assertIsInstance(result, stop_resume.ClaudeUp, result)
                 record = staff.initial_snapshot()
                 self.assertEqual(len(record.rows), 1)
@@ -840,7 +848,7 @@ class StopResumeTests(unittest.TestCase):
                             return herdr.NativeAgentProcess(herdr.EnvironmentThread(second), "generation-1", world.environment)
                         return native_process(pid, family, reported)
                     _ = case.enterContext(patch.object(herdr, "native_process", side_effect=second_native))
-                result = stop_resume.resume("dwight")
+                result = resume_dwight()
                 if location == "two-live":
                     self.assertIsInstance(result, stop_resume.ResumeFailed, result)
                     assert isinstance(result, stop_resume.ResumeFailed)
@@ -896,12 +904,12 @@ class StopResumeTests(unittest.TestCase):
     def test_reserved_producer_shell_retries_with_the_current_claude_group_account(self) -> None:
         with producer_first_fixture("claude") as world:
             with patch.object(world.case.client, "start_agent", side_effect=OSError("fixture launch failure")):
-                self.assertIsInstance(stop_resume.resume("dwight"), stop_resume.ResumeFailed)
+                self.assertIsInstance(resume_dwight(), stop_resume.ResumeFailed)
             self.assertEqual(staff.initial_snapshot().rows, ())
             self.assertEqual(world.environment["CLAUDE_CONFIG_DIR"], str(world.home))
             target = world.case.root / ".claude4"
             world.case.select_launch_account("producers", "claude4")
-            result = stop_resume.resume("dwight")
+            result = resume_dwight()
             self.assertIsInstance(result, stop_resume.ClaudeUp, result)
             assert isinstance(result, stop_resume.ClaudeUp)
             self.assertEqual((result.session_id, result.pane_id, result.account), (world.identity, "w1:p3", "claude4"))
@@ -927,7 +935,7 @@ class StopResumeTests(unittest.TestCase):
                 else:
                     boundary = patch.object(staff, "ensure", side_effect=staff.StaffUnreadable("fixture admission failure"))
                 with boundary:
-                    self.assertIsInstance(stop_resume.resume("dwight"), stop_resume.ResumeFailed)
+                    self.assertIsInstance(resume_dwight(), stop_resume.ResumeFailed)
                 self.assertEqual(len(staff.initial_snapshot().rows), 1 if stage == "publication" else 0)
                 if stage == "named-before-retry":
                     registry = world.case.root / "sessions"
@@ -974,13 +982,13 @@ class StopResumeTests(unittest.TestCase):
                         saved = registry.read_bytes()
                         registry.unlink()
                         try:
-                            failed = stop_resume.resume("dwight")
+                            failed = resume_dwight()
                         finally:
                             _ = registry.write_bytes(saved)
                     self.assertIsInstance(failed, stop_resume.ResumeFailed, failed)
                     self.assertEqual(staff.initial_snapshot().rows, ())
                     self.assertEqual({path.name: path.read_text() for path in (world.case.root / "panes").glob(".producer-admission-*")}, receipts)
-                result = stop_resume.resume("dwight")
+                result = resume_dwight()
                 if stage == "named-before-retry":
                     self.assertIsInstance(result, stop_resume.ClaudeUp, result)
                     assert isinstance(result, stop_resume.ClaudeUp)
@@ -1593,7 +1601,7 @@ class StopResumeTests(unittest.TestCase):
                            outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
                            ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
-        _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity), home=staff.SessionHome(self.root / ".codex2"))
         self.entry["kind"] = "codex"
@@ -1878,7 +1886,6 @@ class StopResumeTests(unittest.TestCase):
             write_codex_auth(home, login)
             atomic_file.write_text_atomic(self.root / "notes" / f"{label}.md", f"---\nlogin: {login}\n---\n")
         recorded_identity = self.entry["session_id"]
-        launch_configuration = models_registry.launch_snapshot()
         cases: tuple[tuple[staff.Kind, str, str, str, str], ...] = (
             ("unit", "alpha", "claude", "claude3", recorded_identity),
             ("producer", "own-codex", "codex", "codex1", recorded_identity),
@@ -1886,6 +1893,8 @@ class StopResumeTests(unittest.TestCase):
             ("producer", "own-codex", "codex", "codex1", fixture_runtime_id("producer-without-codex-history")))
         pane_record.save("agents", {})
         for row_kind, name, family, selected, identity in cases:
+            set_producer_profile("codex:gpt-test:high" if family == "codex" else "claude:opus:max")
+            launch_configuration = models_registry.launch_snapshot()
             if family == "codex" and identity == recorded_identity:
                 fixture_launch_transcript(self.root, {**self.entry, "kind": "codex",
                     "config_dir": str(self.root / ".codex1")}, staff.StaffSnapshot(()))
@@ -2291,7 +2300,7 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
 
     def test_codex_record_uses_workers_home_without_claude_trust(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2319,6 +2328,7 @@ class StopResumeTests(unittest.TestCase):
         source, target = self.root / ".codex1", self.root / ".codex2"
         write_codex_account(target, self.root / "notes", "codex2")
         self.select_launch_account("workers", "codex2")
+        set_producer_profile("codex:gpt-test:high")
         row = fixture_member("producer", name="own-codex", runtime_id=self.entry["session_id"])
         _ = staff.set_home(row.id, staff.SessionHome(source))
         entry = self.entry.copy()
@@ -2332,7 +2342,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(current.home, staff.SessionHome(target))
 
     def test_codex_own_pane_exec_has_no_prompt_and_uses_workers_home(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2395,7 +2405,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(staff.by_id(row.id), paused)
 
     def test_saved_codex_resume_uses_the_configured_workers_account(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2450,8 +2460,7 @@ class StopResumeTests(unittest.TestCase):
         for family in families:
             with self.subTest(family=family, stale_contract=True):
                 row = fixture_member("producer", name="row-name", runtime_id=self.entry["session_id"])
-                _ = write_registry(self.root / "configuration/models.conf", {"producers": {
-                    row.name: "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
                 variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 source = self.root / (".codex1" if family == "codex" else ".claude3")
                 target = self.root / (".codex2" if family == "codex" else ".claude4")
@@ -2774,8 +2783,7 @@ class StopResumeTests(unittest.TestCase):
             exiting = case == len(cases) - 1
             with self.subTest(workspace=workspace, shared=shared, commands=commands, refuse_close=refuse_close,
                               family=family, stale=stale, caller=caller):
-                _ = write_registry(self.root / "configuration/models.conf", {"producers": {
-                    row.name: "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
                 foreign_source = workspace == "morty" and shell and not cross
                 foreign_live = foreign_source
                 operation_record = staff.StaffSnapshot((row, foreign)) if foreign_live else staff.StaffSnapshot((row,))
@@ -4849,7 +4857,7 @@ class StopResumeTests(unittest.TestCase):
                   patch.object(moves, "store_file", return_value=self.root / platform / "moves.jsonl"),
                   patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.entry["session_id"]}),
                   patch.object(stop_resume, "_detach", wraps=self.real_detach),
-                  patch.object(models_registry, "launch_settings",
+                  patch.object(models_registry, "producer_launch_settings",
                                return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
                   patch.object(sys, "platform", platform),
                   patch.object(subprocess, "run", return_value=subprocess.CompletedProcess[str]([], 0, "", "")) as run,
@@ -7384,6 +7392,7 @@ class StopResumeTests(unittest.TestCase):
                 self.kill.reset_mock()
                 self.process.side_effect = [sessions.LiveSessionProcess(456), sessions.SessionNotLive()]
                 if family == "codex":
+                    set_producer_profile("codex:gpt-test:high")
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()
@@ -7460,6 +7469,7 @@ class StopResumeTests(unittest.TestCase):
     def test_move_refuses_an_unreadable_codex_daemon_without_pane_proof(self) -> None:
         identity = self.entry["session_id"]
         home = self.root / ".codex2"
+        set_producer_profile("codex:gpt-test:high")
         _ = fixture_member("producer", name="own-codex", runtime_id=identity, backend=staff.CodexBackend(home))
         self.client.rows.clear()
         daemon = codex_daemon.CodexDaemon(home, home / "daemon.sock")
@@ -7741,8 +7751,7 @@ class StopResumeTests(unittest.TestCase):
                 home = self.root / f".{target}"
                 if member_kind == "producer":
                     row = staff.by_id(staff.StaffId(self.entry["session_id"])) or row
-                    _ = write_registry(self.root / "configuration/models.conf", {"producers": {
-                        row.name: "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                    _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
                     identity = row.current_session
                 else:
                     row = fixture_member(member_kind, name=f"{member_kind}-{family}",
