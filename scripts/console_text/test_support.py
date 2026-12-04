@@ -2,6 +2,7 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 import runpy
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -15,10 +16,21 @@ def _accept(_key: review.QuestionKey, words: str, *_args: object, **_options: ob
     return review.QuestionAccepted(words)
 
 
+def _unavailable(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    raise subprocess.TimeoutExpired(argv, timeout)
+
+
+@contextmanager
+def unavailable_console_rewrite() -> Generator[None]:
+    """Make the rewrite runner unavailable in a filing test."""
+    with patch.object(review, "run_process", new=_unavailable):
+        yield
+
+
 @contextmanager
 def accepting_console_text() -> Generator[None]:
     """Accept model requests and keep the fast checks active."""
-    with patch.object(review, "review_question", new=_accept):
+    with patch.object(review, "review_question", new=_accept), unavailable_console_rewrite():
         yield
 
 

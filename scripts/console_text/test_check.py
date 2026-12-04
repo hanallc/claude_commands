@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.console_text import check
+from scripts.console_text.test_support import unavailable_console_rewrite
 from scripts.notify import review
 
 
@@ -100,7 +101,7 @@ class ConsoleTextCheckTests(unittest.TestCase):
             errors = StringIO()
             title = "Show the new layout"
             with (redirect_stderr(errors), patch.object(review, "review_question") as reader,
-                  patch.object(review, "state_path", return_value=Path(folder))):
+                  patch.object(review, "state_path", return_value=Path(folder)), unavailable_console_rewrite()):
                 _ = draft.write_text(f"## {title}\n\nRead ../notes/proof.")
                 self.assertEqual(check.main(arguments), 1)
                 self.assertIn("omit-file-path: ../notes/proof", errors.getvalue())
@@ -188,8 +189,8 @@ class ConsoleTextCheckTests(unittest.TestCase):
         draft = f"## {title}\n\n{text}"
         key = review.QuestionKey("example", title)
         failure = review.RuleFailure("console-standard-5", "Phase 15")
-        with patch.object(review, "review_question", side_effect=(
-                review.QuestionReviewFailed(draft, (), (failure,)), review.QuestionAccepted(draft))) as reader:
+        with (unavailable_console_rewrite(), patch.object(review, "review_question", side_effect=(
+                review.QuestionReviewFailed(draft, (), (failure,)), review.QuestionAccepted(draft))) as reader):
             self.assertEqual(check.check(text, "question", key=key, title=title),
                              review.QuestionReviewFailed(text, (), (failure,)))
             reader.assert_called_once_with(key, draft, console_kind="question")

@@ -127,30 +127,74 @@ def fast_check(text: str, kind: Kind) -> tuple[review.RuleFailure, ...]:
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
           title: str = "", caption_layout: review.CaptionLayout | None = None) -> review.QuestionOutcome:
-    """Run the filing check. Use a stable key to retain line approvals and holds across revisions."""
-    failures = fast_check(text, kind)
-    heading = f"## {title}"
-    lines = text.splitlines()
-    separate_title = bool(title) and title not in lines and heading not in lines
-    if separate_title:
-        failures += fast_check(title, "list field")
+    """Check a Console draft and suggest one verified rewrite on failure."""
+    draft = review.ConsoleDraft(text, title)
+    context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
+    result = _check_draft(draft, kind, context, key)
+    if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+        suggestion = _suggest_rewrite(draft, kind, context, result)
+        if suggestion:
+            details = result.questions if isinstance(result, review.QuestionAwaitingFacts) else result.details
+            return review.QuestionReviewFailed(result.question, (*details, suggestion), result.failures)
+    return result
+
+
+def _draft_failures(draft: review.ConsoleDraft, kind: Kind) -> tuple[review.RuleFailure, ...]:
+    failures = fast_check(draft.text, kind)
+    if draft.has_separate_title:
+        failures += fast_check(draft.title, "list field")
+    return failures
+
+
+def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -> review.QuestionReview:
+    if not draft.title:
+        return context
+    key = replace(context.key, console_draft_digest=review.question_part_digest((draft.title, draft.text)),
+                  console_title=draft.title)
+    return replace(context, key=key)
+
+
+def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
+                 key: review.QuestionKey | None) -> review.QuestionOutcome:
+    if review.is_approved_console_rewrite(context, draft):
+        if key is not None:
+            review.save_question_review(key, review.QuestionAccepted(draft.text))
+        return review.QuestionAccepted(draft.text)
+    failures = _draft_failures(draft, kind)
     if failures:
-        outcome = review.QuestionReviewFailed(text, (), failures)
+        outcome = review.QuestionReviewFailed(draft.text, (), failures)
         if key is not None:
             review.save_question_review(key, outcome)
         return outcome
     if kind in _FAST_ONLY:
-        return review.QuestionAccepted(text)
-    draft = f"{heading}\n\n{text}" if separate_title else text
-    model_key = key or review.QuestionKey(kind, draft)
-    if title:
-        model_key = replace(model_key, console_draft_digest=review.question_part_digest((title, text)),
-                            console_title=title)
-    if caption_layout is None:
-        result = review.review_question(model_key, draft, console_kind=kind)
+        return review.QuestionAccepted(draft.text)
+    words = draft.full_text
+    model = _model_context(replace(context, key=key or review.QuestionKey(kind, words)), draft)
+    if model.caption_layout is None:
+        result = review.review_question(model.key, words, console_kind=kind)
     else:
-        result = review.review_question(model_key, draft, console_kind=kind, caption_layout=caption_layout)
-    return replace(result, question=text) if separate_title else result
+        result = review.review_question(model.key, words, console_kind=kind, caption_layout=model.caption_layout)
+    return replace(result, question=draft.text) if draft.has_separate_title else result
+
+
+def _suggest_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
+                     held: review.QuestionReviewFailed | review.QuestionAwaitingFacts) -> str:
+    if isinstance(held, review.QuestionReviewFailed) and not held.failures:
+        return ""
+    rewritten = review.rewrite_console_text(context, draft, held)
+    if rewritten == "no rewrite" or rewritten == draft or _draft_failures(rewritten, kind):
+        return ""
+    if rewritten.has_separate_title != draft.has_separate_title:
+        return ""
+    if kind not in _FAST_ONLY and not review.console_rewrite_passes(_model_context(context, rewritten),
+                                                                  rewritten.full_text):
+        return ""
+    if not review.save_approved_console_rewrite(context, rewritten):
+        return ""
+    return ("\n\nThe Console check rewrote the draft.\n\n"
+            f"{rewritten.full_text}\n\n"
+            "Send this text again as written only if it is clear and keeps the same facts. "
+            "Otherwise, send your own corrected text.\n\n")
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
@@ -161,17 +205,26 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
     else:
         key = identity
     drafts = (text,) if isinstance(text, str) else text
+    context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
     reasons: list[str] = []
-    for draft in drafts:
-        if not draft.strip():
+    first_held: tuple[review.ConsoleDraft, review.QuestionReviewFailed | review.QuestionAwaitingFacts] | None = None
+    for words in drafts:
+        if not words.strip():
             continue
-        result = check(draft, kind, key=key, title=title, caption_layout=caption_layout)
+        draft = review.ConsoleDraft(words, title)
+        result = _check_draft(draft, kind, context, key)
         if isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
             details = result.questions if isinstance(result, review.QuestionAwaitingFacts) else result.details
             reasons.extend(details)
             reasons.extend(f"{failure.rule}: {failure.quote}" for failure in result.failures)
+            if first_held is None and (result.failures or isinstance(result, review.QuestionAwaitingFacts)):
+                first_held = draft, result
     if reasons:
-        raise refusal(f"Revise the {kind} draft. " + "; ".join(reasons))
+        message = f"Revise the {kind} draft. " + "; ".join(reasons)
+        if first_held is not None:
+            draft, held = first_held
+            message += _suggest_rewrite(draft, kind, context, held).rstrip()
+        raise refusal(message)
 
 
 def main(arguments: Sequence[str]) -> int:

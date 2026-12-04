@@ -57,6 +57,7 @@ LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.ho
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
+CONSOLE_REWRITE_PROMPT = ROOT / "config/review/console-rewrite.md"
 NOTIFY_CONFIG = conf.repository_root() / "config/notify.conf"
 HOLD_SECONDS = 300
 # Minimum age; the configured review and post budgets may require more time.
@@ -288,6 +289,32 @@ class QuestionReviewUnavailable:
 
 
 QuestionOutcome = QuestionAccepted | QuestionAwaitingFacts | QuestionReviewFailed | QuestionReviewUnavailable
+
+
+@dataclass(frozen=True)
+class ConsoleDraft:
+    text: str
+    title: str = ""
+
+    @property
+    def has_separate_title(self) -> bool:
+        lines = self.text.splitlines()
+        return bool(self.title) and self.title not in lines and f"## {self.title}" not in lines
+
+    @property
+    def full_text(self) -> str:
+        return f"## {self.title}\n\n{self.text}" if self.has_separate_title else self.text
+
+
+@dataclass(frozen=True)
+class ConsoleRewriteRequest(QuestionReview):
+    details: tuple[str, ...] = ()
+    failures: tuple[RuleFailure, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConsoleRewriteCheck(QuestionReview):
+    """Check a rewrite without reusing or saving any part verdicts."""
 
 
 @dataclass(frozen=True)
@@ -1219,6 +1246,51 @@ def kept_verdict_record(verdict: QuestionPartVerdict, questions: Sequence[Consol
     }
 
 
+def console_verdict_path(key: QuestionKey, kind: str) -> Path:
+    scope = (key.name, "request", key.request_key) if key.request_key else (key.name, "title", key.text)
+    if kind != "question":
+        scope = (*scope, kind)
+    return state_path() / "question-verdicts" / f"{question_part_digest(scope)}.json"
+
+
+def read_console_verdicts(path: Path) -> dict[str, object]:
+    try:
+        return _object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+    except FileNotFoundError:
+        return {}
+
+
+def console_rewrite_digest(context: QuestionReview, draft: ConsoleDraft) -> str:
+    return question_part_digest(("approved Console rewrite", context.console_kind, context.caption_layout,
+                                 draft.title, draft.text))
+
+
+def is_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
+    path = console_verdict_path(context.key, context.console_kind)
+    try:
+        saved = read_console_verdicts(path)
+        cutoff = time.time() - QUESTION_VERDICT_MAX_AGE.total_seconds()
+        return recent_verdict_record(saved.get(console_rewrite_digest(context, draft)), cutoff)
+    except (OSError, ValueError):
+        return False
+
+
+def save_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
+    path = console_verdict_path(context.key, context.console_kind)
+    try:
+        with lock_question_verdicts(path, time.monotonic() + review_timeout_seconds()):
+            saved = read_console_verdicts(path)
+            now = time.time()
+            cutoff = now - QUESTION_VERDICT_MAX_AGE.total_seconds()
+            current = {name: entry for name, entry in saved.items()
+                       if not re.fullmatch(r"[0-9a-f]{64}", name) or recent_verdict_record(entry, cutoff)}
+            current[console_rewrite_digest(context, draft)] = {"saved_at": now}
+            write_text_atomic(path, json.dumps(current) + "\n", new_file_mode=0o600)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def review_console(draft: Draft, context: QuestionReview, system_prompt: str, part_system_prompt: str,
                    draft_prompt: str,
                    ask: Callable[[Mapping[str, object], str, str], StructuredOutcome | MissingReviewerBinary],
@@ -1231,15 +1303,11 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
     whole = len(parts) == 1
     prompt = system_prompt if whole else part_system_prompt
     fingerprint_schema = SCHEMA if whole else LEGACY_PART_REVIEW_SCHEMA
-    scope = (key.name, "request", key.request_key) if key.request_key else (key.name, "title", key.text)
-    if not question:
-        scope = (*scope, context.console_kind)
-    folder = state_path() / "question-verdicts"
-    path = folder / f"{question_part_digest(scope)}.json"
+    fresh = isinstance(context, ConsoleRewriteCheck)
+    path = console_verdict_path(key, context.console_kind)
     former_path = path
     if question and not key.request_key and isinstance(key.title_change, QuestionTitleChange):
-        former_scope = (key.name, "title", key.title_change.former_title)
-        former_path = folder / f"{question_part_digest(former_scope)}.json"
+        former_path = console_verdict_path(replace(key, text=key.title_change.former_title), context.console_kind)
     rules = question_part_digest((prompt, fingerprint_schema, CODE_RULES, PART_RULES, review_date_and_zone))
     line_rules = question_part_digest((system_prompt, part_system_prompt, SCHEMA, LEGACY_PART_REVIEW_SCHEMA,
                                       CODE_RULES, PART_RULES, review_date_and_zone, context.caption_layout,
@@ -1253,17 +1321,16 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
 
     try:
         with ExitStack() as locks:
-            for record_path in sorted({path, former_path}):
-                locks.enter_context(lock_question_verdicts(record_path, deadline))
-            if former_path != path:
-                try:
-                    _ = former_path.replace(path)
-                except FileNotFoundError:
-                    pass
-            try:
-                saved = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-            except FileNotFoundError:
-                saved = {}
+            saved: dict[str, object] = {}
+            if not fresh:
+                for record_path in sorted({path, former_path}):
+                    locks.enter_context(lock_question_verdicts(record_path, deadline))
+                if former_path != path:
+                    try:
+                        _ = former_path.replace(path)
+                    except FileNotFoundError:
+                        pass
+                saved = read_console_verdicts(path)
             if question and saved.get("approved_draft") == draft_fingerprint:
                 return Approved(draft, metadata())
             line_review = ConsoleLineReview.from_record(saved.get("line_review", {}), line_rules)
@@ -1344,7 +1411,7 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             combined, line_review, kept_questions = combine_question_verdicts(
                 draft, [draft_verdict, *(latest[n] for n in sorted(latest))], metadata(), line_review,
                 deduplicate_questions=question)
-            if isinstance(combined, Failed):
+            if fresh or isinstance(combined, Failed):
                 return combined
             kept: set[RuleFailure] = set(combined.failures) if isinstance(combined, (Questions, Rewritten)) else set()
             saved_at = time.time()
@@ -1475,6 +1542,13 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
             draft_prompt = (f"Reply date: {context.date.isoformat()}\n"
                             f"Previous reply:\n{context.previous_reply or '(none)'}\n"
                             f"Current reply:\n{draft.body}")
+        elif isinstance(context, ConsoleRewriteRequest):
+            prompt = (f"{CONSOLE_STANDARD.read_text(encoding='utf-8')}\n"
+                      f"{CONSOLE_REWRITE_PROMPT.read_text(encoding='utf-8')}")
+            fields = {"kind": context.console_kind, "caption_layout": context.caption_layout,
+                      "title": draft.title, "text": draft.body, "details": context.details,
+                      "failed_rules": [{"rule": item.rule, "quote": item.quote} for item in context.failures]}
+            draft_prompt = json.dumps(fields, ensure_ascii=False)
         elif isinstance(context, QuestionReview):
             draft_prompt = f"Revision: {str(revision).lower()}\nQuestion:\n{draft.body}"
             if context.console_kind:
@@ -1525,6 +1599,19 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
             return call.outcome
 
         system_prompt = f"{guide.stdout}\n{prompt}"
+        if isinstance(context, ConsoleRewriteRequest):
+            schema = {"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string"}},
+                      "required": ["title", "text"], "additionalProperties": False}
+            result = ask(schema, system_prompt, draft_prompt)
+            if not isinstance(result, StructuredAnswer):
+                return model_failure(result, draft, details(), console=True)
+            fields = _object(result.value)
+            if fields.keys() != {"title", "text"}:
+                raise ValueError("The Console rewrite needs title and text fields.")
+            title, text = _text(fields, "title"), _text(fields, "text")
+            if not text.strip() or bool(title.strip()) != bool(draft.title):
+                raise ValueError("The Console rewrite changed the draft format.")
+            return Rewritten(replace(draft, title=title, body=text), [], details())
         if isinstance(context, QuestionReview) and context.console_kind:
             return review_console(draft, context, system_prompt, f"{guide.stdout}\n{part_prompt}",
                                   draft_prompt, ask, details, revision=revision,
@@ -1602,6 +1689,25 @@ def save_question_review(key: QuestionKey, result: QuestionOutcome) -> None:
         write_text_atomic(path, json.dumps(record) + "\n", new_file_mode=0o600)
     else:
         path.unlink(missing_ok=True)
+
+
+def rewrite_console_text(context: QuestionReview, draft: ConsoleDraft,
+                         held: QuestionAwaitingFacts | QuestionReviewFailed) -> ConsoleDraft | Literal["no rewrite"]:
+    details = held.questions if isinstance(held, QuestionAwaitingFacts) else held.details
+    request = ConsoleRewriteRequest(context.key, context.console_kind, context.caption_layout, details, held.failures)
+    original = Draft(context.key.name, "0", draft.title, NoActionRequired(), draft.text, False)
+    outcome = _review(original, False, run_process, request, timeout_seconds=review_timeout_seconds())
+    if isinstance(outcome, Rewritten):
+        return ConsoleDraft(outcome.version.body, outcome.version.title)
+    return "no rewrite"
+
+
+def console_rewrite_passes(context: QuestionReview, text: str) -> bool:
+    request = ConsoleRewriteCheck(context.key, context.console_kind, context.caption_layout)
+    draft = Draft(context.key.name, "0", "", NoActionRequired(), text, False)
+    outcome = _review(draft, True, run_process, request, timeout_seconds=review_timeout_seconds())
+    log_review(draft, outcome, sample=request)
+    return isinstance(outcome, Approved)
 
 
 def review_question(key: QuestionKey, question: str, revision: bool = False, *,
