@@ -2797,7 +2797,8 @@ const ordinalRules = new Intl.PluralRules("en", {type:"ordinal"});
 const ordinalSuffix = {one:"st", two:"nd", few:"rd", other:"th"};
 function machineWaitsTable(waits, placesPending) {
   const rows = waits.map(({machine, place, reason}) => {
-    const unnumbered = place?.kind === "OutsideMemoryLine" || place?.kind === "ReservedCloudSlot";
+    // A named state (OutsideMemoryLine, ReservedCloudSlot) or a feed from before an upgrade has no positive place.
+    const unnumbered = !(Number.isInteger(place) && place > 0);
     const pending = placesPending && !unnumbered;
     const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
     return `<tr><td>${machineIcon(machine)}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
