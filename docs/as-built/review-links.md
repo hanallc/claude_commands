@@ -918,6 +918,19 @@ Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
 The `answer-question` command rereads the selected Question file before draft review and under the owner lock.
 The command checks the record owner and the saved ID and refuses an unreadable target.
+A reply to an earlier Ask question keeps the latest question open.
+The pending Studio message stores the question ID and the log position of its original Ask.
+The first send and each retry use this same Ask ID in the sender log.
+A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
+A delayed message for a closed Question gives the closure notice and omits the reply command.
+Review uses sent, queued and kept entries to recover an earlier Ask.
+A recorded Ask ID identifies the Ask even if other Asks have the same words.
+The recorded Ask ID also identifies the original Ask in older messages with a reply command for a newer Ask.
+A routing line change does not affect recovery by a recorded Ask ID.
+For a legacy entry without a recorded ID, Review renders each saved Ask with the send formatter.
+Review compares the full message, including any routing line or delayed delivery notice, and normalizes only whitespace.
+Review refuses the legacy reply unless exactly one Ask matches.
+Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
 An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
