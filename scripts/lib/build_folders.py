@@ -3445,15 +3445,35 @@ def _staging_identity(info: os.stat_result) -> dict[str, object]:
     return {"device": info.st_dev, "inode": info.st_ino}
 
 
+class FolderRemovalResult(Enum):
+    REMOVED = "removed the folder"
+    PROTECTED = "the folder is protected"
+    LOCK_HELD = "the folder lock is held"
+    LOCK_CHANGED = "the folder lock file changed"
+    KEPT = "the folder has a keep file"
+    REVIEW_ONLY = "the folder requires review"
+    CLEANUP_KEPT = "the cleanup kept the folder"
+    FOLDER_PRESENT = "the folder still exists after cleanup"
+
+
+def _removal_lease_refusal(lease: FolderRemovalLease) -> FolderRemovalResult:
+    if isinstance(lease, RemovalLockHeld):
+        return FolderRemovalResult.LOCK_HELD
+    if isinstance(lease, KeptCopyRemovalLease):
+        return FolderRemovalResult.KEPT
+    return FolderRemovalResult.LOCK_CHANGED
+
+
 def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                    wait: bool = True, repair_access: bool = False,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
-                   before_stage: RemovalTreeAction | None = None, review_temporary: bool = False) -> bool:
+                   before_stage: RemovalTreeAction | None = None,
+                   review_temporary: bool = False) -> FolderRemovalResult:
     """Rename the checked tree, check for new leases, and delete it."""
     import secrets
 
     if not stat.S_ISDIR(allocated.st_mode) or not may_remove_folder_tree(path):
-        return False
+        return FolderRemovalResult.PROTECTED
     hidden = path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")
     held = {(inode.st_dev, inode.st_ino) for inode in map(os.fstat, child_locks)}
     review_root = path.absolute() if review_temporary else None
@@ -3464,15 +3484,19 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
             refusal = hold_child_leases_at(path, directory, leases, layout,
                                            wait=wait, held=held, repair_access=repair_access, review_root=review_root)
             current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except FixedBuildFolderRemovalRefused:
+            return FolderRemovalResult.PROTECTED
         except (OSError, ValueError):
-            return False
-        if isinstance(refusal, RefusedRemovalLease) or not os.path.samestat(current, allocated):
-            return False
+            return FolderRemovalResult.CLEANUP_KEPT
+        if isinstance(refusal, RefusedRemovalLease):
+            return _removal_lease_refusal(refusal)
+        if not os.path.samestat(current, allocated):
+            return FolderRemovalResult.CLEANUP_KEPT
         if not stat.S_ISDIR(current.st_mode) or not may_remove_build_path(path):
-            return False
+            return FolderRemovalResult.PROTECTED
         stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True)
         if not isinstance(stage, HeldFolderRemovalLease):
-            return False
+            return _removal_lease_refusal(stage)
         moved = False
         removed = False
         keep_staging_record = False
@@ -3484,19 +3508,23 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
             try:
                 _rename_without_replacing(directory, path.name, hidden.name)
             except (FileExistsError, FileNotFoundError):
-                return False
+                return FolderRemovalResult.CLEANUP_KEPT
             moved = True
             try:
                 renamed = os.stat(hidden.name, dir_fd=directory, follow_symlinks=False)
-                if not os.path.samestat(renamed, allocated) or not may_remove_folder_tree(hidden):
-                    return False
+                if not os.path.samestat(renamed, allocated):
+                    return FolderRemovalResult.CLEANUP_KEPT
+                if not may_remove_folder_tree(hidden):
+                    return FolderRemovalResult.PROTECTED
                 refusal = hold_child_leases_at(
                     hidden, directory, leases, layout, wait=False, held=held,
                     repair_access=repair_access, review_root=review_root, legacy_stage=False)
+            except FixedBuildFolderRemovalRefused:
+                return FolderRemovalResult.PROTECTED
             except (OSError, ValueError):
-                return False
+                return FolderRemovalResult.CLEANUP_KEPT
             if isinstance(refusal, RefusedRemovalLease):
-                return False
+                return _removal_lease_refusal(refusal)
             try:
                 if delete is None:
                     tree.remove(repair_access=repair_access)
@@ -3506,7 +3534,7 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                 keep_staging_record = True
                 raise
             removed = not _folder_exists(hidden, directory)
-            return removed
+            return FolderRemovalResult.REMOVED if removed else FolderRemovalResult.FOLDER_PRESENT
         finally:
             if moved and not removed and _same_removal_tree(hidden, directory, allocated):
                 _restore_removal(path, hidden, directory)
@@ -3586,7 +3614,8 @@ class FreeFolderRemovalLease:
                     or not build_folder_lock.parent_current(path, self.directory)):
                 return False
             return _remove_folder(path, self.directory, expected, wait=wait, repair_access=repair_access,
-                                  child_locks=self.child_locks, delete=delete, before_stage=before_stage)
+                                  child_locks=self.child_locks, delete=delete,
+                                  before_stage=before_stage) is FolderRemovalResult.REMOVED
         return remove_build_folder(path, wait=wait, expected=expected, repair_access=repair_access,
                                    child_locks=self.child_locks, delete=delete, transient_lock=True,
                                    before_stage=before_stage)
@@ -4344,16 +4373,6 @@ def _unlink_transient_lock(lease: HeldFolderRemovalLease) -> None:
         os.unlink(lease.folder.name + ".lock", dir_fd=lease.directory)
 
 
-class _FolderRemoval(Enum):
-    REMOVED = "removed the folder"
-    PROTECTED = "the folder is protected"
-    LOCK_HELD = "the folder lock is held"
-    LOCK_CHANGED = "the folder lock file changed"
-    REVIEW_ONLY = "the folder requires review"
-    CLEANUP_KEPT = "the cleanup kept the folder"
-    FOLDER_PRESENT = "the folder still exists after cleanup"
-
-
 def remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
                         wait: bool = True, expected: os.stat_result | None = None,
                         repair_access: bool = False, prepare: Callable[[], bool] | None = None,
@@ -4362,7 +4381,15 @@ def remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | Non
     """Remove a free folder. Run optional preparation at its original path."""
     return _remove_build_folder(path, temporary=temporary, dir_fd=dir_fd, wait=wait, expected=expected,
                                 repair_access=repair_access, prepare=prepare, child_locks=child_locks,
-                                delete=delete, transient_lock=transient_lock, before_stage=before_stage) is _FolderRemoval.REMOVED
+                                delete=delete, transient_lock=transient_lock, before_stage=before_stage) is FolderRemovalResult.REMOVED
+
+
+def remove_build_folder_result(path: Path, *, wait: bool, temporary: bool = True,
+                               delete: RemovalTreeAction | None = None,
+                               before_stage: RemovalTreeAction | None = None) -> FolderRemovalResult:
+    """Remove a build folder and report why it stays if removal fails."""
+    return _remove_build_folder(path, wait=wait, temporary=temporary, delete=delete,
+                                before_stage=before_stage, detailed_refusal=True)
 
 
 def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
@@ -4371,9 +4398,9 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                          child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                          transient_lock: bool = False,
                          before_stage: RemovalTreeAction | None = None,
-                         owner_finished: bool = False) -> _FolderRemoval:
+                         owner_finished: bool = False, detailed_refusal: bool = False) -> FolderRemovalResult:
     if not may_remove_build_path(path):
-        return _FolderRemoval.PROTECTED
+        return FolderRemovalResult.PROTECTED
     for _attempt in range(2):
         with ExitStack() as parents:
             try:
@@ -4381,19 +4408,18 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                     build_folder_lock.folder_parent(path, path.parent, create=False))
             except FileNotFoundError:
                 if expected is None and (prepare is None or prepare() is not False):
-                    return _FolderRemoval.REMOVED
-                return _FolderRemoval.CLEANUP_KEPT
+                    return FolderRemovalResult.REMOVED
+                return FolderRemovalResult.CLEANUP_KEPT
             try:
                 lease = _hold_free_lease(path, directory, parents, wait=wait, create=True,
                                          check_parent=dir_fd is None, transient_lock=transient_lock)
             except BuildFolderParentChanged:
                 continue
-            if isinstance(lease, RemovalLockHeld):
-                return _FolderRemoval.LOCK_HELD
-            if isinstance(lease, KeptCopyRemovalLease):
-                return _FolderRemoval.PROTECTED
             if not isinstance(lease, HeldFolderRemovalLease):
-                return _FolderRemoval.LOCK_CHANGED
+                refusal = _removal_lease_refusal(lease)
+                if refusal is FolderRemovalResult.KEPT and not detailed_refusal:
+                    return FolderRemovalResult.PROTECTED
+                return refusal
             if lease.created:
                 _ = parents.callback(_unlink_transient_lock, lease)
             try:
@@ -4402,42 +4428,43 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                 try:
                     require_no_fixed_build_folders(path, dir_fd=directory)
                 except (OSError, ValueError):
-                    return _FolderRemoval.PROTECTED
+                    return FolderRemovalResult.PROTECTED
                 if temporary:
                     _unlink_metadata(path, directory)
                 if expected is None and (prepare is None or prepare() is not False):
-                    return _FolderRemoval.REMOVED
-                return _FolderRemoval.CLEANUP_KEPT
+                    return FolderRemovalResult.REMOVED
+                return FolderRemovalResult.CLEANUP_KEPT
             if expected is not None and not os.path.samestat(expected, allocated):
-                return _FolderRemoval.CLEANUP_KEPT
+                return FolderRemovalResult.CLEANUP_KEPT
             if prepare is not None:
                 try:
                     require_no_fixed_build_folders(path, dir_fd=directory, repair_access=repair_access)
                 except (OSError, ValueError):
-                    return _FolderRemoval.PROTECTED
+                    return FolderRemovalResult.PROTECTED
                 if not may_remove_folder_tree(path) or not prepare():
-                    return _FolderRemoval.CLEANUP_KEPT
+                    return FolderRemovalResult.CLEANUP_KEPT
             review_temporary = (_temporary_claim_location(path) is not None
                                 and (owner_finished or _lease_owner_state(path, directory) is LeaseOwnerState.ENDED))
             try:
-                if not _remove_folder(path, directory, allocated, wait=wait, repair_access=repair_access,
-                                      child_locks=child_locks, delete=delete, before_stage=before_stage,
-                                      review_temporary=review_temporary):
-                    return _FolderRemoval.CLEANUP_KEPT
+                result = _remove_folder(path, directory, allocated, wait=wait, repair_access=repair_access,
+                                        child_locks=child_locks, delete=delete, before_stage=before_stage,
+                                        review_temporary=review_temporary)
+                if result is not FolderRemovalResult.REMOVED:
+                    return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
             except TemporaryFolderReview:
-                return _FolderRemoval.REVIEW_ONLY
+                return FolderRemovalResult.REVIEW_ONLY
             if _folder_exists(path, directory):
-                return _FolderRemoval.FOLDER_PRESENT
+                return FolderRemovalResult.FOLDER_PRESENT
             if temporary:
                 _unlink_metadata(path, directory)
-            return _FolderRemoval.REMOVED
-    return _FolderRemoval.LOCK_CHANGED
+            return FolderRemovalResult.REMOVED
+    return FolderRemovalResult.LOCK_CHANGED
 
 
 def remove_folder(path: Path) -> None:
     """Remove a free folder and repair its permissions when needed."""
     removal = _remove_build_folder(path, repair_access=True)
-    if removal is not _FolderRemoval.REMOVED:
+    if removal is not FolderRemovalResult.REMOVED:
         raise PermissionError(f"{path}: {removal.value}")
 
 
@@ -4457,10 +4484,11 @@ def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, 
     for repo in sorted(_form_children(root)):
         if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
             continue
-        yield from _form_paths(repo)
+        yield from repository_folder_forms(repo)
 
 
-def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+def repository_folder_forms(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    """List the build forms in one repository folder."""
     for entry in _form_children(repo):
         for path in (entry,) if entry.name == "main" else _form_children(entry):
             form = parse_form(path)
@@ -5299,7 +5327,7 @@ def _command(argv: Sequence[str]) -> int:
                 raise PermissionError(f"{path}: retain the protected build folder")
             _release_build_folder(path)
             removal = _remove_build_folder(path)
-            if removal is not _FolderRemoval.REMOVED:
+            if removal is not FolderRemovalResult.REMOVED:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1
             return 0
