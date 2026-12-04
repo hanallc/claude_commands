@@ -779,8 +779,6 @@ def _finish_command_cleanup(path: Path, run_slice: process_stop.RunSliceIdentity
                             grace: float, kill_grace: float) -> None:
     """Save a controller error only after the local slice has ended."""
     try:
-        if ended:
-            process_stop.finish_slice_controllers(run_slice)
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=True)
     except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
         _confirm_slice_end(path, run_slice, cleanup=_retain_controller_cleanup_failure(run_slice, error))
@@ -809,8 +807,7 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
         if record.get("stop_pass_requested") or cleanup:
             grace, kill_grace = _scope_stop_graces()
             if cleanup and not _is_builds_stop(record):
-                ended = process_stop.slice_processes_have_ended(run_slice)
-                _finish_command_cleanup(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace)
+                _finish_command_cleanup(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace)
             else:
                 _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
 
@@ -4489,7 +4486,11 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
                      else process_stop.slice_ends_by(run_slice, time.monotonic() + grace))
             _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=not committed)
         else:
-            ended = process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace)
+            try:
+                ended = process_stop.slice_ends_by(run_slice, time.monotonic() + grace)
+            except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
+                _confirm_slice_end(path, run_slice, cleanup=_retain_controller_cleanup_failure(run_slice, error))
+                return
             _finish_command_cleanup(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace)
 
 

@@ -2697,6 +2697,41 @@ sys.exit(1)
         return path, events, link
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_stopping_a_remaining_controller_delivers_the_exit_with_a_done_message_file(self) -> None:
+        path, events, link = self.record_slice_with_broken_controller()
+        done = self.root / "done.txt"
+        _ = done.write_text("Start stage two.", encoding="utf-8")
+        self.update_record(path, done_message_file=str(done))
+        unit = "cloud-gate-" + "a" * 32
+        invocation = "b" * 32
+        target = link.resolve()
+        _ = target.write_text(json.dumps({"unit": unit, "timeout": 1, "folder": str(target.parent),
+                                          "slice": events.parent.name}), encoding="utf-8")
+        _ = target.with_suffix(".started").write_text(invocation + "\n", encoding="utf-8")
+
+        def stop_unit(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args == ["systemctl", "--user", "stop", unit]:
+                _ = target.with_suffix(".clean").write_text(invocation + "\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        systemctl = MagicMock(side_effect=stop_unit)
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+              patch.object(process_stop, "read_user_unit", side_effect=[
+                  process_stop.UserUnitReading(process_stop.UserUnitState.LIVE, invocation, ""),
+                  process_stop.UserUnitReading(process_stop.UserUnitState.ENDED, "", ""),
+              ])):
+            saved = self.supervise(path)
+        self.assertIn(["systemctl", "--user", "stop", unit], [entry.args[0] for entry in systemctl.call_args_list])
+        self.assertFalse(link.is_symlink())
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 7))
+        self.assertEqual(len(self.sent), 1)
+        (result,) = self.sent
+        self.assertIn("Result: FAIL (exit 7)", result)
+        self.assertNotIn("Start stage two.", result)
+        self.assertNotIn("Cleanup error:", result)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_controller_cleanup_error_delivers_the_exit_and_keeps_the_controller_for_retry(self) -> None:
         path, events, link = self.record_slice_with_broken_controller()
         # The done message is for success. The caller still receives the cleanup error.

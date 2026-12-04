@@ -677,8 +677,10 @@ def _check_saved_slice(scope: RunSliceIdentity) -> None:
 
 def slice_has_ended(scope: RunSliceIdentity) -> bool:
     """Check the local slice and its controller records."""
-    if not slice_processes_have_ended(scope):
-        return False
+    return slice_processes_have_ended(scope) and _slice_controllers_have_ended(scope)
+
+
+def _slice_controllers_have_ended(scope: RunSliceIdentity) -> bool:
     try:
         return not _gate_controller_records(scope["unit"])
     except (OSError, ValueError, RecursionError) as error:
@@ -779,7 +781,7 @@ def slice_processes_end_by(scope: RunSliceIdentity, deadline: float) -> bool:
 
 
 def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
-    return slice_processes_end_by(scope, deadline) and not _gate_controller_records(scope["unit"])
+    return slice_processes_end_by(scope, deadline) and _slice_controllers_have_ended(scope)
 
 
 def _wait_slice_event(descriptor: int, seconds: float) -> None:
