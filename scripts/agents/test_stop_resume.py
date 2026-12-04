@@ -23,7 +23,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Buffer, Callable, Generator, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -68,8 +68,6 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, failed_lookup, review_hold, roster, send, session_records, sessions
 from scripts.message import sessions as runtime_sessions
-from scripts.message.test_review_hold import write_legacy_hold
-from scripts.statusline import adhoc_items
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 from scripts.notify.push_texts import RenderedPush, render
@@ -5253,6 +5251,40 @@ class StopResumeTests(unittest.TestCase):
         stopped.assert_not_called()
         self.assertEqual(legacy.read_text(), report)
 
+    def test_retry_refuses_an_empty_native_id_before_reading_requests(self) -> None:
+        alpha = self.entry["session_id"]
+        self.add_beta()
+        beta = pane_launch.reference_id(pane_record.read_strict("agents")["w1:p4"])
+        request_id = "a" * 32
+        for identity in (alpha, beta):
+            moves.write_latest_request(identity, moves.LatestMoveRequest(request_id, "claude4"), name="alpha")
+        paths = [moves.latest_request_path(identity) for identity in (alpha, beta)]
+        requests = [path.read_bytes() for path in paths]
+        legacy = moves.store_file().parent / "move-results" / f"{request_id}.json"
+        legacy.parent.mkdir(parents=True)
+        report = json.dumps({"target": "claude4", "pending": [{"reference": alpha, "name": "alpha"}]})
+        _ = legacy.write_text(report)
+
+        for arguments in (["result", request_id, alpha], ["retry", request_id, ""]):
+            with (self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(moves, "pending_move_requests", wraps=moves.pending_move_requests) as read_pending,
+                  patch.object(moves, "read_pending_move_request", wraps=moves.read_pending_move_request) as read_one,
+                  patch.object(moves, "read_batch_result", wraps=moves.read_batch_result) as read_legacy,
+                  patch.object(self.client, "prompt") as prompt):
+                with self.assertRaises(SystemExit) as rejected:
+                    _ = stop_resume.main(arguments)
+                self.assertEqual(rejected.exception.code, 2)
+                self.assertIn("usage:", errors.getvalue())
+                self.assertIn(arguments[0], errors.getvalue())
+                read_pending.assert_not_called()
+                read_one.assert_not_called()
+                read_legacy.assert_not_called()
+                prompt.assert_not_called()
+                self.start.assert_not_called()
+                self.assertEqual(self.client.prompts, [])
+                self.assertEqual([path.read_bytes() for path in paths], requests)
+                self.assertEqual(legacy.read_text(), report)
+
     def test_retry_names_an_invalid_file_and_moves_the_valid_member(self) -> None:
         identity = self.entry["session_id"]
         moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="alpha")
@@ -6583,32 +6615,6 @@ class StopResumeTests(unittest.TestCase):
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
         return staff.set_code_mode(row.id)
 
-    def test_director_takeover_moves_the_legacy_review_count_and_hold(self) -> None:
-        row = self._code_mode_move_director()
-        previous = staff.native_id(fixture_runtime_id("before-takeover-review"))
-        row = staff.update_current_session(row.current_session, previous)
-        replacement = staff.native_id(fixture_runtime_id("after-takeover-review"))
-        legacy = adhoc_items.count_file(previous)
-        legacy.parent.mkdir(parents=True, exist_ok=True)
-        _ = legacy.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        home = self.root / ".claude3"
-        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
-                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
-
-        with patch.object(pane_launch, "staff_admitted"):
-            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
-
-        self.assertEqual(staff.local_snapshot().by_current_session(replacement),
-                         replace(row, current_session=replacement))
-        self.assertEqual(adhoc_items.row(replacement), "67 adhoc items")
-        self.assertFalse(legacy.exists())
-        key = review_hold.BatchRecipientKey(row.id)
-        with review_hold.pause_lock(row.id):
-            batch = review_hold.reserve_producer_batch(key, 15.0)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(item.text for item in batch.messages), reports)
-
     def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
         cases = (
             ("active director", False, True, False),
@@ -6768,6 +6774,23 @@ class StopResumeTests(unittest.TestCase):
                 ("claude", "claude3", "claude4", "retry after target refusal"),
                 ("claude", "claude3", "claude4", "retry delivered prompt"),
                 ("claude", "claude3", "claude4", "retry from its own session after timeout"),
+                ("claude", "claude3", "claude4", "retry a following group from its own session after timeout"),
+                ("claude", "claude3", "claude4", "retry an admitted group from its own session after timeout"),
+                ("claude", "claude3", "claude4", "retry from its own session after timeout and exit"),
+                ("claude", "claude3", "claude4", "retry a following group from its own session after timeout and exit"),
+                ("claude", "claude3", "claude4", "retry an admitted group from its own session after timeout and exit"),
+                ("claude", "default", "claude4", "move from a custom home"),
+                ("claude", "claude2", "claude4", "resume after the parent proves the source"),
+                ("claude", "custom-home", "claude4", "resume after the parent proves the source"),
+                ("claude", "custom-home", "claude4", "move from a live custom source"),
+                ("claude", "custom-home", "claude4", "move after Accounts observes the source"),
+                ("claude", "claude3", "claude4", "move from an unknown home with a saved source"),
+                ("claude", "", "claude4", "move from an unknown home without a saved source"),
+                ("claude", "claude2", "claude4", "new move after the source changes"),
+                ("claude", "claude2", "claude4", "new move from a stopped source with the retry reason"),
+                ("claude", "claude2", "claude4", "new move from a live source with the retry reason"),
+                ("claude", "claude3", "claude4", "new move from a stopped target home"),
+                ("claude", "claude4", "claude4", "new move from a stopped target home without a saved source"),
                 ("claude", "claude3", "claude3", "move"),
                 ("codex", "codex2", "codex1", "move"),
                 ("codex", "codex2", "codex1", "retry refused prompt"),
@@ -6779,27 +6802,44 @@ class StopResumeTests(unittest.TestCase):
                 case = set_up_fixture(scope.callback, StopResumeTests())
                 case.check_paused_move_prompt(backend, source, target, route)
 
-    def paused_move_unit(self, home: Path) -> staff.StaffRow:
+    def paused_move_unit(self, home: Path | staff.HomeUnknown) -> staff.StaffRow:
         parent = fixture_member("showrunner", name="demo")
         row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root))
-        _ = staff.set_home(row.id, staff.SessionHome(home))
+        if isinstance(home, Path):
+            _ = staff.set_home(row.id, staff.SessionHome(home))
         return staff.pause(row.id, "review the change")
 
     def check_paused_move_prompt(self, backend: str, source: str, target: str, route: str) -> None:
         from scripts.lib.script_envelope import script_prompt
         from scripts.production import worker
 
-        home = self.root / f".{source}"
         destination = self.root / f".{target}"
+        stopped_at_target = route.startswith("new move from a stopped target home")
+        target_home_without_saved_source = stopped_at_target and route.endswith("without a saved source")
+        custom_home = route == "move from a custom home"
+        handed_off_source = route == "resume after the parent proves the source"
+        accounts_observed = route == "move after Accounts observes the source"
+        unknown_home = route.startswith("move from an unknown home")
+        home = destination if stopped_at_target else self.root / (source if custom_home else f".{source}")
         refused_prompt_routes = ("retry refused prompt", "retry refused prompt on busy row", "retry after Accounts timeout")
-        delivered_prompt_routes = ("retry delivered prompt", "retry from its own session after timeout")
-        if backend == "codex" and (route in refused_prompt_routes or route in delivered_prompt_routes):
+        admitted_group_retry = route.startswith("retry an admitted group from its own session after timeout")
+        following_group_retry = route.startswith("retry a following group from its own session after timeout")
+        own_session_retry = admitted_group_retry or following_group_retry or route.startswith("retry from its own session after timeout")
+        replay_after_exit = own_session_retry and route.endswith("and exit")
+        delivered_prompt = own_session_retry or route == "retry delivered prompt"
+        new_move_from_live_source = route == "new move from a live source with the retry reason"
+        live_custom_source = route == "move from a live custom source"
+        new_move_with_retry_reason = new_move_from_live_source or (
+            route == "new move from a stopped source with the retry reason")
+        live_source = live_custom_source or new_move_from_live_source or route == "retry after target refusal"
+        move_reason = "retry account move" if new_move_with_retry_reason else "account move"
+        if backend == "codex" and (route in refused_prompt_routes or delivered_prompt):
             runner = self._code_mode_move_director()
             _ = staff.set_home(runner.id, staff.SessionHome(home))
             row = staff.pause(runner.id, "review the change")
         else:
-            row = self.paused_move_unit(home)
+            row = self.paused_move_unit(staff.HomeUnknown() if handed_off_source or accounts_observed or unknown_home else home)
         child = fixture_worker("impl", row.id)
         hold = review_hold.director_pause(row, directory=review_hold.message_state_directory())
         assert isinstance(hold, review_hold.DirectorPauseHold)
@@ -6843,9 +6883,22 @@ class StopResumeTests(unittest.TestCase):
         def observe_conversation(identity: str, kind: str) -> herdr.StoppedConversation | herdr.LiveConversation:
             if codex_live and identity == row.current_session and kind == "codex":
                 return herdr.LiveConversation("codex", (456,))
-            if route == "retry after target refusal" and identity == row.current_session and kind == "claude" and not self.kill.called:
+            if live_source and identity == row.current_session and kind == "claude" and not self.kill.called:
                 return herdr.LiveConversation("claude", (123,))
             return herdr.StoppedConversation()
+
+        def config_dir(pid: int) -> account.ConfiguredClaudeFolder:
+            if (new_move_from_live_source or live_custom_source or handed_off_source) and pid == 123:
+                return account.ConfiguredClaudeFolder(home)
+            return self.process_account(pid)
+
+        def stop_source(_pid: int, _signal: int) -> None:
+            if new_move_from_live_source or live_custom_source:
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved.source_account, source)
+            self.live.return_value = sessions.SessionNotLive()
+            self.process.return_value = sessions.SessionNotLive()
 
         def exit_during_stay(result: stop_resume.ClaudeUp, _requester: str, _why: str) -> stop_resume.ResumeFailed:
             self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
@@ -6875,11 +6928,17 @@ class StopResumeTests(unittest.TestCase):
                         command = cast(list[str], self.detach.call_args.args[0])
                         with patch.dict(os.environ, {"ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value}):
                             result = stop_resume.main(command)
-                    elif route == "retry from its own session after timeout":
+                    elif own_session_retry and arguments == ("retry",):
                         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}):
                             self.assertEqual(stop_resume.main(["retry"]), 0)
                         self.detach.assert_called_once()
-                        result = stop_resume.main(cast(list[str], self.detach.call_args.args[0]))
+                        command = cast(list[str], self.detach.call_args.args[0])
+                        if admitted_group_retry:
+                            self.assertEqual(command[command.index("--target") + 1], target)
+                            self.assertIn("--explicit-group-scope", command)
+                        if following_group_retry:
+                            self.assertEqual(command[command.index("--group") + 1], "showrunners")
+                        result = stop_resume.main(command)
                     else:
                         result = stop_resume.main(list(arguments))
                 wait.assert_called_once()
@@ -6888,11 +6947,13 @@ class StopResumeTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HERDR_PANE_ID": pane if route == "same pane" else "", "HERDR_SESSION": "agents",
                                      "CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(herdr, "read_conversation", side_effect=observe_conversation),
+              patch.object(account, "process_config_dir", side_effect=config_dir),
               patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(destination)),
               patch.object(unit_lookup, "checked_unit", return_value=unit_lookup.ProvedAbsentUnit()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch_codex) as launch,
               patch.object(self.client, "open_tab", side_effect=open_tab) as open_pane,
               patch.object(self.client, "prompt") as live_prompt,
+              patch.object(accounts, "current_move_account", return_value="claude5") as group_account,
               patch.object(worker, "resume_workers") as workers,
               patch.object(restart_support, "send_message") as continuation):
             if route == "retry":
@@ -6943,10 +7004,6 @@ class StopResumeTests(unittest.TestCase):
                     self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
                 self.assertEqual(stop_resume.main(["retry"]), 0)
             elif route == "retry after target refusal":
-                def stop_source(_pid: int, _signal: int) -> None:
-                    self.live.return_value = sessions.SessionNotLive()
-                    self.process.return_value = sessions.SessionNotLive()
-
                 self.live.return_value = sessions.LiveSessionProcess(123)
                 self.kill.side_effect = stop_source
                 reason = "the fixture target is unavailable"
@@ -6984,7 +7041,7 @@ class StopResumeTests(unittest.TestCase):
                 else:
                     self.assertEqual(stop_resume.main(["retry"]), 0)
                 self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
-            elif route in delivered_prompt_routes:
+            elif delivered_prompt:
                 self.confirm.side_effect = None
                 self.confirm.return_value = stop_resume.ResumeFailed(row.current_session, "fixture confirmation failure")
                 self.assertEqual(stop_resume.move(row.id, target, why="account move"),
@@ -6994,24 +7051,159 @@ class StopResumeTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(self.client.prompts), 1)
                     live_prompt.assert_not_called()
-                if route == "retry from its own session after timeout":
+                if own_session_retry:
                     original = moves.read_latest_request(row.current_session)
                     assert isinstance(original, moves.LatestMoveRequest), original
+                    saved_target = target
+                    if admitted_group_retry or following_group_retry:
+                        saved_target = "group:showrunners"
+                        original = replace(original, target=saved_target)
+                        moves.write_latest_request(row.current_session, original, name=row.name)
+                    if admitted_group_retry:
+                        self.assertTrue(moves.record_group_admission(original.request_id, row.id, row.current_session, target))
                     self.assertEqual(retry_busy_row(times_out=True), 1)
                     saved = moves.read_latest_request(row.current_session)
                     assert isinstance(saved, moves.LatestMoveRequest), saved
                     self.assertEqual(saved, original)
                     self.assertEqual((saved.target, saved.source_account, saved.explicit_group_scope),
-                                     (target, source, False))
+                                     (saved_target, source, False))
                     self.assertIsNone(saved.owner)
                     live_prompt.assert_not_called()
-                self.assertEqual(stop_resume.main(["retry"]), 0)
+                    log_line, = (self.root / "shutdown/move.log").read_text().splitlines()
+                    logged = cast(dict[str, object], json.loads(log_line))
+                    command = logged["command"]
+                    assert isinstance(command, str), command
+                    prefix = f"{moves.MOVE_COMMAND} "
+                    self.assertTrue(command.startswith(prefix), command)
+                    self.add_beta()
+                    beta = pane_launch.reference_id(pane_record.read_strict("agents")["w1:p4"])
+                    beta_name = "beta" if following_group_retry and not replay_after_exit else row.name
+                    moves.write_latest_request(beta, replace(original, target=target), name=beta_name)
+                    beta_path = moves.latest_request_path(beta)
+                    beta_request = beta_path.read_bytes()
+                    arguments = shlex.split(command.removeprefix(prefix))
+                    with redirect_stdout(io.StringIO()) as second_timeout:
+                        self.assertEqual(retry_busy_row(times_out=True, arguments=arguments), 1)
+                    self.assertEqual(beta_path.read_bytes(), beta_request)
+                    self.assertNotIn(beta, self.launched)
+                    live_prompt.assert_not_called()
+                    surviving = moves.read_latest_request(row.current_session)
+                    assert isinstance(surviving, moves.LatestMoveRequest), surviving
+                    self.assertEqual(surviving, original)
+                    self.assertEqual(surviving.source_account, source)
+                    self.assertIsNone(surviving.owner)
+                    self.assertEqual(command, f"{moves.RETRY_COMMAND} {original.request_id} {row.current_session}")
+                    self.assertIn(f"Run again: {command}", log_line)
+                    retry_line, = [line for line in second_timeout.getvalue().splitlines() if "Run again: " in line]
+                    last_command = retry_line.partition(f"Run again: {prefix}")[2]
+                    self.assertEqual(last_command, shlex.join(arguments))
+                    if following_group_retry:
+                        group_account.return_value = target
+                    if replay_after_exit:
+                        self.launched.remove(row.current_session)
+                        self.confirm.side_effect = confirmed_fixture_move
+                    with patch.object(moves, "pin_member", wraps=moves.pin_member) as pin:
+                        self.assertEqual(stop_resume.main(shlex.split(last_command)), 0)
+                    if replay_after_exit and not (following_group_retry or admitted_group_retry):
+                        pin.assert_called_once_with(row.id, moves.member_group(row), target)
+                    else:
+                        pin.assert_not_called()
+                    if admitted_group_retry:
+                        group_account.assert_not_called()
+                        self.assertEqual(moves.group_admission_target(original.request_id, row.current_session), target)
+                    self.assertEqual(beta_path.read_bytes(), beta_request)
+                    self.assertNotIn(beta, self.launched)
+                    if replay_after_exit:
+                        live_prompt.assert_not_called()
+                    else:
+                        live_prompt.assert_called_once()
+                    self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+                    legacy = moves.store_file().parent / "move-results" / f"{original.request_id}.json"
+                    legacy.parent.mkdir(parents=True, exist_ok=True)
+                    report = json.dumps({"target": "claude3", "pending": [
+                        {"reference": row.current_session, "name": row.name},
+                        {"reference": beta, "name": beta_name}]})
+                    _ = legacy.write_text(report)
+                    for replaced in (False, True):
+                        if replaced:
+                            moves.write_latest_request(row.current_session,
+                                replace(original, request_id="f" * 32), name=row.name)
+                        path = moves.latest_request_path(row.current_session)
+                        before = path.read_bytes() if replaced else b""
+                        with redirect_stdout(io.StringIO()) as replay, redirect_stderr(io.StringIO()):
+                            self.assertEqual(stop_resume.main(arguments), 1)
+                        self.assertNotIn("start a new move", replay.getvalue())
+                        self.assertEqual(beta_path.read_bytes(), beta_request)
+                        self.assertEqual(legacy.read_text(), report)
+                        if replay_after_exit:
+                            live_prompt.assert_not_called()
+                        else:
+                            live_prompt.assert_called_once()
+                        if replaced:
+                            self.assertEqual(path.read_bytes(), before)
+                            moves.remove_latest_request(row.current_session, "f" * 32)
+                        else:
+                            self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(stop_resume.main(["retry"]), 0)
                 self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+            elif handed_off_source:
+                self.assertIsInstance(row.home, staff.HomeUnknown)
+                self.live.return_value = sessions.LiveSessionProcess(123)
+                with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": row.current_session}):
+                    result, = stop_resume.move_sessions([row.id], target, why=move_reason, user_command=True)
+                self.assertEqual(result, stop_resume.MoveHandedOff(row.current_session))
+                self.detach.assert_called_once()
+                command = cast(list[str], self.detach.call_args.args[0])
+                self.assertEqual(command[command.index("--source-account") + 1], f"{row.current_session}={source}")
+                saved = moves.read_latest_request(row.current_session)
+                assert isinstance(saved, moves.LatestMoveRequest), saved
+                self.assertEqual(saved.source_account, "")
+                self.live.return_value = sessions.SessionNotLive()
+                self.process.return_value = sessions.SessionNotLive()
+                self.assertEqual(stop_resume.main(command), 0)
+                self.kill.assert_not_called()
+            elif accounts_observed:
+                from scripts.agents.inventory import ListedSession
+
+                live = ListedSession(row.current_session, 123, "generation-1", row.name, "unit", home, "", "", "")
+                self.assertEqual(accounts.move_sessions((str(row.id),), target, why=move_reason,
+                                                       live=(live,), staff_members=(row,)),
+                                 (stop_resume.ClaudeUp(row.current_session, pane, target),))
+                self.kill.assert_not_called()
             else:
-                result = stop_resume.move(row.id, target, why="account move")
+                if unknown_home and source:
+                    moves.write_latest_request(row.current_session,
+                        moves.LatestMoveRequest("a" * 32, target, source_account=source), name=row.name)
+                if live_custom_source:
+                    self.live.return_value = sessions.LiveSessionProcess(123)
+                    self.kill.side_effect = stop_source
+                if (new_move_with_retry_reason or stopped_at_target and not target_home_without_saved_source
+                        or route == "new move after the source changes"):
+                    moves.write_latest_request(row.current_session,
+                        moves.LatestMoveRequest("a" * 32, target, source_account="claude3"), name=row.name)
+                    if new_move_from_live_source:
+                        self.live.return_value = sessions.LiveSessionProcess(123)
+                        self.kill.side_effect = stop_source
+                    result, = stop_resume.move_sessions([row.id], target, why=move_reason, user_command=True)
+                    if new_move_from_live_source:
+                        self.kill.assert_called_once_with(123, signal.SIGTERM)
+                else:
+                    result = stop_resume.move(row.id, target, why="account move")
                 self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, pane, target), repr(result))
-        why = "retry account move" if route.startswith("retry") else "account move"
-        moved = f" You were moved from {source} to {target}." if source != target else ""
+                if live_custom_source:
+                    self.kill.assert_called_once_with(123, signal.SIGTERM)
+        if (custom_home or handed_off_source or accounts_observed or live_custom_source or unknown_home
+                or stopped_at_target or new_move_with_retry_reason):
+            request, confirmed = moves.read_moves()
+            assert request["kind"] == "requested", request
+            if source:
+                self.assertEqual(request["from"], str(home) if custom_home else source)
+            else:
+                self.assertIsInstance(request["from"], moves.HomeAccountUnresolved)
+            self.assertEqual(confirmed["kind"], "confirmed")
+        why = "retry account move" if route.startswith("retry") else move_reason
+        moved = f" You were moved from {source} to {target}." if source and source != target else ""
         recipient = ' "codex:$CODEX_THREAD_ID"' if backend == "codex" else ""
         expected = script_prompt(
             f"You were stopped and resumed because {why}.{moved} "
@@ -7028,12 +7220,18 @@ class StopResumeTests(unittest.TestCase):
             else:
                 live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
         else:
-            self.start.assert_called_once()
-            if route in delivered_prompt_routes:
+            if replay_after_exit:
+                self.assertEqual(self.start.call_count, 2)
+                self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts], [
+                    (pane, expected.replace("because retry account move.", "because account move.", 1)), (pane, expected)])
+                live_prompt.assert_not_called()
+            elif delivered_prompt:
+                self.start.assert_called_once()
                 self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts],
                     [(pane, expected.replace("because retry account move.", "because account move.", 1))])
                 live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
             else:
+                self.start.assert_called_once()
                 self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts], [(pane, expected)])
         self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
         self.assertEqual(staff.by_id(child.id), child)
@@ -10068,6 +10266,88 @@ finally:
             self.assertEqual(stop_resume._pending_move_command("retry", ""), 0)  # pyright: ignore[reportPrivateUsage]
         sleep.assert_called_once()
         self.assertEqual(self.moved, [["alpha"]])
+
+    def test_moves_without_a_native_id_log_pending_rows_without_retry_advice(self) -> None:
+        row = staff.StaffRow(staff.StaffId("alpha"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId(""))
+        pending = self.root / "pending.log"
+
+        @contextmanager
+        def changed_owner(_session: str, *, native_key: str) -> Generator[staff.StaffSnapshot]:
+            self.assertEqual(native_key, moves.native_row_key(""))
+            yield staff.StaffSnapshot(())
+
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(sys, "argv", ["fixture", "resume"])):
+            arguments = ["batch", "--log", str(pending), "--target", "claude3", "--", row.id]
+            with staff.slot_operation(row.id, row.name):
+                self.assertEqual(stop_resume.main(arguments), 1)
+                with staff.mark_row_move(row.id, "claude3"):
+                    self.assertEqual(stop_resume.main(arguments), 0)
+            with patch.object(staff, "session_operation", new=changed_owner):
+                self.assertEqual(stop_resume.main(arguments), 1)
+
+        busy, moving, changed = [cast(dict[str, object], json.loads(line)) for line in pending.read_text().splitlines()]
+        self.assertEqual(busy["result"], "MoveWaitingForRow")
+        self.assertIn("Move pending: another operation holds this row", cast(str, busy["reason"]))
+        self.assertEqual(moving["result"], "MoveInProgress")
+        self.assertEqual(moving["reason"], "Move pending.")
+        self.assertEqual(changed["result"], "MoveWaitingForRow")
+        self.assertEqual(changed["reason"], "Move pending: the move owner changed while acquiring its row.")
+        self.assertEqual([result["command"] for result in (busy, moving, changed)], ["", "", ""])
+        self.assertNotIn("Run again", pending.read_text())
+        self.assertEqual(self.moved, [])
+
+    def test_timeouts_without_a_native_id_keep_the_pending_reason(self) -> None:
+        member = stop_resume.ResolvedMoveMember(pane_launch.NativeLaunchReference(""), "alpha")
+        held = stop_resume.RowHeld("alpha", member, "", "fixture row is busy", "", stop_resume.UnprovedRowHolder())
+        holder = lock_holder.HolderRecord(123, "resume alpha", "fixture-start")
+        recovered = stop_resume.HolderRecovery(held, holder, lock_holder.HolderEnd.ENDED, 75.0)
+        wait_again = moves.MoveWaitingForRow("alpha", "fixture operation deadline expired")
+
+        def mark_watch(watch: stop_resume.MoveHolderWatch) -> None:
+            if watch.held:
+                completed = Future[None]()
+                completed.set_result(None)
+                watch.future = completed
+
+        for after_recovery in (False, True):
+            with (self.subTest(after_recovery=after_recovery),
+                  patch.object(stop_resume, "_load_batch_modules"),
+                  patch.object(stop_resume, "_lock_move_row", side_effect=[held, wait_again]),
+                  patch.object(stop_resume, "_await_row_operation", return_value=False),
+                  patch.object(stop_resume.MoveHolderWatch, "watch_locally", new=mark_watch if after_recovery else Mock()),
+                  patch.object(stop_resume.MoveHolderWatch, "ready_rows", return_value=iter([("alpha", recovered)]))):
+                log = self.root / f"pending-{after_recovery}.log"
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), "--target", "claude3",
+                                                   "--user-command", "--", "alpha"]), 1)
+                text = log.read_text()
+                result = cast(dict[str, object], json.loads(text))
+                self.assertEqual(result["result"], "MoveWaitingForRow")
+                expected = f"{wait_again.reason} ({holder.description})" if after_recovery else held.reason
+                self.assertEqual(result["reason"], f"Move pending: {expected}.")
+                self.assertEqual(result["command"], "")
+                self.assertNotIn("Run again", text)
+        self.assertEqual(self.moved, [])
+
+    def test_local_retry_reports_pending_when_there_is_no_retry_command(self) -> None:
+        identity = "alpha"
+        saved = moves.LatestMoveRequest("a" * 32, "claude3")
+        moves.write_latest_request(identity, saved, name=identity)
+        cases = (
+            (moves.MoveWaitingForRow(identity, "fixture operation deadline expired"),
+             "Move pending: fixture operation deadline expired."),
+            (moves.MoveInProgress(identity, "claude3"), "Move pending."),
+        )
+        pending = stop_resume.MoveStillPending(saved.target, moves.ExplicitMoveTarget.REQUESTED_ACCOUNT)
+        for result, expected in cases:
+            with (self.subTest(result=result), patch.object(stop_resume, "move_sessions", return_value=[result]),
+                  patch.object(stop_resume, "_reconcile_move", return_value=pending),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(stop_resume.main(["retry", saved.request_id, identity]), 1)
+                self.assertEqual(output.getvalue().splitlines(), ["The retry starts a new move request.", expected])
+                self.assertEqual(errors.getvalue(), "")
 
     def test_a_move_by_hand_names_a_hung_holder_after_its_limit(self) -> None:
         arguments = ["fixture", "resume", "x" * 6000]

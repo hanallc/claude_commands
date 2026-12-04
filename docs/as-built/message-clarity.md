@@ -113,11 +113,6 @@ An early timer schedules the current release time when necessary.
 If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 A normal send checks for a due group before it saves the new message.
-The staff record keeps each claim to a session ID and its start time.
-The hold reader uses the owner at the file write time.
-A legacy hold with an invalid timestamp or a read error stays on disk.
-Other legacy holds and the ready batch can still reach the recipient.
-If a migration lock is busy during a handoff, the next read can retry the import.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
 The delivery includes any saved group.

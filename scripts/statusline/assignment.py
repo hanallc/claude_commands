@@ -89,8 +89,7 @@ def staff_record(text: str, sources: RenderSources | None = None) -> staff.Staff
         rows = value["rows"]
         if not isinstance(rows, list):
             raise ValueError("Staff rows must be a list.")
-        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows)),
-                                   review_sessions=staff.read_review_sessions(value.get("review_sessions")))
+        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows)))
     except (ValueError, KeyError, TypeError, staff.StaffUnreadable):
         if sources is not None:
             sources.complete = False
@@ -113,24 +112,26 @@ def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[s
 
 
 def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
-    """Read the review count with the staff record for this render."""
+    """The review count of the session, named by the staff id in the record this render already read."""
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
         from scripts.statusline import adhoc_items
 
         try:
-            path, legacy_files = adhoc_items.count_paths(session_id, members)
+            path, legacy = adhoc_items.count_paths(session_id, members.by_current_session(session_id))
         except ValueError:
             sources.complete = False
             return RenderRead(value, sources)
         sources.watch(path)
-        for legacy in legacy_files:
+        if legacy != path:
             sources.watch(legacy)
         try:
-            value = adhoc_items.read_count(path, legacy_files)
+            value = adhoc_items.read_count(path, legacy)
         except FileNotFoundError:
             sources.record(path, "missing")
+            if legacy != path and not sources.verified_absence(legacy):
+                sources.mark_incomplete()
         except (OSError, ValueError):
             sources.complete = False
     return RenderRead(value, sources)

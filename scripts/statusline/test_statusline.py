@@ -894,6 +894,21 @@ class ForYouStatusTests(unittest.TestCase):
 
 
 class AdhocItemsTests(unittest.TestCase):
+    def test_first_staff_read_moves_the_legacy_count_once(self) -> None:
+        member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
+        record = staff.StaffSnapshot((member,))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
+            legacy = adhoc_items.count_file(member.current_session)
+            legacy.parent.mkdir(parents=True)
+            _ = legacy.write_text("67", encoding="utf-8")
+            path = adhoc_items.count_file(member.id)
+            self.assertFalse(path.exists())
+            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "67 adhoc items")
+            self.assertFalse(legacy.exists())
+            saved = path.stat().st_mtime_ns
+            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "67 adhoc items")
+            self.assertEqual(path.stat().st_mtime_ns, saved)
+
     def test_command_writes_the_session_count_and_zero_removes_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             path = Path(directory) / ".local/state/adhoc_review/review-session"
@@ -922,36 +937,6 @@ class AdhocItemsTests(unittest.TestCase):
                     _ = path.write_text(contents, encoding="utf-8")
                     self.assertEqual(adhoc_items.row("review-session"), "")
             self.assertEqual(adhoc_items.row(""), "")
-
-    def test_zero_removes_the_staff_count_and_its_legacy_file(self) -> None:
-        member = replace(WORKER, current_session=staff.StaffId("review-session"))
-        with (tempfile.TemporaryDirectory() as directory,
-              patch.dict(os.environ, {"HOME": directory, "CLAUDE_CODE_SESSION_ID": member.current_session}),
-              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))),
-              patch.object(sys, "argv", ["adhoc_items.py", "0"])):
-            legacy = adhoc_items.count_file(member.current_session)
-            path = adhoc_items.count_file(member.id)
-            path.parent.mkdir(parents=True)
-            _ = legacy.write_text("5", encoding="utf-8")
-            _ = path.write_text("2", encoding="utf-8")
-            adhoc_items.main()
-            self.assertEqual(adhoc_items.row(member.current_session), "")
-            self.assertFalse(legacy.exists())
-            self.assertFalse(path.exists())
-
-    def test_the_render_watches_the_legacy_file_when_migration_fails(self) -> None:
-        previous = staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f")
-        member = replace(WORKER, current_session=staff.StaffId("3b4e6582-7c81-4dd2-bdf4-117fd34d07d0"))
-        record = staff.StaffSnapshot((member,), review_sessions={previous: ((0, member.id),)})
-        with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}),
-              patch.object(adhoc_items, "migrate_count", side_effect=PermissionError("count move failed"))):
-            legacy = adhoc_items.count_file(previous)
-            legacy.parent.mkdir(parents=True)
-            _ = legacy.write_text("67", encoding="utf-8")
-            result = assignment.read_adhoc(member.current_session, assignment.staff_record(record.encode()))
-            self.assertEqual(result.value, "67 adhoc items")
-            _ = legacy.write_text("66", encoding="utf-8")
-            self.assertNotEqual(result.sources.stamps[legacy], assignment.file_stamp(legacy))
 
 
 def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None]) -> dict[str, object]:
@@ -1350,19 +1335,11 @@ class RoleTests(ConfiguredShellTests):
                     self.assertNotIn("Review:", "\n".join(other))
 
     def test_a_cleared_session_shows_the_count_kept_under_its_staff_id(self) -> None:
-        before = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
-        _ = self.write_staff(OWNER, before, WORKER)
+        cleared = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
+        _ = self.write_staff(OWNER, cleared, WORKER)
         path = self.home / ".local/state/adhoc_review" / UNIT.id
         path.parent.mkdir(parents=True)
-        legacy = path.with_name(before.current_session)
-        _ = legacy.write_text("3", encoding="utf-8")
-        lines = self.command_lines({"session_id": before.current_session})
-        self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
-        self.assertFalse(legacy.exists())
-        self.assertEqual(path.read_text(encoding="utf-8"), "3")
-
-        cleared = replace(before, current_session=staff.StaffId("3b4e6582-7c81-4dd2-bdf4-117fd34d07d0"))
-        _ = self.write_staff(OWNER, cleared, WORKER)
+        _ = path.write_text("3", encoding="utf-8")
         lines = self.command_lines({"session_id": cleared.current_session})
         self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
 

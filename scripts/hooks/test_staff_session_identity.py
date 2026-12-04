@@ -10,14 +10,12 @@ import io
 import json
 import os
 import runpy
-import sys
 from pathlib import Path
 from typing import Callable, cast, override
 from unittest import mock
 
 from scripts.hooks import staff_session_identity
 from scripts.message import review_hold, sessions
-from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
 from scripts.statusline import adhoc_items
@@ -89,76 +87,6 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             record_start()
 
-    def assert_clear_record(self, before: bytes, previous: str) -> None:
-        current = staff.StaffId(self.fixture.new_id)
-        expected = cast(dict[str, object], json.loads(before.replace(
-            f'"current_session": "{previous}"'.encode(), f'"current_session": "{current}"'.encode(), 1)))
-        saved = cast(dict[str, object], json.loads(self.staff_file.read_bytes()))
-        history = staff.read_review_sessions(saved.pop("review_sessions"))
-        self.assertEqual(tuple(owner for _, owner in history.pop(current)), (self.fixture.worker.id,))
-        self.assertEqual(history, staff.read_review_sessions(expected.pop("review_sessions")))
-        self.assertEqual(saved, expected)
-
-    def test_clear_keeps_the_legacy_review_count_and_hold_under_the_staff_id(self) -> None:
-        worker = self.fixture.worker
-        previous = staff.native_id(fixture_runtime_id("before-second-clear"))
-        _ = staff.update_current_session(worker.current_session, previous)
-        legacy_count = adhoc_items.count_file(previous)
-        legacy_count.parent.mkdir(parents=True)
-        _ = legacy_count.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-
-        self.record_start()
-
-        current = staff.by_id(worker.id)
-        assert current is not None
-        self.assertEqual(current.current_session, self.fixture.new_id)
-        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
-        self.assertEqual(adhoc_items.count_file(worker.id).read_text(encoding="utf-8"), "67")
-        self.assertFalse(legacy_count.exists())
-        self.assertFalse((legacy_count.parent / ".holds" / f"{previous}.json").exists())
-        key = review_hold.BatchRecipientKey(worker.id)
-        with review_hold.pause_lock(worker.id):
-            batch = review_hold.reserve_producer_batch(key, 15.0)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(item.text for item in batch.messages), reports)
-
-    def test_failed_migration_leaves_the_old_count_and_hold_readable(self) -> None:
-        worker = self.fixture.worker
-        previous = staff.native_id(fixture_runtime_id("before-failed-migration"))
-        _ = staff.update_current_session(worker.current_session, previous)
-        legacy = adhoc_items.count_file(previous)
-        legacy.parent.mkdir(parents=True)
-        _ = legacy.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        with (mock.patch.object(adhoc_items, "migrate_count", side_effect=PermissionError("count move failed")),
-              mock.patch.object(review_hold, "import_legacy_review", side_effect=PermissionError("hold import failed")),
-              redirect_stderr(io.StringIO())):
-            self.record_start()
-            self.assertEqual(adhoc_items.row(self.fixture.new_id), "67 adhoc items")
-        record = staff.local_snapshot()
-        self.assertIsNone(record.by_current_session(previous))
-        self.assertEqual(record.review_session_owner(previous), worker.id)
-        review_hold.sweep_legacy_reviews(lambda: record)
-        key = review_hold.BatchRecipientKey(worker.id)
-        with review_hold.pause_lock(worker.id):
-            batch = review_hold.reserve_producer_batch(key, 15.0)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(item.text for item in batch.messages), reports)
-        self.assertFalse((legacy.parent / ".holds" / f"{previous}.json").exists())
-
-    def test_a_late_count_write_uses_the_fixed_staff_id(self) -> None:
-        worker = self.fixture.worker
-        previous = staff.native_id(fixture_runtime_id("before-late-count-write"))
-        _ = staff.update_current_session(worker.current_session, previous)
-        self.record_start()
-        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
-              mock.patch.object(sys, "argv", ["adhoc_items.py", "66"])):
-            adhoc_items.main()
-        self.assertEqual(adhoc_items.count_file(worker.id).read_text(encoding="utf-8"), "66")
-        self.assertFalse(adhoc_items.count_file(previous).exists())
-        self.assertEqual(adhoc_items.row(self.fixture.new_id), "66 adhoc items")
-
     def test_outer_staffed_clear_changes_only_staff_and_keeps_retained_launch_bytes(self) -> None:
         before = self.staff_file.read_bytes()
         launch = self.fixture.panes.read_bytes(), self.fixture.panes.stat().st_mtime_ns
@@ -166,46 +94,13 @@ class StaffSessionIdentityTests(StaffTestCase):
         with mock.patch.object(pane_record, "write", wraps=pane_record.write) as write:
             self.record_start()
         write.assert_not_called()
-        self.assert_clear_record(before, self.fixture.worker.current_session)
+        self.assertEqual(self.staff_file.read_bytes(), before.replace(
+            f'"current_session": "{self.fixture.worker.current_session}"'.encode(),
+            f'"current_session": "{self.fixture.new_id}"'.encode(), 1))
         self.assertEqual((self.fixture.panes.read_bytes(), self.fixture.panes.stat().st_mtime_ns), launch)
         self.assertEqual(self.fixture.parked.read_bytes(), parked)
         self.assertEqual(staff.by_id(self.fixture.worker.id), replace(
             self.fixture.worker, current_session=staff.native_id(self.fixture.new_id)))
-
-        with self.subTest(first_event="clear with an old review hold"):
-            case = StaffSessionIdentityTests()
-            case.setUp()
-            try:
-                row = case.fixture.worker
-                reports = write_legacy_hold(Path.home(), str(row.current_session), 10.0)
-                case.record_start()
-                current = staff.by_id(row.id)
-                assert current is not None
-                self.assertEqual(current.current_session, case.fixture.new_id)
-                key = review_hold.BatchRecipientKey(str(row.id))
-                self.assertTrue(review_hold.import_legacy_review(key, str(current.current_session), release_now=True))
-                with review_hold.pause_lock(row.id):
-                    batch = review_hold.reserve_producer_batch(key, 15.0)
-                assert isinstance(batch, review_hold.ReservedMessageBatch)
-                self.assertEqual(tuple(item.text for item in batch.messages), reports)
-            finally:
-                case.doCleanups()
-
-        with self.subTest(first_event="clear with an unreadable old review hold"):
-            case = StaffSessionIdentityTests()
-            case.setUp()
-            try:
-                row = case.fixture.worker
-                hold = Path.home() / ".local/state/adhoc_review/.holds" / f"{row.current_session}.json"
-                hold.parent.mkdir(parents=True, exist_ok=True)
-                _ = hold.write_text("{not json", encoding="utf-8")
-                case.record_start()
-                current = staff.by_id(row.id)
-                assert current is not None
-                self.assertEqual(current.current_session, case.fixture.new_id)
-                self.assertEqual(hold.read_text(encoding="utf-8"), "{not json")
-            finally:
-                case.doCleanups()
 
         with self.subTest(pane_key="another process"):
             case = StaffSessionIdentityTests()
@@ -223,7 +118,9 @@ class StaffSessionIdentityTests(StaffTestCase):
                 with mock.patch.object(pane_record, "write", wraps=pane_record.write) as write:
                     case.record_start()
                 write.assert_not_called()
-                case.assert_clear_record(before, case.fixture.worker.current_session)
+                self.assertEqual(case.staff_file.read_bytes(), before.replace(
+                    f'"current_session": "{case.fixture.worker.current_session}"'.encode(),
+                    f'"current_session": "{case.fixture.new_id}"'.encode(), 1))
                 self.assertEqual((case.fixture.panes.read_bytes(), case.fixture.panes.stat().st_mtime_ns), launch)
                 self.assertEqual(case.fixture.parked.read_bytes(), parked)
                 self.assertEqual(staff.by_id(case.fixture.worker.id), replace(
@@ -252,7 +149,9 @@ class StaffSessionIdentityTests(StaffTestCase):
                       mock.patch.object(pane_record, "write", wraps=pane_record.write) as write):
                     case.record_start()
                 write.assert_not_called()
-                case.assert_clear_record(before[0], case.fixture.worker.current_session)
+                self.assertEqual(case.staff_file.read_bytes(), before[0].replace(
+                    f'"current_session": "{case.fixture.worker.current_session}"'.encode(),
+                    f'"current_session": "{case.fixture.new_id}"'.encode(), 1))
                 self.assertEqual(case.fixture.panes.read_bytes(), before[1])
                 self.assertEqual(staff.by_id(case.fixture.sibling.id), case.fixture.sibling)
             finally:
@@ -346,6 +245,32 @@ class StaffSessionIdentityTests(StaffTestCase):
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
 
+    def test_clear_keeps_the_review_count_and_hold_under_the_staff_id(self) -> None:
+        owner = self.fixture.worker.id
+        previous = staff.native_id(fixture_runtime_id("before-review-clear"))
+        _ = staff.update_current_session(owner, previous)
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
+              mock.patch("sys.argv", ["adhoc_items.py", "67"])):
+            adhoc_items.main()
+        key = review_hold.BatchRecipientKey(owner)
+        report = review_hold.ReviewMessage("test", 10.0, "Report before clear.")
+        with mock.patch.object(review_hold, "_run_timer", return_value=False):
+            _ = review_hold.keep_producer_message(key, report, urgent=False)
+
+        with mock.patch.object(review_hold, "import_legacy_review") as migrate:
+            self.record_start()
+        migrate.assert_not_called()
+
+        current = staff.local_by_current_session(self.fixture.new_id)
+        assert current is not None
+        self.assertEqual(current.id, owner)
+        self.assertEqual(adhoc_items.row(current.current_session), "67 adhoc items")
+        with review_hold.pause_lock(current.id):
+            batch = review_hold.reserve_producer_batch(
+                review_hold.BatchRecipientKey(current.id), 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(batch.messages, (report,))
+
     def test_clearing_a_worker_keeps_its_unit_and_same_folder_siblings_and_other_stores(self) -> None:
         staff_before = self.staff_file.read_bytes()
         before = self.fixture.panes.read_bytes(), self.fixture.parked.read_bytes()
@@ -356,7 +281,9 @@ class StaffSessionIdentityTests(StaffTestCase):
         self.assertEqual(staff.by_id(self.fixture.runner.id), self.fixture.runner)
         self.assertEqual(staff.by_id(self.fixture.sibling.id), self.fixture.sibling)
         self.assertEqual((self.fixture.panes.read_bytes(), self.fixture.parked.read_bytes()), before)
-        self.assert_clear_record(staff_before, self.fixture.worker.current_session)
+        self.assertEqual(self.staff_file.read_bytes(), staff_before.replace(
+            f'"current_session": "{self.fixture.worker.current_session}"'.encode(),
+            f'"current_session": "{self.fixture.new_id}"'.encode(), 1))
 
 
     def test_repeated_clear_publication_is_a_noop_and_does_not_rewrite_the_launch(self) -> None:
@@ -466,7 +393,9 @@ class StaffSessionIdentityTests(StaffTestCase):
         self.assertEqual(staff.by_id(self.fixture.unit.id), self.fixture.unit)
         self.assertEqual(staff.by_id(self.fixture.sibling.id), self.fixture.sibling)
         self.assertEqual((self.fixture.panes.read_bytes(), self.fixture.panes.stat().st_mtime_ns), retained)
-        self.assert_clear_record(after_first, previous)
+        self.assertEqual(self.staff_file.read_bytes(), after_first.replace(
+            f'"current_session": "{previous}"'.encode(),
+            f'"current_session": "{self.fixture.new_id}"'.encode(), 1))
 
     def test_compaction_does_not_change_any_staff_or_launch_record(self) -> None:
         self.fixture.payload["source"] = "compact"

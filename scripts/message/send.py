@@ -7104,16 +7104,11 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):
-        membership = staff.authority_snapshot()
-        row = membership.by_id(identity)
+        row = staff.authority_snapshot().by_id(identity)
         if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
-        try:
-            _ = review_hold.import_legacy_review(key, *membership.review_session_ids(row),
-                                                 membership=membership, release_now=row.kind != "producer")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-            print(f"saved review messages: {error}", file=sys.stderr)
+        _ = review_hold.import_legacy_review(key, str(row.current_session), release_now=row.kind != "producer")
         return release_saved_batch(key, FixedStaffLookup(identity, row.kind),
                                    review_hold.director_pause(row, directory=STATE), urgent_id=urgent_id)
 
@@ -7434,12 +7429,10 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False,
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot) -> Result:
-    owner = membership.review_session_owner(session)
-    row = None if owner is None else membership.rows_by_id.get(owner)
-    key = review_hold.BatchRecipientKey(session if row is None else row.id)
+    row = membership.by_current_session(session)
+    key = review_hold.BatchRecipientKey(session if row is None else str(row.id))
     producer = row is not None and row.kind == "producer"
-    sources = (session,) if row is None else membership.review_session_ids(row)
-    if not review_hold.import_legacy_review(key, *sources, membership=membership, release_now=not producer) or producer:
+    if not review_hold.import_legacy_review(key, session, release_now=not producer) or producer:
         return Result("skipped", "no old review messages are due")
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):

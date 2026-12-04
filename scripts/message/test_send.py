@@ -3747,59 +3747,21 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             for report in reports:
                 self.assertEqual(self.batch_text(delivered).count(report), 1)
 
-    def test_an_unreadable_legacy_hold_does_not_block_a_ready_batch(self) -> None:
+    def test_a_bad_legacy_hold_does_not_block_a_ready_batch(self) -> None:
         at = self.producer_batch()
         ready = "Report in the ready batch."
         self.assertEqual(self.send_producer(ready).outcome, "kept")
-        producer = self.staff_rows["recipient"]
-        old, other = staff.StaffId("unreadable-hold"), staff.StaffId("readable-hold")
-        record = replace(staff.snapshot(), review_sessions={old: ((0, producer.id),), other: ((0, producer.id),)})
-        _ = write_legacy_hold(self.root, old, at.timestamp())
-        reports = write_legacy_hold(self.root, other, at.timestamp())
-        unreadable = self.root / ".local/state/adhoc_review/.holds" / f"{old}.json"
-        read_text = Path.read_text
-
-        def read(path: Path, *args: str, **kwargs: str) -> str:
-            if path == unreadable:
-                raise PermissionError("legacy hold is unreadable")
-            return read_text(path, *args, **kwargs)
-
-        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
-              mock.patch.object(Path, "read_text", new=read), redirect_stderr(io.StringIO()) as errors):
+        source = self.root / ".local/state/adhoc_review/.holds/recipient.json"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        bad = json.dumps({"messages": [{"sender": "impl", "sent": 10**400, "text": "Bad timestamp."}]})
+        _ = source.write_text(bad, encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as errors:
             self.release_producer_batch(at + timedelta(seconds=60))
-        self.assertIn("legacy hold is unreadable", errors.getvalue())
-        self.assertTrue(unreadable.exists())
+            _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey("recipient"), "recipient", release_now=False)
         delivered, = self.relayed
-        for report in (ready, *reports):
-            self.assertEqual(self.batch_text(delivered).count(report), 1)
-
-    def test_a_legacy_hold_with_an_invalid_timestamp_does_not_block_a_ready_batch(self) -> None:
-        at = self.producer_batch()
-        ready = "Report in the ready batch."
-        self.assertEqual(self.send_producer(ready).outcome, "kept")
-        owner = self.staff_rows["recipient"].id
-        overflow = staff.StaffId("overflow")
-        out_of_range = staff.StaffId("out-of-range")
-        readable = staff.StaffId("readable")
-        record = replace(staff.snapshot(), review_sessions={
-            session: ((0, owner),) for session in (overflow, out_of_range, readable)
-        })
-        for session, timestamp in ((overflow, 10**400), (out_of_range, 1e20)):
-            path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _ = path.write_text(json.dumps({"messages": [{"sender": "impl", "sent": timestamp, "text": "Bad"}]}))
-        reports = write_legacy_hold(self.root, readable, at.timestamp())
-
-        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
-              redirect_stderr(io.StringIO()) as errors):
-            self.release_producer_batch(at + timedelta(seconds=60))
-
-        for session in (overflow, out_of_range):
-            self.assertIn(f"{session}.json", errors.getvalue())
-            self.assertTrue((self.root / ".local/state/adhoc_review/.holds" / f"{session}.json").exists())
-        delivered, = self.relayed
-        for report in (ready, *reports):
-            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertIn(ready, self.batch_text(delivered))
+        self.assertEqual(source.read_text(encoding="utf-8"), bad)
+        self.assertEqual(errors.getvalue().count(f"legacy review migration: {source}:"), 1)
 
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
         at = self.producer_batch()

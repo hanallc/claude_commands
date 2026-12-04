@@ -18,9 +18,11 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `counts_line` orders production counts as questions, changes, efficiency, proposals. It omits zero counts. "efficiency" has no plural. Every kind is available through `/next`.
 - The status line `Review:` row shows only the session's adhoc count (List 1096, nate 2026-12-01). Example: `Review: 3 adhoc items`.
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
-- `scripts/statusline/adhoc_items.py` stores the count in `~/.local/state/adhoc_review/<staff-id>`. If this ID names a legacy file for another staff member, the count uses `.staff-<staff-id>` in the same directory. An unstaffed session uses its session ID. If staff history reserves that ID, the unstaffed count uses `.session-<session-id>`. Admission moves that count to the staff file. Staff history records when each member claims a session ID. A legacy count uses the owner at the file write time. A late write after clear uses the latest owner of the session ID. If migration fails, the status line can read the previous file. The status line uses pink text and a bold number. Zero removes the count and hides it from the status line.
+- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. Zero removes the file and the count.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
 - Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
+
+Review counts and holds use the staff ID from the current staff record. An unstaffed session uses its session ID. The first read under the staff key moves a legacy file. If the move fails, the reader leaves the file and logs the error once. A late write from the old session ID after a clear can leave the count one write behind. A session ID that moves to another staff member can cause the same lag. Both races are rare.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

@@ -34,14 +34,12 @@ from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
-from scripts.lib import atomic_file, file_lock, transcripts, unit_runs
+from scripts.lib import atomic_file, transcripts, unit_runs
 from scripts.message import review_hold, sessions, session_records
-from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
-from scripts.statusline import adhoc_items
 
 
 MISSING_ID = staff.StaffId("s00000000000")
@@ -108,35 +106,6 @@ def concurrent_ensure(
 
 
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
-
-    def test_staff_handoff_publishes_with_busy_review_locks(self) -> None:
-        _, _, worker = self.tree()
-        previous = staff.native_id(fixture_runtime_id("review-locked-session"))
-        current = staff.native_id(fixture_runtime_id("after-review-locked-session"))
-        _ = staff.update_current_session(worker.current_session, previous)
-        count = adhoc_items.count_file(previous)
-        count.parent.mkdir(parents=True, exist_ok=True)
-        _ = count.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        key = review_hold.BatchRecipientKey(worker.id)
-        key.state_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with (file_lock.exclusive(count.parent / adhoc_items.COUNT_LOCK),
-              file_lock.exclusive(key.state_path.with_suffix(".lock")),
-              mock.patch("scripts.production.staff_test_support.TEST_HANG_GUARD_SECS", 10)):
-            _ = self.script(STAFF_SCRIPT, "update-current-session", previous, current)
-            self.assertEqual(staff.by_current_session(current), replace(worker, current_session=current))
-            self.assertTrue(count.exists())
-            self.assertEqual(adhoc_items.row(current), "67 adhoc items")
-            self.assertFalse(key.state_path.exists())
-
-        self.assertEqual(adhoc_items.row(current), "67 adhoc items")
-        self.assertFalse(count.exists())
-        review_hold.sweep_legacy_reviews(staff.local_snapshot)
-        with review_hold.pause_lock(worker.id):
-            batch = review_hold.reserve_producer_batch(key, 15.0, schedule=False)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(message.text for message in batch.messages), reports)
     def test_older_writer_unit_type_on_other_kinds_is_removed(self) -> None:
         runner, _, worker = self.tree()
         producer = fixture_member("producer", name="producer")
@@ -632,13 +601,9 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
         rows = cast(list[dict[str, object]], published["rows"])
         self.assertTrue(any(row["id"] == worker.id and row["parent"] == unit.id for row in rows))
         self.assertTrue(any(row["id"] == unit.id and row["current_session"] == new_id for row in rows))
-        expected = cast(dict[str, object], json.loads(before_bytes.replace(
+        self.assertEqual(self.staff_file.read_bytes(), before_bytes.replace(
             f'"current_session": "{unit.current_session}"'.encode(),
-            f'"current_session": "{new_id}"'.encode(), 1)))
-        history = staff.read_review_sessions(published.pop("review_sessions"))
-        self.assertEqual(tuple(owner for _, owner in history.pop(new_id)), (unit.id,))
-        self.assertEqual(history, staff.read_review_sessions(expected.pop("review_sessions")))
-        self.assertEqual(published, expected)
+            f'"current_session": "{new_id}"'.encode(), 1))
         before = self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns
         self.assertEqual(staff.update_current_session(unit.id, new_id), changed)
         self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), before)
@@ -2245,91 +2210,6 @@ class StaffTests(StaffCommandTestCase):
         back = staff.transfer_producer(morty.id, morty.id, staff.SessionHome(self.root / ".codex2"), folder)
         self.assertEqual(back, replace(morty, home=staff.SessionHome(self.root / ".codex2"), worktree=folder))
 
-    def test_a_reused_session_keeps_legacy_review_files_with_the_original_producer(self) -> None:
-        original = fixture_member("producer", name="original")
-        other = fixture_member("producer", name="other")
-        previous = staff.native_id(fixture_runtime_id("reused-review-session"))
-        current = staff.native_id(fixture_runtime_id("original-current-session"))
-        _ = staff.update_current_session(original.current_session, previous)
-        count = adhoc_items.count_file(previous)
-        count.parent.mkdir(parents=True, exist_ok=True)
-        _ = count.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        with (mock.patch.object(adhoc_items, "migrate_count", return_value=False),
-              mock.patch.object(review_hold, "import_legacy_review", return_value=False)):
-            _ = staff.update_current_session(previous, current)
-        home = staff.SessionHome(self.root / ".claude5")
-        folder = staff.PresentWorktree("natedev", self.root / "launch")
-        _ = staff.transfer_producer(other.id, previous, home, folder)
-        self.assertEqual(adhoc_items.row(previous), "")
-        self.assertTrue(count.exists())
-        _ = staff.update_current_session(previous, other.id)
-        new = fixture_member("producer", name="new", runtime_id=previous)
-        self.assertEqual(new.id, previous)
-        self.assertEqual(adhoc_items.row(previous), "")
-
-        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": previous}),
-              mock.patch.object(sys, "argv", ["adhoc_items.py", "2"])):
-            adhoc_items.main()
-        self.assertEqual(adhoc_items.row(previous), "2 adhoc items")
-        self.assertEqual(adhoc_items.row(current), "67 adhoc items")
-        record = staff.local_snapshot()
-        self.assertEqual(record.review_session_owner(previous, 0), original.id)
-        with mock.patch.object(review_hold, "_run_timer", return_value=False):
-            review_hold.sweep_legacy_reviews(lambda: record)
-        key = review_hold.BatchRecipientKey(original.id)
-        with review_hold.pause_lock(original.id):
-            batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(message.text for message in batch.messages), reports)
-        self.assertFalse(review_hold.BatchRecipientKey(other.id).state_path.exists())
-        self.assertFalse(review_hold.BatchRecipientKey(new.id).state_path.exists())
-
-    def test_a_late_review_count_uses_the_last_producer_to_own_a_reused_session(self) -> None:
-        first = fixture_member("producer", name="first")
-        second = fixture_member("producer", name="second")
-        reused = staff.native_id(fixture_runtime_id("late-write-reused-session"))
-        _ = staff.update_current_session(first.id, reused)
-        old_count = adhoc_items.count_file(reused)
-        old_count.parent.mkdir(parents=True, exist_ok=True)
-        _ = old_count.write_text("67", encoding="utf-8")
-        written_at = old_count.stat().st_mtime_ns
-        with mock.patch.object(adhoc_items, "migrate_count", return_value=False):
-            _ = staff.update_current_session(reused, first.id)
-            _ = staff.update_current_session(second.id, reused)
-            _ = staff.update_current_session(reused, second.id)
-            with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": reused}),
-                  mock.patch.object(sys, "argv", ["adhoc_items.py", "2"])):
-                adhoc_items.main()
-
-        record = staff.local_snapshot()
-        self.assertEqual(record.review_session_owner(reused, written_at), first.id)
-        self.assertEqual(record.review_session_owner(reused), second.id)
-        self.assertEqual(adhoc_items.row(first.id), "67 adhoc items")
-        self.assertEqual(adhoc_items.row(second.id), "2 adhoc items")
-
-    def test_admission_moves_the_unstaffed_count_for_a_reused_session(self) -> None:
-        former = fixture_member("producer", name="former")
-        reused = staff.native_id(fixture_runtime_id("unstaffed-reused-session"))
-        _ = staff.update_current_session(former.id, reused)
-        raw = adhoc_items.count_file(reused)
-        raw.parent.mkdir(parents=True, exist_ok=True)
-        _ = raw.write_text("67", encoding="utf-8")
-        self.assertEqual(staff.retire(former.id), replace(former, current_session=reused))
-        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": reused}),
-              mock.patch.object(sys, "argv", ["adhoc_items.py", "4"])):
-            adhoc_items.main()
-        unstaffed = raw.with_name(f".session-{reused}")
-        self.assertEqual(unstaffed.read_text(encoding="utf-8"), "4")
-
-        admitted = fixture_member("producer", name="admitted", runtime_id=reused)
-
-        self.assertEqual(admitted.id, reused)
-        self.assertEqual(raw.read_text(encoding="utf-8"), "67")
-        self.assertFalse(unstaffed.exists())
-        self.assertEqual(raw.with_name(f".staff-{reused}").read_text(encoding="utf-8"), "4")
-        self.assertEqual(adhoc_items.row(reused), "4 adhoc items")
-
     def test_remote_producer_clone_records_the_source_and_launch_in_one_write(self) -> None:
         source = fixture_member("producer", name="morty")
         identity = staff.native_id(fixture_runtime_id("morty-copy"))
@@ -2956,8 +2836,7 @@ class StaffTests(StaffCommandTestCase):
     def test_file_uses_canonical_sorted_rows_and_no_cached_path(self) -> None:
         _ = self.tree()
         rows = staff.find()
-        expected = {"schema": 2, "rows": [row.to_json() for row in sorted(rows, key=lambda row: row.id)],
-                    "review_sessions": staff.local_snapshot().review_sessions}
+        expected = {"schema": 2, "rows": [row.to_json() for row in sorted(rows, key=lambda row: row.id)]}
         self.assertEqual(self.staff_file.read_text(), json.dumps(expected, indent=2, sort_keys=True) + "\n")
         original = self.staff_file.read_bytes()
         elsewhere = self.root / "elsewhere" / "staff.json"
@@ -3580,8 +3459,7 @@ class StaffTests(StaffCommandTestCase):
               mock.patch.object(staff, "_remote_row", return_value=worker) as remote_row):
             self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
         remote_row.assert_called_once_with(["ensure-worker", worker_id, "--name", worker.name,
-                                            "--parent", runner.id, "--design-role", str(claim)],
-                                           review_handoff=True)
+                                            "--parent", runner.id, "--design-role", str(claim)])
         with self.assertRaisesRegex(staff.StaffRefused, "the design role already has a worker"):
             another = staff.native_id(fixture_runtime_id("another-worker"))
             _ = staff.ensure_worker(another, "other-worker", runner.id, design_claim=claim)

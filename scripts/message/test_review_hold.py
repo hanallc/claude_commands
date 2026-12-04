@@ -243,9 +243,19 @@ class ProducerBatchTests(unittest.TestCase):
         assert isinstance(batch, review_hold.ProducerBatch)
         self.assertEqual(batch.messages, (message,))
 
-    def test_session_start_requests_release_for_the_current_producer(self) -> None:
-        from scripts.hooks import staff_session_identity
+    def test_first_staff_read_moves_the_legacy_hold_once(self) -> None:
+        session = "current-session"
+        reports = write_legacy_hold(self.root, session, FIRST_AT)
+        path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
+        self.assertFalse(BATCH_KEY.state_path.exists())
+        self.assertTrue(review_hold.import_legacy_review(BATCH_KEY, session, release_now=True))
+        self.assertFalse(path.exists())
+        self.assertTrue(review_hold.import_legacy_review(BATCH_KEY, session, release_now=True))
+        batch = self.reserve(FIRST_AT)
+        assert isinstance(batch, review_hold.ProducerBatch)
+        self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
+    def test_session_start_requests_release_for_the_current_producer(self) -> None:
         before = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
                                 current_session=staff.StaffId("before-clear"))
         after = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
@@ -257,19 +267,15 @@ class ProducerBatchTests(unittest.TestCase):
         payload = json.dumps({"session_id": after.current_session, "source": "clear",
                               "hook_event_name": "SessionStart"})
         timers = FakeProducerTimers(self.root)
-        for row, offset, stopped, releases, has_clear_proof in (
-            (before, 60, False, False, False),
-            (after, 59, False, False, False),
-            (after, 59, True, False, False),
-            (after, 60, False, True, False),
-            (after, 62, False, True, True),
+        for row, offset, stopped, releases in (
+            (before, 60, False, False),
+            (after, 59, False, False),
+            (after, 59, True, False),
+            (after, 60, False, True),
         ):
             with (self.subTest(session=row.current_session, offset=offset, stale_timer=stopped),
                   mock.patch("sys.stdin", io.StringIO(payload)),
                   mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,)))):
-                reports = write_legacy_hold(self.root, str(before.current_session), FIRST_AT) if has_clear_proof else ()
-                handed_off = staff_session_identity.ClaudeIdentityHandoff(
-                    123, "fixture start", before.current_session, after.current_session)
                 launch = mock.Mock()
                 process = SimpleNamespace(run=subprocess.run, Popen=launch, DEVNULL=subprocess.DEVNULL,
                                           TimeoutExpired=subprocess.TimeoutExpired)
@@ -277,9 +283,7 @@ class ProducerBatchTests(unittest.TestCase):
                 original, = timers.active_callbacks()
                 if stopped:
                     timers.stop(original)
-                with (mock.patch.object(review_hold, "subprocess", process),
-                      mock.patch.object(staff_session_identity, "prove", return_value=handed_off,
-                                        side_effect=None if has_clear_proof else staff.StaffRefused("no handoff"))):
+                with mock.patch.object(review_hold, "subprocess", process):
                     main()
                 if stopped:
                     replacement, = timers.active_callbacks()
@@ -290,11 +294,6 @@ class ProducerBatchTests(unittest.TestCase):
                     self.assertEqual(command[-2:], ["release-producer-batch", str(STAFF_ID)])
                 else:
                     launch.assert_not_called()
-                if has_clear_proof:
-                    batch = self.reserve(FIRST_AT + offset)
-                    assert isinstance(batch, review_hold.ProducerBatch)
-                    for report in reports:
-                        self.assertEqual([item.text for item in batch.messages].count(report), 1)
 
 
 if __name__ == "__main__":
