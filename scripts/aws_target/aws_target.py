@@ -41,6 +41,7 @@ from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
+from scripts.review_links import review_link
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
@@ -153,9 +154,12 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Send the region and read name for each permission error."""
+    """Render the refused reads and the link to the console."""
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
-    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
+    host = review_link.link_host()
+    port = conf.read('review_links').whole('server_port')
+    for_you_url = f'http://{host}:{port}/console/?page=for-you'
+    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads), for_you_url=for_you_url)
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:

@@ -1379,17 +1379,21 @@ region_transfer_usd={"us-west-1":0.00015}
             self.assertTrue(aws_target.snapshot_failure_notice('fixture-streak', push, timeout))
         arguments = cast(list[str], run.call_args.args[0])
         send_script = Path(__file__).resolve().parents[1] / 'message/send.py'
-        self.assertEqual(arguments[:-1], [
+        self.assertEqual(arguments[:-4], [
             sys.executable, str(send_script), '--to', 'user', '--from', 'buildlog', '--need', 'note',
-            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak', '--value',
+            '--text-id', 'aws.snapshot_failed', '--key', 'fixture-streak',
         ])
-        name, separator, value = arguments[-1].partition('=')
+        url = snapshot_for_you_line().removeprefix('\nFor you: ')
+        self.assertEqual(arguments[-4::2], ['--value', '--value'])
+        self.assertEqual(arguments[-1], f'for_you_url={url}')
+        name, separator, value = arguments[-3].partition('=')
         self.assertEqual((name, separator), ('failures', '='))
         expected_failures = [{'region': 'us-east-1', 'read': 'price'}]
         self.assertEqual(cast(object, json.loads(value)), expected_failures)
         self.assertEqual(push.title, 'AWS refused a price read')
         self.assertEqual(push.action, AWS_READ_FIX_ACTION)
-        self.assertEqual(set(push.values), {'failures'})
+        self.assertEqual(set(push.values), {'failures', 'for_you_url'})
+        self.assertEqual(push.values['for_you_url'], url)
         self.assertEqual(cast(object, json.loads(push.values['failures'])), expected_failures)
         self.assertEqual(push.body, PRICE_REFUSAL_BODY + snapshot_for_you_line())
         self.assertEqual(run.call_args.kwargs['timeout'], timeout)

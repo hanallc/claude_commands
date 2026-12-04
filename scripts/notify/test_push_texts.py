@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import importlib
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -226,20 +225,26 @@ class PushTextTests(unittest.TestCase):
 
     def test_aws_snapshot_refuses_a_read_without_a_region(self) -> None:
         for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
-            with self.subTest(failures=failures), self.assertRaises(ValueError):
-                _ = push_texts.render("aws.snapshot_failed", failures=failures)
+            with self.subTest(failures=failures), self.assertRaisesRegex(ValueError, "refused read"):
+                _ = push_texts.render("aws.snapshot_failed", failures=failures,
+                                      for_you_url="http://console.test:8769/console/?page=for-you")
 
-    def test_aws_snapshot_push_links_to_the_configured_for_you_page(self) -> None:
-        with tempfile.TemporaryDirectory() as config_dir:
-            _ = (Path(config_dir) / "review_links.conf").write_text(
-                "# whole: 1..65535\nserver_port=8769\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"CONF_DIR": config_dir, "REVIEW_LINKS_HOST": "console.test."}):
-                push = pushover.parse([
-                    "--text-id", "aws.snapshot_failed",
-                    "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
-                ])
+    def test_aws_snapshot_requires_both_template_values(self) -> None:
+        failures = '[{"region": "us-east-2", "read": "price"}]'
+        for values in ({"failures": failures}, {"for_you_url": "http://console.test:8769/console/?page=for-you"},
+                       {"failures": failures, "for_you_url": ""}):
+            with self.subTest(values=values), self.assertRaisesRegex(ValueError, "supply failures and the For you URL"):
+                _ = push_texts.render("aws.snapshot_failed", **values)
+
+    def test_aws_snapshot_push_uses_the_supplied_for_you_url(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        push = pushover.parse([
+            "--text-id", "aws.snapshot_failed",
+            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+            "--value", f"for_you_url={url}",
+        ])
         assert push is not None
-        self.assertEqual(push["message"].splitlines()[-1], "For you: http://console.test:8769/console/?page=for-you")
+        self.assertEqual(push["message"].splitlines()[-1], f"For you: {url}")
 
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():
