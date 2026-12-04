@@ -289,11 +289,12 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(len(requests), 6)
                 if register_aws:
                     registry = fixture.root / "build_targets.conf"
-                    cloud_settings = fixture.root / "cloud_gate.conf"
-                    for switch_file, key in ((registry, f"enabled.{SCALER_TARGET_NAME}"), (cloud_settings, "enabled")):
-                        _ = write_config_fixture(switch_file, f"{key}=off\n")
+                    for key, disabled in ((f"enabled.{SCALER_TARGET_NAME}", "off"),
+                                          (f"lanes.{SCALER_TARGET_NAME}.claude_commands", "0")):
+                        original_value = conf.read(registry).text(key)
+                        _ = write_config_fixture(registry, f"{key}={disabled}\n")
                         self.assertEqual(first_step.gate_targets(GATE_COMMAND, source).names, ("mac-linux", "natedev"))
-                        _ = write_config_fixture(switch_file, f"{key}=on\n")
+                        _ = write_config_fixture(registry, f"{key}={original_value}\n")
                     for exit_code in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                         with self.subTest(exit_code=exit_code), first_step.admitted_run(GATE_COMMAND, source) as admitted:
                             admitted.handoff(source)

@@ -35,7 +35,7 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
+from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
@@ -2974,7 +2974,7 @@ class Deployment:
                 failures[region] = plan_run.safe_reason(error)
 
         try:
-            parameters = gate_parameters(settings, values, owner.partition, owner.account,
+            parameters = gate_parameters(settings, values, owner.partition, owner.account, deployment,
                                          [networks[region] for region in regions[1:] if region in networks], gpu_types)
             proposed = live_parameters | parameters
             regional_template = region_gate_template()
@@ -3074,7 +3074,7 @@ class Deployment:
 
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate
+        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
             gate_probe.invalidate_record(self.directory)
@@ -3102,8 +3102,11 @@ class Deployment:
                     networks.append(self.regional_network(api, settings, region))
             trial_policy = trial_spot_policy(values)
             gpu_types = list(trial_policy.types)
-            gpu_caps = dict.fromkeys(gpu_types, trial_policy.cap)
-            parameters = gate_parameters(settings, values, partition, account, networks, gpu_types)
+            hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
+                                     default={}, recover_invalid=False)
+            gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
+            deployment_id = ledger.text(saved, 'deployment_id')
+            parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
             book = ledger.CostLedger(self.directory)
             inventory = book.read_snapshot().inventories
             resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
@@ -3119,7 +3122,6 @@ class Deployment:
                 with step('up', 'updating the stack', self.settings_path, hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
             outputs = self._stack(settings)
-            deployment_id = ledger.text(saved, 'deployment_id')
             home: dict[str, object] = {'region': settings.region, 'image': settings.ami_id, 'subnets': subnets,
                 'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
                 'security_group': outputs['GateSecurityGroup']}
@@ -3358,17 +3360,73 @@ class Deployment:
     def down(self, *, approve_destroy: bool = False) -> bool:
         if not approve_destroy:
             print(teardown.DRY_RUN)
+            print('down would empty and delete the regional GPU input buckets.')
             return True
         self._check_credentials()
         settings = read_deployment_settings(self.settings_path)
         with (self._require_account_stack('down'), self._require_hana_control('down'),
               step('down', 'removing local and cloud resources', self.settings_path)):
-            return teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
-                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock).run()
+            removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
+                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock)
+            if not removal.run():
+                return False
+            try:
+                with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
+                    remove_gpu_input_buckets(removal.api, removal.identity)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
+                return False
+            return True
+
+
+def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) -> None:
+    from scripts.aws_target.gpu_size_trial import gpu_bucket_prefix, is_gpu_bucket_region
+
+    prefix = gpu_bucket_prefix(identity.deployment_id)
+    reply = api.call('list-buckets', '--prefix', prefix, service='s3api')
+    refused: list[str] = []
+    for row in ledger.rows(reply, 'Buckets'):
+        bucket = ledger.text(row, 'Name')
+        if not bucket.startswith(prefix):
+            continue
+        region = bucket.removeprefix(prefix)
+        if region == identity.region or not is_gpu_bucket_region(region):
+            continue
+        target = api.in_region(region)
+        location = ('--bucket', bucket, '--expected-bucket-owner', identity.account_id)
+        try:
+            if row.get('BucketRegion', region) != region:
+                raise ValueError('The bucket is in a different region')
+            tags = target.call('get-bucket-tagging', *location, service='s3api')
+            ownership = {ledger.text(tag, 'Key'): tag.get('Value') for tag in ledger.rows(tags, 'TagSet')}
+            if ownership.get('GateDeployment') != identity.deployment_id or ownership.get('Workload') != 'cloud-claude-gate':
+                raise ValueError('The bucket has incorrect ownership tags')
+            uploads = target.call('list-multipart-uploads', *location, service='s3api')
+            for upload in ledger.rows({'Uploads': uploads.get('Uploads', [])}, 'Uploads'):
+                _ = target.call('abort-multipart-upload', *location, '--key', ledger.text(upload, 'Key'),
+                                '--upload-id', ledger.text(upload, 'UploadId'), service='s3api')
+            teardown.empty_gate_bucket(target, bucket, deployment=identity.deployment_id, account_id=identity.account_id)
+            _ = target.call('delete-bucket', *location, service='s3api')
+        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+            if not isinstance(error, AwsUnavailable) or aws_error_code(error) != 'NoSuchBucket':
+                refused.append(f'{bucket}: {error}')
+        else:
+            print(f'removed: regional GPU bucket {bucket}')
+    if refused:
+        raise ValueError('\n'.join(refused))
 
 
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
-                    networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
+                    deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
+    from scripts.aws_target.gpu_size_trial import GPU_TRIAL_REQUEST_PREFIX, gpu_bucket_prefix, is_gpu_bucket_region
+
+    bucket_prefix = gpu_bucket_prefix(deployment_id)
+    arn_prefix = f'arn:{partition}:s3:::{bucket_prefix}'
+    candidates = values.value('spot_candidate_regions', str.split, default=[])
+    bucket_arns = [arn_prefix + region for region in dict.fromkeys(candidates)
+                   if is_gpu_bucket_region(region) and len(bucket_prefix + region) <= 63]
+    # S3 cannot create a bucket with a trailing hyphen.
+    bucket_arns = bucket_arns or [arn_prefix]
     return {
         'EnableGates': 'true', 'GateImage': settings.ami_id,
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
@@ -3376,6 +3434,9 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
         'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
+        'GateGpuBucketArns': ','.join(bucket_arns),
+        'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),
+        'GateGpuCreationArn': arn_prefix + '${aws:RequestedRegion}',
         'GateRootGiB': str(values.whole('root_gib')),
         'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),

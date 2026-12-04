@@ -2283,25 +2283,30 @@ class PlacementTests(unittest.TestCase):
 
     def test_a_tune_of_the_repository_settings_reaches_no_placement_fixture(self) -> None:
         original = cast(Callable[[str], Path], getattr(memory_test_support, "_template"))
-        repository = original("mac_test.conf").read_text().splitlines()
-        tunes = {"offload": ("on", "off"), "probe_timeout_s": ("15", "16"),
-                 "linux_only.hana": ("hana_video,hana_clerestory", "hana_video")}
+        tunes = {
+            "build_targets.conf": {"enabled.mac": ("on", "off")},
+            "mac_test.conf": {"probe_timeout_s": ("15", "16"),
+                              "linux_only.hana": ("hana_video,hana_clerestory", "hana_video")},
+        }
         readings: dict[str, list[dict[str, str]]] = {}
         with TemporaryDirectory() as folder:
             for tune in ("pinned", "tuned"):
-                values = {key: pair[tune == "tuned"] for key, pair in tunes.items()}
-                tuned = Path(folder) / tune / "mac_test.conf"
-                tuned.parent.mkdir()
-                _ = tuned.write_text("".join(
-                    f"{key}={values[key]}\n" if (key := line.partition("=")[0]) in values else line + "\n"
-                    for line in repository))
+                tuned = Path(folder) / tune
+                tuned.mkdir()
+                for name, keys in tunes.items():
+                    values = {key: pair[tune == "tuned"] for key, pair in keys.items()}
+                    _ = (tuned / name).write_text("".join(
+                        f"{key}={values[key]}\n" if (key := line.partition("=")[0]) in values else line + "\n"
+                        for line in original(name).read_text().splitlines()))
 
                 def template(name: str, tuned: Path = tuned) -> Path:
-                    return tuned if name == tuned.name else original(name)
+                    return tuned / name if name in tunes else original(name)
 
                 with mock.patch.object(memory_test_support, "_template", template), PlacementFixture() as fixture:
                     settings, _, _ = self.target_settings_fixture(fixture)
-                    readings[tune] = [{key: conf.read(file).text(key) for key in tunes} for file in ("mac_test", settings)]
+                    readings[tune] = [{key: conf.read(file).text(key) for key in keys} for file, keys in (
+                        ("build_targets", tunes["build_targets.conf"]), ("mac_test", tunes["mac_test.conf"]),
+                        (settings, tunes["mac_test.conf"]))]
         self.assertEqual(readings["tuned"], readings["pinned"])
 
     def test_a_placement_fixture_refuses_settings_outside_its_root(self) -> None:
@@ -5324,7 +5329,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 repository = fixture.root / "hana"
                 (repository / ".git").mkdir(parents=True)
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                    "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+                    "targets=box\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
+                    + "enabled.box=on\nlanes.box.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
                 _ = write_config_fixture(fixture.root / "box.conf",
                     "host=fixture-box\nlinux_only.hana=\n", template="mac_test")
                 request = placement_request(fixture)
@@ -6049,7 +6055,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 repository = fixture.root / "hana"
                 (repository / ".git").mkdir(parents=True)
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                    f"targets=box\nkind.box=ssh\nplatform.box={platform}\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+                    f"targets=box\nkind.box=ssh\nplatform.box={platform}\nsettings.box=box.conf\n"
+                    + "enabled.box=on\nlanes.box.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
                 _ = write_config_fixture(fixture.root / "box.conf",
                     "host=fixture-box\nkinds=test,lint,check,doc,build\n", template="mac_test")
                 request = placement_request(fixture)

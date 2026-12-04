@@ -564,7 +564,7 @@ if command == "run-hana-gpu":
                 guest_environment = {"PATH": os.environ["PATH"], "GPU_TRIAL_CARGO": str(tools / "guest-cargo")}
                 manifest = {"commit": commit, "tree": "fixture-tree", "hana_nextest": request.fields()}
                 guest = gpu_size_trial.run_hana_nextest(Path(directory), repo, manifest,
-                    {"attempt": launch.trial, "progress_seconds": 1}, guest_environment)
+                    {"attempt": launch.trial, "progress_seconds": 1}, guest_environment, steps={})
             return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree",
                 guest["exit_code"], guest["stdout"], guest["stderr"])
 
@@ -652,6 +652,10 @@ raise SystemExit(build_targets_status())
         with (self.root / "build_targets.conf").open("a") as settings:
             _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
         self.write_executable(self.bin_directory / "aws", "raise AssertionError('The fixture must not call AWS')\n")
+        git_stub = self.bin_directory / "git"
+        self.write_executable(git_stub, git_stub.read_text().replace("    wanted='HEAD^{tree}'",
+            """    if [[ "$*" == 'rev-parse HEAD' ]]; then printf '%s\\n' "$TEST_ROOT_COMMIT"; exit 0; fi
+    wanted='HEAD^{tree}'"""))
         helper = self.root / "gpu-targets.py"
         self.write_executable(helper, r'''
 import json
@@ -666,21 +670,53 @@ from scripts.aws_target import gpu_size_trial
 ''' + support.BUILD_TARGETS_STATUS + r'''
 if sys.argv[1] == "run-hana-gpu":
     words = sys.argv[sys.argv.index("--") + 1:]
-    assert words[:3] == ["cargo", "nextest", "run"], words
-    request = gpu_size_trial.HanaGpuRequest(tuple(words[3:]), ("g6.2xlarge",))
-    gpu_size_trial.check_nextest_pass("", "warning: no tests to run\n", request.arguments)
-    (Path(os.environ["TEST_RUNNER_STATE"]) / "gpu-nextest.json").write_text(json.dumps(request.arguments))
+    with (Path(os.environ["TEST_RUNNER_STATE"]) / "gpu-commands.jsonl").open("a") as commands:
+        print(json.dumps(words), file=commands)
+    kind = sys.argv[sys.argv.index("--kind") + 1]
+    if kind == "test":
+        assert words[:2] in (["env", "HANA_GPU_TEST_MODE=only"], ["env", "HANA_GPU_TEST_MODE=none"]), words
+        cargo = words[2:]
+        assert cargo[:3] == ["cargo", "nextest", "run"], cargo
+        gpu_size_trial.check_nextest_pass("", "warning: no tests to run\n", cargo[3:])
+    else:
+        assert kind == "check" and words[:2] == ["cargo", "check"], words
     Path(sys.argv[sys.argv.index("--result-file") + 1]).write_text("outcome=passed\nseconds=1\n")
     raise SystemExit(0)
 raise SystemExit(build_targets_status())
 ''')
-        result = self.verify("test", "sample", "--gpu-tests", "only", "--target", "hana-gpu",
-                             extra={"BUILD_TARGETS_SCRIPT": str(helper)})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        arguments = cast(list[str], json.loads((self.runner_state / "gpu-nextest.json").read_text()))
-        expression = arguments.index("-E")
-        self.assertEqual(arguments[expression + 1], "package(sample) & (group(=gpu) | group(/^gpu-/))")
-        self.assertIn("--no-tests=warn", arguments)
+        requests: list[wire.PlacementRequest] = []
+        previous = self.admission.server.handle_request
+
+        def record_placement(request: wire.Request,
+                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                             ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                requests.append(request)
+            return previous(request, connection)
+
+        commands_path = self.runner_state / "gpu-commands.jsonl"
+        for invocation, mode, expected_filter in (
+            (("test", "sample"), "only", "package(sample) & (group(=gpu) | group(/^gpu-/))"),
+            (("test", "sample"), "none", "package(sample) & not (group(=gpu) | group(/^gpu-/))"),
+            (("final",), "none", "not (group(=gpu) | group(/^gpu-/))"),
+        ):
+            with self.subTest(invocation=invocation, mode=mode):
+                requests.clear()
+                commands_path.unlink(missing_ok=True)
+                with mock.patch.object(self.admission.server, "handle_request", side_effect=record_placement):
+                    result = self.verify(*invocation, "--gpu-tests", mode, "--target", "hana-gpu",
+                                         extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                commands = [tuple(cast(list[str], json.loads(line))) for line in commands_path.read_text().splitlines()]
+                queued = [request.constraints.command for request in requests
+                          if request.constraints.selection == placement.PinnedHost("hana-gpu")]
+                self.assertEqual(list(dict.fromkeys(queued)), commands)
+                self.assertEqual(len(commands), 2 if invocation[0] == "final" else 1)
+                self.assertEqual(commands[-1][:2], ("env", f"HANA_GPU_TEST_MODE={mode}"))
+                arguments = commands[-1][5:]
+                expression = arguments.index("-E")
+                self.assertEqual(arguments[expression + 1], expected_filter)
+                self.assertIn("--no-tests=warn", arguments)
 
     def test_pinned_gpu_prints_the_placement_exclusion_once(self) -> None:
         self.configure_hana_gpu()

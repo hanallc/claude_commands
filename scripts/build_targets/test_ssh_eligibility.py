@@ -285,7 +285,8 @@ class SshEligibilityTests(unittest.TestCase):
                                  "host=fake-spare\n", template="mac_test")
         table = self.root / "build_targets.conf"
         _ = table.write_text(table.read_text().replace("targets=mac,natedev,linux", "targets=mac,natedev,linux,spare")
-                             + "kind.spare=ssh\nplatform.spare=macos\nsettings.spare=spare.conf\n")
+                             + "kind.spare=ssh\nplatform.spare=macos\nsettings.spare=spare.conf\n"
+                             + "enabled.spare=on\nlanes.spare.hana=1\n")
 
     def test_wait_release_matches_the_acquired_attempt(self) -> None:
         self.enable_mac_for_tests()

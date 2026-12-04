@@ -877,7 +877,7 @@ class HanaSetupTests(CostFixture):
         self.assertNotIn('deploy', calls)
         self.assertNotIn('start-instances', calls)
         self.assertFalse((self.state / 'gate-deployment.json').exists())
-        self.assertEqual(conf.read(self.workload).text('enabled'), 'off')
+        self.assertEqual(conf.read(self.workload.with_name('build_targets.conf')).text('enabled.hana-aws'), 'off')
         self.assertEqual(prepared.parameters['InstanceType'], conf.read(self.workload).text('instance_type'))
 
     @contextmanager
@@ -1257,7 +1257,7 @@ class HanaSetupTests(CostFixture):
 
     def test_image_preview_reads_placement_with_invalid_spending_settings(self) -> None:
         fake = FakeAws(self.clock)
-        text_setting(self.workload, 'enabled', 'on')
+        text_setting(self.workload.with_name('build_targets.conf'), 'enabled.hana-aws', 'on')
         text_setting(self.workload, 'fallback_instance_types', 'c7a.4xlarge,c7a.4xlarge')
         with mock.patch('sys.stdout', new_callable=StringIO) as output:
             self.assertFalse(self.subject(fake).hana_image(self.built_image()))

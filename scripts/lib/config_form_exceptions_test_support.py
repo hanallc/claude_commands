@@ -160,6 +160,18 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the nextest tail in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_SINGLE_PUT_BYTES",
+        "Use one PUT for archives up to 5 GB.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_PART_BYTES",
+        "The uploader and cost calculation use the same fixed 128 MiB part size.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
+        "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
         "The Hana control message format has a fixed size limit.",
     ),
@@ -286,6 +298,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
+    ),
+    InternalLiteral(
+        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
+        "Bound a List page request; the CLI keeps each saved description editable within it.",
     ),
     InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",

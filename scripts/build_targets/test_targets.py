@@ -23,7 +23,7 @@ from scripts.build_hold import build_hold
 from scripts.build_hold import owning_session as session_owner
 from scripts.buildlog import repository
 from scripts.mac_test import mac_test
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.lib import process_start as process_identity
 
 from scripts.mac_test import claim_state, eligibility, offload
@@ -329,6 +329,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
         )
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)})))
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
@@ -345,9 +346,8 @@ class EligibilityTests(IsolatedTargetTest):
         ):
             with self.subTest(settings=settings, routing=routing):
                 _ = write_config_fixture(self.settings, settings, template="mac_test")
-                if "linux_only.other=" in settings:
-                    _ = self.settings.write_text("\n".join(line for line in self.settings.read_text().splitlines()
-                        if not line.startswith("linux_only.hana=")) + "\n")
+                _ = write_config_fixture(conf.path("build_targets"),
+                                         f"lanes.mac.hana={0 if 'linux_only.other=' in settings else 1}\n")
                 self.assertEqual(targets.target_eligibility(self.root, "hana", routing),
                                  (expected, targets.EligibleTarget(local)))
 
@@ -380,6 +380,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=alternate.conf\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
         )
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             results = targets.target_eligibility(self.root, "hana", targets.AnyEligibleTarget())
@@ -740,7 +741,8 @@ class TargetStateTests(IsolatedTargetTest):
 class ReservationTests(IsolatedTargetTest):
     def test_takeover_retry_publishes_its_session_after_an_interrupted_publication(self) -> None:
         _ = self.write_config(
-            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.settings, "host=test-mac\nlinux_only.hana=\n", template="mac_test")
         args = build_targets.CliArguments()
         args.target, args.kind, args.package = "mac", "test", "sample"
@@ -777,7 +779,7 @@ class ReservationTests(IsolatedTargetTest):
                         mock.patch.object(process_identity, "process_start", side_effect=process_start), \
                         mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.WHOLE_MAC), \
                         mock.patch.object(claim_state, "mac_repository_identity", return_value=claim_state.ResolvedMacMirror(
-                            "fixture-hana", "hana", "hana.json", "hana", str(self.root))), \
+                            "fixture.invalid/hana", "hana", "hana.json", "hana", str(self.root))), \
                         mock.patch.object(repository, "repository_key", return_value="https://fixture.invalid/hana"), \
                         mock.patch.object(offload.ProcessController, "capture", return_value=offload.CommandOutput(0, "", "")):
                     with mock.patch.object(atomic_file, "write_text_atomic", side_effect=interrupted_write):

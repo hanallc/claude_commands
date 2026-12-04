@@ -1051,6 +1051,8 @@ The Hana lane needs a CPU machine and has a Spot cap of 0.25 USD per hour.
 The Hana GPU test lane needs a GPU machine and has the same cap.
 A GPU test counts in both lanes.
 The cap and kind use the `cap` and `needs` keys beside each lane.
+`hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` set caps for individual types.
+When a map is present, the lane uses only types in the map and applies the lower cap.
 
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.

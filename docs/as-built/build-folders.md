@@ -341,8 +341,28 @@ The command uses its assigned copy number under `~/build/hana/aws-hana`.
 Each copy keeps its Cargo output under `target`.
 The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
 
-`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
+It uses the repository name in each push URL to find the configured main checkout.
+It submits one sweep with `--repo <main checkout>` if that checkout's effective origin URL names the same destination.
+Local paths and file URLs without a host must resolve to the same path.
+All other URLs must match exactly.
+The helper also checks pushes from standalone clones and pushes to `main` when the default branch has another name.
+Retirement submits the same repository sweep after it confirms the primary checkout is gone.
+Both triggers assess the repository's build folders and registered worktrees.
+The borrower check can read Git metadata outside the repository.
+The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
+The nightly sweep uses both hosts and all managed repositories.
+With `removal.mode=report`, the sweep publishes the list and keeps every folder.
+The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
+A finished worktree with changes needs a person.
+A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
+Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
+In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
+The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
+Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
+Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.

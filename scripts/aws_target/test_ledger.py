@@ -25,7 +25,7 @@ from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitSco
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
-from scripts.buildlog import store
+from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 
@@ -758,6 +758,25 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(rows[0].state, ledger.GateTerminated)
         self.assertIsInstance(rows[1].state, ledger.GateLaunchPending)
 
+        at = self.start + 10
+        copy = ledger.GpuClosureCopy('copy', scope, 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(75_000_000_000, Decimal('1.50')), at, COUNTED_IN_DAILY_LIMIT)
+        with self.book.gpu_input_uploads(lambda: at):
+            admitted = self.book.reserve_gpu_closure_copy(self.settings, copy)
+            self.assertEqual(admitted, copy)
+            for state in ('pending', 'complete'):
+                with self.subTest(copy=state):
+                    proposed = replace(next_box, at=at, usd_per_hour=limit / 6)
+                    self.assertEqual(self.book.reserve_gate(self.settings, proposed),
+                                     ledger.GateCapReached('gpu_size_trial_limit_usd'))
+                    _ = self.book.complete_gpu_closure_copy(copy.identity, at)
+        charge, = self.book.read_snapshot().gpu_closure_copies
+        self.assertEqual(charge, replace(copy, state=ledger.GpuClosureCopyCompleted(at)))
+        days = self.book.spend_days(config.read_settings(self.settings), at + 1)
+        day = next(row for row in days if row.day == datetime.fromtimestamp(at, UTC).date().isoformat())
+        transfer, = (row for row in day.groups if row.group == 'data transfer')
+        self.assertEqual(transfer.usd, copy.transfer.usd)
+
     def test_gpu_trial_reserves_the_cap_and_reprices_the_closed_box(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
@@ -807,7 +826,62 @@ class LedgerTests(CostFixture):
         request = ledger.GateReservation('gpu-daily', self.start, self.start + 3600, limit / 2, Decimal(0),
             mode='gpu-size-trial', region='us-east-2', trial=ledger.GateTrialBudget('trial', limit))
         self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', limit), 'gpu-bucket', 'closure.export',
+            ledger.GpuBundleTransfer(150_000_000_000, limit / 2), self.start, COUNTED_IN_DAILY_LIMIT)
+        for cap, daily, monthly in (('daily_limit', limit / 3, limit), ('monthly_limit', limit, limit / 3)):
+            with self.subTest(cap=cap):
+                self.costs({'daily_limit_usd': str(daily), 'monthly_limit_usd': str(monthly)})
+                self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, copy), ledger.GateCapReached(cap))
+                self.assertEqual(self.book.read_snapshot().gpu_closure_copies, [])
+
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '.30', 'monthly_limit_usd': '2', 'cost_explorer_read_usd': '0'})
+        self.observe(self.start + 1, 'terminated')
+        self.book.record_inventory(ledger.ResourceInventory(self.start + 1, (), 'fixture', builder_removed=True))
+        midnight = instant('2026-02-01T00:00:00+00:00')
+        crossing = replace(copy, reserved_at=midnight - 1, transfer=ledger.GpuBundleTransfer(10**10, Decimal('.20')))
+        competing = ledger.GateReservation('new-month', midnight + 1, midnight + 3601, Decimal('.15'), Decimal(0))
+        with self.book.gpu_input_uploads(lambda: midnight - 1):
+            self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, crossing), crossing)
+            for cap, daily, monthly in (('daily_limit', '.30', '2'), ('monthly_limit', '2', '.30')):
+                with self.subTest(crossing_month=cap):
+                    self.costs({'daily_limit_usd': daily, 'monthly_limit_usd': monthly})
+                    self.assertEqual(self.book.reserve_gate(self.settings, competing), ledger.GateCapReached(cap))
+                    for window in ('day', 'month'):
+                        exposure = self.book.accrued_cost(self.settings, midnight + 1, window=window)
+                        self.assertEqual(exposure.reserves, crossing.transfer.usd)
+            _ = self.book.complete_gpu_closure_copy(crossing.identity, midnight + 2)
+        self.assertEqual(self.book.reserve_gate(self.settings, replace(competing, at=midnight + 3)),
+                         ledger.GateCapReached('monthly_limit'))
+        costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), midnight + 3)
+        charge, = (row for row in costs.intervals if row.kind == 'transfer')
+        self.assertEqual((charge.start, charge.usd), (midnight + 2, crossing.transfer.usd))
         self.assertEqual(self.book.read_snapshot().gate_reservations, [])
+
+        day = 86400
+        for name, progress, expected in (('before first part', 0, None),
+                                         ('lost part reply', 2_500_000_000, Decimal('.05'))):
+            with self.subTest(abandoned_copy=name):
+                abandoned = replace(crossing, copy_id=name, reserved_at=midnight + day)
+                later = midnight + 36 * day
+                booking = replace(competing, attempt=name, at=later, expires=later + 3600)
+                self.costs({'monthly_limit_usd': '2'})
+                with self.book.gpu_input_uploads(lambda: abandoned.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, abandoned), abandoned)
+                    if progress:
+                        self.book.start_gpu_closure_copy_part(abandoned.identity, progress, abandoned.reserved_at + 1)
+                    self.costs({'monthly_limit_usd': '.30'})
+                    self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+                self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                charges = [row for row in self.book.read_snapshot().gpu_closure_copies if row.identity == abandoned.identity]
+                if expected is None:
+                    self.assertEqual(charges, [])
+                else:
+                    archived, = charges
+                    self.assertEqual(archived.transfer, ledger.GpuBundleTransfer(progress, expected))
+                    interval, = archived.charge(later, reserve=False)
+                    self.assertEqual((interval.start, interval.usd), (abandoned.reserved_at + 1, expected))
+                self.book.resolve_gate(booking.attempt, ledger.GateAbsent(later))
 
     def test_a_refused_gate_booking_sends_one_limit_notice_each_day(self) -> None:
         self.inventory(self.start)
@@ -919,13 +993,16 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.estimate(self.start + 3600).monthly.usd, Decimal("0.625"))
 
     def test_daily_spend_preserves_provisional_bill_state(self) -> None:
+        aws_state = self.root / 'aws'
+        self.book = ledger.CostLedger(aws_state)
         # One read settles each fixture bill, so the spend days show it as the bill.
         self.replace('cost_explorer_unchanged_reads', '1')
         self.inventory(self.start - 86400)
         self.observe(self.start - 86400, 'stopped')
+        self.observe(self.start - 60, 'stopped')
         reading = ledger.ChargeRead('2026-01-14', self.start, self.start - 86400, self.start,
             Decimal(1), Decimal(0), Decimal(0), (ledger.UsageTypeCost('storage', Decimal(1)),))
-        directory = self.state / 'charges'
+        directory = aws_state / 'charges'
         directory.mkdir()
         for provisional in (True, False):
             with self.subTest(provisional=provisional):
@@ -936,6 +1013,66 @@ class LedgerTests(CostFixture):
                 self.assertEqual(days['2026-01-14'].source, 'AWS bill')
                 self.assertFalse(days['2026-01-15'].provisional_bill)
                 self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
+
+        old_copy = ledger.GpuClosureCopy('old', ledger.GateTrialBudget('old', Decimal('6')), 'frankfurt', 'closure',
+            ledger.GpuBundleTransfer(10**10, Decimal('.20')), self.start - 20, COUNTED_IN_DAILY_LIMIT,
+            route=ledger.GpuClosureCopyRoute('us-east-2', 'eu-central-1'))
+        gate = ledger.GateReservation('active', self.start, self.start + 3600, Decimal(0), Decimal(0))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, gate), ledger.GateReserved)
+        new_copy = replace(old_copy, copy_id='new', trial=ledger.GateTrialBudget('new', Decimal('6')),
+                           reserved_at=self.start + 140)
+        settings = config.read_settings(self.settings)
+        cases = (('legacy', (), -10, Decimal('.20'), Decimal(0)),
+                 ('recovered after midnight', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
+                 ('abandoned after transfer', ((10**10, -10, -9),), 10, Decimal('.20'), Decimal(0)),
+                 ('parts on both days', ((5 * 10**9, -10, -9), (10**10, -5, 5)), 10, Decimal('.10'), Decimal('.10')))
+        for timing, parts, settle_offset, billed, today in cases:
+            with self.subTest(timing=timing):
+                with self.book.gpu_input_uploads(lambda: old_copy.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, old_copy), old_copy)
+                    for end_byte, requested, finished in parts:
+                        self.book.start_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + requested)
+                        self.book.finish_gpu_closure_copy_part(old_copy.identity, end_byte, self.start + finished)
+                if timing == 'abandoned after transfer':
+                    usage = (ledger.UsageTypeCost('USE2-EUC1-AWS-Out-Bytes', billed),)
+                    _ = (directory / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(
+                        replace(reading, actual_usd=billed, usage_types=usage))))
+                    saved = self.book.path.read_bytes()
+                    now = self.start + 120
+                    with mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(self.root)}):
+                        page = {day['day']: day for day in aws_costs.read_saved_costs(now)['days']}
+                    self.assertEqual(page['2026-01-14']['amount_usd'], '0.20')
+                    self.assertEqual(page['2026-01-15']['amount_usd'], '0.00')
+                    cli = next(day for day in self.book.spend_days(settings, now) if day.day == '2026-01-15')
+                    transfer, = (row.usd for row in cli.groups if row.group == 'data transfer')
+                    self.assertEqual(transfer, Decimal('0.00'))
+                    pending, = self.book.read_snapshot().gpu_closure_copies
+                    self.assertIsInstance(pending.state, ledger.GpuClosureCopyPending)
+                    self.assertEqual(self.book.path.read_bytes(), saved)
+                original = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + settle_offset)
+                _ = self.book.complete_gpu_closure_copy(old_copy.identity, self.start + 120)
+                copies = self.book.read_snapshot().gpu_closure_copies
+                self.assertEqual(copies, [original])
+                self.assertEqual(ledger.period_cost(tuple(original.charge(self.start + 120, reserve=False)),
+                                                   self.start, self.start + 120), today)
+
+                with self.book.gpu_input_uploads(lambda: new_copy.reserved_at):
+                    self.assertEqual(self.book.reserve_gpu_closure_copy(self.settings, new_copy), new_copy)
+                    self.book.start_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 141)
+                    self.book.finish_gpu_closure_copy_part(new_copy.identity, new_copy.transfer.size_bytes, self.start + 145)
+                    _ = self.book.complete_gpu_closure_copy(new_copy.identity, self.start + 150)
+                for unrelated in (Decimal(0), Decimal('.07')):
+                    usage = (ledger.UsageTypeCost('USE2-EUC1-AWS-Out-Bytes', billed),
+                             ledger.UsageTypeCost('USE2-DataTransfer-Out-Bytes', unrelated))
+                    _ = (directory / '2026-01-14.json').write_text(json.dumps(
+                        ledger.charge_record(replace(reading, actual_usd=billed + unrelated, usage_types=usage))))
+                    for case, offset, expected in (('reuse', 120, Decimal(0)), ('new copy', 180, Decimal('.20'))):
+                        with self.subTest(estimate=case, unrelated=unrelated):
+                            day = next(row for row in self.book.spend_days(settings, self.start + offset) if row.day == '2026-01-15')
+                            transfer, = (row.usd for row in day.groups if row.group == 'data transfer')
+                            self.assertEqual(transfer, today + expected + unrelated)
+                with self.book.transaction() as state:
+                    state.gpu_closure_copies.clear()
 
     def rate_bill(self, day: str, rate: str) -> ledger.ChargeRead:
         start = instant(day + 'T00:00:00+00:00')

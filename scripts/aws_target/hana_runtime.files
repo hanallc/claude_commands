@@ -2,6 +2,7 @@ scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
 scripts/alerts/switch.py
 scripts/aws_target/__init__.py
+scripts/aws_target/config.py
 scripts/aws_target/gate_pin.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
@@ -10,6 +11,7 @@ scripts/aws_target/hana_result.py
 scripts/aws_target/hana_runner.py
 scripts/aws_target/hana_runner_entry.py
 scripts/aws_target/hana_source.py
+scripts/aws_target/machines.py
 scripts/build_hold/override_guard.py
 scripts/build_hold/owning_session.py
 scripts/build_hold/shared_state_defaults.py
@@ -86,6 +88,7 @@ scripts/lib/process_start.py
 scripts/lib/process_stat.py
 scripts/lib/process_stop.py
 scripts/lib/python_startup/sitecustomize.py
+scripts/lib/registry_rows.py
 scripts/lib/release_waiter.py
 scripts/lib/removal_guard.py
 scripts/lib/scratch.py

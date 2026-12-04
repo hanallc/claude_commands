@@ -21,4 +21,5 @@ scripts/lib/conf_reads.py
 scripts/lib/display_text.py
 scripts/lib/proc_text.py
 scripts/lib/process_stat.py
+scripts/lib/registry_rows.py
 scripts/mac_test/mirror_root.py

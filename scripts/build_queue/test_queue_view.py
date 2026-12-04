@@ -768,6 +768,8 @@ class QueueViewTests(QueueViewFixtureTests):
     def test_service_queries_keep_repository_and_step_separate_after_admission(self) -> None:
         for repository in ("hana", "repository nextest"):
             with self.subTest(repository=repository), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                         f"lanes.natedev.{repository}=unlimited\n")
                 fixture.free(0)
                 fixture.hold_starts()
                 original = fixture.request(step="nextest")

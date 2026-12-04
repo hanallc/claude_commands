@@ -41,7 +41,7 @@ def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.Scale
 
     try:
         if not target_config.target_enabled(registry, target.name, missing=conf.UseConfiguredValue.CURRENT):
-            return "off"
+            return target_config.CLOUD_GATE_OFF_REASON
     except conf.Unusable as error:
         return str(error)
     switch = cloud_gate_launch_switch(registry, target.name)

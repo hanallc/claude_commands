@@ -149,12 +149,21 @@ HistoryAppendStop = Literal["before newline", "inside UTF-8"]
 HISTORY_APPEND_STOPS: tuple[HistoryAppendStop, ...] = ("before newline", "inside UTF-8")
 
 
-def sample_anon_once(sidecar: Path, maximum: Path) -> subprocess.CompletedProcess[str]:
+def sample_anon_once(sidecar: Path, maximum: Path, *phase_args: str,
+                     proc: Path | None = None) -> subprocess.CompletedProcess[str]:
     program = INVOKE.read_text().split("buildlog_sample_anon() {", 1)[1].split("\n}\n", 1)[0]
-    return subprocess.run(["bash", "-c", "buildlog_sample_anon() {" + program +
-        '\n}\nbuildlog_wait_sample_tick() { return 1; }\nbuildlog_sample_anon "$1" "$2" "$$"',
-        "sampler-test", str(sidecar), str(maximum)], env=verify_test_environment(), capture_output=True, text=True,
-        timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+    environment = verify_test_environment()
+    if proc is not None:
+        environment["BUILDLOG_PROC"] = str(proc)
+    shell = "buildlog_sample_anon() {" + program + r'''
+}
+buildlog_wait_sample_tick() { return 1; }
+buildlog_memory_python() { "$PYTHON" "$@"; }
+buildlog_sample_anon "$1" "$2" "$$" "${@:3}"
+'''
+    environment.update(OSTYPE="linux-gnu", PYTHON=sys.executable, BUILDLOG_RECORD=str(Path(buildlog_record.__file__)))
+    return subprocess.run(["bash", "-c", shell, "sampler-test", str(sidecar), str(maximum), *phase_args],
+        env=environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
 
 
 def buildlog_rows(root: Path) -> list[dict[str, object]]:
@@ -2342,6 +2351,44 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         assert isinstance(phase, admission_records.TestPhaseStarted)
         self.assertEqual(phase.need, self.phase_need)
         self.assertEqual(phase.peak_so_far, 5 * GIB)
+
+    def test_nextest_build_layout_selects_test_need_after_listing(self) -> None:
+        path = self.running(100, 12, fields={"reservation_id": "nextest-grant",
+                            "test_phase_need": gate.test_phase_need_record(self.phase_need)})
+        row = gate.read_reservation(path)
+        sidecar = Path(row["sidecar"])
+        scope = Path(sidecar.read_text())
+        write_scope(scope, members=(100, 101), current=3 * GIB, anonymous=3 * GIB)
+        _ = (scope / "cgroup.procs").write_text("100\n101\n")
+        proc = self.root / "proc"
+        wrapper = self.root / "target/nextest-hang-wrapper"
+        executable = self.root / "target/debug/build/hana/32f75b44e321593b/out/hana-32f75b44e321593b"
+        for pid, program in ((100, wrapper), (101, executable)):
+            process = proc / str(pid)
+            process.mkdir(parents=True)
+            (process / "exe").symlink_to(program)
+        _ = (proc / "100/cmdline").write_bytes(os.fsencode(wrapper) + b"\0" + os.fsencode(executable) + b"\0")
+        phase = gate.test_phase_path(row)
+        assert isinstance(phase, Path)
+        profile = progress.ProgressProfile((progress.PhaseProfile("test:1", (4 * GIB,) * 20),))
+        policy = admission_policy_fixture()
+        for args, need, counter, adjusted_need in (
+            (b"--list\0--format\0terse\0", 12 * GIB, progress.NoCounter(), 12 * GIB),
+            (b"--exact\0test_name\0--nocapture\0", math.ceil(3 * GIB * 1.2),
+             progress.ProgressCounter("test:1", 0, 100), math.ceil(4 * GIB * 1.2)),
+        ):
+            with self.subTest(args=args):
+                _ = (proc / "101/cmdline").write_bytes(os.fsencode(executable) + b"\0" + args)
+                result = sample_anon_once(sidecar, path.with_suffix(".max"), str(phase),
+                                          json.dumps(gate.sampling_context(row)),
+                                          "cargo", "nextest", "run", "--test-threads", "8", proc=proc)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reading = self.memory(path)
+                assert isinstance(reading, admission_records.MeasuredMemory)
+                self.assertEqual(gate.reservation_need(row, reading), need)
+                adjusted = gate.progress_memory(row, reading, gate.AttributedStepUse(reading.anonymous, True),
+                                                counter, profile, policy)
+                self.assertEqual(gate.reservation_need(row, adjusted), adjusted_need)
 
     def test_full_step_need_remains_before_tests_or_without_history_or_an_observed_window(self) -> None:
         for missing in ("before tests", "stored need", "window"):

@@ -240,6 +240,10 @@ class BuildLimitsTests(unittest.TestCase):
 
     def test_mac_only_verify_wait_uses_the_machine_that_holds_the_run(self) -> None:
         base = head_reading()
+        explanation = base.explanation
+        policy = explanation.policy
+        base = replace(base, explanation=replace(explanation, policy=replace(policy,
+            repository_runs=replace(policy.repository_runs, by_machine_and_repository={"natedev.hana": 2}))))
         reason = records.RunLimitWait(2, 2, "hana", "natedev")
         step = replace(base.view.waiting[0], project="hana", route=target_config.MAC_ONLY, reason=reason,
                        verify=records.VerifyCall("test", "fixture", 1, 1))

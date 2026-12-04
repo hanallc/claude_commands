@@ -45,6 +45,7 @@ class PlacementFixture(AdmissionFixture):
     def __init__(self, *, private_child_starts: bool = False) -> None:
         self.provider_evidence: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         super().__init__(private_child_starts=private_child_starts)
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac.other=1\n")
 
     @override
     def read_provider(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:

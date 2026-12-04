@@ -80,7 +80,9 @@ class MacRunTests(unittest.TestCase):
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "lanes.mac-linux.checkout=1\nlanes.mac-linux.hana=1\nlanes.mac.checkout=1\n"
-            + "lanes.mac.hana.slot-2=1\nlanes.mac.project=1\nlanes.mac.other=1\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "lanes.mac.hana.slot-2=1\nlanes.mac.project=1\nlanes.mac.other=1\n"
+            + "lanes.mac.empty=1\nlanes.mac.unrelated=1\nlanes.mac.source-b=1\nlanes.mac.metadata=1\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "mac_test.conf", "host=fixture-mac\n")
         copies_config = self.root / "copies.conf"
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
@@ -388,8 +390,7 @@ sys.exit(71)
     def test_refused_claim_cleanup_uses_the_mirror_that_ran(self) -> None:
         config = self.root / "mac_test.conf"
         mirror_root = ".local/state/mac-test/test-mirror"
-        with config.open("a") as settings:
-            _ = settings.write(f"mirror_root=~/{mirror_root}\n")
+        _ = write_config_fixture(config, f"mirror_root=~/{mirror_root}\n")
         old = self.native_claim(self.checkout)
         old.remote = "fixture-mac"
         self.assertEqual(mac_test.command_claim(old, self.paths, watch_claim=False), 0)
@@ -1869,7 +1870,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
                                            1, 1, 1, "1", {"linux_only.checkout": ""})
         target_settings = conf.ConfigRead(self.root / "mac_test.conf", self.root / "mac_test.conf",
-                                          conf.settings("linux_only.checkout=\n"), False)
+                                          conf.settings("host=fixture-mac\nlinux_only.checkout=\n"), False)
         for assigned in (True, False):
             with self.subTest(assigned=assigned):
                 git = ["git", "-C", str(self.checkout), "remote", "set-url", "origin"]
