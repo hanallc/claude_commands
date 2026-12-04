@@ -730,7 +730,7 @@ Use `accounts.py next` for workers, holds, and changes to later entries.
 accounts.py next add units 1 claude4 --hold-minutes 30
 accounts.py next add units 1 claude2 --hold-minutes 30
 accounts.py next add showrunners 1 claude4 --hold-minutes 30
-accounts.py next add showrunners 1 claude2 --else claude4
+accounts.py next add showrunners 0 claude2 --else claude4
 accounts.py next add workers 1 codex2
 accounts.py next add workers 1 claude
 accounts.py next list
@@ -748,7 +748,9 @@ Selected Claude groups show their first target, or `none` when the group has no 
 Press the arrow button on a selected Claude group line to choose its next account.
 The menu marks the current target.
 Choose **No next move** to remove the first entry and show the next queued target, or `none`.
-The choice replaces the group's first entry, or adds one, at `next_move_percent` from `config/accounts.conf` (1%) with no hold.
+The choice replaces the group's first entry or adds one.
+For a new entry, the dialog reads `next_move_percent` from `config/accounts.conf`.
+The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
 Codex workers have no button; edit their moves from the command line.
 Other lines show a gray minus icon.
@@ -760,7 +762,7 @@ A later pass can then process the next entry.
 Later Claude entries keep no hold during that wait.
 Use `--else claude4` to try claude4 when the first target cannot run.
 Repeat `--else` to add more targets in order.
-The list shows `showrunners 1: at 1% → claude2, else claude4`.
+The list shows `showrunners 1: at 0% → claude2, else claude4`.
 The move uses the first target with room and records the entry as done.
 A due first entry stays queued when none of its targets can run.
 It tells showrunners once when the blocking reason changes.
@@ -785,7 +787,8 @@ The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.
 The hold uses the 40-minute default when no positive rate is available.
 One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
-The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.
+The list can show `showrunners 1: at 0% → claude2, hold half a point (≈30 min)`.
+With no pace history, it shows `hold half a point (40 min default: no pace history)`.
 The Mac uses the list that natedev renders from its selection and readings.
 `next-read` returns JSON.
 

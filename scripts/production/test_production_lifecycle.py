@@ -52,7 +52,7 @@ from scripts.production.production_lifecycle_test_support import LifecycleFixtur
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.lib import conf, land_main, origin_deletion
+from scripts.lib import conf, finished_output, land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -741,6 +741,33 @@ class LifecycleTests(LifecycleFixture):
         self.assertTrue(self.log.read_text().startswith("# Production log — example"))
         common_dir = Path(self.git("rev-parse", "--git-common-dir"))
         self.assertIn("production.log", (self.checkout / common_dir / "info/exclude").read_text())
+
+    def test_legacy_open_and_wrap_submit_sweeps_after_main_pushes(self) -> None:
+        submitted: list[str] = []
+
+        def record_submission(source: Path) -> None:
+            self.assertEqual(source, self.checkout)
+            submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
+
+        with mock.patch.object(finished_output, "submit_unused_folder_sweep", side_effect=record_submission):
+            with self.subTest(action="open"):
+                self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
+                _ = self.git("commit", "-am", "Use main for the fixture production")
+                result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
+                self.assert_step(result, "ok")
+                self.assertEqual(submitted, [self.git("rev-parse", "HEAD")])
+                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main")
+            with self.subTest(action="wrap"):
+                submitted.clear()
+                self.running()
+                _ = self.git("switch", "main")
+                _ = self.git("merge", "--ff-only", "production")
+                self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
+                _ = self.git("commit", "-am", "Wrap a production that uses main")
+                before_wrap = self.git("rev-parse", "HEAD")
+                result = self.run_lifecycle("wrap", "--no-ci")
+                self.assert_step(result, "ok")
+                self.assertEqual(submitted, [before_wrap, self.git("rev-parse", "HEAD")])
 
     def test_open_needs_no_session_name(self) -> None:
         snapshot = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture"
