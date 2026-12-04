@@ -262,6 +262,18 @@ Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 `[producers]` in `config/models.conf` selects each producer's family, model, and effort.
 `[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
+The Roles table shows each role's compaction point in whole thousands of tokens.
+The tooltip shows the exact window and compaction point.
+The pencil opens the max context editor.
+The stepper moves in 25k steps from 200k to 950k.
+The edit tooltip shows the exact window that Save writes and the compaction point it gives.
+Save adds the token reserve to the displayed value and writes the role's window to the model registry.
+Save validates the complete section before it writes.
+The reply and the page cache use the window from the saved registry.
+A refresh uses one registry snapshot for the role windows and model aliases.
+If the registry read fails, the page shows the error and keeps the last good windows, including confirmed saves.
+A tab uses its previous window for a role only when the failed refresh supplies no window for that role.
+The change takes effect at the next session start.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.
 Status, launch, and preview reads never create a selection.
