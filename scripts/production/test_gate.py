@@ -1868,6 +1868,71 @@ gate.run_gate_suites = fail_suites
 
 
 @final
+class NightlyCheckoutTests(MergeGateFixture):
+    def test_nightly_runs_the_fetched_copy_or_reports_a_start_failure(self) -> None:
+        module = self.checkout / "scripts/production/nightly_fixture.py"
+        self.write(module, 'RESULT = "result from the fetched commit"\n')
+        self.write(self.checkout / "scripts/production/gate.py", dedent("""\
+            from scripts.production.nightly_fixture import RESULT
+
+            print(RESULT)
+            raise SystemExit(7)
+            """))
+        shim = self.checkout / "scripts/lib/py"
+        preamble = dedent(f"""\
+            from contextlib import contextmanager
+            from scripts.copies import copies
+            from scripts.production import showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            standing = copies.standing
+
+            @contextmanager
+            def change_source_after_copy(*args, **kwargs):
+                with standing(*args, **kwargs) as clone:
+                    Path({str(module)!r}).write_text('RESULT = "result from the promoted source"\\n')
+                    yield clone
+
+            copies.standing = change_source_after_copy
+            gate._sweep_nightly_build_folders = lambda: None
+            """)
+        for starts in (True, False):
+            with self.subTest(starts=starts):
+                shim.chmod(0o755 if starts else 0o644)
+                _ = self.commit(self.checkout, "Set up the nightly child")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                if starts:
+                    self.assertEqual(result.returncode, 7, output)
+                    self.assertIn("result from the fetched commit", output)
+                    self.assertNotIn("result from the promoted source", output)
+                    self.assertNotIn("Nightly notice:", output)
+                else:
+                    self.assertEqual(result.returncode, 1, output)
+                    self.assertIn("Permission denied", output)
+                    self.assertEqual(output.count("Nightly notice:"), 1, output)
+
+    def test_nightly_child_refuses_a_different_head(self) -> None:
+        preamble = dedent(f"""\
+            from scripts.production import showrunners
+
+            showrunners.NOTIFIER_STATE_DIR = Path(os.environ["NOTIFIER_STATE_DIR"])
+            showrunners.SHOWRUNNER_STATE_DIR = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+            gate.__file__ = {str(self.checkout / "scripts/production/gate.py")!r}
+            gate._sweep_nightly_build_folders = lambda: None
+            """)
+        result = self.run_gate("--nightly", "--checkout", str(self.unit),
+                               "--nightly-copy-commit", self.checkpoint, forked=True, preamble=preamble)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f"Nightly checkout HEAD is {self.base}, expected {self.checkpoint}", output)
+        self.assertEqual(output.count("Nightly notice:"), 1, output)
+        self.assertEqual(self.module_events(), [])
+
+
+@final
 class GateRecoveryTests(MergeGateFixture):
     def test_recovery_skips_record_removed_during_owner_check(self) -> None:
         directory = self.root / "recovery"

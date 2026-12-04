@@ -657,19 +657,37 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
 
     def test_nightly_skips_the_sweep_on_sigterm(self) -> None:
         sweep_started = self.state / "nightly-sweep"
-        preamble = f"""from contextlib import nullcontext
+        for stage in ("fetch", "child"):
+            with self.subTest(stage=stage):
+                preamble = f"""from contextlib import nullcontext
 
-def terminate_nightly(*args):
+def terminate_nightly(*args, **kwargs):
     signal.raise_signal(signal.SIGTERM)
     raise AssertionError("the nightly continued after SIGTERM")
 
 gate.scratch.copy_lock = lambda checkout: nullcontext()
-gate.nightly = terminate_nightly
 gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
 """
-        result = self.run_gate("--nightly", forked=True, preamble=preamble)
-        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
-        self.assertFalse(sweep_started.exists())
+                if stage == "fetch":
+                    preamble += """
+def fetch(repo, action, *args):
+    if action == "fetch":
+        terminate_nightly()
+    return ""
+
+gate.nightly_git = fetch
+"""
+                    arguments = ("--nightly",)
+                else:
+                    preamble += f"""
+gate.__file__ = {str(self.checkout / "scripts/production/gate.py")!r}
+gate.nightly_owner = lambda args: "fixture"
+gate.run_gate_suites = terminate_nightly
+"""
+                    arguments = ("--nightly", "--nightly-copy-commit", self.base)
+                result = self.run_gate(*arguments, own_process=True, preamble=preamble)
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+                self.assertFalse(sweep_started.exists())
 
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:

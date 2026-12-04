@@ -77,6 +77,65 @@ def install_test_runner(checkout: Path) -> Path:
     return checkout / "scripts/test_times/module_run.py"
 
 
+def write_nightly_child_fixture(checkout: Path) -> None:
+    """Create the two entry paths that the launcher checks."""
+    for name in ("scripts/lib/py", "scripts/production/gate.py"):
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            _ = path.write_text("raise SystemExit('Use the nightly fixture process boundary')\n")
+
+
+def run_nightly_child_fixture(arguments: Sequence[str], checkout: Path) -> int:
+    """Run the child command with its fixture checkout."""
+    with nightly_child_checkout(checkout):
+        return gate.main(arguments)
+
+
+@contextlib.contextmanager
+def nightly_child_checkout(checkout: Path) -> Generator[None]:
+    """Supply the checkout that would contain the child entry script."""
+    run = gate.nightly
+
+    def nightly(args: gate.GateArguments, entry_checkout: Path) -> int:
+        del entry_checkout
+        return run(args, checkout)
+
+    with mock.patch.object(gate, "nightly", side_effect=nightly):
+        yield
+
+
+@dataclass
+class NightlyFixtureProcess:
+    run: Callable[[], int]
+    returncode: int | None = None
+    stdin: None = None
+    stdout: None = None
+    stderr: None = None
+
+    def wait(self, *, timeout: float | None = None) -> int:
+        del timeout
+        if self.returncode is None:
+            self.returncode = 1
+            self.returncode = self.run()
+        return self.returncode
+
+
+@contextlib.contextmanager
+def nightly_child_process(run: Callable[[Sequence[str], Path], int] = run_nightly_child_fixture) -> Generator[None]:
+    """Substitute only the process that the nightly launcher starts."""
+    popen = cast(Callable[..., object], subprocess.Popen)
+
+    def start(command: Sequence[str], *arguments: object, **options: object) -> object:
+        if "--nightly-copy-commit" not in command:
+            return popen(command, *arguments, **options)
+        checkout = cast(Path, options["cwd"])
+        return NightlyFixtureProcess(lambda: run(command[2:], checkout))
+
+    with mock.patch.object(subprocess, "Popen", side_effect=start):
+        yield
+
+
 # The fake tools on PATH are Bash: a Python start for each call cost about 60 ms.
 TOOL_STUB = r'''#!__BASH__
 quote() {
@@ -735,6 +794,7 @@ class MergeGateFixture(unittest.TestCase):
         shim = self.checkout / "scripts/lib/py"
         shim.parent.mkdir(parents=True, exist_ok=True)
         _ = shutil.copy2(SCRIPT.parents[1] / "lib/py", shim)
+        write_nightly_child_fixture(self.checkout)
         for suite in self.suites:
             self.write(self.checkout / "scripts" / suite / "test_first.py", SUITE_MODULE)
         if "lib" in self.suites:
