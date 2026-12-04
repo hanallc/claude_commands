@@ -31,25 +31,23 @@ class MacProcessExecutable:
 
 
 @dataclass(frozen=True)
-class MacProcessParentAndUser:
-    parent_pid: int
-    effective_uid: int
+class MacProcessUniqueIds:
+    unique_id: int
+    original_parent_unique_id: int
 
 
-# struct proc_bsdinfo has 136 bytes. Read pbi_pid, pbi_ppid, and pbi_uid.
-_BSD_PROCESS_IDS = Struct("=12xIII112x")
+# struct proc_uniqidentifierinfo has 56 bytes. Read p_uniqueid and p_puniqueid.
+_PROCESS_UNIQUE_IDS = Struct("=16xQQ24x")
 
 
-def mac_process_parent_and_user(pid: int) -> MacProcessParentAndUser:
-    """Read the parent PID and effective UID from one process record."""
+def mac_process_unique_ids(pid: int) -> MacProcessUniqueIds:
+    """Read the unique IDs of a process and its original parent."""
     library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     read_info = cast(Callable[[int, int, ctypes.c_uint64, object, int], int], library.proc_pidinfo)
-    size = _BSD_PROCESS_IDS.size
+    size = _PROCESS_UNIQUE_IDS.size
     buffer = ctypes.create_string_buffer(size)
     _ = ctypes.set_errno(0)
-    if read_info(pid, 3, ctypes.c_uint64(0), buffer, size) != size:  # PROC_PIDTBSDINFO
-        raise OSError(ctypes.get_errno(), "cannot read the macOS process record")
-    read_pid, parent_pid, effective_uid = cast(tuple[int, int, int], _BSD_PROCESS_IDS.unpack(buffer))
-    if read_pid != pid:
-        raise OSError("cannot verify the macOS process record")
-    return MacProcessParentAndUser(parent_pid, effective_uid)
+    if read_info(pid, 17, ctypes.c_uint64(0), buffer, size) != size:  # PROC_PIDUNIQIDENTIFIERINFO
+        raise OSError(ctypes.get_errno(), "cannot read the macOS process unique IDs")
+    unique_id, original_parent_unique_id = cast(tuple[int, int], _PROCESS_UNIQUE_IDS.unpack(buffer))
+    return MacProcessUniqueIds(unique_id, original_parent_unique_id)

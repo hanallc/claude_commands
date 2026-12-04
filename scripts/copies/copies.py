@@ -2966,26 +2966,20 @@ def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
 
 class _MacMirrorHolder(Enum):
     KEEP = auto()
-    SYSTEM_SESSION = auto()
+    LAUNCHD_SYSTEM_PROCESS = auto()
 
 
 def _mac_mirror_holder(pid: int) -> _MacMirrorHolder:
-    """Identify a system process that launchd started outside the SSH session."""
-    from scripts.lib.mac_process_executable import MacProcessExecutable, mac_process_parent_and_user
+    """Identify a system process that launchd created."""
+    from scripts.lib.mac_process_executable import MacProcessExecutable, mac_process_unique_ids
 
     try:
-        launchd_session = os.getsid(1)
-        if os.getsid(0) == launchd_session:
-            return _MacMirrorHolder.KEEP
-        session = os.getsid(pid)
         if not MacProcessExecutable()(pid).startswith("/System/"):
             return _MacMirrorHolder.KEEP
-        process = mac_process_parent_and_user(pid)
-        if process.parent_pid != 1 or os.getsid(pid) != session:
-            return _MacMirrorHolder.KEEP
-        # Reparenting keeps the SSH session. A new session keeps the receiver's UID.
-        if session == launchd_session or (session == pid and process.effective_uid != os.geteuid()):
-            return _MacMirrorHolder.SYSTEM_SESSION
+        launchd = mac_process_unique_ids(1)
+        holder = mac_process_unique_ids(pid)
+        if holder.original_parent_unique_id == launchd.unique_id:
+            return _MacMirrorHolder.LAUNCHD_SYSTEM_PROCESS
     except (AttributeError, OSError, OverflowError):
         pass
     return _MacMirrorHolder.KEEP
@@ -3013,7 +3007,7 @@ def _check_mirror_processes(tree: Path, *, ignore_system_processes: bool) -> Non
     names = tuple(f"pid {pid} {_mirror_process_name(pid, processes.uses.commands)} ({', '.join(sorted(uses))})"
                   for pid, uses in sorted(holders.items())
                   if not (ignore_system_processes and sys.platform == "darwin"
-                          and _mac_mirror_holder(pid) is _MacMirrorHolder.SYSTEM_SESSION))
+                          and _mac_mirror_holder(pid) is _MacMirrorHolder.LAUNCHD_SYSTEM_PROCESS))
     if names or _has_unreadable_mirror_group(tree, processes.unreadable_groups):
         raise MirrorClaimRefused(tree, check="mirror process check", processes="; ".join(names))
 

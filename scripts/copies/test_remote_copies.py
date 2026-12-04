@@ -1275,6 +1275,19 @@ signal.pause()
                 with self.subTest(status=status, behavior="mirror protection"):
                     self.assertEqual(copies.mirror_has_process(self.mirror, copies.scan_mirror_processes((self.mirror,))), status == 2)
 
+    def mac_identity_reader(self, records: dict[int, bytes]) -> Callable[
+        [int, int, ctypes.c_uint64, ctypes.Array[ctypes.c_char], int], int
+    ]:
+        def read_info(pid: int, flavor: int, _flags: ctypes.c_uint64,
+                      buffer: ctypes.Array[ctypes.c_char], size: int) -> int:
+            self.assertEqual(flavor, 17)
+            self.assertEqual(size, 56)
+            record = records[pid]
+            _ = ctypes.memmove(buffer, record, len(record))
+            return len(record)
+
+        return read_info
+
     def test_mac_mirror_launch_ignores_only_a_verified_system_executable(self) -> None:
         self.mirror.mkdir(parents=True)
         arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
@@ -1284,51 +1297,44 @@ signal.pause()
         lsof = tools / "lsof"
 
         path = b"/System/Library/mdworker"
-        receiver = 96903
+        launchd = 211
+        receiver = 314
         worker = 94721
+        complete = (56, 56)
         cases = (
-            ("mds_stores", 502, 502, 1, 308, path, receiver, "", False),
-            ("fseventsd", 363, 363, 1, 0, path, receiver, "", False),
-            ("mdworker_shared", worker, 1, 1, 501, path, receiver, "", False),
-            ("another SSH session", worker, 96908, 1, 501, path, receiver, "", True),
-            ("receiver SSH session", worker, receiver, 1, 501, path, receiver, "", True),
-            ("receiver UID and new session", worker, worker, 1, 501, path, receiver, "", True),
-            ("live parent", worker, 1, 388, 501, path, receiver, "", True),
-            ("non-system executable", worker, 1, 1, 501, b"/usr/bin/example", receiver, "", True),
-            ("receiver in launchd session", worker, 1, 1, 501, path, 1, "", True),
-            ("executable read fails", worker, 1, 1, 501, b"", receiver, "", True),
-            ("parent and UID read fails", worker, 1, 1, 501, path, receiver, "info", True),
-            ("launchd session read fails", worker, 1, 1, 501, path, receiver, "launchd", True),
-            ("receiver session read fails", worker, 1, 1, 501, path, receiver, "receiver", True),
-            ("writer session read fails", worker, 1, 1, 501, path, receiver, "writer", True),
+            ("mds_stores", 502, launchd, path, complete, False),
+            ("fseventsd", 363, launchd, path, complete, False),
+            ("mdworker_shared", worker, launchd, path, complete, False),
+            ("writer from another SSH run", worker, 96908, path, complete, True),
+            ("writer from the current SSH run", worker, receiver, path, complete, True),
+            ("SSH writer that starts a new session", worker, 96903, path, complete, True),
+            # The old rule exempted this adopted daemon with PPID 1, SID equal to its PID, and UID 0.
+            ("adopted daemon", worker, 1152, path, complete, True),
+            ("live parent other than launchd", worker, 388, path, complete, True),
+            ("non-system executable", worker, launchd, b"/usr/bin/example", complete, True),
+            ("parent unique ID equals launchd PID only", worker, 1, path, complete, True),
+            ("executable read fails", worker, launchd, b"", complete, True),
+            ("writer identity is short", worker, launchd, path, (56, 55), True),
+            ("launchd identity read fails", worker, launchd, path, (0, 56), True),
+            ("launchd identity is short", worker, launchd, path, (55, 56), True),
+            ("writer identity read fails", worker, launchd, path, (56, 0), True),
         )
         with (mock.patch.object(sys, "platform", "darwin"),
-              mock.patch.object(os, "geteuid", return_value=501),
               mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})):
-            for label, pid, session, parent, uid, executable, receiver_session, failed_read, keep in cases:
+            for label, pid, original_parent, executable, (launchd_size, holder_size), keep in cases:
                 fields = f"p{pid}\ncmdworker\nftxt\nn/System/Library/example\nftxt\nn{mapped_path}\n"
                 _ = lsof.write_text("#!/bin/sh\nprintf '%s' " + shlex.quote(fields) + "\n")
                 lsof.chmod(0o755)
-                sessions = {0: receiver_session, 1: 1, pid: session}
-                failed_pid = {"launchd": 1, "receiver": 0, "writer": pid}.get(failed_read, -1)
-                info = b"" if failed_read == "info" else struct.pack("=12xIII112x", pid, parent, uid)
-
-                def read_session(process: int) -> int:
-                    if process == failed_pid:
-                        raise ProcessLookupError(process)
-                    return sessions[process]
+                read_info = self.mac_identity_reader({
+                    1: struct.pack("=16xQQ24x", launchd, 0)[:launchd_size],
+                    pid: struct.pack("=16xQQ24x", pid + 5000, original_parent)[:holder_size],
+                })
 
                 def read_path(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
                     _ = ctypes.memmove(buffer, executable, len(executable))
                     return len(executable)
 
-                def read_info(_pid: int, _flavor: int, _flags: ctypes.c_uint64,
-                              buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
-                    _ = ctypes.memmove(buffer, info, len(info))
-                    return len(info)
-
                 with (self.subTest(case=label),
-                      mock.patch.object(os, "getsid", side_effect=read_session),
                       mock.patch.object(ctypes, "CDLL",
                                         return_value=mock.Mock(proc_pidpath=read_path, proc_pidinfo=read_info))):
                     if keep:
@@ -1338,26 +1344,22 @@ signal.pause()
                         self.assertEqual(copies.mirror_run(arguments), 0)
 
     @contextmanager
-    def mac_system_writer(self, pid: int, group: int, session: int) -> Generator[None]:
+    def mac_system_writer(self, pid: int, group: int, original_parent: int) -> Generator[None]:
         uses = tmp_sweep.ProcessUsesKnown([(str(self.mirror / "output"), pid, tmp_sweep.WRITES_FILE)],
                                          commands={pid: "mdworker"})
-        sessions = {0: pid + 1, 1: 1, pid: session}
+        read_info = self.mac_identity_reader({
+            1: struct.pack("=16xQQ24x", 1, 0),
+            pid: struct.pack("=16xQQ24x", pid + 5000, original_parent),
+        })
 
         def executable(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
             path = b"/System/Library/mdworker"
             _ = ctypes.memmove(buffer, path, len(path))
             return len(path)
 
-        def process_info(_pid: int, _flavor: int, _flags: ctypes.c_uint64,
-                         buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
-            info = struct.pack("=12xIII112x", pid, 1, os.geteuid())
-            _ = ctypes.memmove(buffer, info, len(info))
-            return len(info)
-
         with (mock.patch.object(sys, "platform", "darwin"),
-              mock.patch.object(os, "getsid", side_effect=sessions.__getitem__),
               mock.patch.object(os, "getpgid", return_value=group),
-              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable, proc_pidinfo=process_info)),
+              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable, proc_pidinfo=read_info)),
               mock.patch.object(copies, "scan_mirror_processes",
                                 return_value=copies.MirrorProcessScan(uses, frozenset()))):
             yield
