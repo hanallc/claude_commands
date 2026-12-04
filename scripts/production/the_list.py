@@ -39,6 +39,10 @@ from unicodedata import category
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+if __name__ == "__main__":
+    # The CLI and decision recorder must use the same List classes.
+    sys.modules["scripts.production.the_list"] = sys.modules[__name__]
+
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
