@@ -56,7 +56,7 @@ from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, mac_linux, target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
+    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
 from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
@@ -5142,13 +5142,29 @@ const refresh = createPageRefresh(tick);
             admission_records.GIB, admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()))
         middle = replace(head, pid=202, session_id="middle-session", session_name="queue", step="verify hana", since=2,
             reason=admission_records.BehindHead("builds", 1, "head-session"))
-        reading = with_wait_reason(reservation_reading(), admission_records.BehindHead("queue", 2, "middle-session"))
-        reading = replace(reading, view=replace(reading.view, waiting=(head, middle, *reading.view.waiting)))
-        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
-            page = memory_feed.reading()
-        reason = "behind builds: test-affected, which waits for retry after a memory stop: no room"
-        self.assertEqual([row["reason"] for row in page["waiters"]],
-            ["retry after a memory stop: no room", reason, f"behind queue: verify hana, which waits for {reason}"])
+        cause = admission_records.BehindHead("queue", 2, "middle-session")
+        reading = with_wait_reason(reservation_reading(), cause)
+        follower, = reading.view.waiting
+        head_reason = "retry after a memory stop: no room"
+        middle_reason = f"behind builds: test-affected, which waits for {head_reason}"
+        follower_reason = f"behind queue: verify hana, which waits for {middle_reason}"
+        blocker = admission_records.HeldBehindHead(admission_records.Waiter(
+            pid=middle.pid, start_time="", need=middle.need, since=middle.since,
+            session_name=middle.session_name, step=middle.step))
+        for waiting in ((head, middle, follower), (middle, head, follower)):
+            with self.subTest(order=[step.pid for step in waiting]):
+                moved = replace(reading, view=replace(reading.view, waiting=waiting))
+                reply = wait_reply(cause, 3, text=f"behind #{waiting.index(middle) + 1}")
+                snapshot = replace(reply.snapshot, head_reason=cause,
+                    decision=replace(reply.snapshot.decision, order_hold=blocker),
+                    blocker_phrase=admission_records.blocking_wait_phrase(middle.reason, waiting))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(moved)),
+                      redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(replace(reply, snapshot=snapshot))
+                self.assertIn(f"reason: {follower_reason}", output.getvalue().split("; "))
+                self.assertEqual({row["pid"]: row["reason"] for row in page["waiters"]},
+                    {head.pid: head_reason, middle.pid: middle_reason, follower.pid: follower_reason})
 
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))

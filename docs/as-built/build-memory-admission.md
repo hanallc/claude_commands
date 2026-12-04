@@ -3177,6 +3177,7 @@ The first waiting row on the Builds page shows its reason below its label.
 The caller and the Builds page describe a wait behind a step as “behind {step}, which waits for {reason}”.
 The text uses the same reason as the blocking row.
 A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
+The Builds page follows recorded blocker identities when a move changes the row order.
 Otherwise, the next admission pass publishes the order and place numbers.
 The move makes an admission pass due at once.
 The next pass updates the wait reasons.

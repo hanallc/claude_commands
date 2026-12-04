@@ -65,7 +65,7 @@ from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -4769,10 +4769,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
-    order_holds = {row.waiter.pid: row.decision.order_hold for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-        order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
@@ -4780,7 +4778,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
     wait_reason_places: set[int] = set()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
@@ -4797,17 +4794,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
             wait_reason_places.add(place)
-            order = order_holds.get(waiter.pid)
-            blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
-            if blocker:
+            if blocker := admission_records.behind_place(cause, waiting):
                 wait_reason_places.add(blocker)
-                ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, fallback_name=cause.head_name)
-                phrase = admission_records.blocking_wait_phrase(ahead.reason, waiting, before=blocker - 1)
-                reason = admission_records.blocking_waiter_text(name, phrase)
-            else:
-                reason = admission_records.blocking_waiter_text(codec.select_queue_name(cause.head_name))
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)

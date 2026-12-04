@@ -1316,6 +1316,17 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(labels["Job start"], started)
                 self.assertNotIn("Order", labels)
 
+    def test_a_follower_shows_its_blocker_and_reason_below_the_label(self) -> None:
+        reason = "behind builds: test-affected, which waits for 1 of 1 hana runs on natedev"
+        data: dict[str, object] = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [],
+            "waiters": [{"name": "builds: test-affected", "since": 100, "need": 8,
+                         "reason": "1 of 1 hana runs on natedev"},
+                        {"name": "queue: verify hana", "since": 110, "need": 4,
+                         "reason": reason, "show_reason": True}]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        self.assertEqual(root.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+
     def test_cargo_and_gate_calls_show_only_in_the_step_cell_tooltip(self) -> None:
         nextest: dict[str, object] = {"program": "cargo", "verb": "nextest", "packages": ["demo"],
                                       "options": [["", "run"]], "lists": []}
