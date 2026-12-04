@@ -600,6 +600,58 @@ raise SystemExit(renumber.main())
         self.assertIn("refreshed vault git index after ranking writes; stale entries=2",
                       self.fixture.event_log.read_text())
 
+    def test_index_refresh_aborts_when_git_diff_fails_mid_path(self) -> None:
+        issue = self._make_filtered_git_vault()
+        vault = str(self.fixture.root)
+        _ = issue.write_text(issue.read_text(encoding="utf-8") + "a real edit\n", encoding="utf-8")
+        self._install_ranking_stubs(issue, rank="900007")
+        index = self.fixture.root / ".git" / "index"
+        before = index.read_bytes()
+        _ = self.stub("git", '''import os
+import sys
+
+args = sys.argv[1:]
+if "diff" in args and "--name-only" in args and "-z" in args:
+    sys.stdout.write("issues/issu")
+    raise SystemExit(2)
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(self._vault_status(), " M issues/issue.md\n")
+        self.assertIn("warning: vault git index refresh failed", self.fixture.event_log.read_text())
+
+    def test_index_refresh_handles_a_path_list_over_the_argument_limit(self) -> None:
+        issue = self._make_filtered_git_vault()
+        note = issue.read_text(encoding="utf-8")
+        vault = str(self.fixture.root)
+        notes = [self.write(self.fixture.issues / f"issue[{index:03}].md", note) for index in range(75)]
+        _ = self.git("-C", vault, "add", "issues")
+        _ = self.git("-C", vault, "commit", "-m", "Add issue notes")
+        for path in notes:
+            _ = path.write_text(note.replace("stage:", "backlog_rank: 900008\nstage:"), encoding="utf-8")
+        _ = self.stub("git", '''import os
+import sys
+
+args = sys.argv[1:]
+if len(args) > 72:
+    print("git: argument list too long", file=sys.stderr)
+    raise SystemExit(126)
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._vault_status(), "")
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertIn(f"refreshed vault git index after ranking writes; stale entries={len(notes)}",
+                      self.fixture.event_log.read_text())
+
     def test_index_refresh_skipped_when_no_filter_configured(self) -> None:
         issue = self._make_filtered_git_vault()
         _ = subprocess.run(

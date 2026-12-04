@@ -135,6 +135,39 @@ list_stale_vault_paths() (
     GIT_INDEX_FILE="$snapshot" git -C "$vault" diff-files --no-renames --name-only -z -- "$issues"
 )
 
+refresh_stale_vault_paths() (
+    local vault=$1 issues=$2 state_dir=$3 temp_dir path pathspec stale_count=0
+
+    temp_dir=$(mktemp -d "$state_dir/.vault-refresh.XXXXXX") || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    trap 'exit 1' HUP INT TERM
+    pathspec="$temp_dir/pathspec"
+
+    list_stale_vault_paths "$vault" "$issues" "$state_dir" > "$temp_dir/stale" || return 1
+    while IFS= read -r -d '' path; do
+        [[ -n "$path" ]] || return 1
+        printf ':(literal)%s\0' "$path" || return 1
+        stale_count=$(( stale_count + 1 ))
+    done < "$temp_dir/stale" > "$pathspec" || return 1
+    [[ -z "$path" ]] || return 1
+    if (( stale_count == 0 )); then
+        printf '0\n'
+        return 0
+    fi
+
+    # Git diff takes pathspec arguments. Limit the size of each batch.
+    # Read the edits only after all batches succeed.
+    xargs -0 -n 64 git --no-optional-locks -C "$vault" diff --no-renames --name-only -z -- \
+        < "$pathspec" > "$temp_dir/edited" || return 1
+    while IFS= read -r -d '' path; do
+        [[ -n "$path" ]] || return 1
+        printf ':(exclude,literal)%s\0' "$path" || return 1
+    done < "$temp_dir/edited" >> "$pathspec" || return 1
+    [[ -z "$path" ]] || return 1
+    git -C "$vault" add --renormalize --pathspec-from-file="$pathspec" --pathspec-file-nul >&2 || return 1
+    printf '%s\n' "$stale_count"
+)
+
 # The clean filter removes the generated ranking fields from issue notes.
 # Ranking writes can leave the index stat data stale and make `git status` report changes.
 # `git diff-files` checks for stale entries before the watcher takes the lock.
@@ -168,30 +201,12 @@ refresh_vault_git_index() {
     fi
 
     if stale_count=$(
-        export -f list_stale_vault_paths
+        export -f list_stale_vault_paths refresh_stale_vault_paths
         # Expand the variables in the shell that runs under the lock.
         # shellcheck disable=SC2016
-        "$PY" -m scripts.lib.main_push_lock --checkout "$VAULT_DIR" -- bash -c '
-        vault=$1
-        issues=$2
-        state_dir=$3
-        pathspec=()
-        while IFS= read -r -d "" path; do
-            [[ -n "$path" ]] || exit 1
-            pathspec+=(":(literal)$path")
-        done < <(list_stale_vault_paths "$vault" "$issues" "$state_dir" || printf "\0")
-        stale_count=${#pathspec[@]}
-        if (( stale_count == 0 )); then
-            printf "0\n"
-            exit 0
-        fi
-        while IFS= read -r -d "" path; do
-            [[ -n "$path" ]] || exit 1
-            pathspec+=(":(exclude,literal)$path")
-        done < <(git --no-optional-locks -C "$vault" diff --no-renames --name-only -z -- "${pathspec[@]}" || printf "\0")
-        git -C "$vault" add --renormalize -- "${pathspec[@]}" >&2 || exit
-        printf "%s\n" "$stale_count"
-        ' bash "$VAULT_DIR" "$VAULT_ISSUES_PATHSPEC" "$STATE_DIR" 2>> "$EVENT_LOG"
+        "$PY" -m scripts.lib.main_push_lock --checkout "$VAULT_DIR" -- \
+            bash -c 'refresh_stale_vault_paths "$@"' bash "$VAULT_DIR" "$VAULT_ISSUES_PATHSPEC" "$STATE_DIR" \
+            2>> "$EVENT_LOG"
     ); then
         if (( stale_count == 0 )); then
             log "vault git index already current; no refresh needed"
