@@ -565,6 +565,161 @@ class BuildCopiesTests(unittest.TestCase):
             build_folders.mark_numbered_copy_removal(record)
         return path
 
+    def test_explicit_remove_keeps_fresh_copy_with_live_process(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(path):
+            self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in", build_copies.remove_numbered_copy, path)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_explicit_remove_keeps_fresh_staff_home(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        home = self.root / "staff-home"
+        home.mkdir()
+        (home / "target").symlink_to(path / "target")
+        showrunner = fixture_member("showrunner", name="builds")
+        member = fixture_member("unit", name="other", parent=showrunner.id,
+                                worktree=staff.PresentWorktree(local_machine(), home))
+        before = build_folders.numbered_copy_record(path)
+        self.assertEqual(member.worktree, staff.PresentWorktree(local_machine(), home))
+        self.assertRaisesRegex(build_copies.BuildFolderInUse, "an active staff home uses this output",
+                               build_copies.remove_numbered_copy, path)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_unit_release_keeps_copy_with_live_process(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        with self.process_in_copy(path):
+            result, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(result, build_copies.KeptCopy)
+        self.assertRegex(result.reason, "pid .* works in")
+        self.assertTrue(path.is_dir())
+
+    def test_nextest_in_one_copy_allows_release_of_its_idle_sibling(self) -> None:
+        with self.take_queue_copy() as first, self.take_queue_copy() as second:
+            idle, active = first.path, second.path
+        _ = (active / "Cargo.toml").write_text("[workspace]\n")
+        process = self.root / "proc/42"
+        process.mkdir(parents=True)
+        (process / "cwd").symlink_to(active)
+        _ = (process / "cmdline").write_bytes(b"cargo-nextest\0nextest\0run\0")
+        _ = (process / "environ").write_bytes(b"")
+
+        def scan(prefix: str, *, read_runner_uses: Callable[[str, int], None] | None = None,
+                 **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn(Path(prefix), (idle, active))
+            self.assertIn("ignored_self_fds", options)
+            if read_runner_uses is not None:
+                read_runner_uses(str(process), 42)
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            released, kept = build_copies.release_unit_copies(idle.parent)
+        self.assertIsInstance(released, build_copies.ReleasedCopy)
+        self.assertIsInstance(kept, build_copies.KeptCopy)
+        assert isinstance(kept, build_copies.KeptCopy)
+        self.assertIn("pid 42 runs cargo-nextest", kept.reason)
+        self.assertFalse(idle.exists())
+        self.assertTrue(active.is_dir())
+
+    def test_unit_release_uses_one_process_scan_through_git_cleanup(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesIncomplete:
+            self.assertEqual(Path(prefix), path)
+            self.assertIn("ignored_self_fds", options)
+            return tmp_sweep.ProcessUsesKnown([]) if path.is_dir() else tmp_sweep.ProcessUsesIncomplete()
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan) as read:
+            result, = build_copies.release_unit_copies(path.parent)
+        self.assertIsInstance(result, build_copies.ReleasedCopy)
+        read.assert_called_once()
+        self.assertFalse(path.exists())
+        self.assertFalse(record.git_directory.exists())
+        self.assertFalse(build_folders.lease_path(path).exists())
+
+    def test_saved_removal_keeps_stage_with_live_process(self) -> None:
+        path = self.saved_numbered_copy()
+        stage = interrupt_copy_after_staging(path)
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(stage):
+            kept, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(kept, build_copies.KeptCopy)
+        self.assertIn(str(stage), kept.reason)
+
+        # The same late assessment must read both names after it checks the stage leases.
+        scans: list[str] = []
+        uses = tmp_sweep.ProcessUsesKnown([(str(path), 42, tmp_sweep.WORKS_IN)])
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            scans.append(prefix)
+            return uses
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid 42 works in", build_copies.remove_numbered_copy, path)
+        self.assertEqual(scans, [str(path.parent) + os.sep])
+        self.assertTrue(stage.is_dir())
+        self.assertFalse(path.exists())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_saved_removal_keeps_stage_with_git_busy_mark(self) -> None:
+        path = self.saved_numbered_copy()
+        stage = interrupt_copy_after_staging(path)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopyRemovalPending)
+        with build_folders.git_directory_lock(record.copy.git_directory, exclusive=False):
+            result, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(result, build_copies.KeptCopy)
+        self.assertTrue(stage.is_dir())
+        self.assertIn("busy mark is held", result.reason)
+        self.assertEqual(build_folders.numbered_copy_record(path), record)
+
+    def test_explicit_remove_releases_idle_copy(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        seen: list[Path] = []
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            location = Path(prefix)
+            if location.is_dir():
+                seen.append(location)
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            result = build_copies.remove_numbered_copy(path)
+        self.assertEqual(result.description, "numbered copy")
+        self.assertEqual(seen, [path])
+        self.assertFalse(path.exists())
+
+    def test_unit_release_removes_idle_copy_and_recovers_saved_stage(self) -> None:
+        with self.take_queue_copy() as first, self.take_queue_copy() as second:
+            present, pending = first.path, second.path
+        stage = interrupt_copy_after_staging(pending)
+        seen: list[Path] = []
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            seen.append(Path(prefix))
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            results = build_copies.release_unit_copies(present.parent)
+        self.assertEqual([result.path for result in results], [present, pending])
+        self.assertTrue(all(isinstance(result, build_copies.ReleasedCopy) for result in results))
+        self.assertIn(present, seen)
+        self.assertIn(stage.parent, seen)
+        for path in (present, pending, stage):
+            self.assertFalse(path.exists())
+
     def test_saved_removal_keeps_a_copy_with_a_live_process(self) -> None:
         path = self.saved_numbered_copy()
         before = build_folders.numbered_copy_record(path)
