@@ -1596,20 +1596,23 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         self.check_list_browser_actions(r'''
  const detail=()=>recordDetails(row());
  const order=()=>detail().querySelector('[data-link-order="2"]');
- const state=()=>row().querySelector('.list-state')?.textContent;
- const mark=()=>row().querySelector('[data-item-mark]')?.textContent;
+ const stateBox=()=>row().querySelector('.list-row [data-label="State"]');
+ const pills=()=>[...stateBox().querySelectorAll('.list-state')].map(pill=>pill.textContent).join();
  const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
  check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
  choose('after');
- await wait(()=>detail().querySelector('[data-sequence]') && state()==='Blocked' && !order().disabled);
- check(row().dataset.state==='Working' && !row().querySelector('.list-state.state-working'),
+ await wait(()=>detail().querySelector('[data-sequence]') && stateBox().querySelector('[data-item-mark]') && !order().disabled);
+ check(row().dataset.state==='Working' && pills()==='Blocked',
   'The Blocked row keeps Working as its saved state and omits its state pill.');
  check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
        order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
- check(row().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
+ check(detail().querySelector('[data-sequence] .sequence-item:not(.here) .list-state')?.textContent==='Working',
+  'The Sequence shows Working for the linked blocker.');
+ check(stateBox().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
  choose('related');
- await wait(()=>!detail().querySelector('[data-sequence]') && state()==='Working' && !mark() && !order().disabled);
- check(order().value==='related' && !row().querySelector('[data-list-waits]'),'Related starts the item again.');
+ await wait(()=>!detail().querySelector('[data-sequence]') && !stateBox().querySelector('[data-item-mark]') && !order().disabled);
+ check(order().value==='related' && pills()==='Working' && !stateBox().querySelector('[data-list-waits]'),
+  'Related clears the wait and restores the Working pill.');
 ''', open_number=source.number)
         saved = the_list.load(MORTY.id, source.id)
         self.assertEqual((saved.state, saved.marks, saved.related_to, saved.blocked_by), (source.state, set(), (2,), ()))
@@ -5686,17 +5689,19 @@ check(!paused.hidden && working.hidden,'Paused matches only the Paused item.');
         self.browser_action_sequence(r'''
 const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
 const sortKey=()=>JSON.parse(row.dataset.sortValues)[4];
+const pills=()=>[...row.querySelectorAll('.list-row [data-label="State"] .list-state')].map(pill=>pill.textContent).join();
 document.querySelector('[data-sort="4"]').click();
 check(order()==='3,2,1','The State sort puts New, Paused and Working in order.');
 submit('read');
 finishPost({item_state:'Working',item_marks:'[]',unread:'true'});
 await flush();
 check(sortKey()==='working','Clearing the mark gives the Working sort key.');
+check(pills()==='Working','Clearing Paused restores the Working pill.');
 submit('read');
 finishPost({item_state:'Working',item_marks:'["Paused"]',open_followup:'true',unread:'false'});
 await flush();
 check(sortKey()==='paused' && order()==='3,2,1','Restoring Paused gives the Paused sort key.');
-check(row.dataset.state==='Working' && row.querySelector('.list-state').textContent==='Paused',
+check(row.dataset.state==='Working' && pills()==='Paused',
  'The updated pill shows Paused and the saved state stays Working.');
 show('paused');
 check(order()==='2','The Paused filter includes the item during a follow-up.');
