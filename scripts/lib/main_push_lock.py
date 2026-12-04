@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -108,6 +109,7 @@ def main_push_lock(checkout: Path, holder: str = "", *, wait: bool = True) -> Ge
 
 
 MERGE_LOCK_PREFIX = "showrunner-merge-"
+_MERGE_LOCK_FDS: ContextVar[tuple[int, ...]] = ContextVar("merge_lock_fds", default=())
 
 
 def common_directory(checkout: Path) -> Path:
@@ -130,7 +132,17 @@ def merge_lock(checkout: Path, name: str) -> Generator[None]:
         except BlockingIOError:
             print(f"merge lock: waiting — another operation holds {name}'s checkpoint lock", flush=True)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        descriptors = _MERGE_LOCK_FDS.set((lock.fileno(),))
+        try:
+            yield
+        finally:
+            # The last process to close the descriptor releases the lock.
+            _MERGE_LOCK_FDS.reset(descriptors)
+
+
+def held_merge_lock_fds() -> tuple[int, ...]:
+    """Return the active merge lock descriptors for a child process."""
+    return _MERGE_LOCK_FDS.get()
 
 
 def merge_running(checkout: Path) -> bool:
