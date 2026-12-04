@@ -1040,6 +1040,7 @@ conf_reads.record('disabled')
                 _ = conf.editable_line("example", "other")
 
     def test_editable_line_refuses_host_overrides_and_names_both_source_lines(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         self.write("# whole: 1..\ncount=3\n# whole: 1..\ncount.remote=4\n")
         before = self.path.read_bytes()
         with mock.patch("socket.gethostname", return_value="local"):
@@ -1051,6 +1052,7 @@ conf_reads.record('disabled')
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_editable_line_refuses_overrides_for_keys_outside_model_colors(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         for stem, key in (("example", "model.provider"), ("example", "model.gpt-6.2-sol"),
                           ("statusline", "model.provider")):
             with self.subTest(stem=stem, key=key):
@@ -1061,6 +1063,23 @@ conf_reads.record('disabled')
                 with mock.patch("socket.gethostname", return_value="local"):
                     with self.assertRaisesRegex(conf.Unusable, "has host override"):
                         _ = conf.editable_line(stem, key)
+
+    def test_editable_hana_lanes_keep_their_own_host_override_checks(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
+        source = self.directory / "build_targets.conf"
+        key = "lanes.natedev.hana"
+        gpu_key = f"{key}.gpu_tests"
+        lanes = f"{key}=1\n{gpu_key}=4\n"
+        _ = source.write_text(lanes, encoding="utf-8")
+        self.assertEqual(conf.editable_line("build_targets", key), (0, "1"))
+        self.assertEqual(conf.editable_line(source, gpu_key), (1, "4"))
+        for lane in (key, gpu_key):
+            with self.subTest(lane=lane):
+                _ = source.write_text(lanes + f"{lane}.remote=2\n", encoding="utf-8")
+                with self.assertRaisesRegex(conf.Unusable, rf"has host override {re.escape(lane)}\.remote"):
+                    _ = conf.editable_line(source, lane)
+                if lane == gpu_key:
+                    self.assertEqual(conf.editable_line(source, key), (0, "1"))
 
     def test_editable_line_keeps_each_dotted_model_key_independent(self) -> None:
         source = self.directory / "statusline.conf"

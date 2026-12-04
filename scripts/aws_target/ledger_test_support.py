@@ -15,7 +15,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import conf, process_stop
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -133,7 +133,6 @@ def write_hana_config(path: Path | None = None) -> Path:
     if path is None:
         path = conf.path('hana_aws')
     _ = path.write_text("""\
-enabled=off
 host=fixture-hana
 region=us-east-2
 availability_zone=us-east-2b
@@ -196,6 +195,7 @@ image_upload_timeout_s=3600
 # whole: 1..60
 image_wait_interval_s=10
 """ + HANA_GUEST_RUNTIME_SETTINGS)
+    _ = write_config_fixture(path.with_name("build_targets.conf"), "enabled.hana-aws=off\n")
     return path
 
 
@@ -203,13 +203,16 @@ def install_aws_fixture_settings(folder: Path) -> None:
     """Install fixed AWS settings in the private folder."""
     install_cost_settings(folder / 'aws_target.conf')
     write_gate_config(folder / 'cloud_gate.conf')
+    registry = folder / 'build_targets.conf'
+    if not registry.exists():
+        _ = write_config_fixture(registry, '')
     _ = write_hana_config(folder / 'hana_aws.conf')
 
 
 def install_hana_spending_settings(path: Path) -> None:
     """Enable private Hana spending at the test price."""
     _ = write_hana_config(path)
-    text_setting(path, 'enabled', 'on')
+    _ = write_config_fixture(path.with_name('build_targets.conf'), 'enabled.hana-aws=on\n')
     numeric_settings(path, {'spot_max_usd_per_hour': '0.15'})
 
 
@@ -305,6 +308,9 @@ class AwsSettingsFixture(unittest.TestCase):
 
     def configure_gate(self, overrides: str) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', overrides)
+
+    def configure_targets(self, overrides: str) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", overrides)
 
 
 class CostFixture(AwsSettingsFixture):

@@ -25,7 +25,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites, nightly_child_process
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -530,7 +530,8 @@ class MergeGateLedgerTests(MergeGateFixture):
         tip = self.commit(self.checkout, "repository without a build cache")
         _ = self.git(self.checkout, "push", "origin", "HEAD:integration")
         self.write(self.state / "red-hooks", "red")
-        with mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice:
+        with (mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice,
+              nightly_child_process(), mock.patch.object(gate, "_sweep_nightly_build_folders")):
             result = self.run_gate("--nightly")
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -580,7 +581,8 @@ class MergeGateLedgerTests(MergeGateFixture):
                     return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", int(red), 0, "fixture"),), 0, 0)
 
                 output = io.StringIO()
-                with mock.patch.dict(os.environ, self.environment), \
+                with mock.patch.dict(os.environ, self.environment), nightly_child_process(), \
+                        mock.patch.object(gate, "_sweep_nightly_build_folders"), \
                         mock.patch.object(gate, "run_gate_suites", side_effect=suite_run), \
                         mock.patch.object(gate, "tell_nightly_red", return_value=gate.NightlyNoticeUnreceived()) as notice, \
                         mock.patch.object(gate, "nightly_owner", return_value="quiet"), redirect_stdout(output):
@@ -620,7 +622,8 @@ class MergeGateLedgerTests(MergeGateFixture):
             self.assertTrue((repo / ".git").is_file())
             return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 0, "fixture"),), 0, 0)
 
-        with (mock.patch.dict(os.environ, self.environment),
+        with (mock.patch.dict(os.environ, self.environment), nightly_child_process(),
+              mock.patch.object(gate, "_sweep_nightly_build_folders"),
               mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")),
               mock.patch.object(showrunners, "timer_docs", return_value={}),
               mock.patch.object(gate, "run_suites", side_effect=suite_run),

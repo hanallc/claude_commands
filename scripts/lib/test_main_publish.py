@@ -390,13 +390,31 @@ class MainPublishTests(PublicationTestCase):
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual((repo.checkout / "remote.txt").read_text(), "remote work\n")
 
+        with self.subTest(change="live configuration"):
+            _ = (clone / "config/live_settings.conf").write_text("readers=cloud_gate:aws-page\n")
+            _ = (clone / "config/cloud_gate.conf").write_text("enabled=off\n")
+            _ = repo.git(clone, "add", "config")
+            _ = repo.git(clone, "commit", "-qm", "Change the cloud gate settings")
+            _ = repo.git(clone, "push", "-q", "origin", "main")
+            tip = repo.remote_tip()
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(repo.head(), tip)
+                self.assertEqual((repo.checkout / "config/cloud_gate.conf").read_text(), "enabled=off\n")
+
+            with mock.patch.object(main_publish, "launch_reader", create=True, side_effect=launch) as start:
+                main_publish.ready(repo.checkout)
+            self.assertEqual(repo.head(), tip)
+            start.assert_called_once_with("aws-page")
+
     def test_ready_refuses_a_target_computed_before_claude_sync_advances_head(self) -> None:
         repo = self.repository
         peer = self.other_writer()
         _ = repo.git(peer, "commit", "--allow-empty", "-qm", "First peer commit")
         stale = repo.git(peer, "rev-parse", "HEAD")
         _ = repo.git(peer, "push", "-q", "origin", "main")
-        move_to = waiting_rows.move_to
+        move_to = main_publish.install_live_checkout
 
         def advance(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:
             self.assertEqual(target, stale)
@@ -405,7 +423,7 @@ class MainPublishTests(PublicationTestCase):
             self.assertEqual(main_sync.sync(checkout).state, main_sync.ADVANCED)
             move_to(checkout, target, fast_forward=fast_forward, expected_head=expected_head)
 
-        with mock.patch.object(waiting_rows, "move_to", advance):
+        with mock.patch.object(main_publish, "install_live_checkout", advance):
             with self.assertRaisesRegex(main_publish.Refusal, "HEAD changed while the publisher prepared the move"):
                 main_publish.ready(repo.checkout)
         self.assertEqual(repo.head(), repo.remote_tip())
@@ -701,12 +719,14 @@ class MainPublishTests(PublicationTestCase):
 
     def test_remote_git_failure_returns_a_named_failure_after_a_successful_ssh_connection(self) -> None:
         repo = self.repository
-        _ = repo.ssh.write_text('#!/bin/sh\necho "pull refused" >&2\nprintf "rc=1\\n"\n')
-        outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
-        self.assertIsInstance(outcome, main_publish.MacPullFailed)
-        if not isinstance(outcome, main_publish.MacPullFailed):
-            self.fail("a failed remote Git pull was treated as a completed pull")
-        self.assertIn("pull refused", outcome.reason)
+        for answer in ("rc=1\\n", "diagnostic\\rrc=0\\n", "rc=0\\nunexpected output\\n"):
+            with self.subTest(answer=answer):
+                _ = repo.ssh.write_text(f'#!/bin/sh\necho "pull refused" >&2\nprintf "{answer}"\n')
+                outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
+                self.assertIsInstance(outcome, main_publish.MacPullFailed)
+                if not isinstance(outcome, main_publish.MacPullFailed):
+                    self.fail("a failed remote Git pull was treated as a completed pull")
+                self.assertIn("pull refused", outcome.reason)
 
     def test_stalled_mac_pull_returns_a_failure_with_both_output_streams(self) -> None:
         repo = self.repository

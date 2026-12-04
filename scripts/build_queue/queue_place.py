@@ -25,7 +25,7 @@ from typing import BinaryIO, TypedDict, Unpack
 from scripts.lib import build_folders, atomic_file, cancellation, conf
 from scripts.lib.descendants import reap_exited_children
 from scripts.buildlog import store
-from scripts.build_queue import admission_records
+from scripts.build_queue import admission_records, placement
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
@@ -57,6 +57,7 @@ class RepositoryProgramRow:
 
 CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
+_NO_CARGO_FOLDER = placement.NoCargoFolder()
 
 
 class ProgramPurpose(Enum):
@@ -541,17 +542,12 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
     """
     output = admission_client.WaitOutput(team_hint=team_hint)
     try:
-        with admission_client.placement_acquisition():
+        with admission_client.placement_acquisition(), output.placement_wait():
             while True:
                 answer = admission_client.acquire_placement(request)
-                if isinstance(answer, admission_client.LeftQueue):
+                if not isinstance(answer, wire.PlacementWait):
                     break
                 output.placement_notices(answer, placement_events=False)
-                if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
-                    output.finished(left=isinstance(answer, wire.Assignment))
-                    return answer
-                if isinstance(answer, wire.DispatchStatus):
-                    break
                 if isinstance(answer.wait, wire.Wait):
                     output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
@@ -562,6 +558,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+            output.placement_notices(answer, placement_events=False)
+            output.finished(left=isinstance(answer, wire.Assignment))
+            return answer
     except admission_client.RunReplaced:
         # The newer run holds this place now, so this run has no placement left to cancel.
         raise
@@ -645,7 +645,8 @@ class PlaceSetup:
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER,
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -696,6 +697,10 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
                 if isinstance(row, RepositoryProgramRow):
                     request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
+                if isinstance(cargo_folder, placement.CargoFolder):
+                    # The request carries Cargo's resolved output path, including a path set by the environment.
+                    argv = (*request.argv[:2], "--target-dir", str(cargo_folder.path), *request.argv[2:])
+                    request = replace(request, argv=argv)
                 return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
@@ -706,10 +711,13 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER
+                ) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row,
+                      cargo_folder=cargo_folder) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:

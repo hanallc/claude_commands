@@ -136,18 +136,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/accounts/accounts.py", "MODEL_TAIL_BLOCK_BYTES",
-        "Read each transcript tail in fixed chunks.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_EDGE_BYTES",
-        "Hash a fixed sample at each end of the cached prefix.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_CACHE_ENTRY_BYTES",
-        "Keep a fixed size ceiling for each cached scan entry.",
-    ),
-    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),
@@ -158,6 +146,18 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "NEXTEST_LOG_TAIL_CHUNK_BYTES",
         "Read the nextest tail in fixed chunks.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_SINGLE_PUT_BYTES",
+        "Use one PUT for archives up to 5 GB.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_PART_BYTES",
+        "The uploader and cost calculation use the same fixed 128 MiB part size.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
+        "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
     InternalLiteral(
         "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
@@ -288,6 +288,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
     InternalLiteral(
+        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
+        "Bound a List page request; the CLI keeps each saved description editable within it.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
@@ -358,8 +362,23 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "lanes.mac.cargo-liner",
+            "lanes.natedev.cargo-liner",
+            "lanes.natedev.cargo-liner-port",
+            "lanes.natedev.cargo-liner-tile",
+            "lanes.natedev.cargo-liner-tile-58h",
+            "lanes.natedev.hana_catalyst-assembly",
+            "lanes.natedev.hana_catalyst-cables",
+            "lanes.natedev.hana_catalyst-merge-gate",
+            "lanes.natedev.hana_catalyst-spacetime-praxis",
+            "lanes.natedev.tool-based-ui-frame-time",
+            "lanes.natedev.tool-based-ui-geometry-material",
+            "lanes.natedev.tool-based-ui-startup",
+            "lanes.natedev.tool-based-ui-trunk",
+            "lanes.natedev.widget-enhancements",
+        )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
-            "max_runs.natedev.cargo-liner",
             "peak_hold_seconds.test-affected",
             "program_first_peak_gib.hand-made",
             "program_first_peak_gib.rust-analyzer",

@@ -157,8 +157,14 @@ Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
-`/tune` writes the value live on the Mac over ssh in the same step.
-It then starts each notes part that `readers` in `config/live_settings.conf` names for the file.
+`/tune` starts the readers from `config/live_settings.conf` after the natedev write.
+It starts each reader in a transient systemd user service and prints the start result.
+`/tune` then writes the value live on the Mac over ssh.
+Main synchronization, publish setup and promotion use the same code to move the live checkout.
+The code records pending readers by config stem in the checkout's Git directory before it moves HEAD.
+It starts the readers after it restores waiting rows.
+The journal records successful starts and retains failed starts across rebases.
+Main synchronization retries pending readers even when HEAD is current.
 `/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
 The merge push publishes the waiting rows to main under the main push lock that the merge holds.
 `promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.
@@ -217,6 +223,8 @@ Writes use the list lock and atomic publication.
 The queue survives a unit rename because its key is the fixed staff id.
 
 ### Director model and effort: `config/models.conf`
+
+Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 - `[assignments]` has `production=claude`; `[production.claude]` has `director=opus:xhigh`. There is no `[production.codex]`: unit directors launch only on Claude, and the showrunner is whichever session runs `/showrunner:produce`. The header Consumers list names `production unit directors (add_unit.py)`.
 - `director_agent(request) -> DirectorAgent(model, effort: DefaultEffort | Effort(value))` runs `bash -c 'source "$1" && agents_resolve production.director && printf …'` with the `models_config.sh` from the script's own checkout (`Path(__file__).resolve().parents[1] / "agents/models_config.sh"`); `MODELS_CONFIG_FILE` comes from the caller (default `~/.claude/config/models.conf`). A resolver failure is exit 2 with its first `ERROR:` line; a family other than `claude` is exit 2 with `unit directors launch only on claude; production.director resolves to <family> (<model>)`. Both happen in `preflight`, so `--check` refuses too. `--effort` is passed only for `Effort(value)`.
@@ -679,7 +687,9 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
 `add` and `update` follow the item model (item 941):
 
 - Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
-- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
+- A Working item needs an owner and an ETA. The tool accepts a date, `No ETA yet`, or a saved legacy ETA description.
+  A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
+  Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
@@ -690,7 +700,7 @@ That write uses the source of the write that finished the item.
 `the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
 It accepts only a Delivered report item and sets it to Working.
 It writes the Studio button's state change under the producer's name, never as nate's click.
-The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No ETA yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
@@ -709,7 +719,7 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<N> --next-st
 A producer can name any keeper in `update`, but it updates only its own fields on items it produces.
 Each command refuses a `--keeper` that has no List folder.
 In a keeper folder other than morty's, `update` refuses `--producer` and `--owner`.
-Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No time yet`, `Waiting for nate`, `Paused`, and `Delivered` as an ETA.
+Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No ETA yet`, and `Delivered` as an ETA.
 The command selects the date nearest to today in the user's time zone.
 The record and log store a date-only ETA as an ISO date, such as `2026-11-20`, with kind `time or status`.
 A date-only ETA becomes late at the start of the next day in the user's time zone.
@@ -737,7 +747,11 @@ An empty optional time removes that time.
 9. Ask nate for a Go with `ask L<n> --kind go|approval --target <staff id> --what <text> --why <text> [--config]`.
 10. Withdraw an open ask with `withdraw-ask L<n> --ask A<k> --reason "<text>"`.
     `withdraw-ask` works on a closed item and keeps the item closed.
-11. Set the top priority item with `top-priority --id L<n>`.
+11. Show your top priority item with `top-priority`.
+    The command prints the item number and title, state, ETA, owner, and latest status on five lines.
+    It prints one line when the producer has no priority or the item is Closed or unavailable.
+    If the item now belongs to another producer, the command prints that producer's name or staff ID.
+    Set the top priority item with `top-priority --id <n>` and get the same five lines.
     A producer can name only its own item. Morty can name the item of any producer.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
@@ -835,6 +849,9 @@ They include the date for updates from another day.
 The page shows the time of each log entry beside its source.
 The command refuses a `--source` that ends with a clock time.
 Morty can use every command.
+A unit or showrunner can update the latest status, next step and ETA of its own item.
+The owner update marks the item unread and sends no message to the producer.
+A field update on a Question leaves the unread mark.
 Other producers can add items assigned to themselves.
 The command uses the caller's staff name as the source for those items.
 On add, producers can use `--related-to` for any existing List item.
@@ -843,7 +860,7 @@ Other producers can list only their own items, including with `--all`.
 If the directory or a record is unreadable, the producer's list reports an incomplete result and exits nonzero.
 The command shows any readable items in scope and omits details of the read error.
 Producers can use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, and `--next-check` on their own items.
-They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, and `--add-evidence`.
+They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.
@@ -872,13 +889,15 @@ An unchanged producer or an assignment to morty sends no notice.
 
 Add and update accept `--unit`, `--state`, `--next-check`, `--eta`, and `--requested-by nate|dwight`.
 They also accept `--next-step`, `--latest-status`, `--evidence`, `--add-evidence`, and `--done-when`.
+Update also accepts `--description` and logs the change.
+Only nate can change a Description that he saved in Studio.
 Use `--done-when` to name every result the item needs before it can close.
 `--evidence` replaces the evidence text. `--add-evidence` appends one line.
 The CLI reads character limits in `config/the_list.conf` when add or update sets the applicable field.
 
 | Config key | Limit |
 | --- | --- |
-| `max_chars.latest_status` | 200 characters for the latest status |
+| `max_chars.latest_status` | 200 characters for the latest status or a CLI Description |
 | `max_chars.next_step` | 160 characters for the next step |
 | `max_chars.evidence_line` | 300 characters for each replacement or appended evidence line |
 | `series_run_limit` | 730 runs per series, including the start |
@@ -1026,12 +1045,17 @@ New answers mark the navigation entry until the user visits the page.
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
   The [Console text standard](../console_text_standard.md) applies to `ask` and to answers and replies from the writer.
   The fast check tests text patterns before the existing model reviewer reads the draft.
+  For a draft without separate parts, the reader gets the draft last, so it reads no tool line as draft text.
   The model checks how the parts of a structured question relate and returns a draft verdict.
-  The cache reuses an approval when the title, exact draft text, rules, date, time zone, and caption layout match.
-  The model reviews a held split draft again.
-  Changes to the draft, including spaces between parts, require a new draft verdict.
+  The cache reuses the saved result when the title, exact draft text, rules, date, time zone, and caption layout match.
+  This applies to drafts with or without parts and to results that hold the draft.
+  A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  It keeps the latest valid verdicts and removes drafts inactive for seven days.
+  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
+  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
+  This is the accepted cost of a check that ends (morty, Dec 3).
+  On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
+  It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.

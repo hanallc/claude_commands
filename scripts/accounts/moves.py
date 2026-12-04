@@ -6,9 +6,10 @@ import json
 import os
 import re
 import shlex
+import socket
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -21,9 +22,152 @@ from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Pro
 
 from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
-from scripts.lib import file_lock, process_start
+from scripts.lib import conf, file_lock, machines, process_start
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.message import session_records
 from scripts.production import staff
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
+
+
+@dataclass(frozen=True)
+class FollowMemberGroup:
+    """There is no pin for the current group selection."""
+
+
+class MemberPinAction(Enum):
+    MOVE = "move"
+    ROLLBACK = "rollback"
+
+
+@dataclass(frozen=True)
+class MemberPinSelection:
+    """The role selection that bounds a member pin."""
+
+    role: role_map.Role
+    label: str
+    revision: object
+
+
+def member_group(row: staff.StaffRow) -> role_map.ClaudeGroup:
+    """Return the Claude group that owns a staff launch."""
+    return "units" if row.kind == "unit" else "producers" if row.kind == "producer" else "showrunners"
+
+
+def _member_pin_document(path: Path) -> tuple[dict[str, object], dict[str, object]]:
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: the role map must contain an object")
+    document = cast(dict[str, object], value)
+    pins = document.get("member_pins", {})
+    if not isinstance(pins, dict):
+        raise ValueError(f"{path}: member_pins must contain an object")
+    return document, cast(dict[str, object], pins)
+
+
+def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
+    if group != "workers":
+        active = role_map.effective_claude_group(groups, group)
+        revision = groups.get(active)
+        if isinstance(revision, dict):
+            fields = cast(dict[str, object], revision)
+            label = fields.get("label")
+            return MemberPinSelection(active, label if isinstance(label, str) else "", fields)
+        return MemberPinSelection(active, revision if isinstance(revision, str) else "", revision)
+    try:
+        label = worker_names.configuration(worker_names.read_accounts_document()).get("workers", "")
+    except FileNotFoundError:
+        label = ""
+    if not isinstance(label, str):
+        raise ValueError("invalid workers account")
+    history = path.with_name("roles.jsonl")
+    try:
+        lines = history.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    revision = ""
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        entry = worker_names.journal_entry(cast(object, json.loads(line)))
+        if isinstance(entry, dict) and cast(dict[str, object], entry).get("role") == "workers":
+            revision = line
+            break
+    return MemberPinSelection(group, label, {"label": label, "revision": revision})
+
+
+def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role
+                      ) -> NumberedAccountLabel | FollowMemberGroup:
+    path = role_map.groups_file()
+    group_map, pins = _member_pin_document(path)
+    pin = pins.get(staff_id)
+    if not isinstance(pin, dict):
+        return FollowMemberGroup()
+    fields = cast(dict[str, object], pin)
+    selection = _pin_selection(path, group_map, group)
+    if fields.get("group") != selection.role or fields.get("selection") != selection.revision:
+        return FollowMemberGroup()
+    return _pin_label(fields.get("label"), group)
+
+
+def _pin_label(label: object, group: role_map.Role) -> NumberedAccountLabel:
+    parsed = parse_account_label(label if isinstance(label, str) else "")
+    family = "codex" if group == "workers" else "claude"
+    if not isinstance(parsed, NumberedAccountLabel) or parsed.tool != family:
+        raise ValueError(f"member pin requires a numbered {family.capitalize()} account")
+    return parsed
+
+
+def member_pin(staff_id: staff.StaffId, group: role_map.Role
+               ) -> NumberedAccountLabel | FollowMemberGroup:
+    """Read the pin while the selection it belongs to is current."""
+    if role_map.is_role_map_host():
+        return _local_member_pin(staff_id, group)
+    result = role_map.ssh_role_map(("member-pin-read", staff_id, group)).strip()
+    return _pin_label(result, group) if result else FollowMemberGroup()
+
+
+def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *,
+               action: MemberPinAction = MemberPinAction.MOVE) -> None:
+    """Record a single-member move under the shared groups.json lock."""
+    label = _pin_label(target, group).label
+    if not role_map.is_role_map_host():
+        arguments = ("member-pin-write", staff_id, group, label)
+        _ = role_map.ssh_role_map((*arguments, action.value) if action is MemberPinAction.ROLLBACK else arguments)
+        return
+    path = role_map.groups_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        group_map, pins = _member_pin_document(path)
+        selection = _pin_selection(path, group_map, group)
+        if group == "workers" and action is MemberPinAction.MOVE:
+            if label != selection.label:
+                raise ValueError(f"{label} is not the configured worker account {selection.label}")
+            if staff_id not in pins:
+                return
+            del pins[staff_id]
+        else:
+            pin = {"group": selection.role, "selection": selection.revision, "label": label}
+            if pins.get(staff_id) == pin:
+                return
+            pins[staff_id] = pin
+        group_map["member_pins"] = pins
+        write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
+
+
+def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:
+    """Check whether a group move needs a new selection even on the same account."""
+    if not role_map.is_role_map_host():
+        return role_map.ssh_role_map(("member-pins-current", group)).strip() == "yes"
+    group_map, pins = _member_pin_document(role_map.groups_file())
+    for pin in pins.values():
+        if isinstance(pin, dict):
+            fields = cast(dict[str, object], pin)
+            if fields.get("group") == group and fields.get("selection") == group_map.get(group):
+                return True
+    return False
 
 if TYPE_CHECKING:
     from scripts.whoami.account import ResolvedHistoryLabel, HistoricalAccountUnresolved
@@ -56,7 +200,7 @@ class MoveCommon(TypedDict):
 
 
 RequestedFields = TypedDict("RequestedFields", {"from": HistoricalAccountLabel, "to": HistoricalAccountLabel, "why": str,
-                                              "window": Literal["weekly", "five_hour", "unknown"], "reset": NotRequired[str]})
+                                              "window": role_map.RecordedRefusalWindow, "reset": NotRequired[str]})
 
 
 MoveCause = Literal["refusal", "credits off", "by hand", "auto"]
@@ -88,7 +232,7 @@ class FailedMove(MoveCommon):
 
 class WaitedMove(MoveCommon):
     kind: Literal["waited"]
-    window: Literal["weekly", "five_hour", "unknown"]
+    window: role_map.RecordedRefusalWindow
     reset: str
 
 
@@ -188,6 +332,15 @@ class FollowGroupAccount:
 
 
 @dataclass(frozen=True)
+class SelectedGroupMove(FollowGroupAccount):
+    """Move members for one published group selection."""
+
+    selection_id: str
+    initial_batch: str = ""
+    previous_selection: PreviousGroupSelection | None = None
+
+
+@dataclass(frozen=True)
 class MoveMember:
     reference: str
     name: str
@@ -233,7 +386,7 @@ class MemberMoved:
     elapsed: timedelta
     recovered_holder: str = ""
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
-    # The move skipped the held row; the row started on the target later. Only a read sets it.
+    # The staff record shows a later start on the target.
     later: bool = False
 
 
@@ -249,11 +402,24 @@ class MoveFailureKind(Enum):
     NO_SAVED_SESSION = "no saved session"
     ROW_HELD = "row held"
     MOVE_ENDED = "move ended"
+    USER_STOP = "Stopped by nate"
     OTHER = "other"
 
 
 ROW_HELD_REASON = "Another operation held this row."
 MOVE_ENDED_REASON = "The move process ended before this row moved."
+USER_STOP_REASON = MoveFailureKind.USER_STOP.value
+
+
+@dataclass(frozen=True)
+class MoveStoppedByUser(StopFailed):
+    """The batch released a member before the first stop signal."""
+
+    reason: str = USER_STOP_REASON
+
+
+class GroupAdmissionClosed(ValueError):
+    """The group selection no longer permits the batch to stop a member."""
 
 
 @dataclass(frozen=True)
@@ -264,6 +430,13 @@ class MemberMoveFailed:
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
     stopped: bool = False
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemberRetainedOnAccount(MemberMoveFailed):
+    """The live replacement stayed on its current account."""
+
+    account: str
 
 
 @dataclass(frozen=True)
@@ -289,6 +462,20 @@ class MoveMemberProgress:
     member: MoveMember
     state: MoveMemberState
     kind: MoveMemberKind = MoveMemberKind.NATIVE
+    source_account: str | None = None
+
+    def account_if_skipped(self, previous_group_account: str) -> str:
+        if isinstance(self.state, MemberRetainedOnAccount):
+            return self.state.account
+        return previous_group_account if self.source_account is None else self.source_account
+
+
+@dataclass(frozen=True)
+class StoppedGroupMove:
+    source: str
+    ended: datetime
+    restored: bool
+    restored_account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -301,10 +488,26 @@ class MoveProgress:
     started: datetime
     members: tuple[MoveMemberProgress, ...]
     cause: MoveCause = "by hand"
+    selection_id: str = ""
+    stopped: StoppedGroupMove | None = None
+    stop_requested: bool = False
+    stop_allowed: bool = False
+    previous_selection: PreviousGroupSelection | None = None
+    machine: str = ""
+    staged_revision: str = ""
 
     @property
     def active(self) -> bool:
         return any(isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)) for row in self.members)
+
+    @property
+    def moved_count(self) -> int:
+        return sum(isinstance(row.state, MemberMoved) for row in self.members)
+
+    @property
+    def not_moved_count(self) -> int:
+        return sum(row.kind is not MoveMemberKind.REQUEST and not isinstance(row.state, (MemberMoved, MemberAlreadyOnTarget))
+               for row in self.members)
 
 
 @dataclass(frozen=True)
@@ -336,6 +539,7 @@ class TrackedMove:
     owner: ClaimOwner
     updated: datetime
     ended: datetime | MoveNotEnded = field(default_factory=MoveNotEnded)
+    remote_expires: datetime | None = None
 
 
 def _progress_folder() -> Path:
@@ -346,6 +550,420 @@ def _progress_path(batch_id: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
         raise ValueError("invalid move batch id")
     return _progress_folder() / f"{batch_id}.json"
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("expected a move record object")
+    return cast(dict[str, object], value)
+
+
+def _read_stop_document(path: Path) -> dict[str, object]:
+    try:
+        return _json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+    except FileNotFoundError:
+        return {}
+
+
+def group_revision(groups: role_map.StoredGroupSelections, group: role_map.ClaudeGroup) -> str:
+    effective = role_map.effective_claude_group(groups, group)
+    return json.dumps((effective, groups.get(effective)), sort_keys=True)
+
+
+def selection_id(groups: role_map.StoredGroupSelections, group: role_map.ClaudeGroup) -> str:
+    selected = cast(str | role_map.StoredGroupSelection | None, groups.get(group))
+    return selected["move_id"] if isinstance(selected, dict) else ""
+
+
+@dataclass(frozen=True)
+class PreviousExplicitSelection:
+    entry: str | role_map.StoredGroupSelection
+    source: str
+
+
+@dataclass(frozen=True)
+class PreviousInheritedSelection:
+    source: str
+
+
+@dataclass(frozen=True)
+class PreviouslyUnconfiguredGroup:
+    source: Literal[""] = ""
+
+
+PreviousGroupSelection = PreviousExplicitSelection | PreviousInheritedSelection | PreviouslyUnconfiguredGroup
+
+
+def selection_progress_path(move_id: str) -> Path:
+    return _progress_folder() / "selections" / _progress_path(move_id).name
+
+
+def encode_previous_group_selection(previous: PreviousGroupSelection) -> dict[str, object]:
+    if isinstance(previous, PreviousExplicitSelection):
+        return {"kind": "explicit", "previous": previous.entry, "source": previous.source}
+    if isinstance(previous, PreviousInheritedSelection):
+        return {"kind": "inherited", "source": previous.source}
+    return {"kind": "unconfigured"}
+
+
+def decode_previous_group_selection(group: role_map.ClaudeGroup, value: object) -> PreviousGroupSelection:
+    fields = _json_object(value)
+    kind = fields["kind"]
+    source = fields.get("source", "")
+    if not isinstance(source, str):
+        raise ValueError("invalid previous group account")
+    if kind == "explicit":
+        decoded = role_map.decode_role_map_strict(json.dumps({"groups": {group: fields["previous"]}, "workers": ""}))
+        entry = cast(str | role_map.StoredGroupSelection | None, decoded.groups.get(group))
+        if isinstance(entry, (str, dict)):
+            return PreviousExplicitSelection(entry, source)
+    elif kind == "inherited":
+        return PreviousInheritedSelection(source)
+    elif kind == "unconfigured":
+        return PreviouslyUnconfiguredGroup()
+    raise ValueError("invalid previous group selection")
+
+
+def previous_group_selection(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections,
+                             source: str) -> PreviousGroupSelection:
+    entry = cast(str | role_map.StoredGroupSelection | None, groups.get(group))
+    if isinstance(entry, (str, dict)):
+        return PreviousExplicitSelection(entry, source)
+    if role_map.effective_claude_group(groups, group) in groups:
+        return PreviousInheritedSelection(source)
+    return PreviouslyUnconfiguredGroup()
+
+
+def _save_selection_history(group: role_map.ClaudeGroup, move_id: str, previous: PreviousGroupSelection) -> None:
+    path = selection_progress_path(move_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = encode_previous_group_selection(previous) | {"group": group}
+    write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+
+
+def retain_selection_history(progress: MoveProgress) -> None:
+    group = claude_move_group(progress.group)
+    if group is not None and progress.selection_id == progress.batch_id and progress.previous_selection is not None:
+        _save_selection_history(group, progress.batch_id, progress.previous_selection)
+
+
+def save_selection_progress(group: role_map.ClaudeGroup, move_id: str, groups: role_map.StoredGroupSelections,
+                            source: str) -> None:
+    """Save the previous entry before the selection write."""
+    previous = previous_group_selection(group, groups, source)
+    try:
+        record = read_tracked_move(move_id)
+    except FileNotFoundError:
+        _save_selection_history(group, move_id, previous)
+        return
+    write_move_progress(replace(record, progress=replace(record.progress, previous_selection=previous)))
+
+
+def read_previous_selection(group: role_map.ClaudeGroup, move_id: str) -> PreviousGroupSelection | None:
+    if not re.fullmatch(r"[a-f0-9]{32}", move_id):
+        return None
+    try:
+        progress = read_tracked_move(move_id).progress
+    except FileNotFoundError:
+        pass
+    else:
+        if progress.group == group and progress.previous_selection is not None:
+            return progress.previous_selection
+    fields = _read_stop_document(selection_progress_path(move_id))
+    if not fields:
+        return None
+    if fields["group"] != group:
+        raise ValueError("invalid previous group selection")
+    return decode_previous_group_selection(group, fields)
+
+
+@dataclass(frozen=True)
+class PendingGroupRestore:
+    selection: str
+    previous: PreviousGroupSelection
+    revision: str
+    batches: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GroupStopRequest:
+    source: str
+    revision: str
+    requested: datetime
+    restored_account: str | None = None
+
+
+def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
+    return _progress_folder() / "stops" / f"{group}.json"
+
+
+@contextmanager
+def group_admission_lock(group: role_map.ClaudeGroup) -> Generator[None]:
+    """Order selection changes, stop acceptance and first signals."""
+    path = _group_stop_path(group).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path):
+        yield
+
+
+@contextmanager
+def remote_member_check_lock(group: role_map.ClaudeGroup) -> Generator[None]:
+    """Serialize remote checks and first signals on the member's machine."""
+    path = _group_stop_path(group).with_suffix(".signals.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path):
+        yield
+
+
+def request_group_stop(group: role_map.ClaudeGroup, batches: set[str], selections: set[str], *,
+                       restore: PendingGroupRestore | None, now: datetime, paused_revision: str = "") -> None:
+    """Record acceptance and the pending restore in one write."""
+    path = _group_stop_path(group)
+    document = _read_stop_document(path)
+    requests = _json_object(document.get("requests", {}))
+    for key in batches | selections:
+        _ = requests.setdefault(key, {"requested": now.isoformat()})
+    document["requests"] = requests
+    if restore is not None:
+        document["restore"] = encode_previous_group_selection(restore.previous) | {
+            "selection": restore.selection, "revision": restore.revision, "state": "pending",
+            "batches": sorted(batches)}
+    if paused_revision:
+        document["paused_revision"] = paused_revision
+    write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
+
+
+def pending_group_restore(group: role_map.ClaudeGroup) -> PendingGroupRestore | None:
+    document = _read_stop_document(_group_stop_path(group))
+    restore = _json_object(document.get("restore", {}))
+    if restore.get("state") != "pending":
+        return None
+    selection, revision = restore.get("selection"), restore.get("revision")
+    if not isinstance(selection, str) or not isinstance(revision, str):
+        raise ValueError("invalid pending group restore")
+    batches = restore.get("batches", [selection])
+    if not isinstance(batches, list) or any(not isinstance(item, str) for item in cast(list[object], batches)):
+        raise ValueError("invalid batches for group restore")
+    return PendingGroupRestore(selection, decode_previous_group_selection(group, restore), revision, tuple(cast(list[str], batches)))
+
+
+def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_account: str) -> None:
+    """Save the restore result after the selection write."""
+    path = _group_stop_path(group)
+    document = _read_stop_document(path)
+    restore = _json_object(document["restore"])
+    restore["state"] = "restored" if revision else "superseded"
+    if revision:
+        document["paused_revision"] = revision
+        requests = _json_object(document["requests"])
+        request = _json_object(requests[cast(str, restore["selection"])])
+        request["revision"] = revision
+        request["restored_account"] = restored_account
+    write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
+
+
+def update_pending_restore_revision(group: role_map.ClaudeGroup, revision: str) -> None:
+    path = _group_stop_path(group)
+    document = _read_stop_document(path)
+    restore = _json_object(document["restore"])
+    restore["revision"] = revision
+    write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
+
+
+def mark_stopped_batches_restored(group: role_map.ClaudeGroup, restore: PendingGroupRestore,
+                                 restored_account: str) -> None:
+    for batch_id in restore.batches:
+        try:
+            record = read_tracked_move(batch_id)
+        except (FileNotFoundError, ValueError):
+            continue
+        progress = record.progress
+        stop = progress.stopped
+        if progress.group == group and progress.selection_id == restore.selection and stop is not None and not stop.restored:
+            stopped = replace(stop, restored=True, restored_account=restored_account)
+            write_move_progress(replace(record, progress=replace(progress, stopped=stopped)))
+
+
+def group_stop_request(group: role_map.ClaudeGroup, batch_id: str, move_id: str) -> GroupStopRequest | None:
+    document = _read_stop_document(_group_stop_path(group))
+    requests = _json_object(document.get("requests", {}))
+    raw = requests.get(batch_id, requests.get(move_id))
+    if raw is None:
+        return None
+    fields = _json_object(raw)
+    source, revision = fields.get("source", ""), fields.get("revision", "")
+    if not isinstance(source, str) or not isinstance(revision, str):
+        raise ValueError("invalid group stop request")
+    restored_account = fields.get("restored_account")
+    if move_id and move_id != batch_id and not revision and move_id in requests:
+        selection_request = _json_object(requests[move_id])
+        revision = selection_request.get("revision", "")
+        restored_account = selection_request.get("restored_account")
+    if not isinstance(revision, str) or restored_account is not None and not isinstance(restored_account, str):
+        raise ValueError("invalid group stop restore result")
+    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account)
+
+
+def completion_paused(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections) -> bool:
+    document = _read_stop_document(_group_stop_path(group))
+    revision = group_revision(groups, group)
+    restore = _json_object(document.get("restore", {}))
+    return (document.get("paused_revision") == revision
+            or (restore.get("state") == "pending" and restore.get("revision") == revision)
+            or group_stop_request(group, "", selection_id(groups, group)) is not None)
+
+
+def completion_selection_id(groups: role_map.StoredGroupSelections, group: role_map.ClaudeGroup) -> str:
+    return selection_id(groups, group) or group_revision(groups, group)
+
+
+def has_group_stops(group: role_map.ClaudeGroup) -> bool:
+    return _group_stop_path(group).exists()
+
+
+@dataclass(frozen=True)
+class RemoteGroupBatch:
+    batch_id: str
+    selection_id: str
+    machine: str
+    pid: int
+    expires: datetime
+
+
+def register_remote_group_batch(group: role_map.ClaudeGroup, batch_id: str, move_id: str, payload: str) -> None:
+    """Renew the lease and update the host progress in one write."""
+    record = _remote_group_progress(group, batch_id, move_id, payload)
+    if isinstance(record.ended, datetime):
+        return
+    expires = datetime.now(timezone.utc) + timedelta(seconds=remote_group_registration_lifetime())
+    write_move_progress(replace(record, remote_expires=expires))
+
+
+def remote_group_registration_lifetime() -> int:
+    return conf.read("accounts").whole("remote_group_registration_expiry_seconds")
+
+
+def remote_group_batches(group: role_map.ClaudeGroup) -> tuple[RemoteGroupBatch, ...]:
+    return tuple(RemoteGroupBatch(record.progress.batch_id, record.progress.selection_id, record.progress.machine,
+                                  record.owner.pid, record.remote_expires)
+                 for record in open_group_batches(group) if record.remote_expires is not None)
+
+
+def _remote_group_progress(group: role_map.ClaudeGroup, batch_id: str, move_id: str, payload: str) -> TrackedMove:
+    incoming = _decode_tracked_move(batch_id, _json_object(cast(object, json.loads(payload))))
+    progress = incoming.progress
+    if (progress.group != group or progress.selection_id != move_id or not move_id or not progress.stop_allowed
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", progress.machine)):
+        raise ValueError("invalid remote group progress")
+    try:
+        existing = read_tracked_move(batch_id)
+    except FileNotFoundError:
+        previous = read_previous_selection(group, move_id) or progress.previous_selection
+        return replace(incoming, progress=replace(progress, previous_selection=previous))
+    if existing.progress.machine != progress.machine or existing.progress.group != group:
+        raise ValueError("the move belongs to another machine or group")
+    if isinstance(existing.ended, datetime) or (
+            isinstance(incoming.ended, MoveNotEnded) and existing.updated > incoming.updated):
+        return existing
+    if existing.progress.selection_id == move_id:
+        previous = existing.progress.previous_selection or progress.previous_selection
+        incoming = replace(incoming, progress=replace(progress, previous_selection=previous))
+    return incoming
+
+
+def publish_remote_group_result(group: role_map.ClaudeGroup, batch_id: str, move_id: str, payload: str) -> None:
+    record = _remote_group_progress(group, batch_id, move_id, payload)
+    if not isinstance(record.ended, datetime):
+        raise ValueError("the remote group move has not ended")
+    if record.progress.stopped is None and all(row.kind is MoveMemberKind.REQUEST for row in record.progress.members):
+        retain_selection_history(record.progress)
+        _progress_path(batch_id).unlink(missing_ok=True)
+    else:
+        write_move_progress(replace(record, remote_expires=None))
+
+
+def tracked_group_batches(group: role_map.ClaudeGroup) -> Generator[TrackedMove]:
+    for path in _progress_folder().glob("*.json"):
+        try:
+            record = read_tracked_move(path.stem)
+        except (FileNotFoundError, ValueError):
+            continue
+        progress = record.progress
+        if progress.group == group and progress.stop_allowed:
+            yield record
+
+
+def open_group_batches(group: role_map.ClaudeGroup) -> tuple[TrackedMove, ...]:
+    records = (record for record in tracked_group_batches(group) if isinstance(record.ended, MoveNotEnded)
+               and (record.progress.active or record.remote_expires is not None or group_batch_live(record)
+                    or group_stop_request(group, record.progress.batch_id, record.progress.selection_id) is not None))
+    return tuple(sorted(records, key=lambda record: record.progress.started, reverse=True))
+
+
+def group_batch_live(record: TrackedMove) -> bool:
+    if record.remote_expires is not None:
+        return record.remote_expires > datetime.now(timezone.utc)
+    if record.progress.machine:
+        return False
+    return _claim_owner_is_live(record.owner)
+
+
+@dataclass(frozen=True)
+class GroupMemberAdmission:
+    reference: str
+    identity: str
+    target: str
+
+
+def _group_admissions(batch_id: str) -> Path:
+    return _progress_folder() / "admissions" / _progress_path(batch_id).stem
+
+
+def _read_group_admission(path: Path) -> GroupMemberAdmission | None:
+    fields = _read_stop_document(path)
+    if not fields:
+        return None
+    reference, identity, target = fields.get("reference"), fields.get("identity"), fields.get("target")
+    if not isinstance(reference, str) or not isinstance(identity, str) or not isinstance(target, str):
+        raise ValueError("invalid group member admission")
+    return GroupMemberAdmission(reference, identity, target)
+
+
+def record_group_admission(batch_id: str, reference: str, identity: str, target: str) -> bool:
+    """Record the recovery account once, while the batch still owns the request."""
+    with claim_lock():
+        saved = read_latest_request(identity)
+        if not isinstance(saved, LatestMoveRequest) or saved.request_id != batch_id:
+            return False
+        path = _group_admissions(batch_id) / native_row_key(reference)
+        admission = GroupMemberAdmission(reference, identity, target)
+        existing = _read_group_admission(path)
+        if existing is not None:
+            return existing == admission
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, json.dumps({"reference": reference, "identity": identity, "target": target}),
+                          new_file_mode=0o600)
+        return True
+
+
+def group_admission_target(batch_id: str, identity: str) -> str | None:
+    if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
+        return None
+    admission = _read_group_admission(_group_admissions(batch_id) / native_row_key(identity))
+    if admission is not None:
+        return admission.target
+    return next((item.target for item in group_member_admissions(batch_id).values() if item.identity == identity), None)
+
+
+def group_member_admissions(batch_id: str) -> dict[str, GroupMemberAdmission]:
+    return {admission.reference: admission for path in _group_admissions(batch_id).glob("native-*")
+            if (admission := _read_group_admission(path)) is not None}
+
+
+def remove_group_batch_requests(batch_id: str) -> None:
+    for item in pending_move_requests():
+        if item.request.request_id == batch_id:
+            remove_latest_request(item.member.reference, batch_id)
 
 
 def progress_revision() -> tuple[tuple[str, int, int], ...]:
@@ -437,33 +1055,43 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         raise ValueError("invalid move member")
     member = MoveMember(reference, "unnamed session" if name == reference and _is_native_session_id(name) else name)
     kind = MoveMemberKind(fields.get("kind", MoveMemberKind.NATIVE.value))
+    source_account = fields.get("source_account")
+    if source_account is not None and not isinstance(source_account, str):
+        raise ValueError("invalid source account")
     state = fields.get("state")
     destination = move_destination(fields["target"]) if "target" in fields else target
     if state == "queued":
-        return MoveMemberProgress(member, MoveQueued(), kind)
+        return MoveMemberProgress(member, MoveQueued(), kind, source_account)
     if state == "waiting" and isinstance(holder := fields.get("holder"), str) and holder:
-        return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination), kind)
+        return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination),
+                                  kind, source_account)
     if state == "moving":
         return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
-                                                       fields.get("stopped") is True), kind)
+                                                       fields.get("stopped") is True), kind, source_account)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                                                       destination), kind)
+                                                       destination, later=fields.get("later") is True), kind, source_account)
     if state == "already on target" and isinstance(destination, str):
-        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind)
+        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account)
     if state == "failed" and isinstance(reason := fields.get("reason"), str):
-        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, move_failure_reason(reason), destination,
-                                                            stopped=fields.get("stopped") is True,
-                                                            failure_kind=_read_failure_kind(fields, reason)), kind)
+        failure = move_failure_reason(reason)
+        if isinstance(account := fields.get("retained_account"), str) and account:
+            return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
+                                                                      account=account), kind, source_account)
+        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
+                                                           stopped=fields.get("stopped") is True,
+                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
     raise ValueError("invalid move member state")
 
 
 def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
     fields: dict[str, object] = {"reference": row.member.reference, "name": row.member.name, "kind": row.kind.value}
+    if row.source_account is not None:
+        fields["source_account"] = row.source_account
     state = row.state
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}
@@ -475,9 +1103,12 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
             {"stopped": True} if state.stopped else {})
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
     if isinstance(state, MemberMoved):
-        return fields | {"state": "moved", "recovered_holder": state.recovered_holder}
+        return fields | {"state": "moved", "recovered_holder": state.recovered_holder} | (
+            {"later": True} if state.later else {})
     if isinstance(state, MemberAlreadyOnTarget):
         return fields | {"state": "already on target"}
+    if isinstance(state, MemberRetainedOnAccount):
+        fields["retained_account"] = state.account
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
                      "stopped": state.stopped, "failure_kind": state.failure_kind.value}
 
@@ -487,10 +1118,11 @@ def _numbered_target(target: str) -> bool:
 
 
 def read_tracked_move(batch_id: str) -> TrackedMove:
-    value = cast(object, json.loads(_progress_path(batch_id).read_text(encoding="utf-8")))
-    if not isinstance(value, dict):
-        raise ValueError("invalid move progress")
-    fields = cast(dict[str, object], value)
+    fields = _json_object(cast(object, json.loads(_progress_path(batch_id).read_text(encoding="utf-8"))))
+    return _decode_tracked_move(batch_id, fields)
+
+
+def _decode_tracked_move(batch_id: str, fields: dict[str, object]) -> TrackedMove:
     group, target = fields.get("group"), move_destination(fields.get("target"))
     pid, start = fields.get("pid"), fields.get("start")
     members, initiator, session = fields.get("members"), fields.get("initiator"), fields.get("session")
@@ -510,31 +1142,145 @@ def read_tracked_move(batch_id: str) -> TrackedMove:
     raw_cause = fields.get("cause")
     cause: MoveCause = (raw_cause if raw_cause in ("by hand", "auto", "refusal", "credits off")
                        else "auto" if origin is MoveInitiator.AUTOMATIC else "by hand")
-    progress = MoveProgress(batch_id, group, target, reason, origin, _progress_time(fields.get("started")), rows, cause)
+    selection_id = fields.get("selection_id", "")
+    if not isinstance(selection_id, str):
+        raise ValueError("invalid move selection id")
+    stopped: StoppedGroupMove | None = None
+    raw_stop = fields.get("stopped")
+    if raw_stop is not None:
+        stop = _json_object(raw_stop)
+        source, restored = stop.get("source"), stop.get("restored")
+        if not isinstance(source, str) or not isinstance(restored, bool):
+            raise ValueError("invalid stopped group move")
+        restored_account = stop.get("restored_account")
+        if restored_account is not None and not isinstance(restored_account, str):
+            raise ValueError("invalid restored group account")
+        stopped = StoppedGroupMove(source, _progress_time(stop.get("ended")), restored, restored_account)
+    previous = fields.get("previous_selection")
+    machine = fields.get("machine", "")
+    staged_revision = fields.get("staged_revision", "")
+    if not isinstance(machine, str) or not isinstance(staged_revision, str):
+        raise ValueError("invalid move machine or staged revision")
+    claude_group = claude_move_group(group)
+    progress = MoveProgress(batch_id, group, target, reason, origin, _progress_time(fields.get("started")),
+                            rows, cause, selection_id=selection_id, stopped=stopped,
+                            stop_allowed=bool(selection_id) and fields.get("stop_allowed") is True,
+                            previous_selection=decode_previous_group_selection(claude_group, previous)
+                            if previous is not None and claude_group is not None else None, machine=machine,
+                            staged_revision=staged_revision)
     updated = _progress_time(fields.get("updated"))
-    ended = fields.get("ended", updated.isoformat() if not progress.active else None)
+    ended = fields.get("ended")
+    expires = fields.get("expires")
     return TrackedMove(progress, ClaimOwner(pid, start), updated,
-                       _progress_time(ended) if ended is not None else MoveNotEnded())
+                       _progress_time(ended) if ended is not None else MoveNotEnded(),
+                       _progress_time(expires) if expires is not None else None)
 
 
-def write_move_progress(record: TrackedMove) -> None:
+def encode_move_progress(record: TrackedMove) -> str:
     progress, owner = record.progress, record.owner
     origin = progress.initiator
-    path = _progress_path(progress.batch_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fields = {"group": progress.group, "target": progress.target if isinstance(progress.target, str) else None,
+    fields: dict[str, object] = {"group": progress.group, "target": progress.target if isinstance(progress.target, str) else None,
               "reason": _progress_reason(progress.reason, origin), "cause": progress.cause,
               "initiator": "session" if isinstance(origin, HandMoveSession) else origin.value,
               "session": origin.name if isinstance(origin, HandMoveSession) else "",
               "started": progress.started.isoformat(), "updated": record.updated.isoformat(),
               "ended": record.ended.isoformat() if isinstance(record.ended, datetime) else None,
               "pid": owner.pid, "start": owner.start, "members": [_encode_member(row) for row in progress.members]}
-    write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+    if progress.selection_id:
+        fields["selection_id"] = progress.selection_id
+    if progress.stop_allowed:
+        fields["stop_allowed"] = True
+    if progress.previous_selection is not None:
+        fields["previous_selection"] = encode_previous_group_selection(progress.previous_selection)
+    if progress.machine:
+        fields["machine"] = progress.machine
+    if progress.staged_revision:
+        fields["staged_revision"] = progress.staged_revision
+    if record.remote_expires is not None:
+        fields["expires"] = record.remote_expires.isoformat()
+    if progress.stopped is not None:
+        stopped = progress.stopped
+        fields["stopped"] = {"status": USER_STOP_REASON, "source": stopped.source, "restored": stopped.restored,
+                             "restored_account": stopped.restored_account, "ended": stopped.ended.isoformat(),
+                             "moved": progress.moved_count,
+                             "not_moved": progress.not_moved_count}
+    return json.dumps(fields)
+
+
+def _write_move_progress(record: TrackedMove, path: Path) -> None:
+    write_text_atomic(path, encode_move_progress(record), new_file_mode=0o600)
+
+
+def write_move_progress(record: TrackedMove) -> None:
+    path = _progress_path(record.progress.batch_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.parent / ".lock"):
+        _write_move_progress(record, path)
 
 
 def finish_move_progress(record: TrackedMove) -> None:
     """Save the end mark. An ended batch stays until nate clears it on the Accounts page."""
     write_move_progress(replace(record, ended=record.updated))
+
+
+def finish_stopped_group_batch(record: TrackedMove, stop: GroupStopRequest) -> None:
+    write_move_progress(stopped_group_batch_result(record, stop))
+
+
+def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> TrackedMove:
+    """End the batch and preserve recovery for any member that still needs a start."""
+    progress = record.progress
+    ended = max(record.updated, stop.requested)
+    members: list[MoveMemberProgress] = []
+    admissions = group_member_admissions(progress.batch_id)
+    recovery: dict[str, str] = {}
+    for row in progress.members:
+        state = row.state
+        admission = admissions.get(row.member.reference)
+        admitted = admission is not None
+        if isinstance(state, (MoveQueued, MemberWaiting, MemberMoving)):
+            started = state.started if isinstance(state, (MemberWaiting, MemberMoving)) else progress.started
+            state = MemberMoveFailed(ended, max(timedelta(), ended - started), USER_STOP_REASON, progress.target,
+                                     stopped=(isinstance(state, MemberMoving) and state.stopped or admitted),
+                                     failure_kind=MoveFailureKind.USER_STOP)
+            row = replace(row, state=state)
+        if (isinstance(state, MemberMoveFailed) and not isinstance(state, MemberRetainedOnAccount)
+                and (state.stopped or admitted)):
+            row = replace(row, state=replace(state, stopped=True))
+            if admission is not None:
+                recovery[admission.identity] = admission.target
+            elif isinstance(progress.target, str):
+                _add_legacy_recovery(row, progress.target, recovery)
+        members.append(row)
+    _preserve_group_recovery(progress.batch_id, recovery)
+    remove_group_batch_requests(progress.batch_id)
+    previous = progress.previous_selection
+    stopped = StoppedGroupMove(stop.source or (previous.source if previous is not None else ""), ended, bool(stop.revision),
+                               stop.restored_account)
+    return replace(record, updated=ended, ended=ended,
+                   progress=replace(progress, members=tuple(members), stopped=stopped))
+
+
+def _add_legacy_recovery(row: MoveMemberProgress, target: str, recovery: dict[str, str]) -> None:
+    if row.kind is MoveMemberKind.NATIVE:
+        recovery[row.member.reference] = target
+    elif row.kind is MoveMemberKind.STAFF:
+        staff_row = staff.initial_snapshot().by_id(staff.StaffId(row.member.reference))
+        if staff_row is not None:
+            recovery[staff_row.current_session] = target
+
+
+def _preserve_group_recovery(batch_id: str, recovery: dict[str, str]) -> None:
+    if not recovery:
+        return
+    with claim_lock():
+        for identity, target in recovery.items():
+            saved = _read_move_request(latest_request_path(identity))
+            if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
+                account = saved.request.target if saved.request.explicit_group_scope else target
+                request = replace(saved.request, request_id=uuid4().hex, target=account,
+                                  explicit_group_scope=True, owner=None)
+                write_latest_request(identity, request, name=saved.member.name)
 
 
 class ActiveMoveNotCleared(ValueError):
@@ -545,22 +1291,36 @@ def clear_moves(batch_id: str | None) -> int:
     """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
     directory = _progress_folder()
     paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
+    if not directory.is_dir():
+        return 0
     removed = 0
-    for path in paths:
-        try:
-            progress = visible_move_progress(read_tracked_move(path.stem))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            if batch_id is not None:
-                raise
-            continue
-        if progress.active:
-            if batch_id is not None:
-                raise ActiveMoveNotCleared("A running move cannot be cleared.")
-            continue
-        path.unlink(missing_ok=True)
-        removed += 1
+    with file_lock.exclusive(directory / ".lock"):
+        for path in paths:
+            try:
+                record = read_tracked_move(path.stem)
+                progress = visible_move_progress(record)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if batch_id is not None:
+                    raise
+                continue
+            group = claude_move_group(progress.group)
+            if (progress.active or (isinstance(record.ended, MoveNotEnded) and group is not None
+                    and group_stop_request(group, progress.batch_id, progress.selection_id) is not None)):
+                if batch_id is not None:
+                    raise ActiveMoveNotCleared("A running move cannot be cleared.")
+                continue
+            retain_selection_history(progress)
+            admissions = group_member_admissions(path.stem)
+            _preserve_group_recovery(path.stem, {admission.identity: admission.target for admission in admissions.values()})
+            if admissions:
+                admission_directory = _group_admissions(path.stem)
+                for receipt in admission_directory.glob("native-*"):
+                    receipt.unlink(missing_ok=True)
+                admission_directory.rmdir()
+            path.unlink(missing_ok=True)
+            removed += 1
     return removed
 
 
@@ -583,7 +1343,7 @@ def record_console_group_refusal(group: role_map.ClaudeGroup, target: str, reaso
 
 def visible_move_progress(record: TrackedMove) -> MoveProgress:
     progress = record.progress
-    if not progress.active or _claim_owner_is_live(record.owner):
+    if not progress.active or group_batch_live(record):
         return progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
@@ -591,6 +1351,7 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
             began = row.state.started if isinstance(row.state, (MemberWaiting, MemberMoving)) else progress.started
             state = MemberMoveFailed(record.updated, max(timedelta(), record.updated - began), MOVE_ENDED_REASON,
                                      row.state.target if isinstance(row.state, (MemberWaiting, MemberMoving)) else progress.target,
+                                     stopped=isinstance(row.state, MemberMoving) and row.state.stopped,
                                      failure_kind=MoveFailureKind.MOVE_ENDED)
             row = replace(row, state=state)
         members.append(row)
@@ -606,17 +1367,19 @@ def _unfinished_row(row: MoveMemberProgress) -> bool:
             and row.state.failure_kind in _SETTLED_LATER)
 
 
-def _staff_accounts() -> dict[str, str]:
-    """The account that each staff row last started on, by staff id."""
+def _move_staff() -> dict[str, staff.StaffRow]:
+    """Read the current session and last account of each staff member."""
     try:
         rows = staff.initial_snapshot().rows
     except (OSError, ValueError, staff.StaffRefused):
         return {}
-    return {str(row.id): row.home.path.name.removeprefix(".") for row in rows if isinstance(row.home, staff.SessionHome)}
+    return {str(row.id): row for row in rows}
 
 
 def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
     """A member that the move did not finish shows as moved when its row started on the target later."""
+    if progress.stopped is not None or progress.stop_requested:
+        return progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
         state = row.state
@@ -626,18 +1389,182 @@ def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveP
     return replace(progress, members=tuple(members))
 
 
+@dataclass(frozen=True)
+class ClaudeMoveTarget:
+    """The native session and destination folder that can confirm a failed move."""
+
+    identity: str
+    directory: Path
+
+
+def _failed_claude_account(row: MoveMemberProgress) -> str | None:
+    state = row.state
+    if (row.kind is not MoveMemberKind.REQUEST and isinstance(state, MemberMoveFailed)
+            and not isinstance(state, MemberRetainedOnAccount)
+            and isinstance(state.target, str) and state.target.startswith("claude")):
+        return state.target
+    return None
+
+
+def _can_recover(progress: MoveProgress) -> bool:
+    if progress.stopped is not None or progress.stop_requested:
+        return False
+    active = progress.active
+    return any(_unfinished_row(row) or (not active and _failed_claude_account(row) is not None)
+               for row in progress.members)
+
+
+def _failed_claude_targets(progress: MoveProgress, owners: dict[str, staff.StaffRow]) -> dict[str, ClaudeMoveTarget]:
+    class AccountDirectories(Protocol):
+        def account_dir(self, label: str) -> Path: ...
+
+    accounts = cast(AccountDirectories, cast(object, import_module("scripts.accounts.accounts")))
+    targets: dict[str, ClaudeMoveTarget] = {}
+    for row in progress.members:
+        target = _failed_claude_account(row)
+        if target is None:
+            continue
+        reference = row.member.reference
+        identity = reference
+        if row.kind is MoveMemberKind.STAFF:
+            owner = owners.get(reference)
+            if owner is None:
+                continue
+            identity = str(owner.current_session)
+        if _is_native_session_id(identity):
+            targets[reference] = ClaudeMoveTarget(identity, accounts.account_dir(target))
+    return targets
+
+
+def _live_claude_targets(wanted: set[ClaudeMoveTarget]) -> set[ClaudeMoveTarget]:
+    """Prove each selected session's process generation and account."""
+    from scripts.whoami import account
+
+    identities = {target.identity for target in wanted}
+    try:
+        registry = session_records.read_registry()
+    except (OSError, ValueError):
+        return set()
+    found: set[ClaudeMoveTarget] = set()
+    for observation in registry.entries:
+        row = observation.record
+        identity, pid, started = row["sessionId"], row["pid"], row.get("procStart", "")
+        if identity not in identities or not started or not session_records.running_session(row):
+            continue
+        setting = account.process_config_dir(pid)
+        if isinstance(setting, account.ConfiguredClaudeFolder) and session_records.process_start(pid) == started:
+            target = ClaudeMoveTarget(identity, setting.path)
+            if target in wanted:
+                found.add(target)
+    return found
+
+
+def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> None:
+    """Preserve newer writes and leave a cleared record absent."""
+    path = _progress_path(original.progress.batch_id)
+    try:
+        with file_lock.exclusive(path.parent / ".lock"):
+            if read_tracked_move(path.stem) == original:
+                _write_move_progress(replace(original, progress=recovered), path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        print(f"moves: {path.stem}: could not save live move results ({type(error).__name__})", file=sys.stderr)
+
+
+class LocalMoveRoute:
+    """This machine ran the batch."""
+
+
+def recorded_move_routes(names: set[str]) -> dict[str, LocalMoveRoute | machines.MachineAlias]:
+    """Resolve batch routes with one read of the machine settings."""
+    local = LocalMoveRoute()
+    routes: dict[str, LocalMoveRoute | machines.MachineAlias] = {"": local} if "" in names else {}
+    pending = names - {""}
+    if not pending:
+        return routes
+    try:
+        hostname = socket.gethostname().split(".", 1)[0]
+    except OSError:
+        return routes
+    if hostname in pending:
+        routes[hostname] = local
+        pending.remove(hostname)
+    if not pending:
+        return routes
+    try:
+        configured = machines.workstations()
+    except conf.Unusable:
+        return routes
+    platform = "darwin" if sys.platform == "darwin" else "linux"
+    local_alias = next((row.alias for row in configured if row.platform == platform), None)
+    if local_alias is None:
+        return routes
+    aliases: dict[str, str] = {}
+    for row in configured:
+        for name in (row.alias, *row.host_names):
+            _ = aliases.setdefault(name.casefold(), row.alias)
+    for name in pending:
+        alias = aliases.get(name.casefold())
+        if alias is not None:
+            routes[name] = local if alias == local_alias else machines.MachineAlias(alias)
+    return routes
+
+
 def read_move_progress() -> tuple[MoveProgress, ...]:
     directory = _progress_folder()
+    tracked: list[TrackedMove] = []
     records: list[MoveProgress] = []
     for path in directory.glob("*.json"):
         try:
-            records.append(visible_move_progress(read_tracked_move(path.stem)))
+            record = read_tracked_move(path.stem)
+            progress = visible_move_progress(record)
+            group = claude_move_group(progress.group)
+            if group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded):
+                stopped = group_stop_request(group, progress.batch_id, progress.selection_id)
+                if stopped is not None:
+                    progress = replace(progress, stop_requested=True)
         except (OSError, ValueError):
             continue
-    if any(_unfinished_row(row) for record in records for row in record.members):
-        accounts = _staff_accounts()
-        records = [_settle_held_rows(record, accounts) for record in records]
+        tracked.append(record)
+        records.append(progress)
+    candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
+    routes = recorded_move_routes({records[index].machine for index in candidates})
+    local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]
+    owners = (_move_staff() if any(row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
+                                  for index in local_indexes for row in records[index].members) else {})
+    targets: list[dict[str, ClaudeMoveTarget]] = []
+    for index in local_indexes:
+        original, progress = tracked[index], records[index]
+        batch = _failed_claude_targets(progress, owners) if not progress.active else {}
+        if (batch and isinstance(original.ended, MoveNotEnded)
+                and _claim_owner_is_live(original.owner)):
+            batch = {}
+        targets.append(batch)
+    wanted = {target for batch in targets for target in batch.values()}
+    live: set[ClaudeMoveTarget] = _live_claude_targets(wanted) if wanted else set()
+    for index, batch in zip(local_indexes, targets):
+        if not batch:
+            continue
+        original, progress = tracked[index], records[index]
+        members = tuple(
+            replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=_unfinished_row(row)))
+            if isinstance(state := row.state, MemberMoveFailed) and batch.get(row.member.reference) in live
+            else row for row in progress.members)
+        if members != progress.members:
+            recovered = replace(progress, members=members)
+            records[index] = recovered
+            _save_recovered_members(original, recovered)
+    if any(_unfinished_row(row) for index in local_indexes for row in records[index].members):
+        homes = {identity: row.home.path.name.removeprefix(".") for identity, row in owners.items()
+                 if isinstance(row.home, staff.SessionHome)}
+        for index in local_indexes:
+            records[index] = _settle_held_rows(records[index], homes)
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
+
+
+def claude_move_group(value: str) -> role_map.ClaudeGroup | None:
+    return value if value in role_map.CLAUDE_GROUPS else None
 
 
 @dataclass(frozen=True)
@@ -647,6 +1574,7 @@ class LatestMoveRequest:
     explicit_group_scope: bool = False
     # The user command that wrote the claim; None for an automatic move or a plain request.
     owner: ClaimOwner | None = field(default=None, compare=False)
+    source_account: str = field(default="", compare=False)
 
 
 class NoLatestMoveRequest:
@@ -701,24 +1629,54 @@ def group_lock_holder(group: role_map.ClaudeGroup) -> str:
 
 @dataclass(frozen=True)
 class HandMoveWait:
-    """The progress record of a move by hand while another task holds the group lock."""
+    """The progress record from group startup through member discovery."""
 
     group: role_map.ClaudeGroup
     target: str
     initiator: MoveInitiator
     batch_id: str = field(default_factory=lambda: uuid4().hex)
 
-    def begin(self, holder: str) -> None:
+    def stage(self, selection_id: str, *, holder: str = "", cause: MoveCause = "by hand",
+              previous: PreviousGroupSelection | None = None, revision: str = "") -> MoveProgress:
         now = datetime.now(timezone.utc)
-        destination = move_destination(self.target)
-        member = MoveMemberProgress(MoveMember(self.group, self.group), MemberWaiting(now, holder, destination),
-                                    MoveMemberKind.REQUEST)
-        progress = MoveProgress(self.batch_id, self.group, destination, "", self.initiator, now, (member,))
+        try:
+            old = read_tracked_move(self.batch_id).progress
+            started = old.started
+            previous = previous if previous is not None else old.previous_selection
+            revision = revision or old.staged_revision
+        except FileNotFoundError:
+            started = now
+        state = MemberWaiting(now, holder, move_destination(self.target)) if holder else MoveQueued()
+        member = MoveMemberProgress(MoveMember(self.group, self.group), state, MoveMemberKind.REQUEST)
+        progress = MoveProgress(self.batch_id, self.group, move_destination(self.target), "", self.initiator,
+                                started, (member,), cause, selection_id=selection_id, stop_allowed=True,
+                                previous_selection=previous, staged_revision=revision)
         write_move_progress(TrackedMove(progress, own_claim_owner(), now))
+        return progress
+
+    def discard_startup(self) -> None:
+        _progress_path(self.batch_id).unlink(missing_ok=True)
+
+    def begin(self, holder: str) -> None:
+        with group_admission_lock(self.group):
+            groups = role_map.read_role_map(fresh=True).groups
+            _ = self.stage(self.batch_id, holder=holder, revision=group_revision(groups, self.group))
         print(f"{self.group}: waits for {holder} to end.", file=sys.stderr, flush=True)
 
     def end(self) -> None:
-        _progress_path(self.batch_id).unlink(missing_ok=True)
+        with group_admission_lock(self.group):
+            try:
+                record = read_tracked_move(self.batch_id)
+            except FileNotFoundError:
+                return
+            if not all(row.kind is MoveMemberKind.REQUEST and isinstance(row.state, MemberWaiting)
+                       for row in record.progress.members):
+                return
+            stopped = group_stop_request(self.group, self.batch_id, record.progress.selection_id)
+            if stopped is None:
+                self.discard_startup()
+            else:
+                finish_stopped_group_batch(record, stopped)
 
 
 QUOTA_CHECK_HOLDS_REASON = "The quota check holds the group. The move tries again when it ends."
@@ -737,19 +1695,22 @@ class ForwardedHandMove:
     def begin(self, holder: str) -> None:
         raise QuotaCheckHolds(holder)
 
-    def end(self) -> None:
-        pass
-
-
 def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | ForwardedHandMove | None) -> bool:
     own = wait.batch_id if wait is not None else ""
-    active = tuple(move for move in read_move_progress()
-                   if move.group == group and move.active and move.batch_id != own)
+    active = tuple(move for move in read_move_progress() if move.group == group and move.active)
+    if isinstance(wait, ForwardedHandMove) and own and not any(move.batch_id == own for move in active):
+        staged = tuple(move.batch_id for move in active
+                       if move.machine and move.selection_id == own and move.initiator is MoveInitiator.CONSOLE
+                       and all(row.kind is MoveMemberKind.REQUEST for row in move.members))
+        if len(staged) == 1:
+            own = staged[0]
+    active = tuple(move for move in active if move.batch_id != own)
     if any(move.initiator is MoveInitiator.CONSOLE for move in active):
         return True
     active_ids = {move.batch_id for move in active}
     return bool(active_ids) and any(
-        saved.request.request_id in active_ids and saved.request.target == f"group:{group}"
+        saved.request.request_id in active_ids
+        and (saved.request.target == f"group:{group}" or saved.request.explicit_group_scope)
         and claim_is_live(saved.request) for saved in pending_move_requests())
 
 
@@ -763,24 +1724,27 @@ def _take_for_hand_move(group: role_map.ClaudeGroup,
     path = _group_lock_path(group)
     waiting = False
     unnamed = 0
-    try:
-        while (lock := file_lock.take_exclusive(path)) is file_lock.LockResult.BUSY:
-            holder = group_lock_holder(group)
-            if holder == GroupLockHolder.QUOTA_CHECK.value:
-                if not waiting:
-                    if _group_move_running(group, wait):
-                        return None
-                    wait.begin(holder)
-                    waiting = True
-            elif holder == UNKNOWN_LOCK_HOLDER and unnamed < UNNAMED_HOLDER_READS:
-                unnamed += 1
-            else:
-                return None
-            time.sleep(file_lock.LOCK_RETRY_SECONDS)
-        return lock
-    finally:
-        if waiting:
-            wait.end()
+    while True:
+        if waiting and isinstance(wait, HandMoveWait) and group_stop_request(group, wait.batch_id, "") is not None:
+            raise GroupAdmissionClosed(USER_STOP_REASON)
+        lock = file_lock.take_exclusive(path)
+        if isinstance(lock, file_lock.ExclusiveLock):
+            if waiting and isinstance(wait, HandMoveWait) and group_stop_request(group, wait.batch_id, "") is not None:
+                lock.release()
+                raise GroupAdmissionClosed(USER_STOP_REASON)
+            return lock
+        holder = group_lock_holder(group)
+        if holder == GroupLockHolder.QUOTA_CHECK.value:
+            if not waiting:
+                if _group_move_running(group, wait):
+                    return None
+                wait.begin(holder)
+                waiting = True
+        elif holder == UNKNOWN_LOCK_HOLDER and unnamed < UNNAMED_HOLDER_READS:
+            unnamed += 1
+        else:
+            return None
+        time.sleep(file_lock.LOCK_RETRY_SECONDS)
 
 
 @contextmanager
@@ -792,19 +1756,23 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
     """
     path = _group_lock_path(group)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = file_lock.take_exclusive(path) if wait is None else _take_for_hand_move(group, wait)
-    if not isinstance(lock, file_lock.ExclusiveLock):
-        yield file_lock.LockResult.BUSY
-        return
     try:
-        os.ftruncate(lock.descriptor, 0)
-        _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
-        yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
-    finally:
+        lock = file_lock.take_exclusive(path) if wait is None else _take_for_hand_move(group, wait)
+        if not isinstance(lock, file_lock.ExclusiveLock):
+            yield file_lock.LockResult.BUSY
+            return
         try:
             os.ftruncate(lock.descriptor, 0)
+            _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
+            yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
         finally:
-            lock.release()
+            try:
+                os.ftruncate(lock.descriptor, 0)
+            finally:
+                lock.release()
+    finally:
+        if isinstance(wait, HandMoveWait):
+            wait.end()
 
 
 def own_claim_owner() -> ClaimOwner:
@@ -877,6 +1845,106 @@ def move_holds_session(identity: str) -> bool:
             or hand_move_ahead(identity, "") is not None)
 
 
+class MoveRetryRefusal(Enum):
+    ALREADY_ON_TARGET = "The member is already on the destination account."
+    LATER_SUCCESS = "A later move reached the destination account."
+    ROW_HELD = "Another operation holds this row. Try again when it ends."
+    STATE_UNAVAILABLE = "The member's move state could not be checked."
+    NO_FAILED_MEMBER = "This move no longer has a failed member to retry."
+
+
+def _failed_move_retries(history: Sequence[MoveProgress], batch_ids: Collection[str]
+                         ) -> list[tuple[str, MoveMemberProgress, datetime, str]]:
+    return [(move.batch_id, row, state.ended, state.target)
+            for move in history if move.batch_id in batch_ids and move.stopped is None and not move.stop_requested
+            for row in move.members if row.kind is not MoveMemberKind.REQUEST
+            if isinstance(state := row.state, MemberMoveFailed) and isinstance(state.target, str)]
+
+
+def _move_retry_successes(history: Sequence[MoveProgress], record: staff.StaffSnapshot) -> dict[tuple[str, str], datetime]:
+    successes: dict[tuple[str, str], datetime] = {}
+    for move in history:
+        for row in move.members:
+            state = row.state
+            if not isinstance(state, (MemberMoved, MemberAlreadyOnTarget)) or not isinstance(state.target, str):
+                continue
+            if row.kind is MoveMemberKind.REQUEST or (isinstance(state, MemberMoved) and state.later):
+                continue
+            reference = row.member.reference
+            owner = record.by_member_reference(reference)
+            key = (owner.id if owner is not None else reference, state.target)
+            successes[key] = max(successes.get(key, state.ended), state.ended)
+    return successes
+
+
+def recorded_retryable_members(history: Sequence[MoveProgress]) -> set[tuple[str, str]]:
+    """Find retry candidates in the saved history for one remote machine."""
+    failed = _failed_move_retries(history, {move.batch_id for move in history})
+    if not failed:
+        return set()
+    successes = _move_retry_successes(history, staff.StaffSnapshot(()))
+    return {(batch_id, row.member.reference) for batch_id, row, ended, target in failed
+            if successes.get((row.member.reference, target), ended) <= ended}
+
+
+class MoveRetryAllowed:
+    """The local eligibility check permits the retry."""
+
+
+def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
+                            batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
+    """Check retry eligibility on the machine that ran the move."""
+    class RestartRows(Protocol):
+        def active(self) -> bool: ...
+        def read(self) -> list[str]: ...
+
+    failed = _failed_move_retries(history, batch_ids)
+    if not failed:
+        return {}
+    shutdown_record = cast(RestartRows, cast(object, import_module("scripts.agents.shutdown_record")))
+    try:
+        try:
+            record = staff.local_snapshot()
+        except staff.StaffAbsent:
+            record = staff.StaffSnapshot(())
+        restarting: set[str] = set(shutdown_record.read()) if shutdown_record.active() else set()
+    except (OSError, ValueError, staff.StaffRefused):
+        return {(batch_id, row.member.reference): MoveRetryRefusal.STATE_UNAVAILABLE for batch_id, row, _, _ in failed}
+    successes = _move_retry_successes(history, record)
+    checks: dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal] = {}
+    for batch_id, row, ended, target in failed:
+        reference = row.member.reference
+        candidate = (batch_id, reference)
+        owner = record.by_id(staff.StaffId(reference)) if row.kind is MoveMemberKind.STAFF else None
+        try:
+            if row.kind is MoveMemberKind.STAFF and owner is None:
+                checks[candidate] = MoveRetryRefusal.STATE_UNAVAILABLE
+                continue
+            identity = str(owner.current_session if owner is not None else staff.native_id(reference))
+            owner = owner or record.by_current_session(identity)
+            key = (owner.id if owner is not None else reference, target)
+            if (identity, target) in live:
+                checks[candidate] = MoveRetryRefusal.ALREADY_ON_TARGET
+            elif successes.get(key, ended) > ended:
+                checks[candidate] = MoveRetryRefusal.LATER_SUCCESS
+            elif (not isinstance(staff.row_activity(native_row_key(identity)), staff.RowAvailable)
+                  or (owner is not None and (owner.id in restarting
+                      or not isinstance(staff.row_activity(owner.id), staff.RowAvailable)))
+                  or move_holds_session(identity)):
+                checks[candidate] = MoveRetryRefusal.ROW_HELD
+            else:
+                checks[candidate] = MoveRetryAllowed()
+        except (OSError, ValueError, staff.StaffRefused):
+            checks[candidate] = MoveRetryRefusal.STATE_UNAVAILABLE
+    return checks
+
+
+def local_retryable_members(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
+                            batch_ids: Collection[str]) -> set[tuple[str, str]]:
+    return {candidate for candidate, check in local_move_retry_checks(history, live, batch_ids).items()
+            if isinstance(check, MoveRetryAllowed)}
+
+
 def hand_move_ahead(identity: str, request_id: str) -> ClaimOwner | None:
     """Read the oldest live hand move before this request. The caller holds the claim lock."""
     for queued_id, owner in _hand_queue(identity).items():
@@ -915,6 +1983,8 @@ def write_latest_request(native_session: str, request: LatestMoveRequest, *, nam
         fields["explicit_group_scope"] = True
     if request.owner is not None:
         fields["pid"], fields["start"] = request.owner.pid, request.owner.start
+    if request.source_account:
+        fields["source_account"] = request.source_account
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
 
 
@@ -932,19 +2002,32 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
         pid, start = fields.get("pid"), fields.get("start")
         owner = ClaimOwner(pid, start) if isinstance(pid, int) and isinstance(start, str) else None
         native_session, name = fields.get("native_session"), fields.get("name")
+        source_account = fields.get("source_account", "")
         if (isinstance(request_id, str) and request_id and isinstance(target, str) and target
                 and (not target.startswith("group:") or target[6:] in role_map.CLAUDE_GROUPS)
                 and isinstance(native_session, str) and native_session and latest_request_path(native_session) == path
                 and isinstance(name, str) and name and isinstance(explicit_group_scope, bool)
+                and isinstance(source_account, str)
                 and (owner is not None or pid is None and start is None)):
             return PendingMoveRequest(MoveMember(native_session, name),
-                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner))
+                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner, source_account))
     raise ValueError("invalid latest move request")
 
 
 def read_latest_request(native_session: str) -> LatestMoveRequest | NoLatestMoveRequest:
     saved = _read_move_request(latest_request_path(native_session))
     return saved if isinstance(saved, NoLatestMoveRequest) else saved.request
+
+
+def record_move_source(native_session: str, request_id: str, source_account: str) -> bool:
+    """Save the first known source only if this request still owns the move."""
+    with claim_lock():
+        saved = _read_move_request(latest_request_path(native_session))
+        if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
+            return False
+        if not saved.request.source_account and source_account:
+            write_latest_request(native_session, replace(saved.request, source_account=source_account), name=saved.member.name)
+        return True
 
 
 def pending_move_requests() -> tuple[PendingMoveRequest, ...]:
@@ -1096,7 +2179,7 @@ def _valid(value: object) -> bool:
                     return False
     except ValueError:
         return False
-    if "window" in fields and fields["window"] not in ("weekly", "five_hour", "unknown"):
+    if "window" in fields and fields["window"] not in ("weekly", "five_hour", "weekly_fable", "unknown"):
         return False
     kind = fields.get("kind")
     if "cause" in fields and (kind != "requested" or fields["cause"] not in ("refusal", "credits off", "by hand", "auto")):
@@ -1345,8 +2428,6 @@ def read_moves() -> list[MoveEntry]:
 
 
 def _routing_owner(value: object) -> str | UnknownFallbackOwner:
-    from scripts.whoami.note_file import NumberedAccountLabel
-
     class RoutingOwnerLabels(Protocol):
         AccountsError: type[Exception]
 

@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from scripts.lib.process_group import send_process_group
 from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.accounts import accounts
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -102,6 +103,24 @@ class UnitResumeCommandTests(StaffTestCase):
         listed.assert_not_called()
         self.assertIn(notice, arguments[-1])
         self.assertNotIn("Resume your workers", arguments[-1])
+
+    def test_relaunch_of_a_paused_unit_adds_the_notice_without_reading_workers(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.production.staff_test_support import fixture_session
+
+        runner = fixture_member("showrunner", name="demo")
+        unit = fixture_member("unit", name="paused-unit", parent=runner.id)
+        fixture_session(unit.current_session, staff.ClaudeBackend())
+        _ = staff.pause(unit.id, "wait for review")
+        entry = pane_record.launch("w1:p2", unit.current_session, str(self.root), {}, ["claude"])
+        with (patch.object(pane_record, "matching_launch", return_value=entry),
+              patch.object(worker, "resume_workers") as workers):
+            arguments, _ = relaunch.restored_launch(["claude", "--resume", unit.current_session],
+                {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2"})
+        workers.assert_not_called()
+        self.assertIn("You are paused: wait for review.", arguments[-1])
+        self.assertIn("send.py pending", arguments[-1])
+        self.assertNotIn("Continue where you stopped", arguments[-1])
 
 
 class RelaunchTests(ShutdownTestCase):
@@ -288,13 +307,22 @@ class RelaunchTests(ShutdownTestCase):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[0], [str(program), "--resume", "conversation-id"])
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(command[:4], [sys.executable, str(Path(accounts.__file__).resolve()),
+                                      "exec-prepared", "claude"])
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
-        self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
-        self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(os, "execvpe") as execute):
+            _ = accounts.main(command[2:])
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[0], str(program))
+        self.assertEqual(execute.call_args.args[1], [str(program), "--resume", "conversation-id"])
+        child_environment = cast(dict[str, str], execute.call_args.args[2])
+        self.assertEqual(child_environment["RELAUNCH_SUPERVISED"], "1")
+        self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
         folder = session_root / Path.cwd().name
-        self.assertEqual(environment["TMPDIR"], str(folder))
-        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(child_environment["TMPDIR"], str(folder))
+        self.assertEqual(child_environment["CLAUDE_SESSION_FOLDER"], folder.name)
         self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:

@@ -7,10 +7,9 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
-from typing import Literal
+from typing import Literal, cast
 
-from scripts.aws_target import ledger, run_cost
-from scripts.aws_target.config import allowed_gate_types
+from scripts.aws_target import ledger, machines, run_cost
 from scripts.aws_target.aws_target import SnapshotFailure, gpu_price_sizes, hours_check_scope, largest_gate_vcpus, read_snapshot, snapshot_failures
 from scripts.aws_target.quota_requests import RegionalQuotaRequests, snapshot_quota_requests
 from scripts.lib import conf
@@ -161,7 +160,7 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
     values = conf.read_or_repository('cloud_gate')
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-    standard = tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'))))
+    standard = machines.listed('cpu', values)
     gpu = tuple(size for size in gpu_price_sizes(values) if size not in standard)
     document = read_snapshot(directory)
     readings = {ledger.text(row, 'region'): row for row in ledger.rows(document, 'regions')} if 'regions' in document else {}
@@ -180,8 +179,8 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         stale = age is not None and (age < 0 or age > max_age)
         reads.append(RegionRead(region, age, stale, failure, now - failure.at if failure else 0))
     notes = {read.region: read.note for read in reads}
-    not_sold = frozenset((region, size) for region in regions for size in (*standard, *gpu)
-                         if (region, size) not in minimum and not notes[region])
+    not_sold = frozenset((region, size) for region in regions if region in readings and not notes[region]
+                         for size in requested_price_types(readings[region]) if (region, size) not in minimum)
     days = configuration.whole('run_cost_days')
     home = configuration.text('region')
     settlement = run_cost.read_bill_settlement_policy(configuration)
@@ -199,13 +198,23 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         hours, values.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
 
 
+def requested_price_types(reading: Mapping[str, object]) -> tuple[str, ...]:
+    """Return the types recorded in this region's price request."""
+    types = reading.get('requested_types')
+    if not isinstance(types, list):
+        return ()
+    return tuple(size for size in cast(list[object], types) if isinstance(size, str))
+
+
 def price_table(sizes: tuple[str, ...], regions: tuple[str, ...], minimum: Mapping[tuple[str, str], Decimal],
                 notes: Mapping[str, str], not_sold: frozenset[tuple[str, str]]) -> Table:
     """One row per region and one column per type: the lowest zone Spot price."""
     def cell(region: str, size: str) -> str:
         price = minimum.get((region, size))
         note = notes[region]
-        return f'{price:.4f}' + (f' [{note}]' if note else '') if price is not None else note or NOT_SOLD
+        if price is not None:
+            return f'{price:.4f}' + (f' [{note}]' if note else '')
+        return NOT_SOLD if (region, size) in not_sold else note or 'price not read yet'
 
     return region_type_table(sizes, regions, minimum, cell, not_sold)
 

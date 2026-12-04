@@ -202,6 +202,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            before_prompt: Callable[[herdr.SessionTranscript], object] | None = None,
            configuration: models_registry.LaunchModelConfiguration | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
+    from scripts.agents import member_launch
     from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
@@ -212,7 +213,13 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
     prompt = f"/showrunner:produce {child.doc}" + (" resume" if resuming else "")
-    arguments = ["--model", model, "--effort", effort]
+    owner = staff.initial_snapshot().by_current_session(session_id)
+    configured = (member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "showrunner"
+                  else member_launch.director_launch("showrunner"))
+    if (model and model != configured.model) or (effort and effort != configured.effort):
+        print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
+              + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
+    arguments = configured.arguments()
     if resuming:
         arguments.extend(["--resume", session_id])
     from scripts.agents.launch_names import LaunchNames
@@ -230,7 +237,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         configuration.environment(environment), kind="claude", agent=name, agent_arguments=arguments,
         opening=herdr.OpeningPrompt(prompt, transcript,
             before_prompt if before_prompt is not None else
-            lambda observed: ensure_staff_showrunner(child, runtime_id=observed.session_id)), timeout_ms=90_000)
+            lambda observed: ensure_staff_showrunner(child, runtime_id=observed.session_id)), timeout_ms=90_000,
+        configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
     outcome = launched.outcome

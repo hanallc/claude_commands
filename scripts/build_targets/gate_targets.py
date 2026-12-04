@@ -36,12 +36,16 @@ def uses_parent_reservation(command: tuple[str, ...]) -> bool:
 
 
 def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> str:
-    """Read the reason when a scaler switch is off."""
-    if not registry.value(f"enabled.{target.name}", conf.on_off, default=True, recover_invalid=False):
-        return "off"
-    if not conf.read(target.settings).value("enabled", conf.on_off, default=False, recover_invalid=False):
-        return placement.CLOUD_GATE_OFF_REASON
-    return ""
+    """Read the reason when a scaler cannot start a gate."""
+    from scripts.aws_target.config import AwsOn, cloud_gate_launch_switch, cloud_gate_off_reason
+
+    try:
+        if not target_config.target_enabled(registry, target.name, missing=conf.UseConfiguredValue.CURRENT):
+            return target_config.CLOUD_GATE_OFF_REASON
+    except conf.Unusable as error:
+        return str(error)
+    switch = cloud_gate_launch_switch(registry, target.name)
+    return "" if isinstance(switch, AwsOn) else cloud_gate_off_reason(switch)
 
 
 def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> placement.PlacementCandidate:
@@ -100,6 +104,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
     registry = conf.read("build_targets")
     builder = placement_constraint_builder()
     names: list[str] = []
+    configuration_errors: list[str] = []
     eligible: set[str] = set()
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                        configuration=registry)
@@ -110,6 +115,8 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
         if isinstance(target, target_config.ScalerTarget):
             if reason := scaler_gate_exclusion(registry, target):
                 reasons["aws"] = reason
+                if reason not in ("off", placement.CLOUD_GATE_OFF_REASON):
+                    configuration_errors.append(reason)
             else:
                 names.append(target.name)
                 eligible.add("aws")
@@ -117,9 +124,13 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
         kind = gate_target_kind(target.name)
         if kind is None:
             continue
-        enabled = registry.value(f"enabled.{target.name}", conf.on_off,
-                                 default=kind != "mac-linux", recover_invalid=False)
-        if not enabled:
+        try:
+            limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
+        except conf.Unusable as error:
+            reasons[kind] = str(error)
+            configuration_errors.append(str(error))
+            continue
+        if isinstance(limit, target_config.ClosedLane):
             reasons[kind] = "off"
             continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),
@@ -135,6 +146,6 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
                 break
             reasons[kind] = candidate.eligibility.reason
     if not names:
-        return NoEnabledTarget()
+        return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))

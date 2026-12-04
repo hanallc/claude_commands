@@ -6,15 +6,17 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Literal
 
+from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
+from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
 from scripts.mac_test.claim_state import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
 
 GATE_MACHINES = ("natedev", "mac-linux", "aws")
 GATE_CALLER_EXCLUSION = "the run asks for it"
-CLOUD_GATE_OFF_REASON = "cloud gates are off (cloud_gate.conf enabled=off)"
+HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
 
@@ -194,6 +196,7 @@ class UnknownAssignedSettingsGeneration:
 
 
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
+LANE_CLOSED = "repository lane is closed"
 # The claim failure reason when the assigned Mac Linux guest took no run.
 MAC_LINUX_NO_ANSWER = "mac_linux_no_answer"
 MAC_LINUX_START_UNCONFIRMED = "mac_linux_start_unconfirmed"
@@ -387,6 +390,7 @@ class PlacementConstraints:
     selection: HostSelection = ConfiguredOrder()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     cargo_folder: CargoFolder | NoCargoFolder = NoCargoFolder()
+    hana_gpu_region: Pinned | Unpinned = UNPINNED
 
 
 @dataclass(frozen=True)
@@ -498,6 +502,7 @@ class HostEvidenceKey:
     settings: ProviderSettings = ConfiguredProviderSettings()
     local_hold_owner: SubmittingOwner | NoLocalHoldOwner = NoLocalHoldOwner()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
+    mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
 
 
 @dataclass(frozen=True)
@@ -557,6 +562,13 @@ class FreshHostEvidence:
     holder: ResourceHolder = ResourceHolderUnknown()
     provider_diagnostic: BusyProviderDiagnostic | NoProviderDiagnostic = NO_PROVIDER_DIAGNOSTIC
     probe_answered: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True)
+class HanaGpuHostEvidence(FreshHostEvidence):
+    """The Hana GPU claim IDs and their current regions."""
+
+    claim_regions: tuple[tuple[str, Pinned], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -632,7 +644,7 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
-    if destination.target == "hana-gpu" and reason not in ("busy", "blocked"):
+    if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
         return DoNotRetry(reason)
     if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
         return DoNotRetry(reason)

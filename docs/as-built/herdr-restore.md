@@ -61,7 +61,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   A saved pane without a staff row uses its saved identity, account, and folder.
   Both routes send no opening prompt.
   They preserve the saved Remote Control setting and `disableAgentView`.
-  Producers use the current `[producers]` model and effort.
+  Producers use the current `producer_defaults.model` profile.
   Other Claude resumes use the model and effort from the latest real assistant turn.
   A saved-pane resume or worker account move uses the saved model when there is no usable turn.
   A worker account move uses the role model if the saved model is empty.
@@ -119,8 +119,9 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   pairs unchanged. So a restored worker keeps its `model_reasoning_effort`, `service_tier`,
   rate-limit nudge and `notify` settings. An entry without the field resumes with `resume <id>` and
   `--model` only.
-- The record leaves out a `-c projects=...` pair. `codex_trust.trust_arguments` puts its own
-  `projects` pair before every Codex resume, and a recorded pair after it would win after a folder move.
+- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+  `codex_trust.trust_arguments` passes one `projects` value for the launch.
+  It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
   - an `agent_session` equal to the row's `current_session` proves the pane;
   - a `resume` argument proves the pane when the report is empty (`UnreportedResume`: a resumed
@@ -152,10 +153,10 @@ Each upkeep run uses this order:
 It selects local, unpaused producers from both families, including producers with exit holds.
 Absent staff returns `()`.
 One `accounts.settings_report_scope()` covers the operation.
-Invalid producer settings exclude that producer and produce one warning per operation.
+Invalid producer settings exclude each producer and produce one warning per operation.
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
-Resume uses its current conversation, current `[producers]` settings, and family account.
+Resume uses its current conversation, the current `producer_defaults.model` profile, and family account.
 A live producer starts nothing.
 A paused producer stays stopped.
 The resume path checks exit and pause holds under the producer's row lock.

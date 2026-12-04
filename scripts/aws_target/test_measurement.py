@@ -22,6 +22,7 @@ from scripts.aws_target.ledger_test_support import account_reply, instant
 from scripts.aws_target.control_test_support import AwsReplies
 
 from scripts.buildlog import aws_report, index, report, store
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
 
 
@@ -50,6 +51,7 @@ class MeasurementTests(MeasurementFixture):
         self.assertIn("cost_explorer_tag_key", decision.reason)
 
     def test_newest_pending_reply_recovers_without_reading_corrupt_older_charges(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.claude-aws=on\n")
         self.seed_previous_day()
         fetch = self.charge_fetch(Decimal(2))
         with fail_reconciliation_write(self.book(), "confirmation failed"), self.assertRaises(OSError):

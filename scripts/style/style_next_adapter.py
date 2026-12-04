@@ -13,14 +13,14 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 from pathlib import Path
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue, frontmatter
 from scripts.style import rules, style_ledger, style_proposals
 from scripts.style.unit_plans import PilotCrates, PilotScope
-from scripts.style.style_reader import json_integer, json_list, json_object, json_text, reader_binary
+from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
 STATE_SCHEMA = 1
 
@@ -99,17 +99,21 @@ class Observation:
     synced_tip: str | None
     unit_tip: str | None
     rule_pins: Mapping[str, str]
-    ledger_revision: str | int
+    ledger_revision: Literal["absent"] | int
 
 
 def _tip(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _revision(value: object) -> str | int:
-    if isinstance(value, int):
-        return value
-    return json_text(value)
+def _revision(value: object) -> Literal["absent"] | int:
+    if value == "absent":
+        return "absent"
+    if not isinstance(value, int):
+        value = json_object(value).get("revision")
+    if isinstance(value, bool):
+        raise ReaderError("the reader returned a boolean ledger revision")
+    return json_integer(value)
 
 
 def observation(value: object) -> Observation:
@@ -132,7 +136,7 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
     unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{unit_branch}^{{commit}}"],
                           capture_output=True, text=True, check=False)
     pins = {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}
-    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None, pins, "absent")
+    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None, pins, ledger.revision())
 
 
 def check_current(observed: Observation, live: Observation) -> None:
