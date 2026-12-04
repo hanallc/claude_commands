@@ -34,12 +34,17 @@
     "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
+    "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,
     "gpu_size_trial_spot_max_usd_per_hour": 80,
     "hana_gpu_instance_types": 93,
     "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
-    "max_gate_minutes": 37
+    "max_gate_minutes": 37,
+    "region_transfer_usd": 98,
+    "regions": 95,
+    "spot_candidate_regions": 96,
+    "unmeasured_region_extra_seconds": 99
   },
   "console": {
     "page.accounts.owner": 7,
