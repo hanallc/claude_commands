@@ -342,7 +342,8 @@ class StudioRoleOrderTests(StaffTestCase):
         wait = subprocess.Popen[bytes].wait
         kill = launch.kill
         close_selector = selectors.PollSelector.close
-        for fault in ("none", "report selector", "group signal", "pipe close", "reap", "closed diagnostics", "leader kill"):
+        for fault in ("none", "report selector", "exit watch", "group signal", "pipe close", "reap",
+                      "closed diagnostics", "leader kill"):
             read_fd, write_fd = os.pipe()
             with (self.subTest(fault=fault), os.fdopen(read_fd, "rb") as lifeline,
                   os.fdopen(write_fd, "wb") as helper_end, ExitStack() as faults):
@@ -400,6 +401,9 @@ class StudioRoleOrderTests(StaffTestCase):
                     close_selector(selector)
                     raise OSError(errno.EMFILE, "Too many open files")
 
+                open_exit_watch = Mock(side_effect=OSError(errno.EMFILE, "Too many open files"))
+                if fault == "exit watch":
+                    _ = faults.enter_context(patch.object(process_group, "watch_group_leader_exit", open_exit_watch))
                 if fault == "report selector":
                     _ = faults.enter_context(patch.object(selectors.PollSelector, "close", fail_selector_close))
                 if group_error or fault == "leader kill":
@@ -430,7 +434,9 @@ class StudioRoleOrderTests(StaffTestCase):
                         _ = selector.register(lifeline, selectors.EVENT_READ)
                         self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
                         self.assertEqual(lifeline.read(1), b"")
-                    if fault not in ("none", "closed diagnostics"):
+                    if fault == "exit watch":
+                        open_exit_watch.assert_not_called()
+                    elif fault not in ("none", "closed diagnostics"):
                         expected = {"report selector": "collect report", "group signal": "signal group",
                                     "pipe close": "close stdout", "reap": "reap leader", "leader kill": "kill leader"}
                         self.assertIn(f"Studio order SSH {expected[fault]}:", diagnostics.getvalue())
