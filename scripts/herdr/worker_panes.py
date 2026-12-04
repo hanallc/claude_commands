@@ -2507,6 +2507,12 @@ def close(parent: StaffId, name: WorkerName, *,
                         return Kept("the worker pass changed before parking")
                 if not client.close_terminal_pane(observed.pane, observed.terminal):
                     return _uncertain(row, "pane close is incomplete")
+                if isinstance(park, ParkWaitingPass):
+                    passed = worker_pass(row, park.run, record=record)
+                    if passed.get("instance_id") == park.instance:
+                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
+                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
+                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()
