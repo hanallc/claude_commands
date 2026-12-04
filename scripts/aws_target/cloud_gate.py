@@ -631,18 +631,15 @@ def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
 
 
 def discard_source_archive(folder: Path) -> None:
-    for name in (gate_source.SOURCE_ARCHIVE, gate_source.LEGACY_SOURCE_ARCHIVE):
-        try:
-            (folder / name).unlink(missing_ok=True)
-        except OSError as error:
-            print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
+    try:
+        (folder / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
+    except OSError as error:
+        print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
 
 
 def discard_settled_source_archive(folder: Path, book: ledger.CostLedger, attempt: str) -> None:
     try:
-        has_archive = any((folder / name).is_file()
-                          for name in (gate_source.SOURCE_ARCHIVE, gate_source.LEGACY_SOURCE_ARCHIVE))
-        if has_archive and any(
+        if (folder / gate_source.SOURCE_ARCHIVE).is_file() and any(
                 row.attempt == attempt and not ledger.gate_is_open(row) for row in book.read_snapshot().gate_reservations):
             discard_source_archive(folder)
     except (OSError, ledger.LedgerUnavailable) as error:
@@ -1463,11 +1460,7 @@ class GateWorker:
                          boot_error=url('PUT', prefix + '/boot-error.json'))
             if private_source:
                 links['source'] = url('GET', gate_source.object_key(request))
-                archive = gate_source.archive_path(folder, request)
-                if resuming and not archive.is_file():
-                    # The saved launch keeps the original guest and pack in S3.
-                    archive = archive.with_name(gate_source.LEGACY_SOURCE_ARCHIVE)
-                links['source_sha256'] = gate_source.archive_sha256(archive)
+                links['source_sha256'] = gate_source.archive_sha256(gate_source.archive_path(folder, request))
             elif request['source_key']:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
@@ -2925,10 +2918,9 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         if private_source and not launch.exists():
             with exclusive(folder / 'controller.lock', wait=False) as access:
                 if access is LockResult.ACQUIRED and not launch.exists():
-                    (folder / gate_source.LEGACY_SOURCE_ARCHIVE).unlink(missing_ok=True)
-                    if not archive.is_file():
-                        gate_source.archive(repo, folder, gate_source.request_commits(request),
-                                            ledger.text(request, 'origin_main'))
+                    archive.unlink(missing_ok=True)
+                    gate_source.archive(repo, folder, gate_source.request_commits(request),
+                                        ledger.text(request, 'origin_main'))
         _ = service(command)
     except (process_stop.GateControllerRegistrationFailed, process_stop.GateControllerStopFailed) as error:
         print(str(error), file=sys.stderr, flush=True)

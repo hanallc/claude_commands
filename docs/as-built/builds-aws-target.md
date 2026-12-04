@@ -1128,7 +1128,7 @@ If the reply omits the time, the worker saves it from the first EC2 check that r
 Signed user data stays out of controller records.
 For an EC2 launch timeout, the failure reason and launch history record the operation and timeout duration.
 The local pack stays until settlement and is removed after an interrupted submission when no worker can use it.
-Before a new submission, the controller discards any full-tree pack from the old format.
+Before a new submission, the controller removes any saved `current-files.pack` and builds a new pack.
 A resumed launch keeps the guest program and pack that it already uploaded.
 
 The guest checks the SHA-256, clones `clone_url` with full history, and imports the pack into the clone.

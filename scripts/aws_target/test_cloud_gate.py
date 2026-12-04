@@ -2237,7 +2237,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_saved_variant_uses_the_uploaded_legacy_guest_and_pack(self) -> None:
         self.current_files_fixture()
-        archive = (self.folder / gate_source.SOURCE_ARCHIVE).replace(self.folder / 'current-files.pack')
+        archive = self.folder / 'current-files.pack'
+        repo = self.root / 'current-files-repo'
+        commit = ledger.text(self.request, 'commit')
+        _ = archive.write_bytes(subprocess.check_output(['git', '-C', str(repo), 'pack-objects', '--stdout', '--revs'],
+                                                        input=(commit + '\n').encode()))
         digest = gate_source.archive_sha256(archive)
         variant = cloud_gate.GateLaunchVariant('us-east-2', 'm7a.8xlarge', 'fixture-a', 'a')
         cloud_gate.save(self.folder / 'launch.json', {'variant': 0, 'variants': [asdict(variant)]})
@@ -6067,26 +6071,33 @@ print('200', end='')
 
         def refuse(command: Sequence[str]) -> int:
             folder = Path(command[command.index('--worker') + 1])
-            path = folder / gate_source.SOURCE_ARCHIVE
+            path = folder / 'current-files.pack'
             self.assertTrue(path.is_file())
             archives.append((path, path.read_bytes()))
             return 1
 
-        for count, saved_archive in enumerate(('none', 'legacy'), 1):
+        main = gate_source.git(self.repo, 'rev-parse', 'origin/main')
+        legacy_pack = subprocess.check_output(['git', '-C', str(self.repo), 'pack-objects', '--stdout', '--revs'],
+                                              input=(main + '\n').encode())
+        for count, saved_archive in enumerate(('none', 'unsubmitted', 'uploaded'), 1):
             with self.subTest(saved_archive=saved_archive):
-                if saved_archive == 'legacy':
+                if saved_archive != 'none':
                     path, first_pack = archives[0]
-                    main = gate_source.git(self.repo, 'rev-parse', 'origin/main')
-                    legacy_pack = subprocess.check_output(['git', '-C', str(self.repo), 'pack-objects', '--stdout', '--revs'],
-                                                          input=(main + '\n').encode())
-                    _ = path.with_name('current-files.pack').write_bytes(legacy_pack)
+                    _ = path.write_bytes(legacy_pack)
                     self.assertNotEqual(first_pack, legacy_pack)
+                    if saved_archive == 'uploaded':
+                        cloud_gate.save(path.parent / 'launch.json', {'variant': 0})
                 result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=refuse)
                 self.assertEqual(result, cloud_gate.CloudDeclined('The scaler service has no final result'))
                 self.assertEqual(len(archives), count)
-                if saved_archive == 'legacy':
+                if saved_archive == 'uploaded':
+                    path = archives[0][0]
+                    self.assertEqual(archives[-1], (path, legacy_pack))
+                    self.assertEqual(path.read_bytes(), legacy_pack)
+                else:
+                    self.assertEqual(list(archives[-1][0].parent.glob('*.pack')), [])
+                if saved_archive == 'unsubmitted':
                     self.assertEqual(archives[-1], archives[0])
-                self.assertEqual(list(archives[-1][0].parent.glob('*.pack')), [])
 
     def test_private_archive_is_removed_on_interrupt_before_worker_submission(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template',

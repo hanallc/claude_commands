@@ -17,8 +17,7 @@ from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.lib.file_lock import LockResult
 
 
-SOURCE_ARCHIVE = 'incremental-files.pack'
-LEGACY_SOURCE_ARCHIVE = 'current-files.pack'
+SOURCE_ARCHIVE = 'current-files.pack'
 SOURCE_FORM = 'current-files'
 NIX_BINARY_CACHE = 'https://cache.nixos.org'
 STORE_PATH_PATTERN = r'/nix/store/[0-9a-z]{32}-[a-zA-Z0-9+._?=-]+'

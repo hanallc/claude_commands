@@ -1276,12 +1276,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         current = root / 'current'
         current.mkdir(parents=True)
         packages: dict[str, Path] = {}
-        for state in ('unowned', 'active', 'booking', 'unexpired'):
+        for state in ('unowned', 'active', 'booking', 'unexpired', 'legacy'):
             folder = root / state
             module = folder / state
             module.mkdir(parents=True)
             cloud_gate.save(module / 'request.json', {'attempt': state, 'expires': now + (1 if state == 'unexpired' else -1)})
-            packages[state] = folder / gate_source.SOURCE_ARCHIVE
+            packages[state] = folder / ('current-files.pack' if state == 'legacy' else gate_source.SOURCE_ARCHIVE)
             _ = packages[state].write_bytes(b'PACK')
 
         calls: list[str] = []
@@ -1306,7 +1306,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             self.assertTrue(all(path.is_file() for path in packages.values()))
             bus_available = True
             trial.sweep_trial_resources(current, worker)
-        self.assertEqual(calls, ['cloud-paired-trial-' + name for name in ('unowned', 'active', 'booking', 'unowned')])
+        self.assertEqual(calls, ['cloud-paired-trial-' + name for name in ('unowned', 'active', 'booking', 'legacy', 'unowned')])
         self.assertEqual({name for name, path in packages.items() if path.is_file()}, {'active', 'booking', 'unexpired'})
         self.assertTrue((root / 'unowned' / 'unowned' / 'request.json').is_file())
         aws.assert_not_called()
