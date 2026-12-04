@@ -2441,9 +2441,12 @@ def _retire_launch(row: staff.StaffRow, client: herdr.Herdr, record: staff.Staff
             pane_launch.retire_launch(path, pane, entry)
 
 
-def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> progress_history.ParkedWorkerLaunch:
-    from scripts.direct import progress_history
+@dataclass(frozen=True)
+class _ParkedTerminalLaunch(progress_history.ParkedWorkerLaunch):
+    terminal_id: str
 
+
+def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> _ParkedTerminalLaunch:
     herdr.forget_pane_evidence(client.session, worker.pane)
     info = herdr.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"),
                              "worker launch policy")
@@ -2459,16 +2462,14 @@ def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> progress_history.
     if (not settings.model or owner.kind == "codex" and
             (not sandbox or pairs.get("--ask-for-approval") != "never") or owner.kind == "claude" and not permission):
         raise ValueError("the worker launch settings are incomplete")
-    return progress_history.ParkedWorkerLaunch(str(worker.row.current_session), owner.kind, settings.model,
-        settings.effort, settings.service_tier, sandbox, permission)
+    return _ParkedTerminalLaunch(str(worker.row.current_session), owner.kind, settings.model,
+        settings.effort, settings.service_tier, sandbox, permission, worker.terminal)
 
 
 @herdr.pane_evidence_run()
 def close(parent: StaffId, name: WorkerName, *,
           lock: WorkerLockHold | WorkerLockAtUse = WorkerLockAtUse.ACQUIRE,
           park: ParkWaitingPass | CloseEndedPane = CloseEndedPane.CHECK) -> Closed | Kept | UncertainWorker:
-    from scripts.direct import progress_history
-
     with ExitStack() as operations:
         held = operations.enter_context(worker_lock(parent, name, blocking=True)) if isinstance(lock, WorkerLockAtUse) else lock
         if isinstance(held, Kept):
@@ -2512,6 +2513,11 @@ def close(parent: StaffId, name: WorkerName, *,
                 saved = progress_history.parked_worker_launch(passed)
                 if (passed.get("instance_id") == park.instance and passed.get("parked_completion_id") == park.stage
                         and isinstance(saved, progress_history.ParkedWorkerLaunch) and saved.thread == row.current_session):
+                    if isinstance(observed, ClosedWorker):
+                        fields = pass_recorder.object_dict(passed.get("parked_launch")) or {}
+                        terminal = _text(fields, "terminal_id")
+                        if not terminal or any(_text(item, "terminal_id") in ("", terminal) for item in read.panes):
+                            return _uncertain(row, "the parked terminal's closure is unconfirmed")
                     confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
                                    import_module("scripts.agents.detached_runs").confirm_worker_park)
                     confirm(park.run, row, passed)

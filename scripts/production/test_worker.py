@@ -4993,6 +4993,12 @@ class WorkerCommandTests(unittest.TestCase):
         return row, pane, worker_panes.ParkWaitingPass(self.run_dir, instance, instance)
 
     def test_failed_park_keeps_the_open_worker_stop_policy(self) -> None:
+        self.check_failed_park_keeps_the_open_worker_stop_policy()
+
+    def test_park_retry_does_not_confirm_a_listed_terminal_with_unreadable_process(self) -> None:
+        self.check_failed_park_keeps_the_open_worker_stop_policy(retry_with_unreadable_process=True)
+
+    def check_failed_park_keeps_the_open_worker_stop_policy(self, *, retry_with_unreadable_process: bool = False) -> None:
         row, pane, park = self.worker_ready_to_park()
         path, record = self.detached_record(row, "stop-after-failed-park")
         record.update(status="running", pid=34718, pane_dispatch_id=park.instance)
@@ -5002,6 +5008,18 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
             close.assert_called_once()
         self.assertIn(pane, self.fixture.world.locations)
+
+        if retry_with_unreadable_process:
+            launch_path = pane_launch.record_directory() / f"{self.fixture.world.session}.json"
+            entries = pane_launch.read_valid_entries(launch_path)
+            if pane in entries:
+                pane_launch.retire_launch(launch_path, pane, entries[pane])
+            self.fixture.world.unknown[pane] = "worker process identity is unavailable"
+            retry = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
+            self.assertIn(pane, self.fixture.world.locations)
+            self.assertIsNone(worker_lifecycle.read_json_object(path).get("worker_park_confirmed"))
+            self.assertIsInstance(retry, worker_panes.UncertainWorker)
+            del self.fixture.world.unknown[pane]
 
         stopped = worker_lifecycle.read_json_object(path)
         stopped.update(status="finished", stop_pass_requested=True, stop_reason="Stop the fixture check",
