@@ -5540,15 +5540,18 @@ def report_result_details(request: OffloadRequest, result: MacOffloadResult) -> 
 
 
 def report_offload_completion(controller: ProcessController, request: OffloadRequest,
-                              result: MacOffloadResult, started: float, *, direct: bool = False) -> None:
-    """Report completion after the caller has the verdict."""
+                              result: MacOffloadResult, started: float, *, direct: bool = False,
+                              published: bool = True) -> None:
+    """Print the summary after publication and record the attempt."""
     with suppress(Exception):
         try:
-            report_result_details(request, result)
-            if sys.stderr is not None and isinstance(controller.pending, PendingHanaOperation):
-                print(f'offload: Hana cleanup pending. {controller.pending.reason}', file=sys.stderr)
+            if published:
+                report_result_details(request, result)
+                if sys.stderr is not None and isinstance(controller.pending, PendingHanaOperation):
+                    print(f'offload: Hana cleanup pending. {controller.pending.reason}', file=sys.stderr)
         finally:
-            write_attempt_records(controller, request, result, started, controller.hana_record_writes, direct=direct)
+            write_attempt_records(controller, request, result, started,
+                                  controller.hana_record_writes if published else (), direct=direct)
 
 
 def main() -> int:
@@ -5600,6 +5603,7 @@ def main() -> int:
     result: MacOffloadResult = LostMacRun(0, "runner did not complete")
     direct = isinstance(request.placement, DirectOffloadRequest)
     since = time.time()
+    published = False
     try:
         if direct:
             request = submit_direct_placement(request, since, config)
@@ -5636,9 +5640,8 @@ def main() -> int:
                 pass
         status = 75
     else:
-        report_offload_completion(controller, request, result, started, direct=direct)
-        return status
-    write_attempt_records(controller, request, result, started)
+        published = True
+    report_offload_completion(controller, request, result, started, direct=direct, published=published)
     return status
 
 

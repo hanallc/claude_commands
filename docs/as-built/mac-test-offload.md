@@ -1140,7 +1140,10 @@ A completed command remains terminal under the caller policy.
 A settled prelaunch refusal can produce a new attempt with the original queue position.
 Verify can retry a busy refusal in the same episode.
 A direct Mac offload reports a final busy refusal before it writes the attempt log.
-The queue ends the episode when the provider settles.
+It also reports the final refusal if the result write fails.
+The queue ends the episode when it receives the refusal.
+The provider keeps its claim and protects any pending start.
+The next grant can take over a claim kept for cleanup when the provider marks it available.
 After a busy refusal, the queue requests a fresh reading of the assigned Mac at once.
 The queue uses the refusal time while settlement is pending and after it ends.
 This rule applies before and after launch authorization.

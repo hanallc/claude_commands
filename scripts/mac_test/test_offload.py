@@ -3274,6 +3274,24 @@ select.select([], [], [], 2)
         assert isinstance(before, wire.PlacementWait) and isinstance(after, wire.Assignment)
         self.assertEqual(after.assignment.episode, before.episode)
 
+    def test_a_direct_busy_result_write_failure_still_ends_the_episode(self) -> None:
+        admission = caller_admission(self, self.root, self.environment)
+        busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)
+        with (mock.patch.object(offload, "run_offload", return_value=busy),
+              mock.patch.object(offload, "write_result", side_effect=OSError("result write failed"))):
+            result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("result write failed", result.stdout)
+        self.assertFalse(self.result_path.exists())
+        with admission.loop_turn():
+            saved, = admission.server.assignments.values()
+            self.assertEqual(saved.state, placement.ClosedAssignment("cancelled"))
+            self.assertEqual(saved.retry, placement.DoNotRetry("busy"))
+            report = saved.terminal_report
+            assert isinstance(report, placement.TerminalAttemptReport)
+            self.assertEqual(report.outcome, placement.AttemptCancelled("busy"))
+
     def test_changed_decline_prints_normally_and_repeated_blocked_decline_is_silent(self) -> None:
         self.state_directory.mkdir()
         now = datetime.now(timezone.utc)

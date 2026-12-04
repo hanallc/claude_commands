@@ -4122,6 +4122,47 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_final_busy_report_lets_the_next_caller_take_over_pending_mac_cleanup(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, placement_request
+        from scripts.mac_test import claim_state
+
+        with PlacementFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            reference = claim.reference
+            paths = claim_state.StatePaths(fixture.root / "claims", "mac")
+            identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
+            pending = claim_state.pending_start_path(paths, identity)
+            pending.parent.mkdir()
+            _ = pending.write_text("pending startup\n")
+            next_request = placement_request(fixture, scope=destination.scope)
+
+            def publish_for(submitted: wire.PlacementRequest) -> None:
+                key = server.host_evidence_key(submitted, destination)
+                fresh = replace(evidence, key=key, observed_at=fixture.clock.now())
+                fixture.provider_evidence[key] = fresh
+                server.publish_host_evidence(fresh)
+
+            with mock.patch.object(claim_state, "state_paths", return_value=paths):
+                publish_for(request)
+                taker = assignment_for(fixture, request)
+                status, = server.handle_request(wire.ExecutionReport("final-busy", taker, reference,
+                    execution_identity.ExecutionNotStarted(), placement.AttemptCancelled("busy"),
+                    placement.DispatchPathPending("the old start remains pending")))
+                owner = request.owner
+                fixture.proc.kill(wire.Owner(owner.pid, owner.start_time))
+
+                publish_for(next_request)
+                self.assertIsInstance(server.handle_request(next_request)[0], wire.PlacementWait)
+                fixture.clock.advance(1)
+                publish_for(next_request)
+                self.assertEqual(assignment_for(fixture, next_request).destination, destination)
+                assert isinstance(status, wire.DispatchStatus)
+                self.assertEqual(status.state, placement.ClosedAssignment("cancelled"))
+                self.assertNotIn(request.episode, server.current_assignments)
+                self.assertTrue(pending.exists())
+
     def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
         from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
 

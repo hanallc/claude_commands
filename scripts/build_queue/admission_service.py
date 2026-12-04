@@ -2609,12 +2609,6 @@ def _matches_retained_claim(destination: placement.PlacementDestination, claim: 
             and scopes_overlap(claim.scope, destination.scope, mac=destination.provider == "mac"))
 
 
-def _needs_provider_release(saved: records.SavedPlacementAssignment, report: placement.TerminalAttemptReport) -> bool:
-    return (isinstance(report.outcome, placement.AttemptDeclined)
-            or isinstance(saved.permission, placement.PermissionConsumed)
-            and _final_mac_busy(saved.assignment.destination, report.outcome))
-
-
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
 
 
@@ -6760,11 +6754,6 @@ done
             return False
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
-            if (_final_mac_busy(assignment.destination, report.outcome)
-                    and isinstance(report.path, placement.DispatchPathPending)):
-                return (evidence.observed_at > report.received_at and not self._start_pending(saved)
-                        and (isinstance(saved.permission, placement.PermissionAvailable)
-                             or self._confirmed_local_holder_ended(saved.holder)))
             if (assignment.destination.provider == "mac"
                     and isinstance(report.outcome, placement.AttemptCompleted)
                     and isinstance(report.path, placement.DispatchPathPending)):
@@ -6775,7 +6764,7 @@ done
                         and self._confirmed_local_holder_ended(saved.holder)
                         and not self._start_pending(saved))
             return (isinstance(report.path, placement.DispatchPathSettled)
-                and _needs_provider_release(saved, report)
+                and isinstance(report.outcome, placement.AttemptDeclined)
                 and evidence.observed_at >= report.received_at)
         return ((self._ended_claim_holder(saved) or self._unconfirmed_holder_owner_ended(saved))
             and isinstance(saved.permission, placement.PermissionConsumed)
@@ -8413,8 +8402,10 @@ done
                     and isinstance(saved.permission, placement.PermissionAvailable) and not self._start_pending(saved)):
                 report = replace(report, path=placement.DispatchPathSettled())
                 saved = replace(saved, terminal_report=report)
-            if (isinstance(report, placement.TerminalAttemptReport) and isinstance(report.path, placement.DispatchPathSettled)
-                    and not _needs_provider_release(saved, report)):
+            if (isinstance(report, placement.TerminalAttemptReport)
+                    and (_final_mac_busy(assignment.destination, report.outcome)
+                         or isinstance(report.path, placement.DispatchPathSettled)
+                         and not isinstance(report.outcome, placement.AttemptDeclined))):
                 self._close_for_report(saved, report)
                 continue
             if assignment.destination.provider == "local":
@@ -9099,8 +9090,9 @@ done
                     self.persist()
             elif (current and not guest_holds_slot
                     and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.path, placement.DispatchPathSettled)
-                    and (assignment.destination.provider == "scaler" or guest or not _needs_provider_release(saved, report))):
+                    and (_final_mac_busy(assignment.destination, report.outcome)
+                         or isinstance(report.path, placement.DispatchPathSettled)
+                         and (guest or not isinstance(report.outcome, placement.AttemptDeclined)))):
                 self._close_for_report(saved, report)
             else:
                 self.persist()

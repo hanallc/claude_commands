@@ -260,7 +260,8 @@ An unavailable observation cannot substitute for confirmed cleanup or a settled 
 The queue records a Mac busy refusal and requests a new reading at once.
 This rule applies before and after launch authorization, including while settlement is pending.
 Verify can retry in the same episode after a busy refusal.
-A direct Mac offload reports a final busy refusal, which ends its episode after settlement.
+A final busy refusal ends the direct offload episode on receipt.
+Provider evidence controls when the next grant can take over a claim kept for cleanup.
 Every waiter on that Mac needs a free reading taken after the refusal before it can get a grant.
 Blocked and disk refusals retain normal polling.
 A Mac that `free_now` reports busy is a busy exclusion in placement evidence, even though routing keeps it eligible.
