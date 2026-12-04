@@ -2251,6 +2251,54 @@ class AccountsTests(unittest.TestCase):
             observed = read_sessions(accounts.GroupAccounts())
         self.assertEqual(observed.counts[(numbered, "workers")], {row.current_session: "idle"})
 
+    def test_worker_model_uses_the_staff_pane_when_the_pane_list_has_no_session_id(self) -> None:
+        self._check_worker_model(
+            screen="›\n\n  gpt-6.2-sol medium · fixture",
+            reported=False, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"))
+
+    def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
+        self._check_worker_model(
+            screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
+
+    def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel) -> None:
+        from scripts.herdr.test_worker_panes import PaneWorld
+        from scripts.production.staff_test_support import unit_membership
+
+        home = self.home / ".codex1"
+        home.mkdir()
+        parent = unit_membership("show", "unit")
+        parent = staff.set_worktree(parent.id, staff.PresentWorktree(remote.local_machine(), self.root),
+                                   expected=parent.worktree)
+        row = fixture_worker("models-worker", parent.id, backend=staff.CodexBackend(home))
+        world = PaneWorld()
+        world.add(parent, "w1:p0")
+        pane = "w1:p1"
+        world.add(row, pane, family="codex")
+        if reported:
+            world.locations[pane]["agent_session"] = {"value": row.current_session}
+        pid = world.foreground[pane][0]
+        launch = herdr.ForegroundLaunch(world.processes[pid], pid, str(self.root), [
+            "codex", "resume", row.current_session, "--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"'])
+        read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        with (patch.dict(os.environ, {"CODEX_HOME": str(home)}),
+              patch.object(worker_panes, "_client", return_value=world),
+              patch.object(herdr, "Herdr", return_value=world),
+              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(herdr, "_startup_processes", side_effect=world.descendants),
+              patch.object(world, "run", return_value=screen) as read_screen,
+              patch.object(world, "foreground_launch", return_value=launch) as read_launch):
+            pane_row = next(item for item in world.panes() if item["pane_id"] == pane)
+            self.assertEqual(pane_row["session_id"], row.current_session if reported else None)
+            observed = read_sessions(accounts.GroupAccounts(), include_models=True)
+        self.assertEqual(observed.counts[(home, "workers")], {row.current_session: "idle"})
+        self.assertEqual(observed.models[(home, row.current_session)], expected)
+        read_screen.assert_called_once_with("pane", "read", pane, "--source", "detection")
+        if reported:
+            read_launch.assert_called_once_with(pane, "codex")
+        else:
+            read_launch.assert_not_called()
+
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),
                       role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),))
