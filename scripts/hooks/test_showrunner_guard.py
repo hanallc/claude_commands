@@ -1100,7 +1100,7 @@ class GuardReadinessFixture(GuardFixture):
         _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                      "commit", "-m", "Install the fixture guard")
         launcher = self.main / "scripts/lib/py"
-        launcher.parent.mkdir()
+        launcher.parent.mkdir(exist_ok=True)
         launcher.symlink_to(ROOT / "scripts/lib/py")
         return self.git("rev-parse", "HEAD")
 

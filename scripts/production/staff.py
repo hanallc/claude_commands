@@ -33,14 +33,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
-from scripts.lib import git_files, ssh_text
-from scripts.lib.machines import OWNER_MACHINE as OWNER_MACHINE
-from scripts.hooks import showrunner_guard_deadline
-from scripts.hooks.showrunner_guard_deadline import (
+from scripts.lib import git_files, ssh_text, staff_record
+from scripts.lib.staff_record import (
     GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
     GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
     GuardMembership as GuardMembership,
     Kind as Kind,
+    OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
     UNIT_TYPES as UNIT_TYPES,
     UnitType as UnitType,
@@ -149,7 +148,7 @@ BACKEND_UNAVAILABLE = BackendUnavailable()
 
 
 def _valid_id(value: str) -> bool:
-    return showrunner_guard_deadline.valid_staff_id(value)
+    return staff_record.valid_staff_id(value)
 
 
 def caller_identity() -> str:
@@ -768,7 +767,7 @@ class StaffRow:
     @classmethod
     def from_json(cls, value: object) -> StaffRow:
         try:
-            checked = showrunner_guard_deadline.staff_row_fields(value)
+            checked = staff_record.staff_row_fields(value)
         except ValueError as error:
             raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
@@ -1222,7 +1221,7 @@ class SeedInput:
 
 
 def _default_file() -> Path:
-    return showrunner_guard_deadline.default_staff_record_path()
+    return staff_record.default_staff_record_path()
 
 
 def _file_override() -> str:
@@ -1882,7 +1881,7 @@ def _rows(value: object) -> list[StaffRow]:
 def _local_text() -> str:
     path = _file()
     try:
-        return showrunner_guard_deadline.read_staff_text(path)
+        return staff_record.read_staff_text(path)
     except FileNotFoundError as error:
         raise StaffAbsent(f"cannot read staff record: {error}") from error
     except (OSError, UnicodeError) as error:
@@ -1957,8 +1956,8 @@ def local_guard_member(session_id: str) -> StaffRow | GuardMembership:
     """Find the showrunner to check, or prove the session has no enrollment."""
     if not is_owner():
         return GuardMembership.NEEDS_AUTHORITY
-    member = showrunner_guard_deadline.guard_member(_local_fields(), session_id)
-    return StaffRow.from_json(member.fields) if isinstance(member, showrunner_guard_deadline.MatchingShowrunner) else member
+    member = staff_record.guard_member(_local_fields(), session_id)
+    return StaffRow.from_json(member.fields) if isinstance(member, staff_record.MatchingShowrunner) else member
 
 
 def backend(row: StaffRow) -> ClaudeBackend | CodexBackend | BackendUnavailable:
@@ -4708,7 +4707,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                 machine, path, state = location
                 value[key] = {"machine": machine, "path": path, "state": state}
         try:
-            showrunner_guard_deadline.validate_staff_locations(value, arguments.kind)
+            staff_record.validate_staff_locations(value, arguments.kind)
         except ValueError as error:
             raise StaffUnreadable(str(error)) from error
         worktree, doc = _row_locations(value)

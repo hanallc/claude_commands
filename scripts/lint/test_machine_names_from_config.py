@@ -106,8 +106,8 @@ OPEN_FILES = frozenset((
     "scripts/lib/conf_fixture.py",
     "scripts/lib/live_settings.py",
     "scripts/lib/live_state_tests.py",
-    "scripts/lib/machines.py",  # The staff authority constant moved from staff.py.
     "scripts/lib/main_publish.py",
+    "scripts/lib/staff_record.py",  # The staff authority constant moved from staff.py.
     "scripts/lib/zone.py",
     "scripts/lint/memory_admit.py",
     "scripts/lint/sweep.py",

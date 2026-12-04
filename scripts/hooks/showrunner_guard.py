@@ -1914,6 +1914,7 @@ GUARD_FILES = (
     "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/post-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/hook_dispatch.py",
+    "scripts/lib/staff_record.py",
     "config/showrunner_write_guard.conf",
 )
 
@@ -2055,10 +2056,10 @@ def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
     from scripts.lib.atomic_file import write_text_atomic
     from scripts.lib.showrunner_state import state_root
 
-    def git(*args: str) -> bytes:
+    def git(env: dict[str, str], *args: str) -> bytes:
         return subprocess.check_output(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout), *args],
-            env=_git_environment(), timeout=30,
+            env=env, timeout=30,
         )
 
     proof = state_root() / "guard-ready.json"
@@ -2072,13 +2073,14 @@ def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
             raise
         # The source worktree can check an installed checkout before the guard lands.
         revision = _pre_guard_revision(source)
-    _ = git("cat-file", "-e", f"{revision}^{{commit}}")
+    env = _git_environment()
+    _ = git(env, "cat-file", "-e", f"{revision}^{{commit}}")
     for path in CLAUDE_RECOVERY_FILES:
-        _ = git("cat-file", "-e", f"{revision}:{path}")
-    diff = ("diff", "--binary", "--no-ext-diff", "--no-textconv")
-    overrides = showrunner_guard_writes.git_filter_overrides(checkout, _git_environment(), time.monotonic() + 30) if check else []
-    working = git(*overrides, *diff, "--", *CLAUDE_RECOVERY_FILES)
-    staged = git(*diff, "--cached", "--", *CLAUDE_RECOVERY_FILES)
+        _ = git(env, "cat-file", "-e", f"{revision}:{path}")
+    diff_options = ("--binary", "--no-ext-diff", "--no-textconv")
+    working_env = showrunner_guard_writes.git_without_filters(checkout, env, time.monotonic() + 30) if check else env
+    working = git(working_env, "diff", *diff_options, "--", *CLAUDE_RECOVERY_FILES)
+    staged = git(env, "diff", *diff_options, "--cached", "--", *CLAUDE_RECOVERY_FILES)
     homes = _account_homes(check=check)
     print(f"Invalidate {proof}.")
     print(f"Save worktree.patch and index.patch ({len(working)} and {len(staged)} bytes).")
@@ -2102,7 +2104,7 @@ def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
     _ = (backup / "worktree.patch").write_bytes(working)
     _ = (backup / "index.patch").write_bytes(staged)
     print(f"Saved patches in {backup}.", flush=True)
-    _ = git("restore", f"--source={revision}", "--worktree", "--", *CLAUDE_RECOVERY_FILES)
+    _ = git(env, "restore", f"--source={revision}", "--worktree", "--", *CLAUDE_RECOVERY_FILES)
     installer = vars(import_module("scripts.hooks.codex_hooks"))
     remove = cast(Callable[[Sequence[Path]], int], installer["remove_showrunner_guard"])
     if remove(homes):

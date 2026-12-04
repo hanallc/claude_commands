@@ -15,7 +15,6 @@ from threading import Lock
 from typing import Literal, TypedDict, final
 
 from scripts.lib.machines import MachineAlias as MachineAlias, MachineNameRefused as MachineNameRefused
-from scripts.lib.machines import OWNER_MACHINE
 from scripts.lib.machines import machine_alias as machine_alias, other_machine as other_machine
 from scripts.lib.machines import this_machine as this_machine
 from scripts.lib import conf
@@ -45,6 +44,8 @@ def is_staff_host() -> bool:
     """Check whether the staff record belongs to this process."""
     if os.environ.get("STAFF_FILE"):
         return True
+    from scripts.lib.staff_record import OWNER_MACHINE
+
     with conf.diagnostics(report=False):
         return other_machine() != OWNER_MACHINE
 

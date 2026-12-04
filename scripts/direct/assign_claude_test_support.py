@@ -340,7 +340,7 @@ class AssignClaudeLauncherFixture(LauncherFixture):
             "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
         # Keep each copied module in the fixture checkout.
         for relative in ("astra/astra_roles.py", "astra/astra_work.py", "astra/design_roles.py",
-                     "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py",
+                     "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py", "lib/staff_record.py",
                      "message/relay_identity.py", "message/repeat_guard.py",
                      "production/showrunners.py", "production/staff.py", "whoami/account.py"):
             destination = self.root / "scripts" / relative
