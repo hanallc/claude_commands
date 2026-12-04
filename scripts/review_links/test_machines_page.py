@@ -98,6 +98,12 @@ class MachinesPageTests(unittest.TestCase):
         self.assertNotIn('varies by type', body)
         self.assertEqual(body.count('data-lane="lanes.hana-gpu.hana" data-shown="4"'), 2)
         self.assertEqual(body.count('data-lane="lanes.hana-gpu.hana.gpu_tests" data-shown="2"'), 1)
+        usage = body.split('<table class="usage">', 1)[1].split('</table>', 1)[0]
+        for label, lane_key in (('Hana GPU tests', 'lanes.hana-gpu.hana.gpu_tests'),):
+            with self.subTest(usage=label):
+                row = usage.split(f'<tr><th scope="row">{label}</th>', 1)[1].split('</tr>', 1)[0]
+                lanes = row.split('<td>')[2]
+                self.assertIn(f'<span class="gpu-lane"><small>GPU</small><span class="lane" data-lane="{lane_key}"', lanes)
         self.assertEqual(body.count('data-lane="lanes.natedev.hana.gpu_tests" data-shown="0"'), 1)
         self.assertIn('data-lane="lanes.natedev.hana" data-shown="unlimited"', body)
         self.assertIn('<th scope="row">hana-extra</th>', body)

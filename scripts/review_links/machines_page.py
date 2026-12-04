@@ -473,7 +473,7 @@ def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
             limit = target_config.lane_limit(registry, target, repository, gpu_tests=gpu_tests)
             label = 'Hana GPU test lanes' if gpu_tests else 'Shared Hana lanes' if lane == HANA_LANES else 'Merge test lanes'
             box = lane_box(limit, key=key if key in editable else '', label=label)
-            lanes.append(f'<span class="gpu-lane">{box}<small>GPU</small></span>' if gpu_tests else box)
+            lanes.append(f'<span class="gpu-lane"><small>GPU</small>{box}</span>' if gpu_tests else box)
         rows.append(f'<tr><th scope="row">{usage.label}</th><td>{kind_icon(usage.kind)}</td>'
                     + f'<td>{"".join(lanes)}</td><td>{amount}</td><td>{toggle}</td></tr>')
     return card('AWS usage', table(('Usage', 'Kind', 'Lanes', 'Cap / hr', 'Enabled'), ''.join(rows), table_class='usage')
@@ -621,7 +621,7 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
  background:transparent; color:inherit; font:inherit; }
 .machines .lane > :is(strong,input) { font-weight:600; border-inline:1px solid var(--line); }
 .machines .lane > input { box-sizing:border-box; width:100%; min-width:0; text-align:center; }
-.machines .gpu-lane { display:flex; align-items:center; gap:4px; margin-top:3px; }
+.machines .gpu-lane { display:grid; justify-items:start; gap:2px; margin-top:3px; }
 .machines .lane > span, .machines .lane > button:disabled { opacity:.55; }
 .machines .lane > button:not(:disabled) { cursor:pointer; }
 .machines .usage :is(td, th) { height:43px; }
