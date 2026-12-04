@@ -3396,8 +3396,8 @@ def saved_batch_use(checkout: git_files.Checkout, commit: str) -> SavedBatchUses
 
 def bad_batch_record(path: Path, error: Exception) -> Refusal:
     cause = " ".join(str(error).splitlines())
-    return Refusal(f"cannot read batch record {path}: {cause}. "
-                   "check that no batch runs, remove this file, then resend the batch")
+    clear_step = "check that no batch runs, remove this file, then resend the batch"
+    return Refusal(f"cannot read batch record {path}: {cause}. {clear_step}")
 
 
 @contextmanager
