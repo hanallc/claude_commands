@@ -2471,7 +2471,7 @@ The address retains the owner, producer, status chip, search, column, and direct
 A row opens to show one column (List 1084, 1087 and 1088):
 1. the latest status card or the newest question card;
 2. the description, Next step and Done when;
-3. the Sequence, the Links, and the other sections
+3. the Linked items, the Links and the other sections;
 4. the words box and the buttons;
 5. the folded log.
 The Log row spans the open item and uses the same chevron as the rows.
@@ -2678,55 +2678,51 @@ A signed Unpark request from an earlier page can clear parking while the item wa
 That request moves the item to the chip for its state and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
+The Studio shows **Linked items** in the detail of an open item with Related or After links.
+The heading shows how many links point to Closed items and how many links exist.
+The section is a table in number order with the columns Item, State, ETA and Order (List 1088).
+Each row ends with an **Unlink** button that shows the Kill icon of the Builds page (List 1090).
+On a page 640 px wide or less, the table hides the ETA column and the Link row is one line under the table.
+After Unlink, a fading Undo line takes the place of the row.
+The last row of the table links another item (List 1089).
+Type a number or words, choose a match, choose Related or After, and select **Link**.
+The **Link** button has a border, and its right edge lines up with the Unlink buttons.
 The ETA column fits `No ETA yet` on one line.
-The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
+The row, the Linked items table, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
 A Paused item shows a dash in each of these places.
-
-The **Sequence** shows the same linked group in each member's detail (List 2257).
-Each step has a left line and a **Step N** header.
-A step with two or more items adds **In parallel** to its header.
-A box shows the type icon, number, title, state, ETA, and owner.
-In every state, a Blocked or Paused mark hides the state pill in a Sequence box (List 2341).
-The box keeps its marks, wait line, and check line.
-The state pill returns when both marks are absent.
-The State box of the List row shows the New answer indicator for unread replies.
-The Sequence box shows the saved New answer mark as a pill.
-The current box shows **This item**.
-The number in another box opens its detail.
+The matches come from the page rows, without the item and its links.
+`the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
+The **Order** choice makes a link **Related** or **After** (List 941).
+A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
+After sets the Blocked mark on New, Queued or Working items and keeps the state.
+The State box hides the state pill while the item has a Blocked or Paused mark (List 2341).
+The List clears Blocked and starts the item when all After links finish and no other dependency holds it.
+Changing an After link to Related or removing it can also clear Blocked and start the item.
+An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
+A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
+An item with After links has one more line above the Link row: a clock icon, **When item N is complete, start this item**,
+and a select (List 1126). The choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later and Custom.
+Custom shows a number and a unit (hours, days, weeks) before **later**. A change saves at once (`start-delay` action).
+An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
+Each item is in the latest step that is before all of the items that come after it.
+A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.
+The open item shows **this item**. A done item is dimmed. On a phone, the steps go down the page.
+`the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
+Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
+The item number is the link. The title follows it.
+In Linked items, the type icon appears before the title. An item with no type has no icon or extra space.
+Hover over the icon or focus it with the keyboard to see the type name.
+State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
+`the_list.reached_main` is the one rule for this mark.
+An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.
+An item on main or Closed shows — as its ETA.
+The page uses the records it already reads for the snapshot.
+A related link appears in Linked items. Links shows blockers and URLs.
+A full snapshot replaces the links that an action response kept, even when the last link is gone.
 A missing record shows `#N not found`.
-On a narrow page, the steps go down the page.
-
-The plus at the right adds After links from the selected item to the selected step.
-The plus below adds a Related link to a readable member of the step.
-The List checks that the selected item will share the step with all its members.
-Both controls open a search field for item numbers or words.
-The field searches page rows and excludes items in the group.
-The Unlink control hides a box at once.
-The page sends the unlink to the server at once.
-The server holds it for `undo_seconds.remove`, which is five seconds by default.
-The general Undo setting does not change this time.
-Each member page hides the box until the server writes the unlink or refuses it.
-A second tab that requests the same unlink joins the existing hold.
-Undo in either tab cancels the hold and restores the box.
-A retry with the same request ID reads the same result after Undo.
-The page shows the reason if the server refuses the unlink.
-The server saves the unlink after the hold ends, even if the page reloads.
-If the replay connection closes during the write, the box stays hidden until the write handler finishes.
-The step headers update when their item counts change.
-
-The start delay control appears in the current box when it has After links and is open.
-The control and the other boxes' delay notes name only the items they still wait for.
-The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
-Custom accepts a number in hours, days, or weeks.
-A change saves through `start-delay`.
-The row keeps the wait under its state while the item is Blocked.
-
-The Links section shows other blockers and URLs.
-A full snapshot replaces the whole Sequence when its links or any box change.
-An open Sequence refreshes when one of its check lines becomes overdue.
-A Closed item can open outside the results with its Sequence and read-only detail.
-The snapshot keeps the Closed row summary of a linked item.
-Its link can open before the Closed rows load.
+The number link opens the item.
+A Closed item can open outside the results with its linked items.
+The snapshot keeps the Closed row summary of a linked item, so its link opens before the Closed rows load.
 The page requests the detail when the row opens.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
