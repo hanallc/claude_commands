@@ -31,6 +31,9 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees
 
+# This exceeds the highest assignable PID on Linux and macOS.
+FIRST_FIXTURE_PID = 2**22
+
 HOLD = """
 import os
 from pathlib import Path
@@ -53,22 +56,13 @@ def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> P
     return path
 
 
-def fixture_pid(first: int) -> int:
-    excluded = {os.getpid(), os.getppid()}
-    while first in excluded:
-        first += 1
-    return first
-
-
 def private_mac_process_reads() -> AbstractContextManager[mock.Mock]:
     """Supply process data for lsof and ps in the sweep."""
-    pid = fixture_pid(1)
-
     def read(args: Sequence[str] | str, **_options: object) -> object:
         if args == finished_output.MAC_BUILD_PS:
-            return subprocess.CompletedProcess(args, 0, f"{pid} 0 launchd\n", "")
+            return subprocess.CompletedProcess(args, 0, f"{FIRST_FIXTURE_PID} 0 launchd\n", "")
         if args and args[0] == tmp_sweep.LSOF[0]:
-            return subprocess.CompletedProcess(args, 0, f"p{pid}\nfcwd\nn/\n", "")
+            return subprocess.CompletedProcess(args, 0, f"p{FIRST_FIXTURE_PID}\nfcwd\nn/\n", "")
         return cast(object, mock.DEFAULT)
 
     return mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read)
@@ -186,7 +180,7 @@ class FinishedFolderTests(unittest.TestCase):
     def test_unreadable_process_keeps_the_expiry_batch(self) -> None:
         _ = self.old_output()
         _ = output(self.build, "gone")
-        scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,))
+        scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
         for platform in ("linux", "darwin"):
             with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
                   mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
@@ -199,10 +193,11 @@ class FinishedFolderTests(unittest.TestCase):
     def test_partial_lsof_keeps_the_expiry_batch(self) -> None:
         _ = self.old_output()
         _ = self.old_output("another")
+        row = f"p{FIRST_FIXTURE_PID}\nfcwd\nn/elsewhere"
         for status, stdout, stderr, reason in (
-            (1, "p17\nfcwd\nn/elsewhere\n", "", "lsof exited 1"),
-            (0, "p17\nfcwd\nn/elsewhere\n", "a warning\nmore detail\n", "lsof reported a warning"),
-            (0, "p17\nfcwd\nn/elsewhere", "", "lsof output is incomplete"),
+            (1, row + "\n", "", "lsof exited 1"),
+            (0, row + "\n", "a warning\nmore detail\n", "lsof reported a warning"),
+            (0, row, "", "lsof output is incomplete"),
         ):
             with self.subTest(reason=reason):
                 result = subprocess.CompletedProcess(tmp_sweep.LSOF, status, stdout, stderr)
@@ -306,9 +301,9 @@ class FinishedFolderTests(unittest.TestCase):
         busy_file = output(self.build, "busy-file")
         waiting = output(self.build, "waiting")
         busy_cwd = output(self.build, "busy-cwd")
-        cwd_pid = fixture_pid(17)
-        file_pid = fixture_pid(cwd_pid + 1)
-        waiting_pid = fixture_pid(file_pid + 1)
+        cwd_pid = FIRST_FIXTURE_PID + 1
+        file_pid = FIRST_FIXTURE_PID + 2
+        waiting_pid = FIRST_FIXTURE_PID + 3
         process = self.proc / str(cwd_pid)
         (process / "fd").mkdir(parents=True)
         (process / "cwd").symlink_to(busy_cwd)
@@ -330,7 +325,8 @@ class FinishedFolderTests(unittest.TestCase):
                 lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output\n", "",
             ),
             subprocess.CompletedProcess(
-                finished_output.MAC_BUILD_PS, 0, f"{waiting_pid} {cwd_pid} cargo nextest run --target-dir={waiting}\n", "",
+                finished_output.MAC_BUILD_PS, 0,
+                f"{waiting_pid} {FIRST_FIXTURE_PID} cargo nextest run --target-dir={waiting}\n", "",
             ),
         )
         platforms = ("linux", "darwin") if sys.platform == "linux" else ("darwin",)
@@ -664,7 +660,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         stage = interrupt_copy_after_staging(path)
         for location in (path, stage):
             with self.subTest(location=location):
-                uses = tmp_sweep.ProcessUsesKnown([(str(location / "target"), 17, tmp_sweep.WORKS_IN)])
+                uses = tmp_sweep.ProcessUsesKnown([(str(location / "target"), FIRST_FIXTURE_PID, tmp_sweep.WORKS_IN)])
                 with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=uses):
                     status, printed = self.run_sweep("report")
                 self.assertEqual(status, 0, printed)
