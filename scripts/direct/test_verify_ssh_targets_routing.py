@@ -358,8 +358,9 @@ raise SystemExit(15)
         settings = self.root / "hana_aws.conf"
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("settings.linux=linux_target.conf", "settings.linux=hana_aws.conf"))
+        _ = write_config_fixture(registry, "enabled.linux=on\nlanes.linux.hana=1\n")
         _ = write_config_fixture(settings,
-            "enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
+            "execution_transport=hana-control\nhost=fake-hana\n"
             + "repository_identity=https://example.com/team/hana\nkinds=check,lint\n", template="hana_aws")
         helper = self.root / "hana-targets.py"
         self.write_executable(helper, r'''
@@ -406,15 +407,15 @@ raise SystemExit(75)
                 self.assertEqual(self.local_runs(), [])
 
     def configure_hana_gpu(self) -> None:
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
             + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
             + "settings.hana-gpu=cloud_gate.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = (self.root / "cloud_gate.conf").write_text(
-            "enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n"
+            "execution_transport=hana-gpu\n"
             + "hana_gpu_repository=https://example.com/team/hana\n"
-            + "hana_gpu_instance_types=g6.2xlarge\n"
-            + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
+            + "test_machines=g6.2xlarge gpu 8\n"
+            + 'machines=c7a.4xlarge cpu 16\n'
             + "# range: 1..60\napi_timeout_s=3\n")
         account = self.target_state("aws")
         account.mkdir(parents=True, exist_ok=True)
@@ -772,8 +773,7 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
                 self.assertFalse(any(isinstance(reply, wire.Wait) for _, _, replies in local_admissions for reply in replies))
                 self.assertNotIn("waiting for memory", output)
 
-        settings = self.root / "cloud_gate.conf"
-        _ = write_config_fixture(settings, "enabled=off\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.hana-gpu=off\n")
         proof.unlink(missing_ok=True)
         local_admissions.clear()
         with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):

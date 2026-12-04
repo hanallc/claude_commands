@@ -8185,6 +8185,7 @@ class MacCullTests(SweepCase):
         tree, older = self.output("sample", now - 4 * DAY)
         newer = unit(tree, "deps", "newer", DEMO, now)
         _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        _ = write_config_fixture(conf.path("build_targets"), "lanes.mac.sample=1\n")
         state = claim_state.StatePaths(self.build_home / "fixture-claims")
         repository = claim_state.MacRepositoryIdentity("sample", "sample", "sample.json", "sample",
                                                         claim_state.KnownMacHistoryKey("sample")).for_new_claim()

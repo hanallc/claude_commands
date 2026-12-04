@@ -301,10 +301,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
         for name, turn_off in (
                 ("natedev", lambda: write_config_fixture(config / "build_targets.conf", "enabled.natedev=off\n")),
-                ("mac", lambda: write_config_fixture(config / "mac_test.conf", "offload=off\n")),
+                ("mac", lambda: write_config_fixture(config / "build_targets.conf", "enabled.mac=off\n")),
                 ("mac-linux", lambda: block("mac-linux")),
-                ("hana-aws", lambda: write_config_fixture(config / "hana_aws.conf", "enabled=off\n")),
-                ("hana-gpu", lambda: write_config_fixture(config / "cloud_gate.conf", "enabled=off\n"))):
+                ("hana-aws", lambda: write_config_fixture(config / "build_targets.conf", "enabled.hana-aws=off\n")),
+                ("hana-gpu", lambda: write_config_fixture(config / "build_targets.conf", "enabled.hana-gpu=off\n"))):
             with self.subTest(machine=name):
                 _ = turn_off()
                 self.make_unusable(name)
@@ -372,8 +372,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
         with mock.patch.object(mac_test, "local_hold", return_value=mac_test.OffOnPurpose("hold")):
             self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
-        _ = write_config_fixture(self.root / "config/cloud_gate.conf", "enabled=off\n")
-        self.assertEqual(mac_test.machine_off_on_purpose("claude-aws"), mac_test.OffOnPurpose("enabled=off"))
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
+        self.assertEqual(mac_test.machine_off_on_purpose("claude-aws"), mac_test.OffOnPurpose("enabled.claude-aws=off"))
         for now in (START, START + notice, START + 2 * notice):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
@@ -713,7 +713,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         notice = self.notice("mac")
         for reason, offload in (("nate closes the Mac", "on"), ("P15 F11 L0 run", "off")):
             with self.subTest(reason=reason, offload=offload):
-                _ = write_config_fixture(self.root / "config/mac_test.conf", f"offload={offload}\n")
+                _ = write_config_fixture(self.root / "config/build_targets.conf", f"enabled.mac={offload}\n")
                 self.idle_block(reason, mac_test.NamedShowrunner("builds"))
                 for now in (START + notice, START + 2 * notice):
                     self.mac_pass(now, "idle", "blocked", 0)

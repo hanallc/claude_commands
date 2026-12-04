@@ -473,7 +473,7 @@ def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
 
 
 def mac_off_on_purpose() -> bool:
-    """Tell whether the user turned the Mac off: a Mac block, offload=off or enabled.mac=off."""
+    """Tell whether the user turned the Mac off: a Mac block or enabled.mac=off."""
     from scripts.mac_test import mac_test
 
     return isinstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)

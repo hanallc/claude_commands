@@ -210,6 +210,7 @@ def classify_launch_row(
 
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
+    reason: str
 
 
 class InvalidCloudGateSetting(TypedDict):
@@ -488,10 +489,12 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
+def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
-    if isinstance(gate_switch, aws_config.AwsOff):
-        return {'kind': 'off'}
+    if isinstance(gate_switch, aws_config.CloudGateDisabled):
+        return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
+    if isinstance(gate_switch, aws_config.CloudGateLaneMissing):
+        return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
     return launch_evidence(records)
@@ -631,7 +634,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
-              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
@@ -778,7 +781,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=aws_config.aws_switch(values),
+                     gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))

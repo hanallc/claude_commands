@@ -512,7 +512,8 @@ class CopyOrderTests(unittest.TestCase):
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.{tools.root.name.lower()}=unlimited\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
@@ -1784,9 +1785,9 @@ placement_once
         config = Path(environment["CONF_DIR"])
         registry = config / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,hana,natedev")
-            + "kind.hana=ssh\nplatform.hana=linux\nsettings.hana=hana_aws.conf\n")
+            + "kind.hana=ssh\nplatform.hana=linux\nsettings.hana=hana_aws.conf\nenabled.hana=on\nlanes.hana.hana=1\n")
         _ = write_config_fixture(config / "hana_aws.conf",
-            "enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
+            "execution_transport=hana-control\nhost=fake-hana\n"
             + "repository_identity=https://example.com/team/hana\nkinds=check\n")
 
         admitted = self.root / "admitted-source"
