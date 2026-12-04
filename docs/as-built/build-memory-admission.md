@@ -1339,10 +1339,14 @@ The selector uses the ranked test-phase peak from matching repository, scope, pa
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
-After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`.
+On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
+It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
+After tests start, need equals `max(test peak so far, test-phase estimate) × stored margin`, rounded up to a whole byte.
+The estimate uses the stored test-phase need by default.
+A matching `test:1` progress window with a current swap-backed reading uses its window peak as the estimate.
 Without a stored need or observed test window, need remains the full step estimate.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
-For a 12 GiB step, 3 GiB test use, and 3 GiB history need, margin 1.2 gives 3.6 GiB need.
+With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
 That run keeps 0.6 GiB aside instead of 9 GiB.
 The Builds page uses the keep-aside from the last admission pass.
 Build-why explains the selection: `tests started: need X (test peak Y, history N x 1.2)`.
