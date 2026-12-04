@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
 # gate.py gives each test module its own TMPDIR folder and names it in this variable.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 
@@ -591,9 +592,14 @@ def _template_build_root() -> str:
     return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
 
 
-def _live_build_root() -> Path:
-    """Resolve the repository build root with the account home."""
-    configured = _template_build_root()
+def live_build_root() -> Path:
+    """Use the parent run's live build root or resolve it from the repository configuration."""
+    if inherited := os.environ.get(TEST_LIVE_BUILD_ROOT_ENV):
+        return Path(inherited).resolve()
+    try:
+        configured = _template_build_root()
+    except Unusable as error:
+        raise LiveBuildRootInTest(f"Cannot determine the host build root for the test run: {error}") from error
     if configured == "~" or configured.startswith("~/"):
         configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
     return Path(configured).expanduser().resolve()
@@ -956,7 +962,7 @@ def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
 def _build_root_for_run(configured_root: Path) -> Path:
     """Use the private build root when the test configuration resolves to the live root."""
     if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
-            and configured_root.resolve() == (live := _live_build_root())):
+            and configured_root.resolve() == (live := live_build_root())):
         private = run / "build"
         resolved = private.resolve()
         if resolved == live or not path_within(resolved, run):
@@ -1008,7 +1014,7 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
 def _root_for_paths(*paths: Path) -> Path:
     """Check the paths against the live root and return the effective root for claims."""
     if "CONF_DIR" in os.environ and active_test_run_folder() is not None:
-        live = _live_build_root()
+        live = live_build_root()
         private = _private_test_folders(live)
         for path in paths:
             resolved = path.resolve()
@@ -1840,7 +1846,7 @@ def may_remove_build_path(path: Path) -> bool:
 def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
     physical = path.resolve()
     if ("CONF_DIR" in os.environ and active_test_run_folder() is not None
-            and path_within(_live_build_root(), physical)):
+            and path_within(live_build_root(), physical)):
         return False
     root = _root_for_paths(physical)
     if path_within(root, physical):

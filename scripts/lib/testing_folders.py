@@ -51,6 +51,7 @@ def private_roots(folder: Path) -> dict[str, str]:
     return {
         "TMPDIR": str(folder),
         RUN_FOLDER_ENV: str(folder),
+        build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
         SESSION_ROOT_ENV: str(folder / "session"),
         STATE_ROOT_ENV: str(folder / "showrunner-state"),
         "XDG_STATE_HOME": str(folder / "state"),

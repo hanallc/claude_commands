@@ -61,6 +61,7 @@ class FolderFormTests(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         })))
+        _ = os.environ.pop(folders.TEST_LIVE_BUILD_ROOT_ENV, None)
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
         _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
@@ -1214,8 +1215,7 @@ class FolderFormTests(unittest.TestCase):
         parent = self.root / "private-runs"
         parent.mkdir()
         _ = write_config_fixture(self.config, "roots.build=~/build\nroots.build.natedev=~/build\n")
-        with (mock.patch.dict(os.environ, {"HOME": str(home)}),
-              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+        with mock.patch.dict(os.environ, {"HOME": str(home), folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
             with testing_folders.test_run_folder(testing_folders.PreparedTestRunsParent(parent)):
                 for path in (home, live):
                     with self.subTest(protected=path):
@@ -1285,6 +1285,7 @@ class BuildFolderTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "staff.json"),
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
         }, clear=True)))
+        _ = os.environ.pop(folders.TEST_LIVE_BUILD_ROOT_ENV, None)
         _ = write_config_fixture(config / "build_folders.conf",
             "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\npatterns.gate={purpose}-{suffix}\n"
             + "patterns.standing={repository}/{owner}-gate{suffix}\n"
@@ -3279,6 +3280,23 @@ assert not loaded, loaded
             self.assertEqual(root, home / "build")
             with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(root))) as path:
                 self.assertEqual(path.parent, home / "build")
+
+        _ = repository_config.write_text("# The guest image supplies the build root.\n")
+        with (mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(template)}),
+              folders.mark_test_run_folder(outside_run)):
+            with mock.patch.dict(os.environ, {folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+                with self.subTest(action="allocate in the private build root"):
+                    parent = folders.ExplicitBuildParent(folders.build_root())
+                    parent.path.mkdir(exist_ok=True)
+                    with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", parent)) as path:
+                        self.assertEqual(path.parent, outside_run / "build")
+                with (self.subTest(action="refuse allocation in the host build root"),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "uses the live build root"),
+                      folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", sibling))):
+                    pass
+            with (self.subTest(action="refuse allocation without a known host build root"),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "Cannot determine the host build root")):
+                _ = folders.create_build_folder(folders.UniqueBuildFolder("probe-"))
 
     def test_fixture_with_the_live_root_may_use_a_folder_in_the_test_run_folder(self) -> None:
         # A direct run on natedev keeps its run folder and TMPDIR under /build (List 431 direct-run fault, 12-01).
