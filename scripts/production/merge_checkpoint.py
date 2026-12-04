@@ -62,6 +62,7 @@ from scripts.message import session_send  # noqa: E402
 # /zone queues a change for the Mac while it is offline; a promotion's Mac pull sends it.
 ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
 PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
+CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
 
 
@@ -1419,6 +1420,7 @@ def push_git(production: ProductionDocument, tested_tip: str) -> str:
             except (behavior_check.BehaviorCheckError, OSError) as error:
                 raise checkpoint_gate.Stop("push", "held", str(error),
                                            "complete the behavior check and send the checkpoint again") from error
+        _ = CHECKPOINT_PUSH_STARTED.set(True)
         return good(git(source, *args), "push")
 
     require_live_files_clear(showrunner_checkout(production), tip, "push")
@@ -1614,6 +1616,8 @@ def run_validation_push(command: list[str], checkout: Path, log: Path, environme
         _ = output.write("\n=== validate_and_push.sh ===\n")
         output.flush()
         attempt = output.tell()
+        if "--publish-only" in command:
+            _ = CHECKPOINT_PUSH_STARTED.set(True)
         with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
                               stdout=output, stderr=subprocess.STDOUT) as process:
             status = process.wait()
@@ -2608,7 +2612,7 @@ class BatchResumeRecord:
     def retire_after_stop(self) -> None:
         """Use the saved state if SIGTERM interrupted an update."""
         self.interrupted = True
-        if self.retirement_attempted or CHECKPOINT_PUBLISHED.get():
+        if self.retirement_attempted or CHECKPOINT_PUSH_STARTED.get():
             return
         try:
             saved = saved_batch_rows(self.path.read_text(encoding="utf-8"))
@@ -2670,6 +2674,7 @@ def checkpoint_stop_signal() -> Generator[None]:
             stopped = True
             cancellation.stop(BatchStopped())
 
+    push_started = CHECKPOINT_PUSH_STARTED.set(False)
     published = CHECKPOINT_PUBLISHED.set(False)
     previous = signal.signal(signal.SIGTERM, stop)
     try:
@@ -2677,6 +2682,7 @@ def checkpoint_stop_signal() -> Generator[None]:
     finally:
         _ = signal.signal(signal.SIGTERM, previous)
         CHECKPOINT_PUBLISHED.reset(published)
+        CHECKPOINT_PUSH_STARTED.reset(push_started)
 
 
 def batch_stopped() -> checkpoint_gate.Stop:

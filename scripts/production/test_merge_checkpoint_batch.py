@@ -1589,7 +1589,7 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), green)
 
     def test_an_interrupted_settings_only_push_keeps_a_pending_record_for_published_rows(self) -> None:
-        for interruption in self.batch_cases(("crash", "signal", "confirmed push")):
+        for interruption in self.batch_cases(("crash", "signal", "confirmed push", "before tracking update")):
             with self.subTest(interruption=interruption):
                 if interruption == "confirmed push":
                     self.push = "validate_and_push"
@@ -1602,6 +1602,7 @@ raise SystemExit(1)
                 test = merge_checkpoint.run_batch_tests
                 publish = merge_checkpoint.publish_checkpoint
                 fetch = merge_checkpoint.fetch_gate_base
+                git = merge_checkpoint.git
                 origin_stalled = False
                 settings: list[str] = []
                 previous = signal.getsignal(signal.SIGTERM)
@@ -1621,6 +1622,22 @@ raise SystemExit(1)
                         self.fail("stop cleanup tried to fetch from an unresponsive origin")
                     return fetch(production, step)
 
+                def push_without_tracking_update(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+                    nonlocal origin_stalled
+                    if interruption != "before tracking update" or args[:2] != ("push", "origin"):
+                        return git(checkout, *args)
+                    tracking_ref = "refs/remotes/origin/production"
+                    self.assertEqual(self.git("rev-parse", tracking_ref, cwd=checkout), start)
+                    # A push to the repository path leaves the named remote tracking ref at its old tip.
+                    _ = self.git("push", str(self.origin), *args[2:], cwd=checkout)
+                    self.assertEqual(self.git("rev-parse", tracking_ref, cwd=checkout), start)
+                    origin_stalled = True
+                    handler = signal.getsignal(signal.SIGTERM)
+                    if handler is previous or not callable(handler):
+                        self.fail("the batch run has no stop handler")
+                    signal.raise_signal(signal.SIGTERM)
+                    self.fail("SIGTERM did not stop the batch")
+
                 def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str) -> str:
                     nonlocal origin_stalled
                     _ = publish(request, log_folder, tested_tip)
@@ -1638,6 +1655,7 @@ raise SystemExit(1)
                     raise KeyboardInterrupt
 
                 with (patch.object(merge_checkpoint, "fetch_gate_base", side_effect=fetch_before_push),
+                      patch.object(merge_checkpoint, "git", side_effect=push_without_tracking_update),
                       patch.object(merge_checkpoint, "run_batch_tests", side_effect=test_then_move_main),
                       patch.object(merge_checkpoint, "publish_checkpoint", side_effect=push_then_stop)):
                     if interruption != "crash":
