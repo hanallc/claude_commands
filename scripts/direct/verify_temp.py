@@ -89,8 +89,12 @@ def claim(path: Path) -> None:
 
 def remove(path: Path) -> None:
     """Release Verify's flock and remove the folder when its locks are free."""
-    fcntl.flock(0, fcntl.LOCK_UN)
-    _ = build_folders.remove_build_folder(path, wait=False, repair_access=True)
+    with build_folders.authorized_removal_parent(path) as parent:
+        if not build_folder_lock.lock_current(path, parent.directory, 0):
+            raise ValueError(f"{path}: the temporary folder lock changed")
+        expected = parent.check_entry(path.name)
+        fcntl.flock(0, fcntl.LOCK_UN)
+        _ = build_folders.remove_build_folder(path, parent=parent, expected=expected, wait=False, repair_access=True)
 
 
 def wait_step_group(group: int) -> None:

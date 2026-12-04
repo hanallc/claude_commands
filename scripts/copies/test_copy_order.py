@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, nullcontext, suppress
+from contextvars import Context
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -90,12 +92,15 @@ def run_forked_launcher(argv: list[str], since_age: float, streams: tuple[int, i
     sys.argv = ["copies", *argv]
     code = 1
     try:
-        if since_age:
-            clock = SimpleNamespace(time=lambda: time.time() - since_age)
-            with mock.patch.object(first_step, "time", clock):
-                code = copies.main(argv)
-        else:
-            code = copies.main(argv)
+        # Closing descriptors does not clear the lock records inherited by fork.
+        with (mock.patch.object(build_folders, "_locks", dict[int, Path]()),
+              mock.patch.object(build_folders, "_lock_owners", dict[int, threading.Thread]())):
+            if since_age:
+                clock = SimpleNamespace(time=lambda: time.time() - since_age)
+                with mock.patch.object(first_step, "time", clock):
+                    code = Context().run(copies.main, argv)
+            else:
+                code = Context().run(copies.main, argv)
     except SystemExit as stop:
         code = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
         if isinstance(stop.code, str):
@@ -906,8 +911,12 @@ placement_once
     def test_snapshot_command_inherits_the_runner_session(self) -> None:
         keys = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
         program = "import json, os\n" + f"print(json.dumps({{key: os.getenv(key, '') for key in {keys!r}}}))"
-        process = self.start((sys.executable, "-c", program))
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        with tempfile.TemporaryFile() as lock:
+            descriptor = fcntl.fcntl(lock, fcntl.F_DUPFD_CLOEXEC, 200)
+            self.addCleanup(os.close, descriptor)
+            with build_folders.inherit_build_lock(descriptor):
+                process = self.start((sys.executable, "-c", program))
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertEqual(output.strip(), json.dumps({key: self.build_sessions[key] for key in keys}))
 

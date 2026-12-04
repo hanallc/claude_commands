@@ -213,13 +213,14 @@ __PAGE_FRAME_STYLE__
 #tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt.title { grid-column: 1 / 3; }
 #tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
-.tip dd.folder { white-space: normal; overflow-wrap: normal; }
-.tip dd.folder span { display: inline-block; white-space: pre; }
+.tip dd:is(.folder, .path) { white-space: normal; overflow-wrap: normal; }
+.tip dd:is(.folder, .path) span { display: inline-block; white-space: pre; }
 @media (min-width: 900px) {
-  #tip > .tip:has(dd.folder) { max-width: min(36rem, var(--tip-width, 36rem)); }
+  #tip > .tip:has(dd:is(.folder, .path)) { max-width: min(36rem, var(--tip-width, 36rem)); }
 }
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
+#tip > .tip:has(dd.path) { min-width: min-content; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
 #tip > .tip:has(.program-memory) { max-height: none; }
@@ -429,10 +430,14 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .row-label .owner { color: var(--ink-2); }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
-.row-label :is(.owner, .wait-note) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* A waiting row's note can run on into the free space of its row, up to the first mark on its memory track.
-   fitWaitNotes sets the room. */
-.wrow.wait:not(.cloud-work) .wait-note { width: max-content; max-width: var(--note-room, 100%); }
+.row-label :is(.owner, .wait-note), .wrow.trial-wait > .wait-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* fitWaitNotes lets a wait note use free space up to the first mark on the memory track. */
+.wrow.wait:not(.cloud-work) .wait-note {
+  width: max-content; max-width: var(--note-room, 100%);
+}
+.wrow.trial-wait { row-gap: 0; }
+.wrow.trial-wait > .wait-note { grid-column: 1 / -1; width: max-content; max-width: 100%; }
+.walk.beside .wrow.trial-wait > .wait-note { max-width: min(100%, calc(var(--table-left) - var(--gap))); }
 /* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
 #walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
 .queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
@@ -2310,6 +2315,10 @@ function stepTooltip(key, data, machineWaits = []) {
   if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
+  if (!waiting && row.trial_wait) {
+    rows.push(...valueRows('Waits for', row.trial_wait.hover_text), field('Details', ''),
+      ...row.trial_wait.details.map(detail => ({...field('', detail.text, 'long'), valueIsPath: detail.kind === 'path'})));
+  }
   const detail = waiting ? '' : visibleDetail(row);
   const detailFields = detail && detail !== ownerText(row.unit) ? [field('Detail', detail)] : [];
   if (!waiting && shownInRunningTable(row) && !row.between_steps && row.kind !== 'mac-unavailable') {
@@ -2438,9 +2447,11 @@ function tipRowsHtml(rows, withCIServices = false) {
 function tipCellsHtml(rows) {
   return rows.map(row => {
     if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
-    const classes=[row.kind === 'field' ? '' : row.kind, row.group ? 'group' : ''].filter(Boolean).join(' ');
+    const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
+      row.group ? 'group' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
-    const value = row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
+    const value = row.kind === 'folder' || row.valueIsPath
+      ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
       : row.valueParts ? nameParts(row.valueParts) : row.valueStaffNames ? row.valueStaffNames.map(name => staffName(name)).join(', ') : esc(row.value);
     const cell = `<dd${attr}>${value}</dd>`;
     if (['caption','long'].includes(row.kind)) return cell;
@@ -2619,7 +2630,7 @@ function placeTipAt(tip, x, y, fit, anchor, rows) {
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, .program-memory)');
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, dd.path, .program-memory)');
   if (wideTip) {
     tip.style.left = "0px";
     wideTip.style.zoom = "";
@@ -4530,8 +4541,11 @@ function renderWalk(d) {
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
-    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
-      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) + `</div>`;
+    const trialWait = r.trial_wait?.text || "";
+    const rowClass = r.kind === "cloud" ? " cloud-work" : trialWait ? " trial-wait" : "";
+    return `<div class="wrow${rowClass}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
+      (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) +
+      (trialWait ? `<span class="wait-note">${esc(trialWait)}</span>` : "") + `</div>`;
   });
   const notices = $("bump-notices");
   const bumpLines = d.bump_notices || [];

@@ -250,7 +250,14 @@ class CoverageOverlapTests(unittest.TestCase):
                 hooks.mkdir()
                 # Load the host's proxy and time zone settings before simulating macOS.
                 _ = (hooks / "sitecustomize.py").write_text(
-                    "import urllib.request\nimport zoneinfo\nimport sys\nsys.platform = 'darwin'\n")
+                    """import urllib.request
+import zoneinfo
+import sys
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = 'darwin'
+""")
                 result = subprocess.run(
                     command, cwd=root, env={**env, "TMPDIR": str(root),
                                             "PYTHONPATH": str(hooks), "ADMISSION_SOCKET": str(root / "no-queue"),

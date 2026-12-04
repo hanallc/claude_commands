@@ -805,7 +805,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
-        elif not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete):
+        elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
+              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if isinstance(lease, LeasedCargoGroup):
@@ -837,12 +838,14 @@ def whole_folder_build_held(target: str) -> bool:
 
 
 @contextmanager
-def form_folder_locks(path: Path, *, reserve_name: bool = False, root: Path | None = None) -> Generator[str | build_folders.FreeFolderRemovalLease]:
+def form_folder_locks(path: Path, *, reserve_name: bool = False,
+                      parent: build_folders.AuthorizedRemovalParent | None = None,
+                      ) -> Generator[str | build_folders.FreeFolderRemovalLease]:
     """Check leases, busy marks, and Cargo locks."""
     from scripts.lib import scratch
 
     with build_folders.folder_removal_lease(path, children=True, wait=False,
-                                          root=root, transient_lock=reserve_name) as lease:
+                                          parent=parent, transient_lock=reserve_name) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return
@@ -978,6 +981,7 @@ def record_output_delete(path: str) -> None:
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
+                         parent: build_folders.AuthorizedRemovalParent | None = None,
                          record_delete: Callable[[str], None] = record_output_delete,
                          on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
@@ -985,13 +989,20 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
     finished = row.reason == FINISHED_REASON
-    with guard.check(row.path) as checked, ExitStack() as locks:
+    with ExitStack() as locks:
+        if parent is None:
+            parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
+        checked = locks.enter_context(guard.check(row.path))
+        if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
+            raise removal_guard.ChangedEntry("the build folder parent changed")
         if finished:
             _ = locks.enter_context(finished_output_removal_lock(row.path, guard.root))
-        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, root=guard.root))
+        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, parent=parent))
         checked.recheck()
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
+        if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
+            return removal_guard.Kept("the folder lease does not permit removal")
         if reason := staff_home_output_use(row.path, guard.root):
             return removal_guard.Kept(reason)
         if reason := check_use(row.path, guard):
@@ -1028,7 +1039,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Removed(stamp_error)
 
 
-def remove_finished_output(path: Path) -> removal_guard.Removed | removal_guard.Kept:
+def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                           ) -> removal_guard.Removed | removal_guard.Kept:
     """Assess one finished worktree output and apply its removal row."""
     form = build_folders.parse_resolved_form(path, build_folders.build_root().resolve())
     if not isinstance(form, build_folders.WorktreeOutput):
@@ -1048,7 +1060,7 @@ def remove_finished_output(path: Path) -> removal_guard.Removed | removal_guard.
         if isinstance(assessed, removal_guard.Kept):
             return assessed
         _ = plan.publish()
-        return remove_listed_output(plan.rows[path], guard, check_use=form_folder_use)
+        return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
 
@@ -1196,9 +1208,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
             on_assess(path)
-            if record.stage is None:
+            if record.checkout_stage is None:
                 saved[path] = (path,)
-            elif (stage := record.stage.path_for(path)) is not None:
+            elif (stage := record.checkout_stage.path_for(path)) is not None:
                 saved[path] = (path, stage)
             else:
                 saved[path] = ()
