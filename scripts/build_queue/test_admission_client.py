@@ -132,6 +132,61 @@ class ClientTests(unittest.TestCase):
                 "",
             ])
 
+    def test_placement_outage_starts_on_a_new_terminal_line(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=1, unreachable_limit_seconds=5)
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            reason = "fixture dispatch refusal"
+            refusal = wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
+                placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason)
+            transport = self.use_transport(fixture, Exchange(reply_bytes(busy)),
+                Exchange(connect_error=FileNotFoundError()), Exchange(reply_bytes(refusal)))
+            with (mock.patch.object(shell_place, "time", fixture.clock),
+                  mock.patch.object(client, "cancel_placement"),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertEqual(shell_place.wait_for_placement(request, reason), refusal)
+            self.assertEqual(len(transport.attempts), 3)
+            self.assertEqual(terminal.getvalue().split("\n"), [
+                "\r\x1b[Kwaiting for mac: busy",
+                "build queue not reachable; trying for 5 s",
+                "admission service unavailable: no socket; waiting again",
+                "queue reached again",
+                "",
+            ])
+
+    def test_placement_terminal_closes_before_other_output(self) -> None:
+        data = io.BytesIO()
+        with (io.TextIOWrapper(data, encoding="utf-8", write_through=True) as terminal,
+              redirect_stderr(terminal), redirect_stdout(terminal),
+              mock.patch.object(terminal, "isatty", return_value=True)):
+            output = client.WaitOutput()
+            with output.placement_wait():
+                output.status("first status")
+                _ = sys.stderr.write("")
+                output.status("updated status")
+                print("stdout notice")
+                output.status("next status")
+                _ = sys.stderr.writelines(["stderr notice\n"])
+                output.status("last status")
+                _ = sys.stdout.buffer.write(b"binary notice\n")
+            self.assertIs(sys.stdout, terminal)
+            self.assertIs(sys.stderr, terminal)
+            self.assertEqual(data.getvalue().split(b"\n"), [
+                b"\r\x1b[Kfirst status\r\x1b[Kupdated status",
+                b"stdout notice",
+                b"\r\x1b[Knext status",
+                b"stderr notice",
+                b"\r\x1b[Klast status",
+                b"binary notice",
+                b"",
+            ])
+
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
         for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -22,7 +22,7 @@ import shlex
 import subprocess
 import sys
 from types import TracebackType
-from typing import TYPE_CHECKING, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Callable, IO, Protocol, TextIO, cast
 import uuid
 
 
@@ -854,18 +854,11 @@ def replaced_line(reason: str, unit: str) -> str | None:
     return None
 
 
-_PLACEMENT_REFUSAL_NOTICES: ContextVar[list[str]] = ContextVar("placement_refusal_notices")
-
-
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
     # The client of a replaced or withdrawn run knows its unit, so it shows that line itself.
     if reason not in (REPLACED_REASON, WITHDRAWN_REASON):
         text = f"memory admission check failed ({reason}); step refused" if checker else reason
-        notices = _PLACEMENT_REFUSAL_NOTICES.get(None)
-        if notices is None:
-            print(text, file=sys.stderr)
-        else:
-            notices.append(text)
+        print(text, file=sys.stderr)
     return wire.Refused(reason)
 
 
@@ -1864,6 +1857,36 @@ class TeamRunsHint:
         return team_runs_lines(waiting, self.run)
 
 
+@dataclass(frozen=True)
+class TerminalOutput[Data: (str, bytes)]:
+    """Close the status line before a write to the terminal."""
+
+    stream: IO[Data]
+    end_status: Callable[[], None]
+
+    def write(self, data: Data) -> int:
+        if data:
+            self.end_status()
+        return self.stream.write(data)
+
+    def writelines(self, lines: Iterable[Data]) -> None:
+        for line in lines:
+            _ = self.write(line)
+
+    @property
+    def buffer(self) -> TerminalOutput[bytes]:
+        return TerminalOutput(cast(IO[bytes], getattr(self.stream, "buffer")), self.end_status)
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.stream, name))
+
+
+def _status_stderr() -> IO[str]:
+    """Give status updates access to stderr through the status line owner."""
+    stream = cast("TextIO | TerminalOutput[str]", sys.stderr)
+    return stream.stream if isinstance(stream, TerminalOutput) else stream
+
+
 @dataclass
 class WaitOutput:
     started: float = field(default_factory=lambda: CLOCK.monotonic())
@@ -1884,18 +1907,23 @@ class WaitOutput:
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
 
+    def terminal_stream(self, stream: TextIO) -> TextIO:
+        """Keep the stream interface and close the status line before writes."""
+        return cast(TextIO, cast(object, TerminalOutput(stream, self.end_status)))
+
     @contextmanager
     def placement_wait(self) -> Generator[None]:
-        """Close the status line before a placement wait reports its result."""
-        notices: list[str] = []
-        token = _PLACEMENT_REFUSAL_NOTICES.set(notices)
-        try:
+        """Keep the status line open only until output or the end of the placement wait."""
+        if not sys.stderr.isatty():
             yield
-        finally:
-            _PLACEMENT_REFUSAL_NOTICES.reset(token)
-            self.end_status()
-            for notice in notices:
-                print(notice, file=sys.stderr)
+            return
+        stderr = self.terminal_stream(sys.stderr)
+        stdout = self.terminal_stream(sys.stdout) if sys.stdout.isatty() else sys.stdout
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            try:
+                yield
+            finally:
+                self.end_status()
 
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
@@ -1906,7 +1934,6 @@ class WaitOutput:
                 if placement_events:
                     self.on_event("retry " + text)
                 else:
-                    self.end_status()
                     print(text, file=sys.stderr, flush=True)
                 self.announced_retries.add(retry.target)
 
@@ -1916,7 +1943,6 @@ class WaitOutput:
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
-                self.end_status()
                 print(f"busy: {diagnostic.what} since {since}", file=sys.stderr)
                 self.on_event("provider " + json.dumps({"target": diagnostic.target, "what": diagnostic.what}, separators=(",", ":")))
         self.last_provider_diagnostics = diagnostics
@@ -1937,7 +1963,6 @@ class WaitOutput:
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
             if first_hana_image_notice():
-                self.end_status()
                 print(placement.HANA_IMAGE_STALE, file=sys.stderr, flush=True)
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
@@ -1967,17 +1992,18 @@ class WaitOutput:
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
-        if sys.stderr.isatty():
-            print("\r\x1b[K" + text, end="", file=sys.stderr, flush=True)
+        stream = _status_stderr()
+        if stream.isatty():
+            print("\r\x1b[K" + text, end="", file=stream, flush=True)
             self.status_open = True
         else:
-            print(text, file=sys.stderr, flush=True)
+            print(text, file=stream, flush=True)
 
     def end_status(self) -> None:
         """End a status line that a terminal holds open, before other output."""
         if self.status_open:
-            print(file=sys.stderr, flush=True)
             self.status_open = False
+            print(file=_status_stderr(), flush=True)
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
