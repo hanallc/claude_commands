@@ -992,9 +992,11 @@ If the Mac stops before it writes the complete line, it closes SSH and reports t
 The owner starts its order timer when it reads the order.
 The owner sends each report as one JSON line, including when the order expires.
 The Mac limits the first wait to the startup allowance plus the owner time and the reply reserve.
-If that wait expires, the Mac stops SSH and uses one reply reserve to collect remaining output.
+If that wait expires, the Mac signals the SSH process group and uses one reply reserve for recovery.
+The Mac uses the same deadline to collect remaining output and reap SSH.
 The console waits for the Mac's recovery limit before it reports a timeout.
-The Mac stops the SSH process group before it returns.
+The Mac attempts to clean up the SSH process group before it returns.
+A persistent operating system error can prevent cleanup by the deadline even when the owner report is valid.
 The Mac accepts a complete report before SSH returns its exit status.
 After sending the complete order, the Mac reports it as unconfirmed if it receives no complete report in time.
 The owner may have applied an unconfirmed order.
