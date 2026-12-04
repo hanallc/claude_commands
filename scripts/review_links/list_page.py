@@ -10169,7 +10169,7 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
-tableView.place();
+tableView.place({revealOnLoad:!inlineHost});
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor],[data-description-editor]') ||
