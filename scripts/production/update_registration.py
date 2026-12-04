@@ -805,9 +805,10 @@ class ShowrunnerState(NamedTuple):
 
 
 class RegistrationFailure(Exception):
-    def __init__(self, step: str, detail: str) -> None:
+    def __init__(self, step: str, detail: str, *, preserve_line_breaks: bool = False) -> None:
         super().__init__(detail)
         self.step: str = step
+        self.preserve_line_breaks: bool = preserve_line_breaks
 
 
 def command(step: str, arguments: list[str], *, cwd: Path | None = None) -> str:
@@ -2208,7 +2209,8 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
             if quoted_title == text:
                 quoted_title = f"'{text}'"
             retry = f"\nTo change the title on a retry, pass --revise-title {quoted_title}."
-        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}{retry}")
+        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}{retry}",
+                                  preserve_line_breaks=accepted.includes_rewrite)
     now = datetime.now(production.zone)
     entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
@@ -2994,6 +2996,7 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
 
 class HeldRegistrationQuestion(NamedTuple):
     details: str
+    includes_rewrite: bool
 
 
 class ReviewedQuestion(NamedTuple):
@@ -3020,7 +3023,7 @@ def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> Ac
         return ReviewedQuestion(item.text, outcome.question)
     if isinstance(outcome, review.QuestionReviewUnavailable):
         return ReviewUnavailableQuestion(item.text, outcome.question, outcome.reason)
-    return HeldRegistrationQuestion(question_review_details(outcome))
+    return HeldRegistrationQuestion(question_review_details(outcome), isinstance(outcome, review.QuestionRewriteSuggested))
 
 
 def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> str:
@@ -3040,7 +3043,8 @@ def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> st
     key = review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
     outcome = console_text.check(text, "reply", key=key)
     if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
+        raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome),
+                                  preserve_line_breaks=isinstance(outcome, review.QuestionRewriteSuggested))
     return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
 
 
@@ -3073,7 +3077,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     since = now.strftime("%Y-%m-%dT%H:%M")
     entries: list[OutstandingItem] = []
     pending: list[AcceptedQuestion] = []
-    held: list[str] = []
+    held: list[tuple[str, HeldRegistrationQuestion]] = []
     items_by_text: dict[str, OpenForUserItem] = {}
     for item in replacement.items:
         if item.text not in items_by_text:
@@ -3116,10 +3120,12 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 entry["question"], entry["review_unavailable"] = item.question, accepted.reason
                 pending.append(accepted)
             else:
-                held.append(f"{item.text}: {accepted.details}")
+                held.append((item.text, accepted))
         entries.append(entry)
     if held:
-        raise RegistrationFailure("questions", "question held for review: " + "; ".join(held))
+        details = "; ".join(f"{title}: {refusal.details}" for title, refusal in held)
+        raise RegistrationFailure("questions", "question held for review: " + details,
+                                  preserve_line_breaks=any(refusal.includes_rewrite for _, refusal in held))
     for stored in open_entries(production, identities):
         asker = stored.get("asked_by", "")
         if asker and stored["text"] not in items_by_text:
@@ -3284,7 +3290,10 @@ def main() -> int:
         return 1
     except (staff.StaffRefused, RegistrationFailure, InputError, Refusal, OSError, ValueError, json.JSONDecodeError) as error:
         step = error.step if isinstance(error, RegistrationFailure) else action
-        report(step, "failed", str(error).replace("\n", "; "))
+        detail = str(error)
+        if not isinstance(error, RegistrationFailure) or not error.preserve_line_breaks:
+            detail = detail.replace("\n", "; ")
+        report(step, "failed", detail)
         return 2
 
 

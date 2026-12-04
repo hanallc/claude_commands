@@ -1077,6 +1077,18 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertLess(checked_command, resend)
         self.assertEqual(result.stdout.count("omit-file-path: ~/nixos"), 1)
 
+        _, _, after_heading = result.stdout.partition("The Console check rewrote the draft.\n\n")
+        printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+        self.assertEqual(printed, revised)
+        copied_title, _, copied_context = printed.partition("\n\n")
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question", side_effect=AssertionError("The resend uses the approval"))
+              as reviewer):
+            filed = self.run_command("ask", "--ask", copied_title, "--context", copied_context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        self.assertEqual([row["question"] for row in self.question_rows()], [printed])
+
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
         with mock.patch.object(review, "review_question", return_value=held):

@@ -1534,29 +1534,30 @@ class LocalReviewTests(unittest.TestCase):
         image = self.root / "layout.png"
         image.touch()
         root = self.root / "links"
-        title = "Layout preview"
         lines = ("The left panel shows two labels. ", "The right panel shows one label. ")
-        rewritten = "\n".join((title, *(f"Look for: {line}" for line in lines)))
-        checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
-        runner = ConsoleEditingReviewer((
-            {"title": "", "text": rewritten},
-            verdict(checked) | {"preserves_original": True},
-        ))
         real_review = review.review_question
 
         def run(key: review.QuestionKey, text: str, *, console_kind: str,
                 caption_layout: review.CaptionLayout) -> review.QuestionOutcome:
             return real_review(key, text, runner=runner, console_kind=console_kind, caption_layout=caption_layout)
 
-        with (mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
-              mock.patch.object(review, "review_question", new=run),
-              mock.patch.object(review, "run_process", new=runner)):
-            with self.assertRaises(ValueError) as held:
-                _ = images.register(image, title, owner.id, "Layout", look_for=("See /tmp/layout.png.",))
-            self.assertIn(rewritten, str(held.exception))
-            record = images.register(image, title, owner.id, "Layout", look_for=lines)
-        self.assertEqual(record["look_for"], [line.rstrip() for line in lines])
-        self.assertEqual(len(runner.prompts), 2)
+        for title in ("Layout preview", "    Panel labels"):
+            rewritten = "\n".join((title, *(f"Look for: {line}" for line in lines)))
+            checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+            runner = ConsoleEditingReviewer((
+                {"title": "", "text": rewritten},
+                verdict(checked) | {"preserves_original": True},
+            ))
+            with (self.subTest(title=title), mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
+                  mock.patch.object(review, "review_question", new=run),
+                  mock.patch.object(review, "run_process", new=runner)):
+                with self.assertRaises(ValueError) as held:
+                    _ = images.register(image, title, owner.id, "Layout", look_for=("See /tmp/layout.png.",))
+                self.assertIn(rewritten, str(held.exception))
+                record = images.register(image, title, owner.id, "Layout", look_for=lines)
+                self.assertEqual(record["title"], title.strip())
+                self.assertEqual(record["look_for"], [line.rstrip() for line in lines])
+                self.assertEqual(len(runner.prompts), 2)
 
     def test_console_file_indentation_requires_another_review(self) -> None:
         from scripts.console_text import check as console_text
@@ -1651,9 +1652,19 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(console_text.check(rewritten.body, "reply", key=key),
                                  review.QuestionAccepted(rewritten.body))
             write.assert_called_once()
-        self.assertIn("could not clear saved Console findings: fixture denied the write", errors.getvalue())
-        self.assertEqual(path.read_text(), saved)
-        self.assertEqual(len(runner.prompts), 3)
+            self.assertIn("could not clear saved Console findings: fixture denied the write", errors.getvalue())
+            self.assertEqual(path.read_text(), saved)
+            self.assertEqual(len(runner.prompts), 3)
+
+            with (mock.patch.object(review, "lock_question_verdicts",
+                                    side_effect=PermissionError("fixture denied the lock")) as lock,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(console_text.check(rewritten.body, "reply", key=key),
+                                 review.QuestionAccepted(rewritten.body))
+            lock.assert_called_once()
+            self.assertIn("could not clear saved Console findings: fixture denied the lock", errors.getvalue())
+            self.assertEqual(path.read_text(), saved)
+            self.assertEqual(len(runner.prompts), 3)
 
     def test_console_require_shows_all_field_findings_before_one_rewrite(self) -> None:
         from scripts.console_text import check as console_text

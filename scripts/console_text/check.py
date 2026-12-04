@@ -267,7 +267,7 @@ def main(arguments: Sequence[str]) -> int:
         if not draft.strip():
             raise ValueError("The draft is empty.")
         kind = cast(Kind, args.kind)
-        require(draft, kind, identity=review.QuestionKey(kind, str(path)))
+        require(draft, kind, identity=review.QuestionKey(kind, str(path), console_source="file"))
     except (OSError, ValueError) as error:
         print(f"Console text: {error}", file=sys.stderr)
         return 1

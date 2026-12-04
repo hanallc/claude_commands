@@ -248,6 +248,7 @@ class QuestionKey:
     console_title: str = field(default="", compare=False, repr=False)
     title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
     console_filing: bool = field(default=False, compare=False, repr=False)
+    console_source: Literal["fields", "file"] = field(default="fields", compare=False, repr=False, kw_only=True)
 
     @property
     def digest(self) -> str:
@@ -1270,11 +1271,16 @@ def read_console_verdicts(path: Path) -> dict[str, object]:
         return {}
 
 
+def _console_approval_field(value: str, *, preserve_first_line_indent: bool = False) -> str:
+    text = "\n".join(line.rstrip() for line in value.split("\n"))
+    return text.strip("\n") if preserve_first_line_indent else text.strip()
+
+
 def console_rewrite_digest(context: QuestionReview, draft: ConsoleDraft) -> str:
-    # Trim outer blank lines and keep indentation, including on the first line.
-    text = "\n".join(line.rstrip() for line in draft.text.split("\n")).strip("\n")
+    title = _console_approval_field(draft.title)
+    text = _console_approval_field(draft.text, preserve_first_line_indent=context.key.console_source == "file")
     return question_part_digest(("Console rewrite with filing whitespace", context.console_kind,
-                                 context.caption_layout, draft.title, text))
+                                 context.caption_layout, title, text))
 
 
 def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
@@ -1289,17 +1295,20 @@ def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft
         path = console_verdict_path(candidate, kind)
         try:
             saved = read_console_verdicts(path)
-            if not recent_verdict_record(saved.get(digest), cutoff):
-                continue
+        except (OSError, ValueError):
+            continue
+        if not recent_verdict_record(saved.get(digest), cutoff):
+            continue
+        try:
             if saved_console_failures(saved):
                 with lock_question_verdicts(path, time.monotonic() + review_timeout_seconds()):
                     saved = read_console_verdicts(path)
                     if not recent_verdict_record(saved.get(digest), cutoff):
                         continue
                     clear_console_filing_failures(path, saved)
-            return True
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as error:
+            print(f"review: could not clear saved Console findings: {error}", file=sys.stderr)
+        return True
     return False
 
 
