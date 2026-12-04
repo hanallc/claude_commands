@@ -18,7 +18,8 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
+from scripts.hooks import context_usage
+from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, waiting_rows
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -533,6 +534,63 @@ ROLE_COLUMNS = (
       for key in ("role", "", BUSY_LINE_HEADING, "account", "next")),
     *(accounts.BoardColumn(key=key, heading=key, align="right") for key in ROLE_COUNT_COLUMNS),
 )
+MAX_CONTEXT_COLUMN = accounts.BoardColumn(key="max context", heading="max context", align="right")
+CONTEXT_MIN = 200_000
+CONTEXT_STEP = 25_000
+CONTEXT_RESERVE = context_usage.OUTPUT_RESERVE_TOKENS + context_usage.PRECOMPUTE_RESERVE_TOKENS
+CONTEXT_ROLES_BY_LABEL: dict[str, models_registry.CompactRole] = {f"{role}s": role for role in models_registry.COMPACT_ROLES}
+# Claude compaction records since Dec 2 show this window for sessions without a saved row.
+CLAUDE_DEFAULT_CONTEXT_WINDOW = 400_000
+CONTEXT_MAX = CONTEXT_MIN + (autocompact.HIGHEST - CONTEXT_RESERVE - CONTEXT_MIN) // CONTEXT_STEP * CONTEXT_STEP
+
+
+@dataclass(frozen=True)
+class RoleContextWindows:
+    windows: Mapping[models_registry.CompactRole, int]
+
+    @classmethod
+    def from_registry(cls, text: str) -> RoleContextWindows:
+        windows: dict[models_registry.CompactRole, int] = {}
+        for role, value in models_registry.checked_compact_windows(text).items():
+            if value != autocompact.AUTO:
+                window = context_usage.parse_window(value)
+                if window is None:
+                    raise ValueError(f"Cannot read the max context for {role}.")
+                windows[role] = window
+        return cls(windows)
+
+
+class RoleCountsOnly(StrEnum):
+    REPORT = "role counts without account controls"
+
+
+@dataclass(frozen=True)
+class ContextWindowSaved:
+    role: models_registry.CompactRole
+    window: int
+    notice: str = ""
+
+
+def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
+    if role not in models_registry.COMPACT_ROLES:
+        return Refused("Choose a role for max context.")
+    if re.fullmatch(r"[0-9]{6}", tokens) is None:
+        return Refused("Choose a max context in whole thousands.")
+    trigger = int(tokens)
+    if not CONTEXT_MIN <= trigger <= CONTEXT_MAX or trigger % 1_000:
+        return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
+    try:
+        saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
+        window = RoleContextWindows.from_registry(saved.text).windows.get(role)
+        if window is None:
+            raise ValueError(f"The registry has no saved max context for {role}.")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return SaveFailed(f"Max context could not be saved. {error}")
+    if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
+        return ContextWindowSaved(role, window, f"Max context is saved locally. Publication failed. {saved.detail}")
+    return ContextWindowSaved(role, window)
+
+
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
 BUSY_LINE_WIDTH = 288
 BUSY_LINE_HEIGHT = 22
@@ -562,9 +620,12 @@ def _sort_orders(values: list[SortValues], descending: tuple[str, ...]) -> dict[
 def _split_card(title: str, name: str, default: str, columns: Sequence[accounts.BoardColumn],
                 rows: list[str], orders: dict[str, list[int]] | dict[str, list[accounts.AccountRowPlacement]],
                 *, descending: tuple[str, ...] = (), unsorted: tuple[str, ...] = (),
-                sort_field: str = "", attributes: str = "", after: str = "") -> str:
-    head = "".join(f'<th class="{column["align"]}">{html.escape(column["heading"])}</th>' if column["key"] in unsorted
-                   else _sort_heading(column, default, descending, sort_field=sort_field) for column in columns)
+                sort_field: str = "", attributes: str = "", after: str = "",
+                heading_markup: Mapping[str, str] | None = None) -> str:
+    headings = heading_markup or {}
+    head = "".join(f'<th class="{column["align"]}">{headings.get(column["key"], html.escape(column["heading"]))}</th>'
+                   if column["key"] in unsorted else _sort_heading(column, default, descending, sort_field=sort_field)
+                   for column in columns)
     orders_json = html.escape(json.dumps(orders), quote=True)
     return (f'<section class="card" data-sort-table="{name}" data-sort-default="{default}" '
             f'data-sort-orders="{orders_json}"{attributes}><h2>{title}</h2><div class="scroll">'
@@ -1152,10 +1213,57 @@ def _busy_line(role: str, color: str, samples: Sequence[role_activity.RoleBusySa
             f'stroke-linecap="round">{lines}</g>{"".join(marks)}</svg>')
 
 
+def _context_cell(label: str, context: RoleContextWindows | RoleCountsOnly) -> str:
+    if isinstance(context, RoleCountsOnly):
+        return ""
+    role = CONTEXT_ROLES_BY_LABEL.get(label)
+    if role is None:
+        return _cell("", "right")
+    return _context_cell_markup(role, context.windows.get(role))
+
+
+def _context_cell_markup(role: models_registry.CompactRole, current: int | None) -> str:
+    label = f"{role}s"
+    window = CLAUDE_DEFAULT_CONTEXT_WINDOW if current is None else current
+    value = context_usage.trigger_tokens(window)
+    shown = (value + 500) // 1_000
+    text = f"{shown}k"
+    if current is None:
+        tip = f"Claude default: no saved value. Claude's {window:,} window compacts at about {value:,}"
+    else:
+        tip = f"Saves {window:,} so the session compacts at {value:,}"
+    saved_window = "" if current is None else str(current)
+    saved = _tip_target(f"context-value-{label}", "context-value",
+                        f' data-context-value="{saved_window}"', text, tip)
+    draft_value = shown * 1_000
+    draft_tip = f"Saves {draft_value + CONTEXT_RESERVE:,} so the session compacts at {draft_value:,}"
+    draft = _tip_target(f"context-draft-{label}", "context-value",
+                        f' data-context-draft="{value}" aria-live="polite"', text, draft_tip)
+    at_min = " disabled" if value <= CONTEXT_MIN else ""
+    at_max = " disabled" if value >= CONTEXT_MAX else ""
+    save_disabled = " disabled" if not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
+    return (f'<td class="right" data-context-cell="{role}">' + saved + f'<div data-context-editor="{role}">'
+                 + f'<button type="button" class="mv-action" data-context-step="-1"'
+                 + f' aria-label="Decrease max context for {label}"{at_min}>−</button>'
+                 + draft
+                 + f'<button type="button" class="mv-action" data-context-step="1"'
+                 + f' aria-label="Increase max context for {label}"{at_max}>+</button>'
+                 + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div></td>')
+
+
+def with_saved_context(page: bytes, role: models_registry.CompactRole, window: int) -> bytes:
+    """Update the cached cell for one confirmed save."""
+    before, cell, remainder = page.partition(f'<td class="right" data-context-cell="{role}">'.encode())
+    if not cell:
+        return page
+    return before + _context_cell_markup(role, window).encode() + remainder.partition(b"</td>")[2]
+
+
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
                  labels: dict[str, accounts.BoardSpan], selected: dict[str, tuple[str, ...]],
                  total: accounts.BoardRow, colors: dict[str, str],
-                 samples: Sequence[role_activity.RoleBusySample]) -> str:
+                 samples: Sequence[role_activity.RoleBusySample], context: RoleContextWindows | RoleCountsOnly) -> str:
+    context_column = isinstance(context, RoleContextWindows)
     rows: list[str] = []
     values: list[SortValues] = []
     placements: list[list[accounts.AccountRowPlacement]] = []
@@ -1179,7 +1287,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             color = accounts.account_color(role_span[0].get("color", ""))
             zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
                                  "right") for key in ROLE_COUNT_COLUMNS)
-            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                         + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
@@ -1218,7 +1326,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         line_color = color.css if isinstance(color, accounts.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
-        rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+        rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
                     + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
@@ -1229,24 +1337,38 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             count_cells = _role_counts(row_id, detail, _not_running_text(*_not_running(role, detail, facts)), icon,
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
-            rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
+            rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
+                        + _cell("") + _cell(_spans([account_span]))
                         + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
     cells = total["cells"]
     left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
-    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
+    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
                           for key in ROLE_COUNT_COLUMNS) + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
-    return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders,
-                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+    if not context_column:
+        return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders, descending=ROLE_COUNT_COLUMNS,
+                           unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+    from scripts.review_links import list_page
+    heading = ('<button type="button" data-context-edit aria-label="Edit max context"'
+               + ' title="Edit max context" aria-pressed="false">' + list_page.TITLE_PENCIL + '</button> max context')
+    columns = (*ROLE_COLUMNS[:2], MAX_CONTEXT_COLUMN, *ROLE_COLUMNS[2:])
+    return _split_card("Roles", "roles", "role", columns, rows, orders, descending=ROLE_COUNT_COLUMNS,
+                       unsorted=(BUSY_LINE_HEADING, MAX_CONTEXT_COLUMN["key"]), attributes=' data-detail-columns="0,1,2,3"',
+                       heading_markup={MAX_CONTEXT_COLUMN["key"]: heading})
 
 
 def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
           role_arrivals: Sequence[run_out.RoleArrival] = ()) -> str:
-    """Render the account facts, roles, and hand steps from the same reading."""
+    """Render the account and role report without the context editor."""
+    return _board(reading, alerts, role_arrivals, RoleCountsOnly.REPORT)
+
+
+def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
+           role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly) -> str:
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
@@ -1265,7 +1387,7 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
-            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples))
+            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
 def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> str:
@@ -1897,7 +2019,13 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
 
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+    try:
+        snapshot = models_registry.RegistryReadSnapshot.read()
+        context = RoleContextWindows.from_registry(snapshot.text)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot read max context from the model registry. {error}") from error
+    with snapshot.share():
+        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
@@ -1909,7 +2037,7 @@ def page() -> bytes:
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
+            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -2037,6 +2165,15 @@ font-size:.93rem;font-weight:700;cursor:pointer}
 scrollbar-color:var(--ink-2) var(--line);scrollbar-width:thin}
 .token-steps p{margin:0}
 .roles-table td{vertical-align:top}
+[data-context-edit]{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;
+min-width:24px;min-height:24px;margin-right:4px;padding:2px;border:0;border-radius:4px;
+background:none;color:var(--ink-3);cursor:pointer}
+[data-context-edit]:is(:hover,:focus-visible,[aria-pressed=true]){color:var(--ink)}
+[data-context-editor]{display:grid;grid-template-columns:auto 1fr auto auto;align-items:center;gap:5px}
+[data-context-draft]{justify-self:end}
+[data-context-editor] .mv-action{margin:0;min-height:28px;padding-inline:9px}
+[data-context-editor] [data-context-step]{min-width:26px;padding-inline:0}
+.roles-table:not([data-context-editing]) [data-context-editor],.roles-table[data-context-editing] [data-context-value]{display:none}
 .busy-cell{padding-top:6px;padding-bottom:2px}
 .busy-line{display:block;overflow:visible}
 .busy-line text{font-size:""" + f"{BUSY_LINE_LABEL_PX}px" + """;fill:var(--ink-3);text-anchor:middle}
@@ -2231,8 +2368,84 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r"""(() => {
+SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
+    f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
+    + f"const contextDefaultWindow={CLAUDE_DEFAULT_CONTEXT_WINDOW};\n"
+) + r"""
 let view = document.querySelector('[data-accounts]');
+let contextSaving=false;
+const contextTokens=new Intl.NumberFormat('en-US');
+const contextShown=value=>Math.round(value/1000);
+function contextSaveTip(value){
+ const window=contextTokens.format(value+contextReserve);
+ return `Saves ${window} so the session compacts at ${contextTokens.format(value)}`;
+}
+function setContextDraft(editor,value){
+ const draft=editor.querySelector('[data-context-draft]');
+ draft.dataset.contextDraft=String(value);
+ draft.textContent=`${contextShown(value)}k`;
+ const shown=contextShown(value)*1000;
+ draft.nextElementSibling.textContent=contextSaveTip(shown);
+ editor.querySelector('[data-context-step="-1"]').disabled=value<=contextMin;
+ editor.querySelector('[data-context-step="1"]').disabled=value>=contextMax;
+ editor.querySelector('[data-context-save]').disabled=shown<contextMin || shown>contextMax;
+ showCountTooltip(hoveredCountCell ?? countCell(document.activeElement));
+}
+function restoreContextDraft(editor){
+ const saved=editor.closest('td').querySelector('[data-context-value]');
+ const window=Number(saved.dataset.contextValue || contextDefaultWindow);
+ setContextDraft(editor,window-contextReserve);
+}
+async function saveContext(editor,button,current){
+ const fallback='Max context could not be saved.';
+ const saved=editor.closest('td').querySelector('[data-context-value]');
+ contextSaving=true;button.disabled=true;
+ updates.abandon();showActionFailure(message);
+ try{
+  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:String(contextShown(current)*1000)});
+  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+  const result=await response.json();
+  if(!response.ok || result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
+  const value=result.window-contextReserve;
+  saved.dataset.contextValue=String(result.window);
+  saved.textContent=`${contextShown(value)}k`;
+  saved.nextElementSibling.textContent=contextSaveTip(value);
+  if(result.notice) showActionFailure(message,result.notice);
+ }catch(error){
+  showActionFailure(message,saveTimeoutWords(error) || error.message || fallback);
+ }finally{
+  contextSaving=false;restoreContextDraft(editor);updates.changed();
+ }
+}
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element
+  ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step]') : null;
+ if(!button || button.disabled || contextSaving) return;
+ if(button.hasAttribute('data-context-edit')){
+  const table=button.closest('table');
+  const editing=table.toggleAttribute('data-context-editing');
+  button.setAttribute('aria-pressed',String(editing));
+  if(editing) updates.abandon();
+  else{
+   table.querySelectorAll('[data-context-editor]').forEach(restoreContextDraft);
+   updates.changed();void updates.refresh(true);
+  }
+  return;
+ }
+ const editor=button.closest('[data-context-editor]');
+ const draft=editor.querySelector('[data-context-draft]');
+ const current=Number(draft.dataset.contextDraft);
+ if(button.hasAttribute('data-context-save')){
+  void saveContext(editor,button,current);
+  return;
+ }
+ const direction=Number(button.dataset.contextStep);
+ const steps=(current-contextMin)/contextStep;
+ const nextStep=direction>0 ? Math.floor(steps)+1 : Math.ceil(steps)-1;
+ const value=Math.max(contextMin,Math.min(contextMax,contextMin+nextStep*contextStep));
+ setContextDraft(editor,value);
+});
 let newestRequest = 0;
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
@@ -2257,7 +2470,8 @@ function positionCountTooltip(){
  modelTooltip.style.maxHeight=(bottom-top)+'px';
  modelTooltip.hidden=false;
  const size=modelTooltip.getBoundingClientRect();
- const beside=box.right+size.width<=right ? box.right : box.left-size.width;
+ const anchor=cell.closest('[data-context-editor]')?.getBoundingClientRect() ?? box;
+ const beside=anchor.right+size.width<=right ? anchor.right : anchor.left-size.width;
  modelTooltip.style.left=Math.max(left,Math.min(beside,right-size.width))+'px';
  modelTooltip.style.top=Math.max(top,Math.min(box.top,bottom-size.height))+'px';
 }
@@ -2373,6 +2587,7 @@ let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
+ : view.querySelector('[data-context-editing]') ? 'Max context is being edited.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
@@ -2605,6 +2820,14 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
+  if(page.querySelector('[data-page-facts][data-read-error]')){
+   for(const cell of view.querySelectorAll('[data-context-cell]')){
+    const received=fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`);
+    if(received && !received.querySelector('[data-context-value]')?.dataset.contextValue){
+     received.replaceWith(cell.cloneNode(true));
+    }
+   }
+  }
   const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
