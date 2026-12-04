@@ -33,7 +33,7 @@ from scripts.agents.inventory import Inventory
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
-from scripts.lib import atomic_file, models_registry, transcripts, unit_runs
+from scripts.lib import atomic_file, models_registry, registry_rows, transcripts, unit_runs
 from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
@@ -2289,9 +2289,9 @@ class StaffTests(StaffCommandTestCase):
     def test_producer_clone_retries_after_a_registry_publish_failure(self) -> None:
         save = models_registry.save_registry
 
-        def fail_publication(path: Path, before: str, after: str, description: str, *,
-                             additive_catalog: bool = False) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, additive_catalog=additive_catalog)
+        def fail_publication(path: Path, edit: models_registry.RegistryTextEdit | registry_rows.RowChange,
+                             description: str) -> models_registry.SavedRegistry:
+            saved = save(path, edit, description)
             if description.startswith("morty-copy producer uses "):
                 return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED,
                                       detail="registry publish failed")
