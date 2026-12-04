@@ -564,6 +564,13 @@ class ProcessUsesIncomplete(ProcessUsesUnavailable):
     """The proc table exists, but the scan could not finish."""
 
 
+@dataclass(frozen=True)
+class LsofScanFailed(ProcessUsesUnavailable):
+    """The lsof scan did not supply complete process evidence."""
+
+    reason: str
+
+
 class UserProcessStatus(Enum):
     SKIP_PROCESS = "skip process"
     UNREADABLE = "unreadable"
@@ -730,10 +737,19 @@ def _shares_leader_paths(pid: int, tid: int) -> bool:
     return syscall(number, pid, tid, KCMP_FILES, 0, 0) == 0 and syscall(number, pid, tid, KCMP_FS, 0, 0) == 0
 
 
+def _shares_descriptor_table(pid: int, tid: int) -> bool:
+    kcmp = _kcmp_syscall()
+    if kcmp is None:
+        return False
+    number, syscall = kcmp
+    return syscall(number, pid, tid, KCMP_FILES, 0, 0) == 0
+
+
 def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, strict: bool,
                         ignored_fds: frozenset[int], found: list[tuple[str, int, str]],
                         unreadable: set[int], read_shared_paths: bool = True,
-                        stop_after_first_use: bool = False) -> set[int | None | MissingProcessData]:
+                        stop_after_first_use: bool = False,
+                        classify_fd_access: bool = True) -> set[int | None | MissingProcessData]:
     read_errors: set[int | None | MissingProcessData] = set()
     process = os.fsencode(path)
     first_match = len(found)
@@ -798,7 +814,7 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
                 if not matches:
                     continue
                 how = HOLDS_FILE
-                if not strict:
+                if not strict and classify_fd_access:
                     try:
                         with open(os.path.join(path, "fdinfo", fd.name), encoding="utf-8") as info:
                             for line in info:
@@ -850,11 +866,20 @@ def process_clear_beyond_cwd(process: Path, pid: int, folders: tuple[str, ...]) 
     )
 
 
+def _live_proc_table(proc: str) -> bool:
+    if sys.platform == "linux" and proc.rstrip("/") == "/proc":
+        with suppress(OSError):
+            return os.readlink(os.path.join(proc, "self")) == str(os.getpid())
+    return False
+
+
 def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                   require_readable_user_processes: bool = False,
                   ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
                   worker_fds: WorkerRemovalDescriptors | NoWorkerDescriptors = NoWorkerDescriptors.NONE,
                   stop_after_first_use: bool = False,
+                  classify_fd_access: bool = True,
+                  read_runner_uses: Callable[[str, int], None] | None = None,
                   ) -> ProcessUsesKnown | ProcessUsesUnavailable:
     """Read matching paths from live processes and report incomplete reads.
 
@@ -873,10 +898,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             processes = list(entries)
     except OSError:
         return ProcessUsesIncomplete()
-    live_proc = False
-    if sys.platform == "linux" and proc.rstrip("/") == "/proc":
-        with suppress(OSError):
-            live_proc = os.readlink(os.path.join(proc, "self")) == str(os.getpid())
+    live_proc = _live_proc_table(proc)
     strict = require_readable_user_processes
     caller_capabilities = 0
     if strict:
@@ -905,14 +927,20 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             incomplete.add(pid)
         if not isinstance(leader, UserTask) or (strict and not leader.owned_by_user):
             continue
+        if read_runner_uses is not None and not leader.exited:
+            read_runner_uses(leader.path, pid)
         threaded = leader.has_other_threads()
         threads = _thread_entries(entry) if threaded else ()
         read_shared_paths = True
         compare_threads = False
         for task in chain((leader,), threads):
+            task_ignored_fds = ignored_fds
             if isinstance(task, os.DirEntry):
-                if compare_threads and _shares_leader_paths(pid, int(task.name)):
+                tid = int(task.name)
+                if compare_threads and _shares_leader_paths(pid, tid):
                     continue
+                if ignored_fds and (not live_proc or not _shares_descriptor_table(pid, tid)):
+                    task_ignored_fds = NO_IGNORED_FDS
                 task = _user_task(task.path, user)
             if task is UserProcessStatus.UNREADABLE:
                 incomplete.add(pid)
@@ -923,10 +951,10 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 with suppress(OSError, ValueError, IndexError):
                     start_ticks = linux_process_stat(task.path).start_ticks
             first_path = len(found)
-            task_ignored_fds = ignored_fds if task is leader else NO_IGNORED_FDS
             read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
                                              found=found, unreadable=unreadable, read_shared_paths=read_shared_paths,
-                                             stop_after_first_use=stop_after_first_use)
+                                             stop_after_first_use=stop_after_first_use,
+                                             classify_fd_access=classify_fd_access)
             if task is leader:
                 compare_threads = live_proc and not read_errors and not ignored_fds
             read_shared_paths = False
@@ -967,15 +995,30 @@ def lsof_paths(prefix: str | tuple[str, ...], *, require_complete: bool = False,
             command = (*command, "-u", str(os.geteuid()))
         completed = subprocess.run(command, capture_output=True, text=True, errors="replace",
                                    timeout=LSOF_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return ProcessUsesUnavailable()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return LsofScanFailed(f"cannot run lsof: {error}") if require_complete else ProcessUsesUnavailable()
     # lsof exits 1 when it cannot read some process; the lines it printed still hold.
-    if completed.returncode != 0 and (require_complete or completed.returncode != 1):
+    if require_complete:
+        if completed.returncode:
+            return LsofScanFailed(f"lsof exited {completed.returncode}")
+        if completed.stderr:
+            return LsofScanFailed(f"lsof reported a warning: {completed.stderr}")
+        if not completed.stdout.endswith("\n"):
+            return LsofScanFailed("lsof output is incomplete")
+    elif completed.returncode not in (0, 1):
         return ProcessUsesUnavailable()
-    if require_complete and (completed.stderr or not completed.stdout.endswith("\n")):
-        return ProcessUsesIncomplete()
     return (ProcessUsesKnown(parse_lsof(completed.stdout, prefix, ignored_self_fds=ignored_self_fds))
             if completed.stdout else ProcessUsesUnavailable())
+
+
+def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
+                          read_runner_uses: Callable[[str, int], None] | None = None,
+                          ) -> ProcessUsesKnown | ProcessUsesUnavailable:
+    """Read process paths for build folder removal."""
+    if sys.platform == "darwin":
+        return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
+    return process_paths(PROC_DIR, prefix, ignored_self_fds=ignored_self_fds, classify_fd_access=False,
+                         read_runner_uses=read_runner_uses)
 
 
 def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
@@ -984,6 +1027,15 @@ def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessU
     if type(uses) is ProcessUsesUnavailable:
         return lsof_paths(prefix, require_complete=True)
     return uses
+
+
+def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
+    """Explain why the process scan cannot verify build folder use."""
+    if isinstance(uses, LsofScanFailed):
+        return uses.reason
+    if isinstance(uses, ProcessUsesIncomplete):
+        return PROCESS_SCAN_INCOMPLETE
+    return process_scan_failure(uses)
 
 
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
