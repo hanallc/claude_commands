@@ -157,6 +157,8 @@ Claude has null credits and `use_credits: false`.
 Codex `use_credits` is true only when `codex_credit_accounts` in `config/accounts.conf` names the account.
 
 On the console Accounts page, Claude credits show the reported credit use and any available USD balance, spend, and limit.
+The **resets** column shows available Fable resets for Claude and available reset credits for Codex.
+A dash means the count is unknown.
 Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
 The default is `all`. Use `none` for an empty list.
 Use `all` and `none` alone. Saves reject mixed or invalid values.
@@ -388,6 +390,7 @@ Numbered labels set `CLAUDE_CONFIG_DIR` to their numbered folder.
 Launch preparation refuses a numbered account with credit use off and a fresh weekly reading of 0% for the current window.
 The refusal names the account and shows the weekly reset in the user zone.
 A stale or missing reading allows the launch. Credit use on also allows the launch.
+Run `claudeN login` to sign in to that account without the credit check, which applies only to model starts.
 Native staff restart and producer admission check the selected Claude home before Herdr starts it.
 `exec claude` uses `~/.claude` and removes inherited account, remote-memory and OAuth-token overrides.
 It does not select a group.
@@ -482,6 +485,14 @@ A group move selects its account for future launches, then moves each live membe
 The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
+
+The Accounts page shows a Moves card while a move runs.
+Use **Close** on the card to hide it. The move continues.
+The Moves icon shows a dot and the number of running moves in its title.
+Open the Moves dialog to see each running move's progress in the result column.
+Use **Show** in that row to open the full card again.
+When the move ends, its row shows the result and **Clear**.
+The card expires 10 minutes after the move ends.
 
 Use `agents stop-move GROUP` or the **Stop move** button in the Accounts page Moves view.
 Both stop the running moves for the group.
@@ -730,7 +741,7 @@ Use `accounts.py next` for workers, holds, and changes to later entries.
 accounts.py next add units 1 claude4 --hold-minutes 30
 accounts.py next add units 1 claude2 --hold-minutes 30
 accounts.py next add showrunners 1 claude4 --hold-minutes 30
-accounts.py next add showrunners 1 claude2 --else claude4
+accounts.py next add showrunners 0 claude2 --else claude4
 accounts.py next add workers 1 codex2
 accounts.py next add workers 1 claude
 accounts.py next list
@@ -748,7 +759,9 @@ Selected Claude groups show their first target, or `none` when the group has no 
 Press the arrow button on a selected Claude group line to choose its next account.
 The menu marks the current target.
 Choose **No next move** to remove the first entry and show the next queued target, or `none`.
-The choice replaces the group's first entry, or adds one, at `next_move_percent` from `config/accounts.conf` (1%) with no hold.
+The choice replaces the group's first entry or adds one.
+For a new entry, the dialog reads `next_move_percent` from `config/accounts.conf`.
+The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
 Codex workers have no button; edit their moves from the command line.
 Other lines show a gray minus icon.
@@ -760,7 +773,7 @@ A later pass can then process the next entry.
 Later Claude entries keep no hold during that wait.
 Use `--else claude4` to try claude4 when the first target cannot run.
 Repeat `--else` to add more targets in order.
-The list shows `showrunners 1: at 1% → claude2, else claude4`.
+The list shows `showrunners 1: at 0% → claude2, else claude4`.
 The move uses the first target with room and records the entry as done.
 A due first entry stays queued when none of its targets can run.
 It tells showrunners once when the blocking reason changes.
@@ -785,7 +798,8 @@ The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.
 The hold uses the 40-minute default when no positive rate is available.
 One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
-The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.
+The list can show `showrunners 1: at 0% → claude2, hold half a point (≈30 min)`.
+With no pace history, it shows `hold half a point (40 min default: no pace history)`.
 The Mac uses the list that natedev renders from its selection and readings.
 `next-read` returns JSON.
 
@@ -797,7 +811,7 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Log in on claude4 by hand." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and the login command, such as "run claude3 in a terminal, then /login as claude3". The Accounts page shows it as a step for you, not as a fault. The launch check refuses a probe on an account with credit use off and no weekly usage left. That refusal is not a failed renewal: `login_renewals.json` records it as `refused`, the log line says "login probe refused", and status and the Accounts page show no problem and no step for it. The row keeps its stored reading, and its dot shows a current reading, because the reading cannot change before the reset. The first probe after the weekly reset renews the login.
+Each refusal-watch pass starts a quiet probe session for each local noted Claude account with an expired or missing login token. The Mac usage refresher calls the same renewal function after it saves usage. The probe has a 120 s limit. A successful probe reads usage again. Refusal-watch then checks due moves. Renewal tries each account at most once per hour and never starts a probe in a dry run. Both callers store attempts in `~/.local/state/accounts/login_renewals.json`. Refusal-watch probes run before the move log lock. If a probe fails, the blocked line says: "claude4's login expired, and a probe session on it failed (<detail>). Run claude4 login in a terminal." Showrunners receive that line through the usual relay. An expired or missing login token makes status ask you to start a session on that account. natedev renews in its notes job's refusal-watch pass; the Mac renews in its usage refresher. After a failed probe, status shows the probe time and a step such as `Run claude3 login in a terminal.` The Accounts page shows it as a step for you, not as a fault. The launch check refuses a probe on an account with credit use off and no weekly usage left. That refusal is not a failed renewal: `login_renewals.json` records it as `refused`, the log line says "login probe refused", and status and the Accounts page show no problem and no step for it. The row keeps its stored reading, and its dot shows a current reading, because the reading cannot change before the reset. The first probe after the weekly reset renews the login.
 
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 

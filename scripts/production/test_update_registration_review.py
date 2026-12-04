@@ -105,8 +105,9 @@ class RegistrationTests(RegistrationFixture):
             self.assertFalse(hold.exists())
         prompts = [call[0][-1] for call in calls if Path(call[0][0]).name == "claude"]
         self.assertEqual(len(prompts), 2)
-        self.assertIn("Console text kind: question\nDraft:\n## Retry build\n\n" + original, prompts[0])
-        self.assertIn("Revision: true", prompts[-1])
+        for prompt, revision, draft in zip(prompts, ("false", "true"), (original, rewritten), strict=True):
+            self.assertTrue(prompt.endswith(
+                f"Console text kind: question\nRevision: {revision}\nDraft:\n## Retry build\n\n{draft}"))
         self.assertTrue(all(0 < call[1] <= review.review_timeout_seconds() for call in calls))
 
     def test_later_registration_keeps_reviewed_and_unavailable_questions_and_recall_is_multiline(self) -> None:

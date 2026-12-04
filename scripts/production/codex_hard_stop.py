@@ -24,6 +24,7 @@ from uuid import UUID
 from scripts.accounts import refusals
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import agent_program, conf, process_start
+from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
 from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
@@ -731,7 +732,7 @@ class MacProcesses:
         try:
             self.list_pids = cast(Callable[[int, int, object, int], int], library.proc_listpids)
             self.read_info = cast(Callable[[int, int, object, object, int], int], library.proc_pidinfo)
-            self.read_path = cast(Callable[[int, object, int], int], library.proc_pidpath)
+            self._executable = MacProcessExecutable(library)
             self.send_signal = cast(Callable[[object, int], int], library.proc_signal_with_audittoken)
         except AttributeError as error:
             raise HardStopUnsupported("macOS process identity or signal support is unavailable") from error
@@ -769,15 +770,7 @@ class MacProcesses:
                                info.version, info.parent_pid)
 
     def executable(self, pid: int) -> str:
-        buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
-        _ = ctypes.set_errno(0)
-        size = self.read_path(pid, buffer, ctypes.sizeof(buffer))
-        if not 0 < size < ctypes.sizeof(buffer):
-            raise OSError(ctypes.get_errno(), "cannot read the macOS executable path")
-        raw = ctypes.string_at(buffer, size + 1)
-        if raw.find(b"\0") != size or not os.path.isabs(raw[:-1]):
-            raise OSError("cannot verify the macOS executable path")
-        return os.fsdecode(raw[:-1])
+        return self._executable(pid)
 
     def arguments(self, pid: int) -> bytes:
         try:

@@ -25,7 +25,7 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, git_exclude, waiting_rows
+from scripts.lib import atomic_file, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, sessions
@@ -111,7 +111,8 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         ):
             with self.subTest(branch=branch):
                 retiring = shutdown.RetiringUnit(production, unit.name, target, branch, unit)
-                with redirect_stderr(io.StringIO()) as notices:
+                with (redirect_stderr(io.StringIO()) as notices,
+                      patch.object(finished_output, "submit_unused_folder_sweep") as submit):
                     checked = shutdown.retirement_check(retiring, settings=settings)
                     if kept:
                         with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
@@ -120,6 +121,9 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                         self.assertEqual(shutdown.retirement_remove(retiring, checked, settings=settings), [])
                 if kept:
                     self.assertEqual(notices.getvalue(), "")
+                    submit.assert_not_called()
+                else:
+                    submit.assert_called_once_with(production.checkout)
                 self.assertEqual(target.exists(), kept)
                 self.assertEqual(bool(self.git("branch", "--list", branch)), kept)
                 self.assertEqual(bool(self.git("ls-remote", "--heads", "origin", branch)), keep_origin)
@@ -464,10 +468,11 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(world.stops, [child.current_session])
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
-    def test_stopped_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
+    def test_live_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
         paused = staff.pause(str(director.id), "maintenance", keep_workers=True)
+        live = stop_resume.ClaudeUp(director.current_session, "w1:p0", "claude2")
         for delivered in (False, True):
             def send_continuation(*_args: object, **_kwargs: object) -> restart_support.MessageSendOutcome:
                 self.assertEqual(staff.by_id(director.id), pending_resume_row(paused))
@@ -477,14 +482,13 @@ class PauseWorkersTests(StaffTestCase):
 
             with (self.subTest(delivered=delivered),
                   patch.object(herdr, "reboot_lock", side_effect=ExitStack),
-                  patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
-                  patch.object(stop_resume, "resume",
-                               return_value=stop_resume.ClaudeUp(director.current_session, "w1:p0", "claude2")) as start,
+                  patch.object(stop_resume, "running_on_account", return_value=live),
+                  patch.object(stop_resume, "resume") as start,
                   patch.object(shutdown, "_message", side_effect=send_continuation) as send,
                   patch.object(shutdown_record, "remove_started") as remove,
                   redirect_stdout(io.StringIO())):
                 self.assertEqual(shutdown.main(["resume", director.name]), 0 if delivered else 1)
-            start.assert_called_once_with(str(director.id), why="resumed by name", to=None, keep_workers=True)
+            start.assert_not_called()
             assert isinstance(paused.paused, staff.Paused)
             send.assert_called_once_with(pending_resume_row(paused), "Continue where you stopped.", require_live=True,
                                          key=f"agents-resume:{director.id}:{paused.paused.since}")
@@ -501,8 +505,8 @@ class PauseWorkersTests(StaffTestCase):
         live = stop_resume.ClaudeUp(director.current_session, "w1:p0", "claude2")
 
         with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
-              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as probe,
-              patch.object(stop_resume, "resume", return_value=live) as start,
+              patch.object(stop_resume, "running_on_account", return_value=live) as probe,
+              patch.object(stop_resume, "resume") as start,
               patch.object(restart_support, "_send_command", return_value=["send.py"]),
               patch.object(restart_support, "_deliver_message",
                            side_effect=[RuntimeError("socket unavailable"), {"kind": "sent"}]) as send,
@@ -512,7 +516,7 @@ class PauseWorkersTests(StaffTestCase):
             self.assertEqual(staff.by_id(director.id), pending_resume_row(paused))
             remove.assert_not_called()
             self.assertEqual(shutdown.main(["resume", director.name]), 0)
-        start.assert_called_once()
+        start.assert_not_called()
         probe.assert_called_once()
         remove.assert_called_once_with([str(director.id)])
         assert isinstance(paused.paused, staff.Paused)
