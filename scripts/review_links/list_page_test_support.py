@@ -74,7 +74,6 @@ class FixtureCardFields(TypedDict):
     unread_answers: frozenset[the_list.UnreadAnswerId]
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
-    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
     change_read: NotRequired[str]
@@ -100,8 +99,7 @@ def rows_with_fixture_cards[**P](
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
-                                                   list_page.ItemSequence.of(item, links)),
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
             change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
@@ -1354,10 +1352,10 @@ async function studioUntil(condition,message){
  input().focus();
 ''' + steps, open_number=1)
 
-    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
+    def check_list_browser_actions(self, steps: str, *, open_number: int, undo_seconds: int = 10) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
-        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        _ = write_config_fixture(config, f"undo_seconds={undo_seconds}\nundo_seconds.remove=5\n")
         results: list[list[str]] = []
         complete = threading.Event()
         probe = r'''<script>
@@ -1383,7 +1381,9 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
                     self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
                     return None
                 return super().send_head()

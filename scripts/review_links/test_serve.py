@@ -12707,6 +12707,37 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
                                  for entry in closed.log), 1)
 
+    def test_studio_mark_read_saves_at_once_when_undo_turns_off(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("producer", name="layout-owner")
+        key = "submission/question/layout"
+        now = the_list.now()
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", now, list_exchange.Nate.USER, owner.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", now, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE,
+                                                  owner=owner.id, members=staff.snapshot())
+        answered = the_list.load(keeper.id, f"L{destination.number}")
+        self.assertTrue(the_list.unread_answer_ids(answered))
+        self.assertIn(b'value="read">Mark read</button>', self.studio_detail(keeper.id, answered).body)
+        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
+                                                     list_page.form_secret(self.server.root))
+        body = urlencode({"keeper": keeper.id, "id": answered.id, "request": prefix, "token": token,
+                          "action": "read", "words": "", "until": ""}).encode()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              capture_sender("send_to_staff")):
+            status, hold, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers={
+                "Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
+                send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: uuid4().hex})
+        self.assertEqual((status, hold, reply.get("state")), (200, "", "read"), reply)
+        self.assertIs(reply.get("words_saved"), True)
+        self.assertEqual(self.hold_states(), [])
+        self.assertFalse(the_list.unread_answer_ids(the_list.load(keeper.id, answered.id)))
+
     def test_studio_followup_on_a_unit_item_goes_to_the_producer(self) -> None:
         keeper = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="layout")
@@ -16903,8 +16934,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertFalse(target.related_to)
             status, saved = action(request, "unlink-item", words)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 1 closed", str(saved["linked_items_html"]))
-            self.assertNotIn("not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f'data-sequence-number="{target.number}"', str(saved["sequence_html"]))
+            self.assertNotIn("not found", str(saved["sequence_html"]))
             removed = the_list.load(keeper.id, item.id)
             self.assertEqual(removed.related_to, (target.number,))
             self.assertEqual(the_list.load(keeper.id, target.id), target)
@@ -16916,12 +16948,119 @@ addEventListener('DOMContentLoaded', async () => {
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 2 closed", str(saved["linked_items_html"]))
-            self.assertIn(f"#{missing.number} not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f"#{missing.number} not found", str(saved["sequence_html"]))
             restored = the_list.load(keeper.id, item.id)
             self.assertEqual(restored.related_to, before)
             self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
             self.assertEqual(the_list.load(keeper.id, item.id), restored)
+
+    def post_sequence_hold(self, keeper: staff.StaffId, item: the_list.ListItem, number: int, *,
+                           token_override: str = "", hold_id: str = "") -> tuple[int, str, dict[str, object]]:
+        links, _ = the_list.folder_sequence_links(keeper)
+        hold_id = hold_id or send_hold.new_hold_id()
+        request = hold_id.ljust(32, "0")
+        token = list_page.request_token(self.root, keeper, item.id, request)
+        body = urlencode({"keeper": keeper, "id": item.id, "request": request, "token": token_override or token,
+                          "action": "sequence-unlink", "until": "",
+                          "words": json.dumps([number, [edge.fields() for edge in links.group(item.number)]])}).encode()
+        return self.held_http("POST", studio_page.PAGE_PATH, body, headers={send_hold.HOLD_HEADER: "1",
+            send_hold.REQUEST_HEADER: hold_id, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_sequence_unlink_has_a_five_second_hold_when_general_undo_is_off(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=5\n")
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, reply = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold, reply.get("seconds")), (202, "held", 5), reply)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{reply['hold']}/undo")[0], 200)
+        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+
+    def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
+            status, state, second = self.post_sequence_hold(keeper.id, target, target.number)
+            self.assertEqual((status, state, second.get("hold")), (202, "held", first.get("hold")), second)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
+            self.assertCountEqual(self.hold_states(), ["joined", "undone"])
+        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+
+    def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        joined_request = send_hold.new_hold_id()
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold), (202, "held"), first)
+            status, hold, joined = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+            self.assertEqual((status, hold, joined.get("hold")), (202, "held", first["hold"]), joined)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{first['hold']}/undo")[0], 200)
+            reopened = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                             send_hold.replay_to(self.server.bound_address, self.port))
+            with patch.object(self.server, "send_holds", reopened):
+                reopened.recover()
+                status, hold, retried = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+                self.assertEqual((status, hold, retried), (202, "held", {"hold": first["hold"], "seconds": 0}))
+                status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
+                self.assertEqual((status, result.get("hold_state")), (404, "undone"))
+                self.assertEqual(reopened.sequence_unlinks(), {})
+        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+
+    def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        started, finish = threading.Event(), threading.Event()
+        unlink = the_list.save_sequence_unlink
+
+        def slow_unlink(owner: staff.StaffId, identity: str, request: the_list.PageRequest) -> the_list.ListItem:
+            saved = unlink(owner, identity, request)
+            started.set()
+            self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            return saved
+
+        def detail(item: the_list.ListItem) -> bytes:
+            query = urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
+            answer = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(answer.status, 200)
+            return answer.body
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(the_list, "save_sequence_unlink", side_effect=slow_unlink)):
+            initial = self.server.studio_inputs()
+            unrelated = self.server.send_holds.hold(version_notice.PATH, {}, b"{}", 60)
+            try:
+                self.assertTrue(initial.same(self.server.studio_inputs()))
+                _, _, reply = self.post_sequence_hold(keeper.id, source, target.number)
+                self.assertFalse(initial.same(self.server.studio_inputs()))
+                with studio_cache.recorded_reads() as stamps:
+                    _ = self.server.studio_build("")
+                self.assertFalse([path for path in stamps if send_hold.HOLD_FOLDER in path.parts])
+                endpoint = f"{send_hold.HOLD_PATH}/{reply['hold']}"
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                self.assertIn(f'data-sequence-number="{target.number}" hidden="hidden"'.encode(), detail(source))
+                self.assertNotIn(str(unrelated["hold"]).encode(), detail(source))
+            finally:
+                finish.set()
+                _ = self.server.send_holds.undo(unrelated["hold"])
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertNotIn(f'data-sequence-number="{target.number}"'.encode(), detail(source))
+            self.assertTrue(initial.same(self.server.studio_inputs()))
 
     def test_signed_list_tag_actions_use_the_record_writers(self) -> None:
         morty, item = self.list_keeper_item("Tag this item")
@@ -19874,7 +20013,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_attachment_retry = 105.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
-        server.send_holds = send_hold.Holds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
+        server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
         server.review_attempts = serve.ReviewSaveAttempts(root / "attempts")
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0

@@ -223,38 +223,96 @@ class ListPageFirefoxTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
-        working = self.add("The phone message sends nate to the Go button on the List page", number=325)
-        closed = self.add("Go requests get their own place in the Studio", number=667)
-        other = self.add("The Studio shows a box Waiting for your Go on every filter", number=678)
+        before = self.add("Check the first result", number=325)
+        closed = self.add("Close the second result", number=667)
         source = self.add("Unlink a linked item", number=725, evidence="")
-        before = (working.number, closed.number, other.number)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": before}, source="morty")
+        self.add_after(source, before.number)
+        self.add_after(closed, before.number)
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-
         self.check_list_browser_actions(r'''
- const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
- const lines=()=>[...links().querySelectorAll('ul.link-table>li:not([hidden],[data-link-head],[data-link-add],.link-undo)')];
- const heading=()=>links().querySelector('h3').textContent;
- const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
- check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
- for(const line of lines()){
-  const centers=[...line.children].map(center);
-  check(Math.max(...centers)-Math.min(...centers)<=1,'The link, state, and Unlink button share a vertical center.');
- }
- const button=links().querySelector('[data-unlink-item="667"]');
- button.click();
- check(lines().length===2 && heading()==='Linked items · 0 of 2 closed','Unlink hides the line at once.');
- const notice=()=>document.querySelector('.list-action-notice');
+ const group=()=>recordDetails(row()).querySelector('[data-sequence]');
+ const step=()=>group().querySelectorAll('.sequence-step')[1];
+ const heading=()=>step().querySelector('.sequence-parallel').innerText;
+ const button=()=>group().querySelector('[data-unlink-item="667"]');
+ const card=()=>button()?.closest('li');
+ const notice=()=>document.querySelector('[data-send-undo]');
+ const detail=async number=>{
+  const query=new URLSearchParams({item:row().dataset.key.replace(/L\d+$/,'L'+number),detail:'1'});
+  const response=await fetch(document.querySelector('[data-list]').dataset.listPath+'?'+query,{cache:'no-store'});
+  return new DOMParser().parseFromString(await response.text(),'text/html').querySelector('[data-sequence]');
+ };
+ const posts=[],earlyReleases=[];
+ const request=window.fetch;
+ window.fetch=(path,options)=>{
+  if(options?.body?.get?.('action')==='sequence-unlink') posts.push(options);
+  if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
+  return request(path,options);
+ };
+ check(heading()==='STEP 2 · IN PARALLEL','Step 2 starts with two items.');
+ button().click();
+ check(card().hidden && heading()==='STEP 2','Unlink hides the box and changes the heading at once.');
+ check(getComputedStyle(step()).borderLeftWidth==='2px','A step with one item keeps its line.');
  await wait(notice);
- check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
- check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1 &&
-       notice().closest('li')?.classList.contains('link-undo'),
-       'The notice names the item, fades and takes the place of the row.');
+ check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
+  notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
+ check(posts.length===1 && posts[0].headers.get('X-Undo-Hold')==='1','The page sends the hold at once.');
+ check((await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
+  'Another member shows the held unlink.');
+ check((await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
+  'A fresh read of the source shows the held unlink.');
  notice().querySelector('button').click();
- await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());
- check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
+ await wait(()=>!card().hidden && !notice());
+ check(heading()==='STEP 2 · IN PARALLEL' && posts.length===1 &&
+  !(await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
+  'Undo cancels the hold and restores the box on both pages.');
+ button().click();
+ await wait(notice);
+ window.dispatchEvent(new Event('pagehide'));
+ check(earlyReleases.length===0 && (await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
+  'Closing the page leaves the timed server hold in place.');
+ await wait(()=>!button() && !notice());
+ check(posts.length===2 && JSON.parse(posts[1].body.get('words'))[0]===667 && heading()==='STEP 2',
+  'The server saves the removal once and the page keeps the new heading.');
+ check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
+  'The saved unlink is visible from another member.');
 ''', open_number=source.number)
-        self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, closed.id)), ())
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, source.id)), (before.number,))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_linked_overlay_refreshes_the_sequence_and_shows_a_held_refusal(self) -> None:
+        first = self.add("Check the first item", number=1)
+        second = self.add("Check the second item", number=2)
+        last = self.add("Check the last item", number=3)
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number, last.number)}, source="morty")
+        reason = "The Sequence changed. Open the item again."
+        with patch.object(the_list, "save_sequence_unlink", side_effect=the_list.ListError(reason)):
+            self.check_list_browser_actions(r'''
+ const source=recordDetails(row()).querySelector('[data-sequence]');
+ source.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const overlay=()=>document.querySelector('[data-list-linked-overlay] [data-sequence]');
+ await wait(overlay);
+ const hidden=()=>overlay()?.querySelector('[data-sequence-number="3"]')?.hidden;
+ const [keeper,id]=row().dataset.key.split('/');
+ const body=new URLSearchParams({keeper,id,action:'sequence-unlink',until:'',
+  request:source.dataset.unlinkRequest,token:source.dataset.unlinkToken,
+  words:JSON.stringify([3,JSON.parse(source.dataset.sequenceLinks)])});
+ const path=document.querySelector('[data-list]').dataset.listPath;
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ const response=await fetch(path,{method:'POST',body,headers:{'X-Undo-Hold':'1','X-Undo-Request':heldFetch.newId()}});
+ const {hold}=await response.json();
+ check(response.status===202 && Boolean(hold),'The server accepts the unlink.');
+ refresh();
+ await wait(hidden);
+ check(overlay().querySelector('[aria-current=true]').dataset.sequenceNumber==='2',
+  'A Sequence-only refresh keeps the linked item open and applies the hold.');
+ const release=await fetch('/send-hold/'+hold+'/send',{method:'POST'});
+ check(release.ok,'The server releases the hold.');
+ const error=()=>overlay()?.querySelector('[data-unlink-error]');
+ await wait(()=>!hidden() && error() && !error().hidden);
+ check(error().textContent==='The Sequence changed. Open the item again.',
+  'An overlay that observes the hold restores the box and shows the refusal.');
+''', open_number=first.number)
 
     def check_open_list_tag_editor(self, steps: str) -> None:
         self.check_list_browser_actions(r'''
@@ -413,11 +471,12 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_log_folds_and_the_link_row_links_a_matching_item(self) -> None:
-        """Items 1084 and 1089: one click opens the log; the Link row links a page row that matches the words."""
+    def test_list_log_folds_and_the_sequence_adds_matching_items(self) -> None:
+        """Fold the log and add an item from each plus control."""
         _ = self.add("Ship the store", number=1)
-        item = self.add("Link from the table", number=2)
+        item = self.add("Edit from the Sequence", number=2)
         _ = self.add("Write the reader", number=3)
+        _ = self.add("Check the retry", number=4)
         _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
         self.check_list_browser_actions(r'''
  const detail=()=>recordDetails(row());
@@ -427,18 +486,30 @@ class ListPageFirefoxTests(ListPageFixture):
  check(!fold.hidden && toggle.getAttribute('aria-expanded')==='true','One click opens the log.');
  toggle.click();
  check(fold.hidden && toggle.getAttribute('aria-expanded')==='false','A second click folds the log.');
- const input=detail().querySelector('[data-link-add-input]');
- input.value='reader';input.dispatchEvent(new Event('input',{bubbles:true}));
+ const step=index=>detail().querySelectorAll('.sequence-step')[index];
+ const input=()=>detail().querySelector('[data-link-add-input]');
  const numbers=()=>[...detail().querySelectorAll('[data-link-add-number]')].map(option=>option.dataset.linkAddNumber);
- check(numbers().join()==='3','Only the page row that matches the words shows; the item and its links do not.');
- input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));
+ const type=words=>{input().value=words;input().dispatchEvent(new Event('input',{bubbles:true}));};
+ const heading=index=>step(index).querySelector('.sequence-parallel').innerText;
+ step(0).querySelector('[data-sequence-add="after"]').click();
+ type('reader');
+ check(numbers().join()==='3','Words find the matching item.');
+ type('');
  check(!numbers().length && detail().querySelector('[data-link-add-matches]').hidden,'An empty field shows no match.');
- input.value='3';input.dispatchEvent(new Event('input',{bubbles:true}));
- detail().querySelector('[data-link-add-submit]').click();
- await wait(()=>detail()?.querySelector('[data-unlink-item="3"]'));
- check(!detail().querySelector('[data-link-add-input]').value,'The saved link clears the field.');
+ type('#3');
+ detail().querySelector('[data-link-add-number="3"]').click();
+ await wait(()=>step(1)?.querySelector('[data-sequence-number="3"]'));
+ check(heading(1)==='STEP 2','After adds a step with one item.');
+ step(1).querySelector('[data-sequence-add="related"]').click();
+ type('retry');
+ input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ await wait(()=>step(1)?.querySelector('[data-sequence-number="4"]'));
+ check(heading(1)==='STEP 2 · IN PARALLEL','Add in parallel changes the step header.');
+ check([...detail().querySelectorAll('.sequence-step')].every(column=>getComputedStyle(column).borderLeftWidth==='2px'),
+  'Each column has the same line.');
 ''', open_number=2)
-        self.assertEqual(the_list.load(MORTY.id, item.id).related_to, (1, 3))
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, "L3")), (1, 2))
+        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, (3,))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_success_clears_an_older_queued_error(self) -> None:
