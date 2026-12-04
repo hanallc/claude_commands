@@ -388,6 +388,7 @@ fi
         cases = (("command_cleanup", "restart", 1), ("folder_clearance", "restart", 1),
                  ("command_cleanup", "delayed", 2), ("folder_clearance", "delayed", 2),
                  ("command_cleanup", "damaged_verdict", 1),
+                 ("command_cleanup", "unreadable_verdict", 1),
                  ("command_cleanup", "refused", 1), ("folder_clearance", "refused", 1))
         for loss, reply, probes in cases:
             with self.subTest(loss=loss, reply=reply):
@@ -405,7 +406,8 @@ if [[ $remote == *dispatch_reconnect_end=* && ! -f "$root/first-verdict-probe" ]
     exit 255
 fi
 ''', 1)
-                elif reply == "damaged_verdict":
+                elif reply in ("damaged_verdict", "unreadable_verdict"):
+                    _ = (self.stub_directory / "verdict-mode").write_text(reply)
                     source = source.replace('remote=${!#}' + "\n", r'''remote=${!#}
 if [[ $remote == *dispatch_reconnect_end=* ]]; then
     exec python3 - "$remote" <<'DAMAGED'
@@ -417,8 +419,13 @@ import sys
 command = sys.argv[1]
 base = Path.home() / shlex.split(command)[-3]
 verdict = base.with_suffix(".verdict")
-key = (Path(os.environ["MAC_TEST_STUB_DIR"]) / "verdict-key").read_text().strip()
-verdict.write_text(f"dispatch_mac_verdict={key} mac_exit=invalid\n")
+fixture = Path(os.environ["MAC_TEST_STUB_DIR"])
+key = (fixture / "verdict-key").read_text().strip()
+if (fixture / "verdict-mode").read_text() == "unreadable_verdict":
+    verdict.write_text(f"dispatch_mac_verdict={key} mac_exit=42\n")
+    verdict.chmod(0)
+else:
+    verdict.write_text(f"dispatch_mac_verdict={key} mac_exit=invalid\n")
 os.execl("/bin/sh", "sh", "-c", command)
 DAMAGED
 fi
@@ -435,7 +442,7 @@ fi
                 if loss == "command_cleanup":
                     self.fixture.update(run_cleanup_line="", run_ssh_status=255)
                     restart = f'        printf "%s\\n" {self.second_boot} > "$root/boot-uuid"\n'
-                    if reply == "damaged_verdict":
+                    if reply in ("damaged_verdict", "unreadable_verdict"):
                         restart += '        printf "%s\\n" "$key" > "$root/verdict-key"\n'
                     _ = ssh.write_text(source.replace(marker, restart, 1))
                 else:
@@ -722,6 +729,11 @@ fi
         if cut_receipt:
             ssh += r'''
 if [[ $remote == *'mac_queue_run.py hold-offload-folder '* && ! -f "$root/transport-resumed" ]]; then
+    if [[ -f "$root/silent-holder" ]]; then
+        if IFS= read -r -n 1 acknowledgement; then exit 99; fi
+        printf '%s\n' 'stdin closed' > "$root/silent-holder"
+        exit 1
+    fi
     cat "$root/folder-receipt"
     cat "$root/folder-stderr" >&2
     exit "$(< "$root/folder-ssh-status")"
@@ -748,24 +760,34 @@ sys.exit(offload.main())
     def test_mac_only_waits_when_ssh_closes_before_the_folder_receipt(self) -> None:
         disconnect = "client_loop: send disconnect: Broken pipe\n"
         cases = (
-            (255, "", disconnect, "unreachable"),
-            (255, 'build_folder="/Users/build', disconnect, "unreachable"),
-            (127, "", "", "state"),
-            (2, "", "", "state"),
-            (255, 'build_folder="relative"\n', disconnect, "state"),
-            (255, "", "", "state"),
+            (255, "", disconnect, "unreachable", False),
+            (255, 'build_folder="/Users/build', disconnect, "unreachable", False),
+            (127, "", "", "state", False),
+            (2, "", "", "state", False),
+            (255, 'build_folder="relative"\n', disconnect, "state", False),
+            (255, "", "", "state", False),
+            (1, "", "", "unreachable", True),
         )
-        for status, receipt, diagnostic, expected in cases:
-            with self.subTest(status=status, receipt=receipt):
+        for status, receipt, diagnostic, expected, silent in cases:
+            with self.subTest(status=status, receipt=receipt, silent=silent):
                 self.check_real_offload_retry(cut_receipt=True, holder_status=status, receipt=receipt,
-                                              diagnostic=diagnostic, expected=expected)
+                                              diagnostic=diagnostic, expected=expected, silent_holder=silent)
 
     def test_mac_only_waits_through_a_retry_deadline_after_real_offload_recovery(self) -> None:
         self.check_real_offload_retry(cut_receipt=False)
 
     def check_real_offload_retry(self, *, cut_receipt: bool, holder_status: int = 255, receipt: str = "",
-                                 diagnostic: str = "", expected: str = "unreachable") -> None:
+                                 diagnostic: str = "", expected: str = "unreachable",
+                                 silent_holder: bool = False) -> None:
         transport = self.install_real_offload(cut_receipt=cut_receipt)
+        transport.clear_events()
+        silent = self.runner_state / "silent-holder"
+        if silent_holder:
+            silent.touch()
+            _ = write_config_fixture(Path(self.environment["MAC_TEST_CONFIG"]),
+                                     "probe_timeout_s=3\n", template="mac_test")
+        else:
+            silent.unlink(missing_ok=True)
         _ = (self.runner_state / "folder-receipt").write_text(receipt)
         _ = (self.runner_state / "folder-stderr").write_text(diagnostic)
         _ = (self.runner_state / "folder-ssh-status").write_text(str(holder_status) + "\n")
@@ -832,6 +854,10 @@ sys.exit(offload.main())
         self.assertEqual({assignment.episode for assignment in authorizations}, {first.assignment.episode})
         self.assertNotEqual(authorizations[-1].attempt, first.assignment.attempt)
         self.assertEqual(reports[-1].outcome, placement.AttemptCompleted(0))
+        if silent_holder:
+            self.assertEqual(silent.read_text(), "stdin closed\n")
+            launches = [event for event in transport.events_for("ssh") if "lint nextest" in event["args"][-1]]
+            self.assertEqual(len(launches), 1)
 
     def test_mac_only_reports_the_setup_failure_after_restart(self) -> None:
         transport = self.install_real_offload(cut_receipt=False)

@@ -26,7 +26,7 @@ from dataclasses import fields, replace
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast, final, override
+from typing import IO, TYPE_CHECKING, cast, final, override
 from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
@@ -1153,12 +1153,13 @@ if sys.stdin.read(1) != "\\n":
 print("build_folder_cleared", flush=True)
 """
 
-        def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, text: bool) -> subprocess.Popen[bytes]:
+        def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, stderr: int | IO[bytes],
+                         text: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(arguments[0], "ssh")
             self.assertEqual(shlex.split(arguments[-1])[2:5], ["hold-offload-folder", "mac", "fixture-hana"])
             self.assertFalse(text)
             return START_SUBPROCESS([sys.executable, "-I", "-S", "-c", holder, str(checkout)],
-                                    cwd=self.root, stdin=stdin, stdout=stdout)
+                                    cwd=self.root, stdin=stdin, stdout=stdout, stderr=stderr)
 
         def complete_claim(controller: offload.ProcessController, arguments: Sequence[str],
                            attempt: offload.LocalClaimAttempt) -> None:
