@@ -192,7 +192,7 @@ if arguments[:1] == ["mend"]:
 
     def set_linux_only_sample(self) -> None:
         settings = Path(self.environment["MAC_TEST_CONFIG"])
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.root.name}=sample\n", template="mac_test")
+        _ = write_config_fixture(settings, f"linux_only.{self.root.name}=sample\n", template="mac_test")
         git = self.bin_directory / "git"
         _ = git.write_text(git.read_text().replace(
             r"""    if has "$@"; then printf 'fixed-tree\n'; exit 0; fi""",

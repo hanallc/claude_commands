@@ -786,7 +786,10 @@ def cleanup(path: Path) -> CleanupReady | Kept:
 
 def release_worktree_pair(path: Path) -> None:
     try:
-        result = build_folders.release_removed_folder(path)
+        with build_folders.authorized_removal_parent(path) as parent:
+            result = build_folders.release_removed_folder(path, parent=parent)
+    except FileNotFoundError:
+        return
     except (OSError, ValueError) as error:
         print(f"Worktree pair kept for {str(path)!r}: {str(error)!r}", file=sys.stderr)
         return

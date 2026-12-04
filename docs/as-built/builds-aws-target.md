@@ -54,35 +54,37 @@ Boxes receive signed URLs and no scaler credential file.
 
 ## AWS off
 
-Two existing keys switch the two AWS machines:
+The AWS target switches and repository lanes are in `config/build_targets.conf`.
 
-- `enabled` in `config/cloud_gate.conf` switches the cloud gate box.
-  With `off`, the cloud worker refuses a new gate launch and the pinned `hana-gpu` step.
+- `enabled.claude-aws` switches the cloud gate target.
+  The worker refuses a new gate launch when the switch is off or `lanes.claude-aws.claude_commands` is closed.
   The hourly job reads no placement scores.
-  The refusal gives the reason `cloud gates are off (cloud_gate.conf enabled=off)`.
-- `enabled` in `config/hana_aws.conf` switches the Hana box.
-  With `off`, placement and the controller give no claim and start no box, and the controller makes no AWS call for a box at rest.
+  The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
+- `enabled.hana-aws` switches the Hana box.
+  When the switch is off, placement and the controller give no claim and start no box.
+  The controller makes no AWS call for a box at rest.
+- `enabled.hana-gpu` switches the pinned Hana GPU target.
 
-AWS is off when both keys are `off`.
+AWS is off when all three switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
 The hourly job also skips the hours-gap check, because a bill that no charge refresh updates stays provisional.
 
-`aws_switch()` in `scripts/aws_target/config.py` is the one function that unattended code uses to read these keys.
-Each caller gives the settings of the machine that it serves.
-Unattended code decides on a key only through `aws_switch()`.
-An invalid live value counts as `off`, and a missing key or a missing live file takes the committed value.
+`aws_switch()` in `scripts/aws_target/config.py` reads the named target switches for AWS account work.
+Account refresh runs while any AWS target is on.
+An invalid live switch does not enable its target.
 `hana_guest.read_settings()` also reads the Hana key, but only the image build (`hana_render.py`) uses that value, and it refuses an invalid live value.
 So no image holds a switch value that the user did not set, and the image files do not import `config.py`.
 
-With `enabled=off` in `hana_aws.conf`, the controller still observes and stops the box, unless `key_refused.json` holds the calls (see Hana lifecycle controller), when the lifecycle record shows that the box can run: a state other than `idle-stopped` or `unprovisioned`, a claim, a replacement stop duty, open Hana compute in the cost ledger, or an operation other than `observe`.
-With `enabled=off` in `cloud_gate.conf`, the gate route launches no new box, also for a retry after a Spot interruption or a box failure.
+With `enabled.hana-aws=off`, the controller can still observe and stop a box with an active claim or cleanup duty.
+A refused AWS key still blocks the API calls.
+With `enabled.claude-aws=off`, the gate route refuses new launches and retries.
 When a gate reservation is due for cleanup, the route starts only the reconcile step, which ends that box and launches no box.
 A reservation is due for cleanup when its worker is dead, or when it has no known worker and its time is up; `cleanup_due()` in `cloud_gate.py` holds this rule.
 A live gate worker ends its own box, and with no reservation due for cleanup the route makes no AWS call.
 An error when the route starts the reconcile step prints its own line, and the route still gives the off reason.
-With `enabled=off` in `cloud_gate.conf`, `gpu_setup()` refuses the pinned `hana-gpu` queue route, which `gpu_size_trial.py` serves.
+With `enabled.hana-gpu=off`, `gpu_setup()` refuses the pinned Hana GPU route.
 `deploy.py` reads the Hana key through `aws_switch()` only to print the placement state, and it refuses no command.
-`aws_trial.py`, a `gpu_size_trial.py` run by hand, and quota requests do not read the switch, because a person runs them.
+A manual `gpu_size_trial.py` launch checks the Hana GPU switch and lane before it starts.
 
 ## AWS plan identity
 
@@ -408,7 +410,7 @@ While that record exists, each child makes no AWS call: no lifecycle step, no ch
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
-So a person sets `enabled=off` in both `cloud_gate.conf` and `hana_aws.conf`, keeps them off for at least one tick (about 10 s), then sets one to `on`.
+Set the AWS switches to `off` in `build_targets.conf`. After one controller tick, set one switch to `on`.
 An unusable `enabled` value does not count as off for this rule.
 An unreadable record holds the calls, as a refusal does.
 `scripts/aws_target/key_refusal.py` owns the record.
@@ -977,10 +979,10 @@ Prepared copies can run nightly suites and named modules on AWS.
 Promotion without tests uses natedev.
 When a passing AWS gate requests type checks, natedev runs those checks.
 A gate without an assignment runs its tests on natedev.
-An AWS assignment occupies one slot under `cloud_gate_slots`.
+An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
 The AWS limit of the Builds page counts these slots.
-The route checks `enabled` in `cloud_gate.conf` before it reads deployment state.
-The worker checks both switches before it sends a launch request.
+The route checks the cloud gate switch and lane before it reads deployment state.
+The worker checks both values again before it sends a launch request.
 
 The legacy slot queue sorts requests by unit rank, then by queue time.
 Grouped requests keep their unit rank and use the group start time.
@@ -1404,9 +1406,8 @@ The snapshot retains prices and quotas from the last successful read.
 The snapshot lines give the age and result of each region's last read.
 A failure line gives the time, failed read, error class, and AWS error message.
 A region without a snapshot says that it has no snapshot.
-The standard types come from `instance_types.default`, `instance_types.allowed_for_testing`, and `price_compare_instance_types`.
-The GPU types come from `gpu_instance_types`.
-The hourly snapshot reads the lists for both groups.
+The AWS page and the hourly snapshot read both machine lists through `scripts/aws_target/machines.py`.
+The reader uses the declared kind and vCPU count for each type.
 Below the Prices and quotas card, the page shows one run table per standard type.
 Each run table has one line per candidate region.
 The user asked for this layout on 2026-11-14 through builds. Each line has these columns.
@@ -1448,7 +1449,7 @@ The AWS page shows the same tables, published by `aws_page.publish`.
 The user renamed it from AWS prices to AWS on 2026-11-15, because it holds spend, prices and quotas.
 The published file stays `aws_prices.html`, so older links still open it.
 A launch alert above the Spend card shows only when AWS does not run the gates (user, 2026-11-30, List 928).
-It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, with a red edge.
+It shows a red edge for a launch refusal, `enabled.claude-aws=off` or an invalid switch value.
 It does not show when launches work or when no launch is recorded.
 A Spend card at the top shows today, yesterday and the month to date, with the month forecast below them.
 Each card splits the cost inside the daily limit into Used, Fixed, Booked rest of running machines and Total (nate, List 1023, picture 58b35fc5f5fd).
@@ -1591,13 +1592,18 @@ It returns 1 when a gate reservation is open and 0 when none is open.
 Missing or unreadable evidence returns 2.
 
 A new gate ranks only variants from its deployment.
-`cloud_gate.conf` has two type lists (List 1051).
-A run with no `--box-type` takes only a type of `instance_types.default`.
-A `--box-type` run can also name a type of `instance_types.allowed_for_testing`.
-The queue refuses a `--box-type` on neither list before the run waits (`read_pin_refusal()` in `gate_pin.py`).
-The reason names both lists.
-The user, 2026-12-01: "we should be able to set defaults but they should never limit testing".
-`deploy.py up` saves both lists, default types first, as `instance_types` in `gate-deployment.json`, and the stack allows each type.
+`cloud_gate.conf` lists the instance types, kinds and vCPUs in `machines` and `test_machines`.
+An `off` fourth word disables the type for new launches and keeps its kind and vCPUs available for old ledger records.
+A gate can use an enabled type of the kind in `needs.claude-aws.claude_commands`.
+The gate reads that kind and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+When that cap exceeds `spot_max_usd_per_hour`, the gate sends the higher cap as `MaxPrice`. AWS uses the request value for that launch.
+The reader uses the tested checkout's value if the live file lacks one of those keys.
+This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
+With `CONF_DIR` set, a missing key in the fixture file causes a refusal.
+An invalid live value causes a refusal.
+`read_pin_refusal()` in `gate_pin.py` refuses a `--box-type` that is off or outside that kind before the run waits.
+`deploy.py up` records the CPU and GPU grants in `gate-deployment.json`.
+The stack allows each saved type.
 A gate skips a configured type that this list does not name, and prints `Run deploy.py up`.
 When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
@@ -1619,24 +1625,21 @@ Readers accept rows with missing or unreadable `gate_job` values.
 The controller saves the job with the attempt ID in `current.json`.
 The request and every launch history row for the attempt use that saved job.
 An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
-Resumed launches keep the saved ranking and evidence without another live read.
+A resumed launch checks live offers before it sends a new request.
+An uncertain earlier send uses the saved token to find the instance.
 Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-Placement can try a type without run history.
-A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
-Among those types, price decides; a run outside the daily limit keeps the price order.
-nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
-A box that expires without a final result writes an `expired` launch history row.
+Placement can try a type without run history.A box that expires without a final result writes an `expired` launch history row.
 Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
 Pricing and reports use measured box times from launch to finish or expiry.
 The run window includes a finish or expiry even when its launch is before the window.
 The break-even report and the run table use the same run history for each page.
 The billed run list keeps only finished runs.
-The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
+The worker excludes regions with a recent quota refusal or insufficient quota room.
 The quota check adds the new box to known live gate vCPUs.
-A G or VT type uses the G and VT quota. Other types use the Standard quota.
+A type of kind GPU uses the G and VT quota. A type of kind CPU uses the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
 The worker logs why it skips each type and region during ranking.
 If the run time rules remove every variant, the gate refuses before launch.
@@ -1653,13 +1656,9 @@ A variant that passes the median check can still need more time than the request
 The worker skips that variant and checks the next one.
 If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
-Within each group, variants with a current price come first, ranked by the lowest Spot USD per hour.
-A full or refused region goes to its capacity group, so the next cheapest region with room comes first.
-The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
-This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
-The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
-If any variant has a current price, equal prices and unpriced variants follow the order of `instance_types.default`, then `instance_types.allowed_for_testing`, then input order.
-If every variant lacks a current price, the worker preserves input order within each capacity group.
+The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
+List order breaks an exact price tie.
+The worker refuses to launch when it has no live offer within the cap.
 The AWS page shows the expected USD per run for each variant; the rank does not use it.
 That cost includes the hourly Spot price times the expected box hours and the remote region transfer charge.
 It also includes regional extra seconds times `gate_wait_usd_per_minute`, divided by 60.
@@ -1677,7 +1676,7 @@ A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types.default`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs among the configured CPU machines.
 A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
@@ -1691,9 +1690,10 @@ Each value is about 10 MB per gate, the 2026-11-14 bill, at that region's inter-
 A region outside the map uses `remote_region_transfer_usd`.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
-Without applicable fresh prices, the gate preserves configured order except for capacity cooldowns.
 
-`capacity_cooldown_seconds=1800` moves recently refused capacity to the end of the launch order.
+
+`capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
+The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
 Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
 The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
@@ -1733,7 +1733,7 @@ The prices command prints regional Spot prices without resource identities.
 It reads gate regions, then `spot_candidate_regions`, without duplicates.
 It preserves the configured order within each list.
 `spot_candidate_regions` supplies the candidate regions for Spot work and price reads.
-`gpu_instance_types=g6.xlarge g4dn.xlarge g4ad.xlarge g5.xlarge` adds GPU types to the existing price rows.
+The price table reads all declared CPU and GPU types.
 The table header follows the administrator passphrase prompt.
 Whole quota values have no decimal suffix.
 `deploy.py prices` shows the Standard Spot vCPU quota (`L-34B43A08`) for every region in its combined list.
@@ -1749,7 +1749,7 @@ Credential refusals print their message once and stop the command with a nonzero
 AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
-`cloud_gate_slots=16` in `build_admission.conf` limits concurrent cloud gates in the queue.
+`lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
 `slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
@@ -1777,7 +1777,7 @@ A request that has neither date shows `age unknown`.
 The report keeps unknown status text and counts the request as open.
 A quota with no requests prints `No requests.`
 The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The summary uses the trial's shared vCPU calculation over `gpu_size_trial_spot_max_usd_per_hour`.
+The summary uses the vCPU counts for the GPU types in `test_machines`.
 It does not use the requested quota as proof of an applied quota.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -1859,9 +1859,10 @@ The measured inputs imply an estimated peak near 32 GiB during preparation and a
 Local measurement needs about 19 GiB because only one extracted archive remains at a time.
 These estimates cover the trial folder; Nix store use is separate.
 
-The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest type the trial launches (`gpu_size_trial_spot_max_usd_per_hour`).
-It uses the existing type-size vCPU calculation and refuses a type whose vCPU count is unknown.
+The service reads the applied G and VT Spot quota in each deployed candidate region.
+A failed quota read excludes that region from the comparison.
+The service refuses a type with no configured vCPU count.
+For each type, the service uses the cheapest live Spot offer within `cap.trial` in a region with enough quota.
 If no region fits, the refusal reports the required vCPUs and each region's applied value.
 The quota request size remains separate from this selection rule.
 It checks regional offerings and current Spot prices.
@@ -1963,7 +1964,8 @@ The wrapper records `ru_maxrss` for the largest single process of each test.
 The report excludes GPU memory.
 
 `gpu_size_trial.py archive --repo PATH --commit SHA --instance-types TYPES` builds a Hana workspace test archive on a Standard Spot box.
-The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_hour` cap.
+The command accepts enabled Standard Spot types with a cap in `hana_cpu_spot_max_usd_per_hour`.
+The offer must also fit the Hana CPU lane cap.
 The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
 The guest measures build minutes from Cargo start to exit on its monotonic clock.
 The guest reads the archive size after Cargo exits and publishes both measurements before upload.
@@ -2027,6 +2029,8 @@ The assigned Hana caller returns the saved result and reports pending terminatio
 The queue retains the claim until cleanup is confirmed.
 The booking stays open until reconciliation confirms termination.
 A size trial saves the current box result and waits for cleanup before it can resume with another box.
+A comparison booking in a different region from its input bucket includes the transfer of `hana-tests.tar.zst` from that bucket.
+A resumed Hana worker tries the next eligible offer when cleanup confirms that the previous booking sent no launch request.
 A Hana worker checks for earlier open GPU bookings before offer selection and again before launch.
 The worker checks every `gpu_size_trial_result_poll_s` seconds while it waits.
 The preparation wait has its own deadline. The launch wait uses the stop time from booking.
@@ -2256,7 +2260,7 @@ The active `hana-aws` target accepts one assigned step at a time.
 The route accepts check and lint judgments for the normalized Hana repository.
 These judgments run direct `cargo check` or `cargo clippy` commands.
 The command policy rejects repairs, builds, nextest, final steps, path overrides, and unknown wrappers.
-`enabled=on` enables the route in `hana_aws.conf`.
+`enabled.hana-aws=on` enables the route in `build_targets.conf` when the Hana lane is open.
 The queue checks the Hana image and capacity before it assigns work.
 A pinned request uses only its requested target.
 
@@ -2344,9 +2348,13 @@ Run `deploy.py probe-status` to read the saved verdicts and record age without c
 The command shows verdicts only for a readable record that matches the current deployment.
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
-After the GPU setup probe passes, set `hana_gpu_route_enabled=on` in `config/cloud_gate.conf`.
-The route checks `gpu_instance_types` in the deployment record for each GPU type.
-The route checks `instance_types` in the deployment record for each standard type.
+After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.
+The route checks the deployment grant for each enabled Hana machine type.
+Hana GPU tests use the enabled GPU types in `test_machines`.
+Hana CPU steps use the enabled CPU types in `machines`.
+The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.*` in `build_targets.conf`.
+If the live file lacks either key, the route uses the tested checkout's value.
+Each route chooses the cheapest live Spot offer within the cap of its lane.
 
 Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 
@@ -2354,7 +2362,11 @@ Run `verify.sh` with `--target hana-gpu` from the Hana checkout.
 ~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu
 ```
 
-The queue offers one Linux slot for Hana from `hana_gpu_repository`.
+The target accepts the repository in `hana_gpu_repository`.
+`lanes.hana-gpu.hana` limits all Hana work on this target.
+`lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
+A GPU test counts in both lanes.
+`hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
 Running shows the local preparation step on natedev while it has a reservation.
@@ -2417,8 +2429,8 @@ The lint repair check reads the box diagnostics and skips repairs after a compil
 The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` for `doc`.
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
-- `--box-type <type>` selects a granted type for the step. Standard types come from `hana_cpu_spot_max_usd_per_hour`. GPU types come from `hana_gpu_instance_types`.
-- `final` refuses `--box-type` before either step starts because the steps require different types.
+- `--box-type <type>` selects a granted type of the kind the step needs.
+- `final` refuses `--box-type` before either step starts.
 - `--region <region>` limits the search to one region in `gate-deployment.json`.
 - `--outside-daily-limit "<nate's words>"` excludes the booking from `daily_limit_usd`. The month and trial caps still count the booking.
 

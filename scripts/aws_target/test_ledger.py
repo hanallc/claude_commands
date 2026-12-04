@@ -721,14 +721,11 @@ class LedgerTests(CostFixture):
         self.inventory(at)
         self.observe(at, "running")
 
-    def test_spot_quota_classes_use_the_instance_families(self) -> None:
-        for instance_type, quota_class in (
-                ('g6.8xlarge', ledger.SpotQuotaClass.G_AND_VT),
-                ('vt1.3xlarge', ledger.SpotQuotaClass.G_AND_VT),
-                ('p4d.24xlarge', ledger.SpotQuotaClass.P),
-                ('m7a.8xlarge', ledger.SpotQuotaClass.STANDARD)):
-            with self.subTest(instance_type=instance_type):
-                self.assertEqual(ledger.spot_quota_class(instance_type), quota_class)
+    def test_spot_quota_classes_use_the_machine_lists(self) -> None:
+        configuration = conf.read('cloud_gate')
+        self.assertEqual(ledger.spot_quota_class('g6.2xlarge', configuration), ledger.SpotQuotaClass.G_AND_VT)
+        self.assertEqual(ledger.spot_quota_class('m7a.8xlarge', configuration), ledger.SpotQuotaClass.STANDARD)
+        self.assertEqual(ledger.gate_vcpus('unlisted.2xlarge', configuration), 0)
 
     def test_spot_quota_snapshot_can_omit_the_p_limit(self) -> None:
         path = self.state / 'spot-prices.json'

@@ -54,7 +54,7 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
         + f"enabled.mac-linux={enabled}\n")
     _ = write_config_fixture(fixture.root / "mac_linux.conf",
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
-    _ = write_config_fixture(fixture.root / "hana_aws.conf", "enabled=on\n")
+    _ = write_config_fixture(fixture.root / "hana_aws.conf")
     source = fixture.root / (".claude" if repository == "claude_commands" else repository)
     source.mkdir()
     for command in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
@@ -289,11 +289,12 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(len(requests), 6)
                 if register_aws:
                     registry = fixture.root / "build_targets.conf"
-                    cloud_settings = fixture.root / "cloud_gate.conf"
-                    for switch_file, key in ((registry, f"enabled.{SCALER_TARGET_NAME}"), (cloud_settings, "enabled")):
-                        _ = write_config_fixture(switch_file, f"{key}=off\n")
+                    for key, disabled in ((f"enabled.{SCALER_TARGET_NAME}", "off"),
+                                          (f"lanes.{SCALER_TARGET_NAME}.claude_commands", "0")):
+                        original_value = conf.read(registry).text(key)
+                        _ = write_config_fixture(registry, f"{key}={disabled}\n")
                         self.assertEqual(first_step.gate_targets(GATE_COMMAND, source).names, ("mac-linux", "natedev"))
-                        _ = write_config_fixture(switch_file, f"{key}=on\n")
+                        _ = write_config_fixture(registry, f"{key}={original_value}\n")
                     for exit_code in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                         with self.subTest(exit_code=exit_code), first_step.admitted_run(GATE_COMMAND, source) as admitted:
                             admitted.handoff(source)
@@ -496,7 +497,7 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             command = (*GATE_COMMAND[:2], "--nightly")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
                 selected = first_step.gate_targets(command, source)
             self.assertEqual(selected.names, ("mac-linux", "natedev"))
@@ -512,7 +513,7 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(enabled.exclusions, ())
                 selected = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
                 self.assertEqual(selected.exclusions, (("mac-linux", placement.GATE_CALLER_EXCLUSION),))
-                _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
                 disabled = first_step.gate_targets(GATE_COMMAND, source)
                 self.assertEqual(disabled.names, ("mac-linux", "natedev"))
                 self.assertEqual(disabled.exclusions, (("aws", cloud_gate_off_reason(AwsOff())),))
@@ -521,7 +522,7 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
             targets = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
             owner = fixture.fixture_owner(os.getpid(), "123")
             def check_request(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
@@ -546,7 +547,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac-linux,natedev,claude-aws\nkind.claude-aws=scaler\n"
                 + "settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
 
             def grant(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:

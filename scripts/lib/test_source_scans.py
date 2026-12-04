@@ -42,6 +42,7 @@ LEASE_TEXT_SPLIT = re.compile(r"(?:l|lo|loo)(?:\\\n|['\"]{1,3}" + LEASE_TEXT_GAP
                               + LEASE_TEXT_GAP + r")*[rRbBuUfF]{0,2}['\"]{1,3})[or]")
 # These functions read the mirror root but use no mirror folder themselves.
 MIRROR_ROOT_READERS = {
+    ("scripts/copies/copies.py", "mirror_removal_location"): "selects the removal boundary before the hold",
     ("scripts/lib/build_folders.py", "mac_mirror_folder"): "the lease key itself",
     ("scripts/lint/sweep.py", "form_folder_use"): "passes the root to the claim check",
     ("scripts/lint/sweep.py", "mac_floor_settings"): "lists the approved removal roots",
