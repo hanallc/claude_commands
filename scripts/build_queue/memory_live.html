@@ -988,19 +988,22 @@ function machineName(name, tip = "") {
   const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   return `<span class="machine" data-machine="${esc(name)}"${trigger}>${esc(name)}</span>`;
 }
+const HANA_MACHINE_BADGES = new Map([["cpu", "🌸"], ["gpu", "⚡"]]);
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
-  ["hana-aws", {symbol: "cloud", badge: "🌸"}],
-  ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
-function machineIconStyle(name) {
+  ["hana-aws", {symbol: "cloud", defaultHanaKind: "cpu"}],
+  ["hana-gpu", {symbol: "cloud", defaultHanaKind: "gpu"}]]);
+function machineIconStyle(name, kind) {
   const target = name?.toLowerCase();
-  return MACHINE_ICONS.get(target === "aws-hana" ? "hana-aws" : target);
+  const icon = MACHINE_ICONS.get(target === "aws-hana" ? "hana-aws" : target);
+  if (!icon?.defaultHanaKind || kind === "unresolved") return icon;
+  return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
 }
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
-function machineIcon(name, state = "", tip = "") {
-  const icon = machineIconStyle(name);
+function machineIcon(name, state = "", tip = "", kind) {
+  const icon = machineIconStyle(name, kind);
   if (!icon) return machineName(name, tip);
   const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
@@ -2284,7 +2287,7 @@ function stepTooltip(key, data, machineWaits = []) {
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
     ? detailRows('Because', row.because, row.because_parts) : [];
-  const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits,
+  const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits, machineKinds:row.target_machine_kinds,
     placesPending:data.machinePlacesPending && row.kind !== "cloud"}] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
@@ -2422,7 +2425,7 @@ function tipRowsHtml(rows, withCIServices = false) {
 }
 function tipCellsHtml(rows) {
   return rows.map(row => {
-    if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending);
+    if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
     const classes=[row.kind === 'field' ? '' : row.kind, row.group ? 'group' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
     const value = row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
@@ -2795,13 +2798,13 @@ function programMemoryHtml(memory, amounts) {
 let displayedQueue = null;
 const ordinalRules = new Intl.PluralRules("en", {type:"ordinal"});
 const ordinalSuffix = {one:"st", two:"nd", few:"rd", other:"th"};
-function machineWaitsTable(waits, placesPending) {
+function machineWaitsTable(waits, placesPending, machineKinds) {
   const rows = waits.map(({machine, place, reason}) => {
     // A named state (OutsideMemoryLine, ReservedCloudSlot) or a feed from before an upgrade has no positive place.
     const unnumbered = !(Number.isInteger(place) && place > 0);
     const pending = placesPending && !unnumbered;
     const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
-    return `<tr><td>${machineIcon(machine)}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
+    return `<tr><td>${machineIcon(machine, "", "", machineKinds?.[machine])}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
   }).join("");
   return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
     <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
@@ -2874,7 +2877,8 @@ const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
 $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
-  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("");
+  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("") +
+  `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
 // The widest supported gate wait has one icon for each machine family.
 const machineFamilies = new Set([...MACHINE_ICONS.values()].map(({symbol, emoji}) => symbol ?? emoji));
 $("walk").style.setProperty("--machine-icon-count", machineFamilies.size);
@@ -4480,11 +4484,12 @@ function renderWalk(d) {
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
-  const targetCell = (machine, named, state, waiting = false, tip = "") => {
-    const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim", tip)).join("");
+  const targetCell = (icons, waiting = false) => {
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
-    return `<td class="machine"${span}>${icons || "—"}${state ? ` ${esc(state)}` : ""}</td>`;
+    return `<td class="machine"${span}>${icons || "—"}</td>`;
   };
+  const waitingTargetCell = (targets, tip = "", kinds) =>
+    targetCell((targets ?? []).map(name => machineIcon(name, "dim", tip, kinds?.[name])).join(""), true);
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
@@ -4506,7 +4511,7 @@ function renderWalk(d) {
   const rows = ordered.map(r => {
     const labels = queueRowLabels(r);
     const display = runningRows.displays.get(r.key);
-    const target = targetCell(r.machine) +
+    const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
@@ -4541,7 +4546,7 @@ function renderWalk(d) {
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
-      const target = targetCell("", w.targets, "", true);
+      const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
@@ -4555,8 +4560,8 @@ function renderWalk(d) {
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
-    const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true,
-      w.machine_waits?.length ? `machine:${tip}` : "");
+    const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
+      w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
     const note = w.order_note
