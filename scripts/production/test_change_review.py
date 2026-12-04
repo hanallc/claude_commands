@@ -1936,12 +1936,16 @@ class ReadyListTests(ProducerFixture):
             ("F002", "Closer outer checkpoint", "list-ready", work.id),
             ("F003", "Add by the row commit", "add", work.id),
             ("F004", "Explicit item on the inner row", "add", work.id),
+            ("F001-fork", "Change before two checkpoints", "list-ready", ""),
+            ("F005", "Add from main when integration lacks the row", "add", work.id),
+            ("F006", "Explicit item in the supplied merge", "add", work.id),
         ):
             with self.subTest(finding=finding):
                 base = self.git("rev-parse", "HEAD")
-                cell = f" | item {work.id}" if finding == "F004" else ""
+                cell = f" | item {work.id}" if finding in ("F004", "F006") else ""
                 row_commit = commit(pictured_review_lines(
                     f"fix(panel): {title}\n\nChange-Review: {title} | Read | Ready{cell}"), base)
+                phases: list[tuple[str, str]] = []
                 if finding == "F001":
                     other = commit("Change the other unit", base)
                     tip = checkpoint = commit("Merge the side branch", other, row_commit)
@@ -1950,13 +1954,24 @@ class ReadyListTests(ProducerFixture):
                     side = commit("Second side change", side)
                     checkpoint = commit("Save the side checkpoint", side)
                     tip = commit("Merge the side changes", row_commit, checkpoint)
+                elif finding == "F001-fork":
+                    original = commit("Continue the original work", row_commit)
+                    original = commit("Save the original checkpoint", original)
+                    checkpoint = commit("Save the fork checkpoint", row_commit)
+                    tip = commit("Merge the two checkpoints", original, checkpoint)
+                    phases.append((original, work.id))
+                elif finding == "F006":
+                    checkpoint = commit("Merge the explicit row", base, row_commit)
+                    duplicate = commit(pictured_review_lines(
+                        f"fix(other): {title}\n\nChange-Review: {title} | Read | Other result | item {separate.id}"), base)
+                    tip = commit("Merge another row with the same title", checkpoint, duplicate)
                 else:
                     tip = checkpoint = commit("Save the phase", row_commit)
                 merge_message = f"Merge {finding} into integration"
                 if finding == "F004":
                     merge_message += f"\n\nChange-Review-Item: {separate.id}"
                 merge = commit(merge_message, base, tip)
-                phases = [(checkpoint, separate.id if finding in ("F001", "F002") else work.id)]
+                phases.append((checkpoint, separate.id if finding in ("F001", "F002", "F001-fork", "F006") else work.id))
                 if finding == "F002":
                     phases.append((merge, work.id))
                 for sha, identity in phases:
@@ -1970,13 +1985,18 @@ class ReadyListTests(ProducerFixture):
                 self.promote()
                 if command == "add":
                     _ = self.git("fetch", "origin", "main")
-                    merged = row_commit if finding == "F003" else merge
+                    if finding == "F005":
+                        _ = self.git("update-ref", "refs/remotes/origin/integration", base)
+                    merged = row_commit if finding in ("F003", "F005") else checkpoint if finding == "F006" else merge
                     code, _, warning = run("add", "--production", "top", "--repo", str(self.repo),
                                            "--merged", merged, "--change", title, "--check", "Read",
                                            "--see", "Ready", "--image", image)
                 else:
                     code, _, warning = self.ready()
-                self.assertEqual((code, warning), (0, ""))
+                if finding == "F001-fork":
+                    self.assertEqual(code, 0, warning)
+                else:
+                    self.assertEqual((code, warning), (0, ""))
                 row = change_review.pending(self.listing)[-1]
                 self.assertEqual(row["Change"], title)
                 item = the_list.load(KEEPER_ID, row[change_review.ITEM])
@@ -1987,6 +2007,11 @@ class ReadyListTests(ProducerFixture):
                 else:
                     self.assertNotIn(item.id, (work.id, separate.id))
                     self.assertEqual(item.reviews, (key,))
+                if finding == "F001-fork":
+                    self.assertEqual(len(warning.splitlines()), 1, warning)
+                    self.assertIn(key, warning)
+                    for phase in phases:
+                        self.assertIn(phase[0][:change_review.SHORT], warning)
 
     def test_fast_track_reasons_route_each_published_change_to_its_work_item(self) -> None:
         first = the_list.add(KEEPER_ID, "First request", owner=self.unit.id, source="test", changes={})

@@ -47,9 +47,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum
-from functools import cached_property
+from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
+from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
@@ -192,6 +193,15 @@ class NoWorkListItem(Enum):
 
 
 @dataclass(frozen=True)
+class ConflictingCheckpoints:
+    first: str
+    second: str
+
+
+type CheckpointWorkItem = WorkListItem | NoWorkListItem | ConflictingCheckpoints
+
+
+@dataclass(frozen=True)
 class InvalidFastTrackRange:
     text: str
 
@@ -207,7 +217,7 @@ class Visible:
     readiness: ReadyNow | AfterStep = ReadyNow()
     image: str = ""
     work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
-    fallback_items: tuple[WorkListItem, ...] = ()
+    fallback_items: tuple[WorkListItem | ConflictingCheckpoints, ...] = ()
     reason_items: FastTrackReferences = ()
 
     def how(self) -> str:
@@ -369,7 +379,7 @@ def _commit_work_item(message: str) -> WorkListItem | NoWorkListItem:
     return NoWorkListItem.UNNAMED
 
 
-def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWorkListItem) -> Visible:
+def _with_work_defaults(item: Visible, message: str, phase: CheckpointWorkItem) -> Visible:
     reason_items = _commit_fast_track_items(message)
     ambiguous = (isinstance(reason_items, InvalidFastTrackRange) or len(reason_items) > 1
                  or any("–" in entry for entry in reason_items))
@@ -377,7 +387,7 @@ def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWor
     scoped_item = WorkListItem(f"L{scope[1]}") if scope else NoWorkListItem.UNNAMED
     defaults = () if ambiguous else tuple(dict.fromkeys(
         candidate for candidate in (_commit_work_item(message), scoped_item, phase)
-        if isinstance(candidate, WorkListItem)))
+        if not isinstance(candidate, NoWorkListItem)))
     return replace(item, fallback_items=defaults, reason_items=reason_items if ambiguous else ())
 
 
@@ -1892,6 +1902,10 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                     work_item = explicit
                     if isinstance(work_item, NoWorkListItem):
                         for fallback in binding.fallback_items:
+                            if isinstance(fallback, ConflictingCheckpoints):
+                                warnings.append(f"change review: {key}: checkpoints {fallback.first[:SHORT]} and "
+                                                + f"{fallback.second[:SHORT]} both carry the commit. No phase item.")
+                                continue
                             if fallback.identity in items:
                                 work_item = fallback
                                 break
@@ -2475,33 +2489,40 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
 
 
 def _checkpoint_work_items(repo: Path, merge: str, ancestry: Mapping[str, tuple[str, ...]],
-                           checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, WorkListItem | NoWorkListItem]:
-    """Find the nearest recorded checkpoint on each first-parent line in the merge range."""
-    carried = {sha: checkpoints[sha].work_item for sha in reversed(tuple(ancestry)) if sha in checkpoints}
-    pending = deque(carried)
+                           checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, CheckpointWorkItem]:
+    """Find the nearest checkpoint unless unrelated checkpoints share the commit."""
+    claims = {sha: [sha] for sha in reversed(tuple(ancestry)) if sha in checkpoints}
     merge_line: list[str] = []
     if merge in checkpoints:
-        carried[merge] = checkpoints[merge].work_item
-        pending.append(merge)
+        claims[merge] = [merge]
         if ancestry:
             merge_line = _git(repo, "show", "-s", "--format=%P", merge, "--").split()[1:2]
+    pending = deque((sha, sha) for sha in claims)
     while pending:
-        child = pending.popleft()
+        child, checkpoint = pending.popleft()
         for parent in (merge_line if child == merge else ancestry[child][:1]):
-            if parent in ancestry and parent not in carried:
-                carried[parent] = carried[child]
-                pending.append(parent)
-    return carried
+            if parent in ancestry and parent not in checkpoints:
+                claims.setdefault(parent, []).append(checkpoint)
+                pending.append((parent, checkpoint))
+
+    @cache
+    def resolve(origins: tuple[str, ...]) -> CheckpointWorkItem:
+        for first, second in combinations(origins, 2):
+            if merge not in (first, second) and _git(repo, "merge-base", first, second).strip() not in (first, second):
+                return ConflictingCheckpoints(first, second)
+        return checkpoints[origins[0]].work_item
+
+    return {sha: resolve(tuple(origins)) for sha, origins in claims.items()}
 
 
-_NO_CHECKPOINT_ITEMS: Mapping[str, WorkListItem | NoWorkListItem] = MappingProxyType({})
+_NO_CHECKPOINT_ITEMS: Mapping[str, CheckpointWorkItem] = MappingProxyType({})
 
 
 def publication_changes(commits: list[Commit], production: Path, *,
                         record: staff.StaffSnapshot | None = None,
                         known_producer: staff.StaffId | UnknownProducer = UNKNOWN_PRODUCER,
                         recorded_producers: Mapping[str, tuple[staff.StaffId | UnknownProducer, str]] | None = None,
-                        checkpoint_items: Mapping[str, WorkListItem | NoWorkListItem] = _NO_CHECKPOINT_ITEMS,
+                        checkpoint_items: Mapping[str, CheckpointWorkItem] = _NO_CHECKPOINT_ITEMS,
                         ) -> list[PublicationChange]:
     """Use checkpoint owners first, then the producer recorded for this merge."""
     record = staff.snapshot() if record is None else record
@@ -2555,7 +2576,7 @@ def _carrying_merge(repo: Path, commit: str, production: Path) -> str:
     except (OSError, UnicodeError, Refusal):
         branch = "main"
     ref = f"refs/remotes/origin/{branch}"
-    if branch != "main" and subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", ref],
+    if branch != "main" and subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref],
                                           capture_output=True, check=False).returncode:
         ref = "refs/remotes/origin/main"
     history = _git(repo, "rev-list", "--topo-order", "--ancestry-path", "--parents", f"{commit}..{ref}", "--")
@@ -2581,8 +2602,9 @@ def _with_merged_work_item(repo: Path, merged: str, production: Path, item: Visi
     commits = merge_commits(repo, carrying)
     ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
     checkpoint_items = _checkpoint_work_items(repo, carrying, ancestry, _recorded_checkpoints(record))
-    if carrying == sha and item.change not in checkpoint_changes(message):
-        matches = [commit for commit in commits if item.change in checkpoint_changes(commit.message)]
+    if item.change not in checkpoint_changes(message):
+        supplied = commits if carrying == sha else merge_commits(repo, sha)
+        matches = [commit for commit in supplied if item.change in checkpoint_changes(commit.message)]
         if len(matches) == 1:
             sha, message = matches[0].sha, matches[0].message
     if isinstance(item.work_item, NoWorkListItem):
