@@ -16,6 +16,7 @@ SubmittingSession = OwningSession | NoOwningSession
 GATE_MACHINES = ("natedev", "mac-linux", "aws")
 GATE_CALLER_EXCLUSION = "the run asks for it"
 CLOUD_GATE_OFF_REASON = "cloud gates are off (cloud_gate.conf enabled=off)"
+HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
 
@@ -641,7 +642,7 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
-    if destination.target == "hana-gpu" and reason not in ("busy", "blocked"):
+    if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
         return DoNotRetry(reason)
     if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
         return DoNotRetry(reason)

@@ -22,20 +22,22 @@ import time
 import unittest
 from typing import Never, cast, final, override
 from unittest import mock
-from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
 from contextvars import ContextVar
 
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
-from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
-from scripts.lib import removal_guard
+from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
+                         process_group, removal_guard, scratch, testing_folders, unit_runs)
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.production import staff
+from scripts.production.staff_test_support import isolated_staff_file
 
 
 def _release_folder(path: Path) -> None:
@@ -60,6 +62,7 @@ class FolderFormTests(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         })))
+        _ = os.environ.pop(folders.TEST_LIVE_BUILD_ROOT_ENV, None)
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
         _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
@@ -85,6 +88,15 @@ class FolderFormTests(unittest.TestCase):
         _ = subprocess.run(
             ["git", "init", "-q", str(self.root)], check=True, capture_output=True, timeout=10,
         )
+
+    def empty_staff_file(self) -> None:
+        from scripts.lint import tmp_sweep
+
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        _ = self.enterContext(isolated_staff_file(staff_file, {}))
+        _ = self.enterContext(mock.patch.object(
+            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
 
     def test_repo_word_reads_the_origin_and_current_alias(self) -> None:
         self.init_repository()
@@ -261,6 +273,7 @@ class FolderFormTests(unittest.TestCase):
         self.assertTrue(index_lock.exists())
 
     def test_interrupted_preparation_keeps_the_copy_eligible_for_expiry(self) -> None:
+        self.empty_staff_file()
         from scripts.lib import build_copies
 
         self.init_repository()
@@ -341,6 +354,16 @@ class FolderFormTests(unittest.TestCase):
         marker.unlink()
         self.assertTrue(folders.remove_build_folder(copy.parent))
 
+    def test_removal_keeps_the_existing_keep_file_refusal_reasons(self) -> None:
+        copy = folders.copy_path("claude", "proof", 1)
+        copy.mkdir(parents=True)
+        _ = folders.copy_keep_file(copy).write_text("checkout exit is unconfirmed")
+        with self.assertRaisesRegex(PermissionError, "the folder is protected"):
+            folders.remove_folder(copy)
+        with self.assertRaisesRegex(PermissionError, "the cleanup kept the folder"):
+            folders.remove_folder(copy.parent)
+        self.assertTrue(copy.is_dir())
+
     def test_copy_with_an_unreadable_lock_is_unknown(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.mkdir(parents=True)
@@ -350,6 +373,7 @@ class FolderFormTests(unittest.TestCase):
         self.assertEqual(lease.path, path)
 
     def test_copy_reuses_an_existing_number_before_a_gap_and_keeps_output(self) -> None:
+        self.empty_staff_file()
         from scripts.lib import build_copies
 
         self.init_repository()
@@ -840,6 +864,7 @@ class FolderFormTests(unittest.TestCase):
                         self.fail("The claim admitted a temporary folder with an object layout")
 
     def test_unused_pass_keeps_live_copies_ci_and_other_top_entries(self) -> None:
+        self.empty_staff_file()
         from scripts.lint import sweep
 
         lint = self.root / "lint.conf"
@@ -955,6 +980,25 @@ class FolderFormTests(unittest.TestCase):
                 self.assertEqual((reused / "proof").read_text(encoding="utf-8"), "saved")
                 self.assertEqual(folders.folder_lease_fields(reused)["unit"], "verify")
 
+        live = self.root / "disk"
+        target = self.root / "checkout/target"
+        (target.parent / ".git").mkdir(parents=True)
+        gate_root = self.root / "gate"
+        gate_root.mkdir()
+        gate_run = Path(self.enterContext(tempfile.TemporaryDirectory(dir=gate_root))).resolve()
+
+        for run in (target / "test-runs" / "r1", gate_run):
+            with (self.subTest(run=run), folders.mark_test_run_folder(run),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(live)),
+                  mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)})):
+                with folders.fixed_repository_build_folder("example", machine="mac", unit="demo") as private:
+                    self.assertEqual(private, run / "build/example/mac")
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused):
+                    folders.require_no_fixed_build_folders(private)
+                (private.parent / ".git").mkdir()
+                with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
+                    _ = folders.check_fixed_repository_placement("example", machine="mac")
+
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
@@ -1051,6 +1095,23 @@ class FolderFormTests(unittest.TestCase):
 
                 self.assertEqual((outer / fixed.relative_to(former) / "proof").read_text(), "fixed output")
 
+        live = self.root / "disk"
+        live.mkdir()
+        run = self.root / "run"
+        private = run / "build/example/mac"
+        private.mkdir(parents=True)
+        with (folders.mark_test_run_folder(run),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with mock.patch.object(os, "open", wraps=os.open) as opened:
+                rules = folders.FixedFolderRemovalRules.read()
+            with self.subTest(path="live root"):
+                self.assertNotIn(live, [call.args[0] for call in opened.call_args_list])
+                self.assertFalse(rules.configured(live / "example/mac"))
+            with self.subTest(path="private fixed folder"):
+                self.assertTrue(rules.configured(private))
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused):
+                    folders.require_no_fixed_build_folders(private)
+
     def test_mac_uses_the_common_build_root(self) -> None:
         with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
             path = folders.output_path("hana", "demo", "mac")
@@ -1066,6 +1127,38 @@ class FolderFormTests(unittest.TestCase):
         (parent / "5").symlink_to(parent / "2", target_is_directory=True)
         (parent / "6.lock").touch()
         self.assertEqual(folders.ci_folders("hana"), [(2, parent / "2"), (10, parent / "10")])
+
+        live = self.root / "disk"
+        for linked in (False, True):
+            run = live / folders.TEST_RUNS_NAME / f"r{int(linked)}"
+            run.mkdir(parents=True)
+            private = run / "build"
+            with (self.subTest(linked=linked), folders.mark_test_run_folder(run),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+                if not linked:
+                    ci = private / "hana/ci/7"
+                    ci.mkdir(parents=True)
+                    self.assertEqual(folders.build_root(), private)
+                    self.assertEqual(folders.ci_folders("hana"), [(7, ci)])
+                    continue
+                private.symlink_to(live, target_is_directory=True)
+                readers: dict[str, Callable[[], object]] = {
+                    "root": folders.build_root,
+                    "CI": lambda: folders.ci_folders("hana"),
+                    "removal scan": folders.FixedFolderRemovalRules.read,
+                }
+                with mock.patch.object(os, "open", wraps=os.open) as opened:
+                    for operation, read in readers.items():
+                        with self.subTest(operation=operation), self.assertRaises(folders.LiveBuildRootInTest):
+                            _ = read()
+                    with (self.subTest(operation="claim"), self.assertRaises(folders.LiveBuildRootInTest),
+                          folders.build_folder_creation(run / "review-changes")):
+                        pass
+                with self.subTest(operation="live access"):
+                    opened_paths = [call.args[0] for call in opened.call_args_list]
+                    self.assertNotIn(private, opened_paths)
+                    self.assertNotIn(live, opened_paths)
+                    self.assertNotIn(live / ".build-claim-locks", list(live.iterdir()))
 
     def test_paths_refuse_invalid_components_and_numbers(self) -> None:
         for name in ("", ".", "..", "parent/child", "/absolute", "bad\x00name", "probe.lock", "probe.lease.json"):
@@ -1099,6 +1192,36 @@ class FolderFormTests(unittest.TestCase):
             self.assertFalse(folders.may_remove_build_path(repository))
             self.assertFalse(folders.remove_build_folder(repository))
         self.assertTrue(repository.is_dir())
+
+        run = self.root / "run"
+        private = run / "build"
+        claims = private / ".build-claim-locks"
+        claims.mkdir(parents=True)
+        with (folders.mark_test_run_folder(run),
+              mock.patch.object(folders, "_template_build_root", return_value=str(root))):
+            with self.subTest(path="private root and claim tree"):
+                self.assertFalse(folders.may_remove_build_path(private))
+                self.assertFalse(folders.may_remove_build_path(claims))
+            with self.subTest(path="private allocation"):
+                output = private / "example/demo/output"
+                with folders.build_folder_creation(output):
+                    output.mkdir(parents=True)
+                    with (self.assertRaises(folders.BuildFolderClaimHeld),
+                          folders.build_folder_claim_lock(output, private, exclusive=True, create=False)):
+                        self.fail("A second caller acquired the held claim.")
+
+        home = self.root / "account"
+        live = home / "build"
+        live.mkdir(parents=True)
+        parent = self.root / "private-runs"
+        parent.mkdir()
+        _ = write_config_fixture(self.config, "roots.build=~/build\nroots.build.natedev=~/build\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home), folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+            with testing_folders.test_run_folder(testing_folders.PreparedTestRunsParent(parent)):
+                for path in (home, live):
+                    with self.subTest(protected=path):
+                        self.assertFalse(folders.may_remove_build_path(path))
+            self.assertEqual(list(parent.iterdir()), [])
 
     def test_parse_form_recognizes_only_complete_forms(self) -> None:
         forms: dict[Path, folders.FolderForm] = {
@@ -1163,6 +1286,7 @@ class BuildFolderTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "staff.json"),
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
         }, clear=True)))
+        _ = os.environ.pop(folders.TEST_LIVE_BUILD_ROOT_ENV, None)
         _ = write_config_fixture(config / "build_folders.conf",
             "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\npatterns.gate={purpose}-{suffix}\n"
             + "patterns.standing={repository}/{owner}-gate{suffix}\n"
@@ -3266,6 +3390,17 @@ assert not loaded, loaded
         _ = write_config_fixture(fallback, "prefixes.verify-hold=verify-hold.{owner}.\n", template="build_folders")
         write_private_build_roots(fallback, self.root.parent, host_name())
         config.unlink()
+        run = Path(self.root.anchor) / "outside-test-run"
+        with folders.mark_test_run_folder(run):
+            for shift_log in ("", str(self.root / "shift-reads")):
+                previous_log = conf_reads.set_shift_read_log(shift_log)
+                try:
+                    for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders(host_name())):
+                        with self.subTest(fixture_processing=bool(shift_log), form=form):
+                            root = folders.build_root(form=form).resolve()
+                            self.assertTrue(root.is_relative_to(run), f"{root} is outside {run}")
+                finally:
+                    _ = conf_reads.set_shift_read_log(previous_log)
         original_path = cast(Callable[[str], Path], getattr(conf, "_repository_path"))
 
         def repository_path(stem: str) -> Path:
@@ -3281,21 +3416,36 @@ assert not loaded, loaded
                                                "prefixes.verify-hold=private.{owner}."))
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
-    def test_fixture_build_root_that_keeps_the_live_value_is_refused(self) -> None:
+    def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
         template = self.root / "template"
         _ = write_config_fixture(template / "build_folders.conf")
-        live = Path(conf.read(template / "build_folders.conf").text("roots.build")).expanduser()
+        settings = conf.read(template / "build_folders.conf")
+        live = Path(settings.text("roots.build")).expanduser()
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
         with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
-            with folders.mark_test_run_folder(run), self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"):
-                _ = folders.build_root()
-            with (mock.patch.object(folders, "_test_run_folder", None),
-                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)}),
-                  self.assertRaises(folders.LiveBuildRootInTest)):
-                _ = folders.build_root()
-            with folders.mark_test_run_folder(outside):
-                self.assertEqual(folders.build_root(), live)
+            for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
+                with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
+                    self.assertEqual(folders.build_root(form=form), run / "build")
+                with (self.subTest(form=form, mark="environment"),
+                      mock.patch.object(folders, "_test_run_folder", None),
+                      mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+                    self.assertEqual(folders.build_root(form=form), run / "build")
+                with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
+                    self.assertEqual(folders.build_root(form=form), outside / "build")
+
+            checkout = self.root / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            target = checkout / "target"
+            direct_run = target / folders.TEST_RUNS_NAME / "r1"
+            gate_root = self.root / "gate"
+            gate_run = gate_root / "run"
+            fixed = folders.FixedRepositoryBuildFolders("mac")
+            for marked_run in (direct_run, gate_run):
+                with (self.subTest(run=marked_run),
+                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
+                      folders.mark_test_run_folder(marked_run)):
+                    self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
 
     def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
         # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
@@ -3315,6 +3465,66 @@ assert not loaded, loaded
             with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
                   folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
                 pass
+        outside_run = self.root / "outside-run"
+        outside_run.mkdir()
+        repository = self.root / "repository"
+        repository_config = repository / "config/build_folders.conf"
+        repository_config.parent.mkdir(parents=True)
+        _ = repository_config.write_text(f"roots.build={live}\n")
+        repository_pin = {"VERIFY_SCRIPT_PIN": str(Path(conf.__file__).resolve().parents[2]),
+                          "VERIFY_SCRIPT_REPO": str(repository)}
+        with (mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(template)}),
+              folders.mark_test_run_folder(outside_run)):
+            with self.subTest(run="outside", action="read"):
+                self.assertEqual(folders.build_root(), outside_run / "build")
+            with self.subTest(run="outside", action="private allocation"):
+                parent = folders.ExplicitBuildParent(folders.build_root())
+                parent.path.mkdir()
+                with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", parent)) as path:
+                    self.assertEqual(path.parent, outside_run / "build")
+            with (self.subTest(run="outside", action="live allocation"),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
+                pass
+        sibling = folders.ExplicitBuildParent(live / "example/sibling")
+        sibling.path.mkdir(parents=True)
+        with mock.patch.dict(os.environ, repository_pin):
+            for marked_run in (run, outside_run):
+                with (self.subTest(run=marked_run, action="live allocation with private config"),
+                      folders.mark_test_run_folder(marked_run),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                      folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", sibling))):
+                    pass
+        system_root = conf.read(template / "build_folders.conf").value("roots.system", Path)
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="guest-home-", dir=system_root))).resolve()
+        guest_config = self.root / "guest-config"
+        guest_root = "roots.build=~/build\nroots.build.natedev=~/build\n"
+        _ = write_config_fixture(guest_config / "build_folders.conf", guest_root)
+        _ = repository_config.write_text("roots.build=~/build\n")
+        with (self.subTest(run="outside", action="guest allocation"),
+              mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(guest_config), "HOME": str(home)}),
+              folders.mark_test_run_folder(outside_run)):
+            root = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
+            self.assertEqual(root, home / "build")
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(root))) as path:
+                self.assertEqual(path.parent, home / "build")
+
+        _ = repository_config.write_text("# The guest image supplies the build root.\n")
+        with (mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(template)}),
+              folders.mark_test_run_folder(outside_run)):
+            with mock.patch.dict(os.environ, {folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+                with self.subTest(action="allocate in the private build root"):
+                    parent = folders.ExplicitBuildParent(folders.build_root())
+                    parent.path.mkdir(exist_ok=True)
+                    with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", parent)) as path:
+                        self.assertEqual(path.parent, outside_run / "build")
+                with (self.subTest(action="refuse allocation in the host build root"),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "uses the live build root"),
+                      folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", sibling))):
+                    pass
+            with (self.subTest(action="refuse allocation without a known host build root"),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "Cannot determine the host build root")):
+                _ = folders.create_build_folder(folders.UniqueBuildFolder("probe-"))
 
     def test_fixture_with_the_live_root_may_use_a_folder_in_the_test_run_folder(self) -> None:
         # A direct run on natedev keeps its run folder and TMPDIR under /build (List 431 direct-run fault, 12-01).
@@ -3324,7 +3534,19 @@ assert not loaded, loaded
         run = live / folders.TEST_RUNS_NAME / "r1"
         temporary = run / "tmp" / "builds"
         temporary.mkdir(parents=True)
+
         def check() -> None:
+            with self.subTest(path="claims"):
+                with folders.build_folder_creation(run / "review-changes") as claims:
+                    self.assertFalse(claims, "The review-changes folder must not claim the live root.")
+            with self.subTest(path="tool folder"):
+                with folders.tool_folder("review-changes", run) as review:
+                    proof = review / "proof"
+                    _ = proof.write_text("review output")
+                    folders.sweep_temporary_build_folders(run, wait=False)
+                    self.assertEqual(proof.read_text(), "review output")
+                self.assertNotIn(review, list(run.iterdir()))
+                self.assertEqual(list(live.iterdir()), [run.parent])
             with folders.temporary_build_folder(
                     folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(temporary))) as path:
                 self.assertTrue(path.is_dir())
@@ -3343,29 +3565,52 @@ assert not loaded, loaded
                 check()
 
     def test_fixture_with_the_live_root_may_use_a_folder_in_the_gate_module_folder(self) -> None:
-        # A natedev queue run gives each module a TMPDIR beside the run folder, both under /build (List 431, 12-02).
+        # A gate module and its nested runs can use the live build disk.
+        scratch_settings = conf.read("scratch")
         template = self.root / "template"
         write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
         live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
         run = live / folders.TEST_RUNS_NAME / "r1"
-        module = live / folders.TEST_RUNS_NAME / "t1" / "m0001"
+        module = live / folders.TEST_RUNS_NAME / "g-fixture" / "m0001"
         run.mkdir(parents=True)
         module.mkdir(parents=True)
         inner = module / "fixture"
         inner.mkdir()
+        nested = module / "nested" / folders.TEST_RUNS_NAME / "r2"
+        nested.mkdir(parents=True)
+        peer = module.with_name("m0002")
+        peer.mkdir()
+        link = module / "peer-link"
+        link.symlink_to(peer, target_is_directory=True)
 
         def probe(parent: Path) -> AbstractContextManager[Path]:
             return folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(parent)))
 
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_RUN_FOLDER_ENV: str(run),
-                                           folders.GATE_MODULE_FOLDER_ENV: str(module)}),
+                                           folders.GATE_MODULE_TEMP_DIR: str(module)}),
               mock.patch.object(folders, "_test_run_folder", None),
               mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            _ = os.environ.pop(folders.GATE_MODULE_FOLDER_ENV, None)
             with self.subTest(path="in the module folder"):
                 with probe(module) as path:
                     self.assertTrue(path.is_dir())
                     self.assertTrue(path.is_relative_to(module))
                 self.assertFalse(path.exists())
+            with self.subTest(path="nested run"), folders.mark_test_run_folder(nested):
+                with folders.temporary_build_folder(
+                        folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inner)),
+                        keep_on_exit=lambda: True) as path:
+                    proof = path / "proof"
+                    _ = proof.write_text("fixture data")
+                    with scratch.copy_lock(path, scratch_settings=scratch_settings):
+                        self.assertEqual(proof.read_text(), "fixture data")
+                folders.sweep_temporary_build_folders(inner, wait=False)
+                self.assertEqual(list(inner.iterdir()), [])
+            for outside in (peer, link):
+                with (self.subTest(path=outside.name), folders.mark_test_run_folder(nested),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                      folders.build_folder_use(outside)):
+                    pass
             with (self.subTest(path="outside both folders"),
                   self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(live)):
                 pass
@@ -3373,9 +3618,130 @@ assert not loaded, loaded
             with (self.subTest(path="module folder holds the fixture root"),
                   mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(inner / folders.TEST_RUNS_NAME / "r2")}),
                   mock.patch.object(folders, "_template_build_root", return_value=str(inner)),
-                  mock.patch.object(folders, "_configured_build_root", return_value=(inner, str(inner))),
+                  mock.patch.object(folders, "_configured_build_root", return_value=inner),
                   self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(inner)):
                 pass
+
+    def test_nested_direct_run_uses_only_owned_run_folders(self) -> None:
+        live = self.root / "live"
+        shared = live / folders.TEST_RUNS_NAME
+        shared.mkdir(parents=True)
+        parent = testing_folders.PreparedTestRunsParent(shared)
+        probe = """
+from pathlib import Path
+import sys
+from scripts.lib import build_folders as folders
+
+action, target = sys.argv[1:]
+path = Path(target)
+if action == "use":
+    with folders.build_folder_use(path):
+        pass
+elif action == "read after release":
+    sys.stdin.read()
+    with folders.build_folder_use(path):
+        print((path / "proof").read_text())
+else:
+    request = folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(path))
+    with folders.temporary_build_folder(request, keep_on_exit=lambda: True) as work:
+        proof = work / "proof"
+        proof.write_text("fixture data")
+        with folders.build_folder_use(work):
+            print(proof.read_text())
+    folders.sweep_temporary_build_folders(path, wait=False)
+    print(", ".join(entry.name for entry in path.iterdir()))
+"""
+        environment = {**os.environ, folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}
+        for name in (folders.TEST_RUN_FOLDER_ENV, folders.GATE_MODULE_FOLDER_ENV, folders.GATE_MODULE_TEMP_DIR):
+            _ = environment.pop(name, None)
+
+        def run(action: str, path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-S", "-c", probe, action, str(path)],
+                                  env=env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+
+        def refuse(action: str, path: Path, env: dict[str, str]) -> None:
+            result = run(action, path, env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            target = str(path) if action == "use" else str(path / "probe-")
+            self.assertIn(f"LiveBuildRootInTest: {target}", result.stderr)
+
+        with (testing_folders.test_run_folder(parent) as peer,
+              testing_folders.test_run_folder(parent) as outer):
+            inner = outer / "inner"
+            inner.mkdir()
+            link = outer / "peer-link"
+            link.symlink_to(peer, target_is_directory=True)
+            marked = {**environment, folders.TEST_RUN_FOLDER_ENV: str(inner)}
+
+            with self.subTest(owner="ancestor", marker="missing"):
+                result = run("allocate", inner, environment)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["fixture data", ""])
+
+            generic = folders.UniqueBuildFolder("r", folders.ExplicitBuildParent(shared))
+            with self.subTest(lease="generic r allocation"), folders.temporary_build_folder(generic) as path:
+                refuse("use", path, environment)
+
+            with self.subTest(lease="old lease from the same owner"):
+                outer_record = folders.lease_path(outer)
+                original = outer_record.read_text()
+                old_lease = cast(dict[str, object], json.loads(original))
+                _ = old_lease.pop("released")
+                _ = outer_record.write_text(json.dumps(old_lease))
+                try:
+                    refuse("use", outer, environment)
+                finally:
+                    _ = outer_record.write_text(original)
+
+            lease_path = folders.lease_path(peer)
+            lease = cast(dict[str, object], json.loads(lease_path.read_text()))
+            with subprocess.Popen([sys.executable, "-S", "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE) as owner:
+                start = process_start(owner.pid)
+                self.assertIsInstance(start, Started)
+                assert isinstance(start, Started)
+                _ = lease_path.write_text(json.dumps({**lease, "pid": owner.pid, "process_start": start.start}))
+                with self.subTest(owner="unrelated"):
+                    refuse("use", peer, marked)
+                with self.subTest(owner="unrelated", path="link"):
+                    refuse("use", link, marked)
+                with self.subTest(owner="unrelated", marker="missing", action="first allocation"):
+                    refuse("allocate", peer, environment)
+            with self.subTest(owner="ended"):
+                refuse("use", peer, marked)
+            with self.subTest(owner="none", path="shared parent"):
+                refuse("use", shared, marked)
+
+        with self.subTest(lease="released with a marked child"), ExitStack() as children:
+            with testing_folders.test_run_folder(parent) as retired:
+                _ = (retired / "proof").write_text("fixture data")
+                marker = os.environ[folders.TEST_RUN_FOLDER_ENV]
+                child = children.enter_context(subprocess.Popen(
+                    [sys.executable, "-S", "-c", probe, "read after release", str(retired)],
+                    env={**environment, folders.TEST_RUN_FOLDER_ENV: marker},
+                    pass_fds=(folders.build_folder_lock_fd(retired),),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+
+            with testing_folders.test_run_folder(parent) as later:
+                refuse("use", retired, {**environment, folders.TEST_RUN_FOLDER_ENV: str(later)})
+
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            output, errors = child.communicate("", timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, output + errors)
+            self.assertEqual(output.splitlines(), ["fixture data"])
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            self.assertEqual(list(shared.iterdir()), [])
+
+        with self.subTest(lease="release write fails"), ExitStack() as run_scope:
+            retired = run_scope.enter_context(testing_folders.test_run_folder(parent))
+            with (mock.patch.object(folders, "_publish_lease", side_effect=OSError(errno.ENOSPC, "no space for the lease")),
+                  self.assertRaises(OSError) as failed_release):
+                run_scope.close()
+            self.assertEqual(failed_release.exception.errno, errno.ENOSPC)
+            with testing_folders.test_run_folder(parent) as later:
+                refuse("use", retired, {**environment, folders.TEST_RUN_FOLDER_ENV: str(later)})
+            folders.sweep_temporary_build_folders(shared, wait=False)
+            self.assertEqual(list(shared.iterdir()), [])
 
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"

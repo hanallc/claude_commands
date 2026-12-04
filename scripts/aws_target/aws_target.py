@@ -153,9 +153,20 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Send the region and read name for each permission error."""
+    """Render the refused reads and include a console link when available."""
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
-    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
+    values = {'failures': json.dumps(reads)}
+    try:
+        # The verify offload tree imports this module without review_links.
+        from scripts.review_links import review_link
+
+        host = review_link.link_host()
+        port = conf.read('review_links').whole('server_port')
+        if host:
+            values['for_you_url'] = f'http://{host}:{port}/console/?page=for-you'
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return push_texts.render('aws.snapshot_failed', **values)
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
@@ -369,7 +380,8 @@ def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursChe
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py confirms delivery or accepts the message for bob's queue. A switched-off alert counts as sent."""
+    """Check whether send.py delivers the message, keeps it for bob's next batch, or accepts it for bob's queue.
+    A switched-off alert counts as sent."""
     if not switch.allowed(HOURS_GAP_ALERT):
         return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
@@ -380,7 +392,8 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
-    return isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in ('sent', 'skipped', 'queued')
+    return (isinstance(outcome, send_result.ConfirmedSendOutcome)
+            and outcome.header.outcome in ('sent', 'kept', 'skipped', 'queued'))
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
@@ -528,7 +541,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 prices.extend(dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
                     usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in regional)
                 readings = [row for row in readings if row.get('region') != region]
-                readings.append(dict(region=region, read_at=now, standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
+                readings.append(dict(region=region, read_at=now, requested_types=list(sizes),
+                                     standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
                 read_prices.extend(regional)
                 _ = failures.pop(region, None)
             except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -603,14 +617,20 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 streak = replace(streak, action_created=True)
                 save_snapshot()
             if not streak.notice_claimed:
-                # Save the claim before delivery because note keys alone do not suppress repeats.
-                streak = replace(streak, notice_claimed=True)
-                save_snapshot()
-                if not notify(f'aws-spot-snapshot:{streak.since}', snapshot_failure_push(access_failures),
-                              configuration.number('snapshot_notification_timeout_s')):
-                    streak = replace(streak, notice_claimed=False)
+                try:
+                    push = snapshot_failure_push(access_failures)
+                    timeout = configuration.number('snapshot_notification_timeout_s')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = ' '.join(str(error).split())
+                    print(f'aws_target: snapshot user notice remains pending: {detail}', file=sys.stderr)
+                else:
+                    # Save the claim before delivery because note keys alone do not suppress repeats.
+                    streak = replace(streak, notice_claimed=True)
                     save_snapshot()
-                    print('aws_target: snapshot user notice remains pending', file=sys.stderr)
+                    if not notify(f'aws-spot-snapshot:{streak.since}', push, timeout):
+                        streak = replace(streak, notice_claimed=False)
+                        save_snapshot()
+                        print('aws_target: snapshot user notice remains pending', file=sys.stderr)
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)

@@ -253,7 +253,9 @@ The watcher clears it after it confirms the exact run ended on the saved Mac.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
   It exits 0 only for `free`.
   A live claim blocks only its repository.
-  A kept claim, whose holder process is gone, does not answer `busy`: the next claim takes it over and cleans its leftovers.
+  A kept claim whose holder ended can answer `free` for cleanup.
+  At placement, the queue also checks the submitting owner and the Mac process reading.
+  The next eligible step takes the claim with its original fence and checks for leftovers before it can launch.
   A live mirror refusal time also answers `busy` for that repository.
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
@@ -278,7 +280,7 @@ It releases the lock when no live claim remains.
 - The watcher reads the claims under `state.lock` and releases the lock before SSH.
   It checks activity once per host, using the recorded `remote_host` or the configured host for a process-bound claim.
   It updates or releases only the exact claim it read.
-- The startup probe saves the historical mirror root and the Mac's `IOPlatformUUID` with the exact claim.
+- The startup probe saves the mirror root, the Mac's `IOPlatformUUID`, and the boot session UUID with the exact claim.
   The holder records the fixed checkout separately.
 - For early release, the watcher confirms that the owner ended and takes the lease for the saved mirror root.
   The remote check reads the Mac identity before it opens the fence.
@@ -288,6 +290,12 @@ It releases the lock when no live claim remains.
   When the count is zero, the release path removes the fence and releases the claim.
   Work in another repository does not delay this release.
   The SSH call, the read-only check, and the held-fence diagnostic use `leftover_timeout_s`.
+- A verified new boot of the same Mac permits release of the exact kept claim before the idle deadline.
+  The watcher checks the boot again before it scans the saved mirror for live work.
+  It requires that scan even if the saved folder has no keep file.
+  Cleanup keeps any saved verdict. The boot probe leaves the queue backoff in place.
+  A held fence, live work in the mirror, or unconfirmed cleanup keeps the claim.
+  The original boot and unavailable boot evidence use the existing release rules.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
   A complete zero count with a missing fence uses the idle rule.
@@ -373,6 +381,9 @@ The `failed_probe` mark keeps the alert visible when the watch finds no work.
 The line says that the last probe failed.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
+The outage clock starts when the watch first reads an unreachable or unreadable state.
+The first failed reading after an upgrade resets an outage clock from an older version.
+The watch keeps this time across failed readings until a good reading ends the outage.
 The unreadable state sends no message or phone push.
 
 The machine watch, `scripts/buildlog/machine_watch.py`, sends the phone push. See [build-targets.md](build-targets.md).
@@ -443,6 +454,14 @@ Missing and stale readings never clear a push.
 A later outage gets new marks and keys.
 
 The claim watcher records `work_idle_since` from its existing activity check.
+The watcher records each claim's observed work with the host and the probe start time.
+The idle watch reads fresh work observations for the configured Mac before it checks claim holders.
+The observations use the same stale limit as idle readings.
+Fresh work makes the Mac busy even when the claim holder has ended.
+The same observations can take precedence over a failed probe or active backoff.
+A newer outage marker applies even when a claim holder lives.
+A live working holder for the configured Mac still counts as busy when no fresh work observation exists.
+An ended holder with no fresh work observation still counts as a kept claim.
 Cargo, rustc, cargo-nextest, and test binaries under `deps/` count as work.
 Other executables under `target/` count as apps.
 An app can retain a claim while no work runs.
@@ -1138,7 +1157,18 @@ The provider remains the physical release authority.
 
 A completed command remains terminal under the caller policy.
 A settled prelaunch refusal can produce a new attempt with the original queue position.
-Busy, blocked, and disk outcomes use normal polling.
+Verify can retry a busy refusal in the same episode.
+A direct Mac offload reports a final busy refusal before it writes the attempt log.
+It also reports the final refusal if the result write fails.
+The queue ends the episode when it receives the refusal.
+The provider keeps its claim and protects any pending start.
+The next grant can take over a claim kept for cleanup when the provider marks it available.
+After a busy refusal, the queue requests a fresh reading of the assigned Mac at once.
+The queue uses the refusal time while settlement is pending and after it ends.
+This rule applies before and after launch authorization.
+The queue marks an older free reading as busy for every waiter on that Mac.
+A newer free reading permits placement. A busy reading keeps the wait.
+Blocked and disk outcomes use normal polling.
 Other temporary Mac outcomes delay that target for `remote_decline_wait_seconds` (180 seconds).
 Permanent declines remove only that target from further retries.
 
@@ -1151,6 +1181,9 @@ Unknown remote memory remains unknown and creates no local memory charge.
 One `mirror_busy_backoff_s` key in `mac_test.conf` serves both Mac and AWS targets.
 Each target stores `mirror-busy-<repository>.until` beside its unreachable backoff record.
 A mirror busy refusal during copy writes this time.
+The Mac idle watch suppresses idle alerts during an active mirror busy backoff.
+It shows `MAC IDLE WATCH: busy for <repository> until <HH:MM>.` with the latest end time.
+The watch also shows the backoff with fresh work or an outage.
 If the mirror lease is busy, the caller also writes this time.
 A `mirror-use` busy refusal after copy becomes `BusyMacDecline`, without a lost run.
 A successful copy removes the repository's refusal time.
@@ -1160,3 +1193,29 @@ The claim and mirror lease still make the final decision under their locks.
 Read access alone does not make a mirror busy.
 A working directory, a mapped file, or a file open for writing still makes it busy.
 Unavailable scans and unreadable lease groups keep their protection.
+
+### Mac restart proof
+
+Run this command from a showrunner session on natedev.
+Use local checkouts and choose tests that will still run when you restart the Mac.
+
+```bash
+~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
+  --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
+  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
+```
+
+Start with both machines answering and with no kept claim or machine alarm.
+Restart the Mac once when the command prints `restart the Mac now`.
+Unlock FileVault if startup requires it.
+
+The proof matches the native queue row by its unique Verify command.
+Before the prompt, the proof checks the saved claim for the exact native attempt.
+The claim and queue authorization show that the attempt can start.
+Direct evidence of native process launch is unavailable.
+
+`PASS` requires a new boot from the same Mac and settlement of the original guest attempt.
+Each original command must report a lost run or pass after the proof sees its replacement attempt on the new boot.
+Both machines must pass a fresh test. No kept claim or machine alarm can remain, including an unsent outage notice.
+A failure names the check and includes its last evidence.

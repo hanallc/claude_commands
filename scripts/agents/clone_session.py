@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
-from typing import Literal, cast
+from typing import Literal
 
-from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, set_model, stop_resume
+from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
-from scripts.lib import claude_flags, codex_models_cache, models_registry
+from scripts.lib import claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
@@ -112,51 +111,19 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
     return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone), client
 
 
-_CODEX_MODEL = r"gpt-[a-z0-9][a-z0-9.-]*"
-_CODEX_MODEL_AND_EFFORT = re.compile(rf"(.+?) (none|minimal|{set_model.DISPLAY_EFFORT})(?: (?:fast|standard|flex))?")
-
-
-def _codex_models(home: Path) -> dict[str, set[str]]:
-    try:
-        cache = codex_models_cache.read_models_cache(home / "models_cache.json", retry_delays=())
-    except codex_models_cache.ModelsCacheUnreadable:
-        return {}
-    names: dict[str, set[str]] = {}
-    for value in cast(list[object], cache["models"]):
-        if not isinstance(value, dict):
-            continue
-        row = cast(dict[str, object], value)
-        slug = row.get("slug")
-        label = row.get("display_name")
-        if isinstance(slug, str) and slug:
-            names.setdefault(slug, set()).add(slug)
-            if isinstance(label, str) and label:
-                names.setdefault(label, set()).add(slug)
-    return names
-
-
-def _codex_model(name: str, catalog: dict[str, set[str]]) -> str:
-    if name in catalog:
-        slugs = catalog[name]
-        return next(iter(slugs)) if len(slugs) == 1 else ""
-    return name if re.fullmatch(_CODEX_MODEL, name) else ""
-
-
 def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> models_registry.LaunchSettings:
     terminal = client.command_terminal(source.pane)
     footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex")
     if source.kind == "claude":
-        current = set_model.current_claude_model(footer)
+        current = session_footer.current_claude_model(footer)
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        fields = {part.strip() for line in footer for part in line.split(" · ")}
-        catalog = _codex_models(home)
-        pairs = {(model, match[2]) for part in fields if (match := _CODEX_MODEL_AND_EFFORT.fullmatch(part))
-                 and (model := _codex_model(match[1], catalog))}
+        pairs = session_footer.current_codex_models(footer, session_footer.codex_models(home))
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
-        model, effort = next(iter(pairs), ("", ""))
+        shown = next(iter(pairs), session_footer.ScreenModel())
+        model, effort = shown.model, shown.effort
     if not model or not effort:
         missing = "model and effort" if not (model or effort) else "effort" if model else "model"
         raise ValueError(f"{source.name}: cannot prove the current {missing} from the live pane")
@@ -182,8 +149,7 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
 
 
 def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: herdr.ForkLaunched,
-                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path,
-                 profile: models_registry.ProducerProfile | staff.NotAClone) -> str:
+                 prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path) -> str:
     pane, terminal = launched.pane, launched.terminal
     try:
         native = stop_resume.wait_for_native_session(client, pane,
@@ -210,10 +176,9 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
             try:
                 machine = remote.local_machine()
                 if isinstance(source.producer_clone, staff.ProducerClone):
-                    assert isinstance(profile, models_registry.ProducerProfile)
                     row = producer_creation.admit_clone(
                         name, native, source.producer_clone, staff.PresentWorktree(machine, prepared.directory),
-                        staff.SessionHome(home), profile=profile)
+                        staff.SessionHome(home))
                 else:
                     row = staff.create_session(name, native, staff.SessionLaunchFolder(machine, prepared.directory),
                                                staff.SessionHome(home))
@@ -258,17 +223,11 @@ def run(reference: str, name: str) -> int:
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
-        profile: models_registry.ProducerProfile | staff.NotAClone = staff.NotAClone()
         if isinstance(source.producer_clone, staff.ProducerClone):
             configuration = models_registry.launch_configuration(os.environ)
-            profiles = models_registry.parse_registry(configuration.text).get("producers", {})
-            try:
-                profile = models_registry.parse_producer_profile(profiles.get(source.name, ""))
-            except ValueError as error:
-                raise ValueError(f"invalid launch settings for producers.{source.name}: {error}") from error
-            if profile.family != source.kind:
-                raise ValueError(f"{source.name}: the registered family differs from the live conversation")
-            settings = models_registry.producer_settings(name, *profile, configuration=configuration)
+            settings = models_registry.producer_launch_settings(configuration=configuration)
+            if settings.kind != source.kind:
+                raise ValueError(f"{source.name}: the producer family differs from the live conversation")
             prepared = replace(prepared, env=configuration.environment(prepared.env))
         else:
             settings = _live_settings(source, client, home)
@@ -282,7 +241,7 @@ def run(reference: str, name: str) -> int:
         if not isinstance(launched, herdr.ForkLaunched):
             raise ValueError(f"{name}: cannot prove the fork terminal")
         try:
-            native = _admit_clone(name, source, client, launched, prepared, environment, home, profile)
+            native = _admit_clone(name, source, client, launched, prepared, environment, home)
         except _AdmissionUnconfirmed as error:
             raise ValueError(str(error)) from error
     print(f"{name}: cloned {source.name} as {native} in pane {launched.pane}")

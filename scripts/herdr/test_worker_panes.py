@@ -3961,6 +3961,8 @@ class WorkerPaneTests(StaffTestCase):
                 (["resume", "id", "--model", "gpt-6.1-sol", "-c", 'model_reasoning_effort="xhigh"', "-c", 'service_tier="flex"'],
                  models_registry.LaunchSettings("codex", "gpt-6.1-sol", "xhigh", "flex")),
                 (["--resume", "id", "--model", "opus", "--effort", "max"], models_registry.LaunchSettings("codex", "opus", "max", "")),
+                (["resume", "id", "-mgpt-6.2-sol", "-cmodel_reasoning_effort=medium"],
+                 models_registry.LaunchSettings("codex", "gpt-6.2-sol", "medium", "")),
                 (["resume", "id"], configured)):
             with self.subTest(arguments=arguments):
                 self.assertEqual(worker_panes.kept_settings(configured, arguments), expected)

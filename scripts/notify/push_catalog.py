@@ -50,9 +50,9 @@ def regional_read_refusal(read: str, regions: list[str]) -> str:
 
 
 def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
-    """Group the refused regions by read name."""
-    if given.keys() != {"failures"}:
-        raise ValueError("aws.snapshot_failed: supply only failures")
+    """Group the refused reads and add the link when available."""
+    if "failures" not in given or given.keys() - {"failures", "for_you_url"}:
+        raise ValueError("aws.snapshot_failed: supply failures and the For you URL when available")
     records = cast(object, json.loads(given["failures"]))
     if not isinstance(records, list) or not records:
         raise ValueError("aws.snapshot_failed: supply at least one refused read")
@@ -75,8 +75,9 @@ def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
         read_summary = f"{len(reads)} reads"
         sentences = " ".join(regional_read_refusal(read, regions) for read, regions in regions_by_read.items())
         consequence = "After 2 hours without the reads, test runs on AWS can pick a region that costs more."
-    return TemplateValues({"read_summary": read_summary, "refusals": sentences, "consequence": consequence},
-                          dict(given))
+    url = given.get("for_you_url", "").strip()
+    return TemplateValues({"read_summary": read_summary, "refusals": sentences, "consequence": consequence,
+                           "for_you_line": f"\nFor you: {url}" if url else ""}, dict(given))
 
 
 RESTART_FAILED_TEXT_ID = "shutdown.restart_failed"
@@ -106,6 +107,17 @@ def restart_failed_values(given: dict[str, str]) -> TemplateValues:
     command = [*target, "--", reference] if reference.startswith("-") else [reference, *target]
     return TemplateValues({"session": title_session, "account": title_account,
                            "resume_arguments": shlex.join(command)}, dict(given))
+
+
+def account_roles_values(given: dict[str, str]) -> TemplateValues:
+    """Show the account with its roles as the Accounts page names them, such as claude4 (units, producers)."""
+    missing = sorted({"account", "roles"} - given.keys())
+    if missing:
+        raise ValueError(f"missing values {missing}")
+    displayed = {field: value for field, value in given.items() if field != "roles"}
+    if given["roles"]:
+        displayed["account"] = f"{given['account']} ({given['roles']})"
+    return TemplateValues(displayed, dict(given))
 
 
 def hide_sender_values(given: dict[str, str], *, hidden: tuple[str, ...]) -> TemplateValues:
@@ -314,12 +326,14 @@ ENTRIES = (
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
     PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
         ActionTemplate("Do the step under For you on the console."),
-        "{refusals} The step adds the permission. {consequence}",
+        "{refusals} The step adds the permission. {consequence}{for_you_line}",
         (PushExample("permission", {
-            "failures": json.dumps([{"region": "us-east-2", "read": "price"}])}),
+            "failures": json.dumps([{"region": "us-east-2", "read": "price"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"}),
          PushExample("regional_permissions", {
             "failures": json.dumps([{"region": "us-east-2", "read": "price"},
-                                    {"region": "us-west-2", "read": "Standard quota"}])})),
+                                    {"region": "us-west-2", "read": "Standard quota"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"})),
         purpose="AWS denied a regional read that the gate deployment can repair.",
         expand_values=snapshot_failure_values),
     PushText("nightly.assigned", "sdlc", "note", "Nightly check {outcome}", NoActionNeeded(),
@@ -411,16 +425,20 @@ ENTRIES = (
         purpose="A session resume failed and needs a retry.",
         expand_values=restart_failed_values),
     PushText("quota.claude_next_move", "quota_alert", "note", "{account} has {remaining} left with no move",
-        ActionTemplate("In the natedev session, type /agents move <group> <account>."),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("uncovered_low", {"account": "claude3", "remaining": "2%"}),
-         PushExample("uncovered_empty", {"account": "claude4", "remaining": "0%"})),
-        purpose="A Claude account runs low, and no move is set up for it."),
+        (PushExample("uncovered_low", {"account": "claude3", "roles": "units", "remaining": "2%"}),
+         PushExample("uncovered_empty", {"account": "claude4", "roles": "units", "remaining": "0%"})),
+        purpose="A Claude account runs low, and no move is set up for it.",
+        expand_values=account_roles_values),
     PushText("quota.claude_expiry", "quota_alert", "note", "{account} runs out {empty_at}",
-        ActionTemplate("In the natedev session, type /agents move <role> <account>"),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("forecast", {"account": "claude3", "empty_at": "Sun 11-22 07:00 EST"}),),
-        purpose="A Claude account is expected to run out soon and has no scheduled move."),
+        (PushExample("forecast", {"account": "claude1", "roles": "units", "empty_at": "Mon 18:59"}),
+         PushExample("today", {"account": "claude4", "roles": "units", "empty_at": "18:59"}),
+         PushExample("two_roles", {"account": "claude4", "roles": "units, producers", "empty_at": "18:59"})),
+        purpose="A Claude account is expected to run out soon and has no scheduled move.",
+        expand_values=account_roles_values),
     PushText("quota.token_expiry", "quota_alert", "note", "{token} expires {date}",
         ActionTemplate("Read the Accounts page."),
         "",

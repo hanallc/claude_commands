@@ -781,6 +781,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                     else the_list.NoScheduledAssigneeCopy.ABSENT)
 
             def save(claim_number: Callable[[int], None]) -> str:
+                new_item_dialog.log_page_send(request.page, request.request_id.value)
                 return filing.save(new_item_draft_id=draft, assignee_copy=copy, before_save=claim_number).id
 
             yield claim, save

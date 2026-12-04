@@ -1085,7 +1085,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         identity = fixture_runtime_id("registered-producer")
         _ = fixture_member("producer", name="producer", runtime_id=identity)
         registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"},
-                                                              "producers": {"producer": "claude:opus:high"}})
+                                                              "producer_defaults": {"model": "claude:opus:high"}})
         for explicit, expected in (((), ["--autocompact", "300000"]),
                                    (("--autocompact", "auto"), ["--autocompact", "auto"]),
                                    (("--autocompact=200000",), ["--autocompact=200000"])):

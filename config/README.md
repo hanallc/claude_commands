@@ -102,6 +102,19 @@ the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
 
+`readers` in `config/live_settings.conf` lists the jobs to start for each config file.
+Each entry pairs a file stem with a reader name, as in `accounts:quota`.
+`/tune` starts each reader after it writes the value on natedev.
+Main synchronization, publish setup and promotion record the changed file stems before they move the live checkout.
+They start the readers after the checkout move and the restoration of waiting rows.
+On Linux, each reader runs in a transient systemd user service.
+On macOS, each reader runs in a detached process.
+The journal records pending readers by config stem, so a rebase preserves failed starts.
+Main synchronization retries those readers even when the checkout is current.
+The `aws-page` reader publishes the AWS page from saved readings and live settings.
+Each successful regional Spot reading saves the requested instance types, including types with no offers.
+The `builds-report` reader requests a refresh on the next Builds feed cycle.
+
 ## Checks
 
 `scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
@@ -712,6 +725,20 @@ The configured platform selects the mirror layout.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
+`build_admission.conf` controls run limits through `max_runs.natedev.<repo>`, `gpu_test_slots`, and `cloud_gate_slots`.
+`max_runs.exempt_unit` names the unit that can exceed a positive repository limit.
+Mac routing uses `offload` in `mac_test.conf`. AWS routing uses `enabled` in `cloud_gate.conf` and `hana_aws.conf`.
+The machine watcher already reads `enabled.hana-aws`.
+Until routing uses the new keys, change `enabled.hana-aws` and `enabled` in `hana_aws.conf` together.
+
+The lane keys take effect when placement, launch, page, and provider readers move to the new keys.
+After that move, `enabled.<target>` controls new work on each target.
+`lanes.<target>.<repo>` sets the lane count for one repository on one target.
+A count of `0` or a missing lane closes the lane. A positive count limits concurrent runs.
+`unlimited` removes the lane limit. The `mac`, `mac-linux`, and `hana-aws` targets accept only `0` or `1`.
+`lanes.natedev.hana.gpu_tests` sets the separate count for Hana GPU tests on natedev.
+`lanes.exempt_unit` names the unit that can exceed a positive cap. Its runs count toward the cap.
+
 `gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
 The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
@@ -1015,7 +1042,7 @@ With `enabled=off`, gate jobs and targeted tests without a placement assignment 
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
 `hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
-`cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
 The list can include other regions that the account policy permits.

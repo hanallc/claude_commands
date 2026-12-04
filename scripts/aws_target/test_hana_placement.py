@@ -767,7 +767,8 @@ class HanaGpuPlacementTests(CostFixture):
         _ = self.gpu_settings.write_text(settings.replace('hana_gpu_route_enabled=on', 'hana_gpu_route_enabled=off'))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
-    def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
+    def run_fake_gpu(self, code: int | str | TypeError, *, error_after_service: bool = False,
+                     confirm_cleanup: bool = True, refuse_start: bool = False,
                      report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,
                      daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT, requests: list[object] | None = None,
                      kind: str = 'test', command: tuple[str, ...] = command
@@ -783,6 +784,7 @@ class HanaGpuPlacementTests(CostFixture):
                                                       claim_id, self.assignment.episode, self.assignment.attempt)
         reports: list[wire.ExecutionReport] = []
         result = self.root / 'gpu-result'
+        sidecar = self.root / 'gpu-progress.json'
         stdout, stderr = StringIO(), StringIO()
         real_run = gpu_size_trial.run_nextest
         real_unlink = Path.unlink
@@ -796,6 +798,7 @@ class HanaGpuPlacementTests(CostFixture):
         def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuRequest, *,
                 launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
             self.assertEqual((repo, commit, launch.trial), (self.root, 'captured', claim_id))
+            self.assertEqual(launch.sidecar, sidecar)
             if requests is not None:
                 requests.append(request)
             if refuse_start:
@@ -811,12 +814,15 @@ class HanaGpuPlacementTests(CostFixture):
                     return real_run(repo, commit, request, launch=launch)
             launch.before_service()
             self.assertFalse(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
-            gpu_size_trial.confirm_assigned_gpu_service(claim_id)
-            self.assertTrue(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
-            if confirm_cleanup:
-                receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
-                receipt.parent.mkdir(parents=True)
-                _ = receipt.write_text(json.dumps({'trial': claim_id}))
+            if not isinstance(code, TypeError) or error_after_service:
+                gpu_size_trial.confirm_assigned_gpu_service(claim_id)
+                self.assertTrue(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
+                if confirm_cleanup:
+                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
+                    receipt.parent.mkdir(parents=True)
+                    _ = receipt.write_text(json.dumps({'trial': claim_id}))
+            if isinstance(code, TypeError):
+                raise code
             if isinstance(code, str):
                 raise ValueError(code)
             return gpu_size_trial.HanaGpuNextestResult('cloud-attempt', commit, 'tree', code, 'output\n', 'diagnostics\n')
@@ -839,7 +845,7 @@ class HanaGpuPlacementTests(CostFixture):
                 mock.patch.object(gpu_size_trial, 'run_nextest', new=run),
                 mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
                 mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(
-                    self.assignment, reference)),
+                    self.assignment, reference, str(sidecar))),
                 mock.patch.object(admission_client, 'report_execution', new=report),
                 mock.patch.object(Path, 'unlink', new=unlink),
                 redirect_stdout(stdout), redirect_stderr(stderr)):
@@ -887,6 +893,50 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertIn('Hana final cannot use --box-type', stderr)
                 self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
                 self.assertEqual(report.path, placement.DispatchPathSettled())
+        cpu_command = ('env', 'HANA_GPU_TEST_MODE=none', *self.command, '-E', 'not (group(=gpu) | group(/^gpu-/))')
+        requests.clear()
+        status, stdout, stderr, report = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', ''),
+                                                          command=cpu_command, requests=requests)
+        self.assertEqual((status, stdout, requests), (75, '', []))
+        self.assertIn('--box-type g6.2xlarge is not a granted Hana GPU type (c7a.4xlarge)', stderr)
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+        self.assertEqual(report.path, placement.DispatchPathSettled())
+
+    def test_nextest_mode_selects_the_granted_spot_types(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        with self.gpu_settings.open('a') as config:
+            _ = config.write('hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.24,"g6.2xlarge":0.29}\n'
+                             + '# range: 0.01..6\ngpu_size_trial_limit_usd=6\n'
+                             + '# whole: 10..120\nhana_gpu_lifetime_minutes=90\n')
+        for mode, types in (('none', ('c7a.4xlarge',)), ('only', ('g4dn.2xlarge', 'g6.2xlarge'))):
+            with self.subTest(mode=mode):
+                exclusion = ('-E', 'not (group(=gpu) | group(/^gpu-/))') if mode == 'none' else ()
+                command = ('env', f'HANA_GPU_TEST_MODE={mode}', *self.command, *exclusion)
+                grants = self.grants.read_text()
+                key = 'instance_types' if mode == 'none' else 'gpu_instance_types'
+                _ = self.grants.write_text(json.dumps({key: list(types)}))
+                self.assertEqual(self.candidate(command=command).eligibility, placement.AllowedHost())
+                requests: list[object] = []
+                pin = gate_pin('c7a.4xlarge', '') if mode == 'none' else NO_PIN
+                status, _, stderr, _ = self.run_fake_gpu(0, requests=requests, command=command, pin=pin)
+                self.assertEqual(status, 0, stderr)
+                request, = requests
+                self.assertIsInstance(request, gpu_size_trial.HanaGpuRequest)
+                assert isinstance(request, gpu_size_trial.HanaGpuRequest)
+                self.assertEqual(request.instance_types, types)
+                self.assertEqual(request.fields()['gpu_test_mode'], mode)
+                self.assertEqual(request.arguments, (*self.command[3:], *exclusion))
+                self.assertEqual(gpu_size_trial.nextest_request({'hana_nextest': request.fields()}), request)
+                caps = {'c7a.4xlarge': Decimal('0.25')} if mode == 'none' else {
+                    'g4dn.2xlarge': Decimal('0.24'), 'g6.2xlarge': Decimal('0.29')}
+                self.assertEqual(gpu_size_trial.hana_nextest_limits(request).spot_max_usd_per_hour, caps)
+                claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
+                with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
+                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim)
+                    receipt.unlink()
+                    receipt.parent.rmdir()
+                _ = self.grants.write_text(grants)
 
     def test_a_cargo_kind_sends_its_judgment_to_a_standard_spot_box(self) -> None:
         from scripts.aws_target import gpu_size_trial
@@ -950,6 +1000,30 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertIn('Spot capacity unavailable', stderr)
         self.assertEqual(report.outcome, placement.AttemptDeclined('Spot capacity unavailable'))
         self.assertEqual(report.path, placement.DispatchPathSettled())
+
+    def test_capacity_taken_after_assignment_returns_to_the_gpu_wait(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+        from scripts.direct.runner_result import UsableRunnerResult, read_result
+
+        owner = self.assignment.owner
+        scope = self.assignment.destination.scope
+        held = claim_state.HeldClaim(scope, self.root / 'other.json', {
+            'claim_id': 'other', 'episode': 'other', 'attempt': 'other', 'submitting_session': 'other',
+            'pid': owner.pid, 'proc_start': owner.start_time, 'what': 'other',
+            'worktree': str(self.root), 'since': '2026-01-01T00:00:00Z',
+        })
+        with (mock.patch.object(gpu_size_trial, 'live_gpu_claims', return_value=(held,)),
+                mock.patch.object(adapter, 'gpu_claim_limit', return_value=1)):
+            status, _, stderr, report = self.run_fake_gpu(0)
+        reason = placement.HANA_GPU_RUN_LIMIT_WAIT
+        self.assertIn(reason, stderr)
+        self.assertEqual(report.outcome, placement.PrelaunchRefused(reason))
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+        self.assertEqual(report.path, placement.DispatchPathSettled())
+        self.assertEqual(placement.retry_decision(self.assignment.destination, reason, 0, 2), placement.RetryAt(0))
+        result = read_result(self.root / 'gpu-result', status, False)
+        assert isinstance(result, UsableRunnerResult)
+        self.assertEqual((result.word, result.reason), ('declined', 'busy'))
 
     def test_retains_capacity_when_cleanup_has_no_confirmation(self) -> None:
         status, stdout, _, report = self.run_fake_gpu('The GPU service ended', confirm_cleanup=False)
@@ -1066,11 +1140,13 @@ class HanaGpuPlacementTests(CostFixture):
                         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
 
     def test_refused_service_start_releases_its_slot(self) -> None:
+        from scripts.aws_target import gpu_size_trial
         from scripts.direct.runner_result import UsableRunnerResult, read_result
 
         for refuse_release, expected in (
             (False, placement.DispatchPathSettled()),
-            (True, placement.DispatchPathPending('The Hana GPU claim release remains pending')),
+            (True, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim')),
         ):
             with self.subTest(refuse_release=refuse_release):
                 self.assignment = replace(self.assignment, attempt=f'refusal-{refuse_release}')
@@ -1085,12 +1161,64 @@ class HanaGpuPlacementTests(CostFixture):
                 result = read_result(self.root / 'gpu-result', status, False)
                 assert isinstance(result, UsableRunnerResult)
                 self.assertEqual((result.word, result.reason), ('hana_command_admission_refused', reason))
+                if refuse_release:
+                    mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
+
+        with self.subTest(case='unexpected error'), mock.patch.object(adapter, 'gpu_claim_limit', return_value=1):
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            self.assignment = replace(self.assignment, attempt='unexpected-error')
+            error = TypeError('fixture nextest error')
+            with self.assertRaises(TypeError) as raised:
+                _ = self.run_fake_gpu(error)
+            self.assertIs(raised.exception, error)
+            self.assertFalse(path.exists())
+
+            self.assignment = replace(self.assignment, attempt='after-unexpected-error')
+            status, _, _, report = self.run_fake_gpu(0)
+            self.assertEqual(status, 0)
+            self.assertEqual(report.path, placement.DispatchPathSettled())
+
+        with (self.subTest(case='unexpected error with failed cleanup check'),
+                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                    side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
+            self.assignment = replace(self.assignment, attempt='failed-cleanup-check')
+            claim_id = placement.assigned_claim_reference(self.assignment).claim_id
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            error = TypeError('fixture nextest error after service start')
+            with self.assertRaises(TypeError) as raised:
+                _ = self.run_fake_gpu(error, error_after_service=True, confirm_cleanup=False)
+            self.assertIs(raised.exception, error)
+            check_cleanup.assert_called_once_with(claim_id)
+            self.assertTrue(path.is_file())
+            self.assertTrue(adapter.gpu_claim_pending('hana-gpu', claim_id))
+            path.unlink()
+
+        with (self.subTest(case='completed step with failed cleanup check'),
+                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                    side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
+            self.assignment = replace(self.assignment, attempt='completed-with-failed-cleanup-check')
+            claim_id = placement.assigned_claim_reference(self.assignment).claim_id
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            status, _, _, report = self.run_fake_gpu(0, confirm_cleanup=False)
+            self.assertEqual(status, 0)
+            check_cleanup.assert_called_once_with(claim_id)
+            self.assertTrue(path.is_file())
+            self.assertEqual(report.path, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: RecursionError: fixture cleanup check error'))
 
     def test_pending_claim_release_preserves_the_test_verdict_and_output(self) -> None:
-        status, stdout, stderr, report = self.run_fake_gpu(100, refuse_release=True)
-        self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
-        self.assertEqual(report.outcome, placement.AttemptCompleted(100))
-        self.assertEqual(report.path, placement.DispatchPathPending('The Hana GPU claim release remains pending'))
+        for refuse_release, reason in (
+            (False, 'The Hana GPU claim release remains pending'),
+            (True, 'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim'),
+        ):
+            with self.subTest(refuse_release=refuse_release):
+                self.assignment = replace(self.assignment, attempt=f'pending-release-{refuse_release}')
+                status, stdout, stderr, report = self.run_fake_gpu(100,
+                    refuse_release=refuse_release, confirm_cleanup=refuse_release)
+                self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
+                self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+                self.assertEqual(report.path, placement.DispatchPathPending(reason))
+                mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
 
     def test_queue_outage_preserves_the_test_verdict_and_output(self) -> None:
         status, stdout, stderr, report = self.run_fake_gpu(100, report_unavailable=True)

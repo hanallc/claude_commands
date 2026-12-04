@@ -24,6 +24,7 @@ from contextlib import ExitStack, nullcontext, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
@@ -332,13 +333,43 @@ def probe_target(target: SshTarget) -> TargetState:
     return target_state(target)
 
 
+class GuestSlotStatusReader(Protocol):
+    def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
+
+
+def guest_slot_status(state: TargetState,
+                      labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
+    """Show the guest slot from the queue state, even when its claim file is gone."""
+    from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
+    from scripts.buildlog import store
+
+    reader = cast(GuestSlotStatusReader, cast(object, import_module("scripts.build_queue.admission_service")))
+    try:
+        slots = reader.saved_guest_slots(store.root() / "admission")
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as error:
+        if isinstance(state, Free):
+            return format_state("mac-linux", StateUnreadable(str(error)))
+        return ""
+    if not slots:
+        return ""
+    line = "mac-linux: busy"
+    for started_at, name in sorted(slots):
+        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    if isinstance(state, (Unreachable, StateUnreadable)):
+        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+    return line + kept_claims_suffix(state.kept_claims, labels)
+
+
 def command_status(probe: bool = False) -> int:
 
 
-    from scripts.buildlog import mac_idle
+    from scripts.buildlog import mac_idle, mac_idle_alert
     from scripts.lib.user_zone import user_zone
+    from scripts.mac_test import eligibility
     from scripts.message import roster
-    from scripts.build_targets.targets import Free, Held, HolderSession, Running
+    from scripts.build_targets.targets import Free, Held, HolderSession, Running, utc_now
 
     try:
         targets = read_targets()
@@ -364,11 +395,25 @@ def command_status(probe: bool = False) -> int:
     except Exception:
         identities = {}
     labels = {state: identities[session_id] for state, session_id in holders.items() if session_id in identities}
-    alert = mac_idle.view_alert_line(time.time(), user_zone())
+    zone = user_zone()
+    alert = mac_idle.view_alert_line(time.time(), zone)
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
-        print(format_state(name, state, labels))
+        guest = guest_slot_status(state, labels) if name == "mac-linux" else ""
+        if guest:
+            print(guest)
+            continue
+        backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
+                   if name == "mac" else eligibility.NO_MIRROR_BUSY_BACKOFF)
+        if isinstance(backoff, eligibility.NoMirrorBusyBackoff):
+            print(format_state(name, state, labels))
+        else:
+            busy = mac_idle_alert.mirror_busy_text(backoff.repository, backoff.until, zone)
+            if isinstance(state, Free):
+                print(f"{name}: {busy}" + kept_claims_suffix(state.kept_claims, labels))
+            else:
+                print(format_state(name, state, labels) + f" · {busy}")
     return 0
 
 
@@ -1181,6 +1226,14 @@ def published_wait_identity(path: str, session: SubmittingSession) -> claim_stat
     return claim_state.ClaimIdentity(claim_id, episode, attempt)
 
 
+def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) -> bool:
+    from scripts.mac_test import mac_test
+
+    current = mac_test.read_run(path)
+    return (isinstance(current, dict) and "cleanup_previous_pid" in current
+            and mac_test.same_cleanup_claim(current, record))
+
+
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
@@ -1208,7 +1261,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         config = eligibility.read_connection_settings(target.settings)
     except conf.Unusable as error:
         print(f"build targets: {target.name}: cleanup settings unavailable: {error}", file=sys.stderr)
-        return
+        config = None
     owner = mac_test.CliArguments()
     owner.pid = args.pid
     for claim in claims:
@@ -1231,35 +1284,46 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
             lease = copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(mirror.name),
                 record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
+        release = mac_test.CliArguments()
+        release.pid = args.pid
+        release.claim_id = record["claim_id"]
+        release.episode = record["episode"]
+        release.attempt = record["attempt"]
+        release.settings = str(target.settings)
+        return_claim = ("cleanup_previous_pid" in record and record["pid"] == args.pid
+                        and record["proc_start"] == start.start)
         with ExitStack() as cleanup:
             try:
-                cleanup.enter_context(lease)
-            except copies.BusyRemoteMirror:
-                continue
-            except (OSError, conf.Unusable, copies.CopyError) as error:
-                print(f"build targets: {target.name}: cleanup lease unavailable: {error}", file=sys.stderr)
-                continue
-            try:
+                if config is None:
+                    continue
+                try:
+                    cleanup.enter_context(lease)
+                except copies.BusyRemoteMirror:
+                    continue
+                except (OSError, conf.Unusable, copies.CopyError) as error:
+                    print(f"build targets: {target.name}: cleanup lease unavailable: {error}", file=sys.stderr)
+                    continue
                 with mac_test.locked(paths.lock):
                     if mac_test.read_run(claim.path) != record:
                         continue
                     attempt = mac_test.take_over_kept_claim(owner, claim, record, session=session)
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
+                    return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
                     saved_folder=saved_folder)
                 if isinstance(checked, offload.LeftoversEnded):
-                    release = mac_test.CliArguments()
-                    release.pid = args.pid
-                    release.claim_id = record["claim_id"]
-                    release.episode = record["episode"]
-                    release.attempt = record["attempt"]
-                    release.settings = str(target.settings)
-                    _ = mac_test.command_release(release, paths)
+                    return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
-                continue
-            except (conf.Unusable, copies.CopyError) as error:
-                print(f"build targets: {target.name}: cleanup settings unavailable: {error}", file=sys.stderr)
+                pass
+            except (OSError, conf.Unusable, copies.CopyError) as error:
+                print(f"build targets: {target.name}: cleanup unavailable: {error}", file=sys.stderr)
+            finally:
+                if return_claim and _still_owns_cleanup_claim(claim.path, record):
+                    with redirect_stdout(io.StringIO()):
+                        status = mac_test.command_give_back(release, paths)
+                    if status != 0 and _still_owns_cleanup_claim(claim.path, record):
+                        raise OSError(f"{target.name}: could not return kept claim {release.claim_id}")
 
 
 def publish_wait_reservation(args: CliArguments, target: SshTarget,

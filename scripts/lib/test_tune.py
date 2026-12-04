@@ -4,13 +4,14 @@ from __future__ import annotations
 from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
+import platform
 from pathlib import Path
 import fcntl
 import shlex
 import subprocess
 import sys
 import time
-from typing import override
+from typing import cast, override
 import unittest
 from unittest import mock
 
@@ -690,15 +691,45 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount=4", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
 
-    def test_the_readers_of_a_changed_file_start_at_once_in_their_own_session(self) -> None:
+    def test_the_readers_of_a_changed_file_start_in_transient_user_services(self) -> None:
         repo = self.repository
-        _ = (repo.config.parent / "live_settings.conf").write_text("readers=example:quota other:notes\n")
-        with mock.patch.dict(os.environ, repo.env, clear=True), mock.patch.object(subprocess, "Popen") as started:
-            self.assertEqual(live_settings.start_readers("example"), ["started now: the quota pass"])
-            self.assertEqual(live_settings.start_readers("missing"), [])
-        self.assertEqual(started.call_count, 1)
-        self.assertEqual(started.call_args.args[0][-2:], ["--now", "quota"])
-        self.assertTrue(started.call_args.kwargs["start_new_session"])
+        scripts = Path(live_settings.__file__).resolve().parents[1]
+        registry = (scripts.parent / "config/live_settings.conf").read_text()
+        _ = (repo.config.parent / "live_settings.conf").write_text(registry.replace("readers=", "readers=example:quota other:notes "))
+        notes = (str(scripts / "maintenance/agent_notes_job.py"), "--now", "quota")
+        aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet")
+        builds = (str(scripts / "build_queue/memory_feed.py"), "refresh-report")
+        for system, stems, commands, lines in (
+            ("Linux", ("example",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("missing",), (), []),
+            ("Linux", ("accounts",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("cloud_gate",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("cloud_gate", "aws_target", "accounts"), (notes, aws, builds),
+             ["started now: the quota pass", "started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("console",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("user_zone",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("aws_target",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("build_steps",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Darwin", ("user_zone",), (aws,), ["started now: the AWS page"]),
+        ):
+            with (self.subTest(system=system, stems=stems), mock.patch.dict(os.environ, repo.env, clear=True),
+                  mock.patch.object(platform, "system", return_value=system),
+                  mock.patch.object(subprocess, "Popen") as child,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as started):
+                self.assertEqual(live_settings.start_readers(*stems), lines)
+                if system == "Darwin":
+                    started.assert_not_called()
+                    child.assert_called_once_with([str(scripts / "lib/py"), *aws], start_new_session=True,
+                                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)
+                    continue
+                child.assert_not_called()
+                self.assertEqual(started.call_count, len(commands))
+                for call, command in zip(started.call_args_list, commands, strict=True):
+                    argv = cast(list[str], call.args[0])
+                    self.assertEqual(argv[:5], ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec"])
+                    self.assertEqual(argv[argv.index("--") + 1:], [str(scripts / "lib/py"), *command])
+                    self.assertNotIn("--wait", argv)
 
     def test_a_change_starts_the_readers_of_its_file(self) -> None:
         with mock.patch.dict(os.environ, self.repository.env, clear=True), \

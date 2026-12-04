@@ -52,6 +52,7 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.build_queue.queue_fixture import QueueFixture, write_memory_config
 from scripts.build_queue.test_snapshot_codec import service_snapshot
+from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, commit_config_fixture, config_environment, write_config_fixture, write_pressure_reading
 
 WAIT = wait_reply(records.NeedsMemory(), 1, "head", "free memory")
@@ -93,6 +94,128 @@ def setUpModule() -> None:
 
 
 class ClientTests(unittest.TestCase):
+    def test_a_resource_wait_updates_the_terminal_when_the_aws_count_changes_or_clears(self) -> None:
+        with (mock.patch.dict(sys.modules, {"scripts.build_queue.limits_view": None}),
+              redirect_stderr(io.StringIO()) as terminal,
+              mock.patch.object(terminal, "isatty", return_value=True)):
+            output = client.WaitOutput(local_reason="")
+            wait = wire.PlacementResourceWait("natedev", "blocked", aws_gate_refusal=records.AwsGateLimitReached(8, 8))
+            output.resource_wait(wait)
+            output.resource_wait(replace(wait, aws_gate_refusal=records.AwsGateLimitReached(9, 8)))
+            output.resource_wait(replace(wait, aws_gate_refusal=records.NoAwsGateRefusal()))
+        self.assertEqual(terminal.getvalue().split("\r\x1b[K"), [
+            "",
+            "waiting for natedev: blocked; AWS claude_commands: 8 of 8",
+            "waiting for natedev: blocked; AWS claude_commands: 9 of 8",
+            "waiting for natedev: blocked",
+        ])
+
+    def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
+        for left in (False, True):
+            with self.subTest(left=left), redirect_stderr(io.StringIO()) as terminal, \
+                    mock.patch.object(terminal, "isatty", return_value=True):
+                output = client.WaitOutput(local_reason="")
+                output.resource_wait(wire.PlacementResourceWait("mac", "busy"))
+                self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy")
+                output.finished(left=left)
+                output.finished(left=left)
+                self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy\n")
+
+    def test_placement_refusal_starts_on_a_new_terminal_line(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            refusal = wire.Refused("placement refused by the fixture")
+            transport = self.use_transport(fixture, Exchange(reply_bytes(busy)), Exchange(reply_bytes(refusal)))
+            arguments = ["place-step", "--pid", str(request.owner.pid), "--episode", request.episode,
+                "--since", str(request.since), "--repo-root", str(fixture.root),
+                "--assignment-file", str(fixture.root / "assignment.json"), "--", "cargo", "nextest", "run"]
+            with (mock.patch.object(client, "placement_constraint_builder",
+                                    return_value=mock.Mock(return_value=request.constraints)),
+                  mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                      request.profile, step_estimator.ReusableEstimate())),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertEqual(client.main(arguments), 2)
+            self.assertEqual(len(transport.requests), 2)
+            self.assertEqual(terminal.getvalue().split("\n"), [
+                "\r\x1b[Kwaiting for mac: busy",
+                refusal.reason,
+                f"admission service unavailable: {refusal.reason}; step refused",
+                "",
+            ])
+
+    def test_placement_outage_starts_on_a_new_terminal_line(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=1, unreachable_limit_seconds=5)
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            reason = "fixture dispatch refusal"
+            refusal = wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
+                placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason)
+            transport = self.use_transport(fixture, Exchange(reply_bytes(busy)),
+                Exchange(connect_error=FileNotFoundError()), Exchange(reply_bytes(refusal)))
+            with (mock.patch.object(shell_place, "time", fixture.clock),
+                  mock.patch.object(client, "cancel_placement"),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertEqual(shell_place.wait_for_placement(request, reason), refusal)
+            self.assertEqual(len(transport.attempts), 3)
+            self.assertEqual(terminal.getvalue().split("\n"), [
+                "\r\x1b[Kwaiting for mac: busy",
+                "build queue not reachable; trying for 5 s",
+                "admission service unavailable: no socket; waiting again",
+                "queue reached again",
+                "",
+            ])
+
+    def test_placement_terminal_closes_before_other_output(self) -> None:
+        data = io.BytesIO()
+        with (io.TextIOWrapper(data, encoding="utf-8", write_through=True) as terminal,
+              redirect_stderr(terminal), redirect_stdout(terminal),
+              mock.patch.object(terminal, "isatty", return_value=True)):
+            output = client.WaitOutput()
+            with output.placement_wait():
+                output.status("first status")
+                _ = sys.stderr.write("")
+                output.status("updated status")
+                print("stdout notice")
+                output.status("next status")
+                _ = sys.stderr.writelines(["stderr notice\n"])
+                output.status("last status")
+                _ = sys.stdout.buffer.write(b"binary notice\n")
+            self.assertIs(sys.stdout, terminal)
+            self.assertIs(sys.stderr, terminal)
+            self.assertEqual(data.getvalue().split(b"\n"), [
+                b"\r\x1b[Kfirst status\r\x1b[Kupdated status",
+                b"stdout notice",
+                b"\r\x1b[Knext status",
+                b"stderr notice",
+                b"\r\x1b[Klast status",
+                b"binary notice",
+                b"",
+            ])
+
+    def test_placement_terminal_closes_before_fileno_returns(self) -> None:
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as terminal,
+              redirect_stderr(terminal), redirect_stdout(terminal),
+              mock.patch.object(terminal, "isatty", return_value=True)):
+            output = client.WaitOutput()
+            with output.placement_wait():
+                output.status("first status")
+                _ = os.write(sys.stderr.fileno(), b"stderr notice\n")
+                output.status("second status")
+                _ = os.write(sys.stdout.buffer.fileno(), b"binary notice\n")
+            _ = terminal.seek(0)
+            self.assertEqual(terminal.read(), "\r\x1b[Kfirst status\nstderr notice\n\r\x1b[Ksecond status\nbinary notice\n")
+
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
         for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):
@@ -404,7 +527,7 @@ print("placement image", flush=True)
                     waiting = replace(WAIT, position=2, text="behind #1", snapshot=snapshot)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(waiting)
-                    expected = (f"reason: behind #1 · head {name} needs 2.0 GiB"
+                    expected = (f"reason: behind {name}, which waits for free memory"
                                 if isinstance(order, records.HeldBehindHead) else f"reason: behind {name}")
                     self.assertIn(expected, output.getvalue().split("; "))
             with self.subTest(head_label=label):
@@ -435,7 +558,7 @@ print("placement image", flush=True)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(decoded)
                     reason, = [part for part in output.getvalue().split("; ") if part.startswith("reason: ")]
-                    self.assertEqual(reason, f"reason: behind #1 · head {label} needs 2.0 GiB")
+                    self.assertEqual(reason, f"reason: behind {label}, which waits for free memory")
 
     def test_wait_lines_name_the_head_and_identify_the_current_build(self) -> None:
         for position, label, expected, reason in (
@@ -445,7 +568,7 @@ print("placement image", flush=True)
             (2, "42: test", "head 42: test needs 12.3 GiB", ""),
             (1, "hana CI · hana-linux-2: test", "this build is the queue head", ""),
             (1, "hana: test", "this build is the queue head", "it edits the merged checkout"),
-            (3, "first: nextest", "behind #2 · compiler: nextest", ""),
+            (3, "first: nextest", "behind compiler: nextest, which waits for another step just started", ""),
         ):
             with self.subTest(position=position, label=label), AdmissionFixture() as fixture:
                 waiting = replace(WAIT, position=position, head=label,
@@ -460,7 +583,9 @@ print("placement image", flush=True)
                     follower = fixture.request(need=GIB)
                     _ = fixture.server.handle_request(follower)
                     fixture.free(15 * GIB)
-                    _ = fixture.run_pass()
+                    next_start = records.NextStartAt(fixture.clock.now() + 10)
+                    with mock.patch.object(gate, "start_spacing_after", return_value=next_start):
+                        _ = fixture.run_pass()
                     self.assertIn(first.episode, fixture.server.reservations)
                     reply = fixture.server.waiters[follower.episode].last_reply
                     assert isinstance(reply, wire.Wait)

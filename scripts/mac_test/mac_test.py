@@ -308,6 +308,7 @@ class ActivityCheckFailed:
 
 
 MacActivity = MacActive | MacIdle | ActivityCheckFailed
+MAC_WORK_OBSERVATIONS = "work-observations.json"
 
 
 @dataclass(frozen=True)
@@ -1747,19 +1748,44 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
     if paths.platform == "linux":
         # The Linux controller must confirm remote cleanup before claim removal.
         return True
-    activity: dict[str, MacActivity] = {}
+    activity: dict[str, tuple[float, MacActivity]] = {}
     traffic: dict[str, transfer_bytes.TransferLedger] = {}
     for claim in claims:
         host = claim_host(claim.record, config)
         if host not in activity:
             traffic[host] = transfer_bytes.TransferLedger()
             with transfer_bytes.measure_transfers(traffic[host]):
-                activity[host] = check_mac_activity(config, host)
+                started = utc_now().timestamp()
+                activity[host] = (started, check_mac_activity(config, host))
     now = utc_now()
+    work_path = paths.directory / MAC_WORK_OBSERVATIONS
+    previous_work: dict[str, object] = {}
+    if any(isinstance(answer, ActivityCheckFailed) for _, answer in activity.values()):
+        try:
+            previous_work = read_json_object(work_path) or {}
+        except StateReadError:
+            pass
+    work: dict[str, object] = {}
     for claim in claims:
         host = claim_host(claim.record, config)
+        started, answer = activity[host]
+        key = claim_state.pending_start_key(claim_state.claim_identity(claim.record))
+        if isinstance(answer, MacActive) and answer.work > 0:
+            work[key] = {"host": host, "observed_at": started}
+        elif isinstance(answer, ActivityCheckFailed) and key in previous_work:
+            work[key] = previous_work[key]
+    try:
+        if work:
+            write_json(work_path, work)
+        else:
+            work_path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Mac work observation could not be saved: {error}", flush=True)
+    for claim in claims:
+        host = claim_host(claim.record, config)
+        _, answer = activity[host]
         with transfer_bytes.measure_transfers(traffic[host]):
-            if watch_claim(paths, config, claim, activity[host], now, holds):
+            if watch_claim(paths, config, claim, answer, now, holds):
                 watched = True
     return watched
 
@@ -1794,9 +1820,8 @@ def watch_claim(
     run = claim.record
     if "remote_host" in run:
         saved = claim_state.saved_mac_repository(run)
-        origin = run.get("mac_watch_origin")
-        check_mirror = (origin is not None and isinstance(saved, claim_state.MacMirrorIdentity)
-                        and recoverable_kept_claim(run))
+        origin = run.get("mac_watch_origin") if isinstance(saved, claim_state.MacMirrorIdentity) else None
+        check_mirror = origin is not None and recoverable_kept_claim(run)
         idle_expired = isinstance(activity, MacIdle) and claim_idle_expired(run, claim.path, config, now)
         if not check_mirror and not idle_expired:
             return apply_claim_activity(paths, config, claim, activity, now, holds, release_remote=False)
@@ -1815,9 +1840,34 @@ def watch_claim(
             except (OSError, copies.CopyError, conf.Unusable) as error:
                 print(f"Mac claim cleanup lease unavailable: {error}", flush=True)
                 return True
+            restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = (
+                claim_state.MAC_RESTART_NOT_CONFIRMED)
+            if check_mirror and origin is not None and "boot_session_uuid" in origin and paths.platform == "macos":
+                answer = _watch_claim_boot(paths, claim, origin)
+                if isinstance(answer, offload.MacAttemptRestarted):
+                    restart = answer
             return apply_claim_activity(paths, config, claim, activity, now, holds,
-                                        release_remote=True, check_mirror=check_mirror)
+                                        release_remote=True, check_mirror=check_mirror, restart=restart)
     return apply_claim_activity(paths, config, claim, activity, now, holds, release_remote=False)
+
+
+def _watch_claim_boot(paths: StatePaths, claim: HeldClaim, origin: claim_state.MacWatchOrigin
+                      ) -> offload.MacAttemptSameBoot | offload.MacAttemptRestarted | offload.MacReconnectIdentityUnavailable:
+    """Read the saved attempt's boot on the configured host."""
+    from scripts.mac_test import eligibility, offload
+
+    try:
+        settings = eligibility.probe_settings(conf.read(config_path(paths.target)))
+        if settings.host != claim.record.get("remote_host"):
+            return offload.MacReconnectProbeRefused(detail="the configured host differs from the saved host")
+        deadline = time.monotonic() + settings.probe_timeout_s
+        controller = offload.ProcessController()
+        controller.claim_identity = claim_state.claim_identity(claim.record)
+        controller.claim_scope_key = claim_state.claim_fence_scope_key(claim.path, claim.record)
+        controller.mac_attempt_boot = claim_state.mac_attempt_boot(origin["machine_id"], origin.get("boot_session_uuid"))
+        return offload.reconnect_mac_attempt(controller, settings, paths.target, deadline, watching_claim=True)
+    except (OSError, ValueError) as error:
+        return offload.MacReconnectProbeRefused(detail=str(error))
 
 
 def claim_idle_expired(run: RunRecord, path: Path, config: MacTestConfig, now: datetime) -> bool:
@@ -1828,6 +1878,7 @@ def claim_idle_expired(run: RunRecord, path: Path, config: MacTestConfig, now: d
 def apply_claim_activity(
     paths: StatePaths, config: MacTestConfig, claim: HeldClaim, activity: MacActivity, now: datetime,
     holds: KeptFenceHolds, *, release_remote: bool, check_mirror: bool = False,
+    restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
 ) -> bool:
     """Check the saved claim again before updating or releasing it."""
     from scripts.buildlog import transfer_bytes
@@ -1849,36 +1900,41 @@ def apply_claim_activity(
             ledger.transfers.clear()
             changed = True
         if isinstance(activity, ActivityCheckFailed):
-            if changed:
-                write_json(claim.path, current)
             print(f"Mac claim activity check failed: {activity.reason}", flush=True)
-            return True
-        if isinstance(activity, MacActive) and activity.work > 0:
-            if "work_idle_since" in current:
-                del current["work_idle_since"]
+        else:
+            if isinstance(activity, MacActive) and activity.work > 0:
+                if "work_idle_since" in current:
+                    del current["work_idle_since"]
+                    changed = True
+            elif "work_idle_since" not in current:
+                current["work_idle_since"] = timestamp(now)
                 changed = True
-        elif "work_idle_since" not in current:
-            current["work_idle_since"] = timestamp(now)
-            changed = True
-        if isinstance(activity, MacActive):
-            if "idle_since" in current:
-                del current["idle_since"]
+            if isinstance(activity, MacActive):
+                if "idle_since" in current:
+                    del current["idle_since"]
+                    changed = True
+            elif "idle_since" not in current:
+                current["idle_since"] = timestamp(now)
                 changed = True
-        elif "idle_since" not in current:
-            current["idle_since"] = timestamp(now)
-            changed = True
         if changed:
             write_json(claim.path, current)
-        idle_release = (claim_idle_expired(current, claim.path, config, now)
+        restarted = not isinstance(restart, claim_state.MacRestartNotConfirmed)
+        if (isinstance(activity, ActivityCheckFailed) and not restarted
+                and not (check_mirror and current.get("cleanup_given_back"))):
+            return True
+        idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
     mirror_ended = False
     if check_mirror:
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
-                                          watched_claim=claim, watched_idle=idle_release)
+                                          watched_claim=claim, watched_idle=idle_release, restart=restart)
         except (OSError, ValueError) as error:
             result = ClaimReleaseRefused(str(error))
         if isinstance(result, ClaimReleaseRefused):
+            if restarted:
+                print(f"Mac claim restart cleanup kept the claim: {result.reason}", flush=True)
+                return True
             if not result.idle_only:
                 if not result.fence_missing:
                     print(f"Mac claim mirror check kept the claim: {result.reason}", flush=True)
@@ -1904,7 +1960,7 @@ def apply_claim_activity(
     if "remote_host" in current:
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
-    reason = ("the run left its mirror" if mirror_ended
+    reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
@@ -2274,12 +2330,14 @@ def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobCl
     proc_start = process_identity.process_start(args.pid)
     if not isinstance(proc_start, process_identity.Started):
         return ClaimDenied(1, f"cannot claim: process {args.pid} is not running", to_stderr=True)
-    kept["cleanup_previous_pid"] = kept["pid"]
-    kept["cleanup_previous_proc_start"] = kept["proc_start"]
+    if kept["pid"] != args.pid or kept["proc_start"] != proc_start.start:
+        kept["cleanup_previous_pid"] = kept["pid"]
+        kept["cleanup_previous_proc_start"] = kept["proc_start"]
     kept["pid"] = args.pid
     kept["proc_start"] = proc_start.start
     kept["submitting_session"] = claim_state.session_id(session)
     kept["cleanup_pending"] = True
+    _ = kept.pop("cleanup_given_back", None)
     # Match the cleanup request while keeping the identity of the remote work.
     if cleanup_request_id:
         kept["cleanup_request_id"] = cleanup_request_id
@@ -2577,9 +2635,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
             record["mac_repository"] = saved.for_remote_claim().record()
     record["pid"] = args.pid
     record["proc_start"] = start.start
+    # The runner needs the ended owner's identity if cleanup cannot finish.
     _ = record.pop("cleanup_request_id", None)
-    _ = record.pop("cleanup_previous_pid", None)
-    _ = record.pop("cleanup_previous_proc_start", None)
     cleanup_only = record.get("cleanup_pending") is True
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
@@ -2824,6 +2881,7 @@ def release_exact_claims(
     release_deadline: claim_state.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
     watched_claim: HeldClaim | None = None, watched_idle: bool = False,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
+    restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
 ) -> ClaimsReleased | ClaimReleaseRefused:
     """Release the claims that pid holds under identity, after their remote start fence settles.
 
@@ -2865,22 +2923,24 @@ def release_exact_claims(
         if path in retired:
             continue
         saved = claim_state.saved_mac_repository(record)
+        origin = record.get("mac_watch_origin")
+        stop_mac_groups = paths.platform == "macos" and isinstance(remote_work, EndStoppedWork)
         with ExitStack() as cleanup:
-            if paths.platform == "macos" and isinstance(remote_work, EndStoppedWork) and "remote_host" in record:
+            if stop_mac_groups and "remote_host" in record:
                 from scripts.copies import copies
                 from scripts.mac_test import offload
 
                 try:
-                    cleanup.enter_context(offload.mac_cleanup_lease(saved, record["remote_host"], paths.target))
+                    cleanup.enter_context(offload.mac_cleanup_lease(
+                        saved, record["remote_host"], paths.target,
+                        mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None))
                 except copies.BusyRemoteMirror:
                     return ClaimReleaseRefused("the cleanup lease is busy")
                 except copies.CopyError as error:
                     return ClaimReleaseRefused(f"the cleanup lease is unavailable: {error}")
             pending = claim_state.claim_pending_start(paths, path, record)
             fence_pending = pending.exists()
-            count_legacy = (paths.platform == "macos" and isinstance(saved, claim_state.NoSavedMacRepository)
-                            and isinstance(remote_work, EndStoppedWork))
-            if "remote_host" in record and (fence_pending or count_legacy or watched_claim is not None):
+            if "remote_host" in record and (fence_pending or stop_mac_groups or watched_claim is not None):
                 # Only remote work loads offload, so a local release starts light.
                 from scripts.mac_test import eligibility, offload
 
@@ -2888,38 +2948,65 @@ def release_exact_claims(
                 if isinstance(remote_work, EndStoppedWork):
                     with provider_lock():
                         current = read_run(path)
-                        if isinstance(current, NoRun) or claim_owner(current) != claim_owner(record):
+                        if isinstance(current, NoRun) or not same_cleanup_claim(current, record):
                             return ClaimReleaseRefused("the exact claim changed before cleanup")
+                        if stop_mac_groups and not claim_state.claim_owner_ended(current):
+                            return ClaimReleaseRefused("the stopped claim owner has not ended")
                 connection = eligibility.read_connection_settings(Path(settings) if settings else config_path(paths.target))
                 if isinstance(remote_work, EndStoppedWork):
-                    # Check stopped work before settling the fence it can hold.
-                    mirror = offload.mac_cleanup_scope(saved) if paths.platform == "macos" else remote_work.repository
-                    fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
-                             if fence_pending and paths.platform == "macos" else None)
-                    slot = claim_state.legacy_linux_claim_name(path)[1] if paths.platform == "linux" else 1
-                    command = (offload.leftover_check_script(mirror, paths.target, slot, fence=fence)
-                               if fence is not None else offload.leftover_check_script(mirror, paths.target, slot)) + "\n"
+                    if stop_mac_groups:
+                        fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key)
+                                 .with_suffix(".lock") if fence_pending else None)
+                        command = offload.leftover_check_script(
+                            offload.mac_cleanup_scope(saved), paths.target, 1, fence=fence,
+                            mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
+                            mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None)
+                    else:
+                        _, slot = claim_state.legacy_linux_claim_name(path)
+                        command = offload.leftover_check_script(
+                            remote_work.repository, paths.target, slot, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                    command += "\n"
                 else:
                     command = ""
-                origin = record.get("mac_watch_origin")
                 if watched_claim is not None:
                     if origin is None or not isinstance(saved, claim_state.MacMirrorIdentity):
                         return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)
                     machine_id = origin["machine_id"]
+                    mode = offload.LeftoverCheckMode.OBSERVE
+                    if isinstance(restart, offload.MacAttemptRestarted):
+                        if (restart.boot.machine_id != machine_id or "boot_session_uuid" not in origin
+                                or origin["boot_session_uuid"] == restart.boot.session_uuid
+                                or not recoverable_kept_claim(record)):
+                            return ClaimReleaseRefused("the saved claim does not match the confirmed restart")
+                        mode = offload.LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR
                     root = MacMirrorRoot(origin["mirror_root"])
                     fence = offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
                     observation = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target,
-                                                                fence=fence, observe=True, mirror_root=root)
+                                                                fence=fence, mode=mode, mirror_root=root)
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
-                        report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
+                        report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id),
+                        restart=restart)
                 elif fence_pending:
                     if isinstance(remote_work, EndStoppedWork):
                         # The suffix preserves the final newline in command substitution.
                         command = "leftover_reply=$(\n(\n" + command + ") && printf .\n) || exit $?\n"
+                    if stop_mac_groups:
+                        command += 'if [ "$leftover_reply" = "$(printf \'leftovers=0\\nrc=0\\n.\')" ]; then\n'
                     command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                                                          report_holders=paths.platform == "macos") + "\n"
+                    if stop_mac_groups:
+                        command += "fi\n"
                     if isinstance(remote_work, EndStoppedWork):
                         command += 'printf \'%s\' "${leftover_reply%.}"\n'
+                if stop_mac_groups and origin is not None:
+                    check_mac = offload.MAC_MACHINE_ID_PROGRAM + '''import sys
+actual = mac_machine_id(float(sys.argv[2]))
+if actual != sys.argv[1]:
+    sys.exit("the Mac identity changed" if actual else "the Mac identity is unavailable")
+'''
+                    guard = shlex.join(["python3", "-c", check_mac, origin["machine_id"],
+                                        str(connection.leftover_timeout_s)])
+                    command = guard + " || exit $?\n" + command
                 if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
                     # This status confirms fence settlement. It does not count processes.
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
@@ -2941,13 +3028,15 @@ def release_exact_claims(
                     fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
-                        if not watched_idle:
+                        if not watched_idle and isinstance(restart, claim_state.MacRestartNotConfirmed):
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
                     elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
-                elif fence_pending:
+                elif stop_mac_groups and isinstance(observed.result, offload.LeftoverCheckFailed):
+                    return ClaimReleaseRefused(observed.result.reason)
+                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload.LeftoversEnded)):
                     reason = offload.start_fence_reason(identity, observed.output)
                     if reason is not None:
                         return ClaimReleaseRefused(reason)
@@ -2998,6 +3087,9 @@ def command_give_back(args: CliArguments, paths: StatePaths) -> int:
     """
     identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
     start = process_identity.process_start(args.pid)
+    if isinstance(start, process_identity.Unreadable):
+        print(f"cannot give back: process {args.pid} start is unreadable", file=sys.stderr)
+        return 12
     if isinstance(start, process_identity.Started):
         with locked(paths.lock):
             for claim in read_claims(paths):
@@ -3009,7 +3101,8 @@ def command_give_back(args: CliArguments, paths: StatePaths) -> int:
                         or record["pid"] != args.pid or record["proc_start"] != start.start):
                     continue
                 given: RemoteJobClaim = {**record, "pid": record["cleanup_previous_pid"],
-                                         "proc_start": record["cleanup_previous_proc_start"]}
+                                         "proc_start": record["cleanup_previous_proc_start"],
+                                         "cleanup_given_back": True}
                 _ = given.pop("cleanup_previous_pid")
                 _ = given.pop("cleanup_previous_proc_start")
                 _ = given.pop("cleanup_request_id", None)

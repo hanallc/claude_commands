@@ -56,6 +56,13 @@ class ProcessStartTests(unittest.TestCase):
             for error in (PermissionError("denied"), subprocess.TimeoutExpired("ps", 5)):
                 with mock.patch.object(subprocess, "run", side_effect=error):
                     self.assertIs(type(identity.process_start(42)), identity.Unreadable)
+            parent_start = "Tue Nov  3 22:00:00 2026"
+            table = f"42 41 {start} S\n41 40 {parent_start} S\n40 1 malformed-start S\n"
+            with (self.subTest(path="ancestor table"),
+                  mock.patch.object(os, "uname", return_value=os.uname_result(("Darwin", "", "", "", ""))),
+                  mock.patch.object(os, "getpid", return_value=42),
+                  mock.patch.object(subprocess, "check_output", return_value=table)):
+                self.assertEqual(identity.running_ancestor_starts(), {42: start, 41: parent_start})
 
     def test_result_kinds_never_compare_equal(self) -> None:
         values = (identity.Started("123"), identity.Zombie("123"), identity.Gone(), identity.Unreadable("123"))
