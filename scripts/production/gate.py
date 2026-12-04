@@ -99,6 +99,7 @@ from scripts.lib.build_steps import (
 )
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
+from scripts.production.checkpoint_gate import CHECKPOINT_GATE_ENV as CHECKPOINT_GATE_ENV
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
@@ -4003,12 +4004,13 @@ def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
     print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
 
 
-CHECKPOINT_GATE_ENV = "CLAUDE_CHECKPOINT_GATE"
-
-
 class MainRedRunKind(Enum):
     MAIN = auto()
     OTHER = auto()
+
+
+def _take_main_red_run_kind() -> MainRedRunKind:
+    return MainRedRunKind.MAIN if os.environ.pop(CHECKPOINT_GATE_ENV, "") == "1" else MainRedRunKind.OTHER
 
 
 def record_main_red(repo: Path, run: GateRun, *, kind: MainRedRunKind, owner_told: bool = False) -> None:
@@ -5209,8 +5211,8 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
                       time_limit=gate_record.NoGateTimeLimit("named modules"))
 
 
-def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
-    kind = MainRedRunKind.MAIN if os.environ.pop(CHECKPOINT_GATE_ENV, "") == "1" else MainRedRunKind.OTHER
+def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget, *,
+                   kind: MainRedRunKind = MainRedRunKind.OTHER) -> int:
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
@@ -5393,6 +5395,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    kind = _take_main_red_run_kind()
     from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = copies.take_prepared_gate_handoff()
@@ -5447,7 +5450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     target = "natedev"
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
-                return run_gate_command(args, target)
+                return run_gate_command(args, target, kind=kind)
     except GatePlacementIncomplete as error:
         print(error, file=sys.stderr, flush=True)
         return error.status
@@ -5486,7 +5489,9 @@ def _affected_gate_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
             _gate_stop_records.reset(token)
 
 
-def run_gate_command(args: GateArguments, target: GateTarget) -> int:
+def run_gate_command(args: GateArguments, target: GateTarget, *, kind: MainRedRunKind | None = None) -> int:
+    if kind is None:
+        kind = _take_main_red_run_kind()
     if args.affected or args.tests_only:
         source = Path(args.repo).expanduser().resolve()
         check_named_modules(source, args.modules)
@@ -5494,7 +5499,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
         outer_run = _affected_gate_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
         with gate_cleanup_scope(outer_run) as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
-            return run_tests_only(args, mode, assigned)
+            return run_tests_only(args, mode, assigned, kind=kind)
     try:
         if args.nightly:
             if args.nightly_copy_commit is None:

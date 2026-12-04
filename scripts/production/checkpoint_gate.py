@@ -13,7 +13,6 @@ from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
-from importlib import import_module
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
@@ -34,6 +33,7 @@ from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
+CHECKPOINT_GATE_ENV = "CLAUDE_CHECKPOINT_GATE"
 
 
 class Stop(Exception):
@@ -287,6 +287,11 @@ def _checkpoint_tests() -> Generator[None]:
         _checkpoint_test_run.reset(token)
 
 
+def checkpoint_gate_environment() -> dict[str, str]:
+    """Mark a checkpoint gate that can record a result for main."""
+    return {**os.environ, CHECKPOINT_GATE_ENV: "1"}
+
+
 def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...], *,
                           env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Interrupt the supervisor so it can stop and reap its gate."""
@@ -340,8 +345,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         submitted = gate_step_command(command, folder, locks)
     options: _GateLaunchOptions = {}
     if gate_command and _checkpoint_test_run.get():
-        marker = cast(str, import_module("scripts.production.gate").CHECKPOINT_GATE_ENV)
-        options["env"] = {**os.environ, marker: "1"}
+        options["env"] = checkpoint_gate_environment()
     try:
         if targets:
             return run_gate_step_command(submitted, folder, locks, **options)

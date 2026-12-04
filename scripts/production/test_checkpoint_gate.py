@@ -41,6 +41,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.production import checkpoint_gate, gate, merge_checkpoint
 from scripts.production.gate_suites_test_support import GateSuitesFixture
+from scripts.production.gate_test_support import write_nightly_child_program
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
@@ -526,6 +527,23 @@ class BatchProbeTests(GateSuitesFixture):
         gate_run = merge_checkpoint.BatchGateRun(production, self.base, self.base, self.base, record)
         failure = checkpoint_gate.RedCheckpointTests("red fixture", "red fixture", (red,))
         return merge_checkpoint.BatchRed(failure, (), gate_run, pinned_main, log, {})
+
+    def test_a_red_batch_probe_of_pinned_main_records_the_result(self) -> None:
+        module = "hooks/test_first.py"
+        write_nightly_child_program(self.main, "raise SystemExit(gate.main())\n")
+        pinned_main = self.commit(self.main, "pinned main for the red probe")
+        _ = self.git(self.main, "push", "origin", "main")
+        self.write(self.state / "red-hooks", "")
+        step = checkpoint_gate.CheckpointTestStep("merge test 1", ["./scripts/lib/py", *GATE[1:]], self.checkout)
+        batch = self.make_probe_batch(checkpoint_gate.RedStep(step, frozenset({module})), pinned_main)
+
+        with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
+            result, = merge_checkpoint.run_batch_probes(batch, ("",))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            records = list((gate.gate_state_dir() / "main-red").glob("*.json"))
+            self.assertEqual(len(records), 1, result.stdout + result.stderr)
+            red = gate.read_main_red(records[0])
+            self.assertEqual((red.commit, red.module), (pinned_main, module))
 
     def test_parent_only_interrupt_reaps_the_probe_gate_and_releases_the_copy(self) -> None:
         pid_file = self.state / "probe-gate-pid"

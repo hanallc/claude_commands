@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from typing import cast, final, override
 import unittest
@@ -21,6 +22,22 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_budget
 from scripts.notify import push_texts, review
 from scripts.production import gate, nightly_run, showrunners
+
+
+@final
+class GateEntryTests(unittest.TestCase):
+    def test_nightly_entry_consumes_the_checkpoint_marker_before_launch(self) -> None:
+        command = [sys.executable, "-c", f"import os; print(os.getenv({gate.CHECKPOINT_GATE_ENV!r}, 'absent'))"]
+
+        def launch(_args: gate.GateArguments) -> int:
+            child = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(child.stdout, "absent\n")
+            return 0
+
+        with (mock.patch.dict(os.environ, {gate.CHECKPOINT_GATE_ENV: "1"}),
+              mock.patch.object(gate, "launch_nightly", side_effect=launch) as start):
+            self.assertEqual(gate.main(["--nightly", "--merge-branch", "main", "--production", "fixture"]), 0)
+            start.assert_called_once()
 
 
 @final
