@@ -3419,11 +3419,7 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
     else:
         matching_rows = saved_rows.text == rows
         if not matching_rows:
-            try:
-                has_published_checkpoint = saved_rows.has_published_checkpoint(checkout, published)
-            except ValueError as error:
-                raise bad_batch_record(path, error) from error
-            if has_published_checkpoint:
+            if saved_rows.has_published_checkpoint(checkout, published):
                 raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
             if isinstance(state, (PendingGateBatch, GreenGateBatch)) and isinstance(
                     dropped := state.dropped_commit, DroppedBatchCheckpoint):
