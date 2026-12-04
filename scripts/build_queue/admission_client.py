@@ -1771,6 +1771,12 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     return (records.reason_phrase(cause, ()),)
 
 
+def memory_safety_floor_text(reserve: int) -> str:
+    from scripts.build_queue.admission_records import GIB
+
+    return f"memory safety floor ({reserve / GIB:.1f} GiB)"
+
+
 @dataclass(frozen=True)
 class UnseenWaitHolder:
     pass
@@ -1850,10 +1856,14 @@ class TeamRunsHint:
     run: wire.RunIdentity
 
     def __call__(self) -> list[str]:
+        from scripts.lint.memory_admit import gpu_floor_waits
+
         try:
-            waiting = view().view.waiting
+            reading = view()
         except (wire.AdmissionUnavailable, OSError, ValueError):
             return []
+        outside_line = gpu_floor_waits(reading)
+        waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
         return team_runs_lines(waiting, self.run)
 
 
@@ -1989,7 +1999,8 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             if self.local_reason:
                 self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT or (reply.resource, reply.reason) == ("mac", "busy"):
+            elif (reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+                  or (reply.resource, reply.reason) == ("mac", "busy")):
                 self.status(f"waiting for {reply.resource}: {reply.reason}")
         self.held = True
         self.last_resource = reply
@@ -2043,6 +2054,10 @@ class WaitOutput:
             reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
+        floor = ""
+        if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
+            floor = memory_safety_floor_text(cause.reserve)
+            reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True
@@ -2070,6 +2085,8 @@ class WaitOutput:
             if isinstance(snapshot.head_reason, records.HeadAdmissionStatus) else
             records.pressure_text(snapshot.decision.pressure)
             if isinstance(snapshot.decision.pressure, records.MemoryPressure) else "reason: " + "; ".join(reasons))
+        if floor and isinstance(snapshot.head_reason, records.HeadAdmissionStatus):
+            reason += " · " + floor
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",

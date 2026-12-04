@@ -6661,6 +6661,41 @@ const refresh = createPageRefresh(tick);
         self.assertEqual([row.get("first_in_line", False) for row in page["waiters"]],
                          [row["pid"] == last_pid for row in page["waiters"]])
 
+    def test_gpu_floor_wait_stays_visible_without_a_place_or_a_head(self) -> None:
+        gib = admission_records.GIB
+        inputs = replace(reservation_reading().explanation.decided_from,
+                         host=admission_records.HostMemory(2 * gib, 60 * gib))
+        floor: admission_records.Waiter = {"pid": 200, "start_time": "200", "need": 9 * gib, "since": 100,
+            "step": "build", "folder": "/fixture/hana", "gpu_claim": "hana-gpu"}
+        ordinary: admission_records.Waiter = {"pid": 201, "start_time": "201", "need": 9 * gib, "since": 101,
+            "step": "nextest", "folder": "/fixture/demo", "unit": "compiler"}
+        follower: admission_records.Waiter = {**ordinary, "pid": 202, "start_time": "202", "since": 102}
+        policy = replace(admission_policy_fixture(), safety_bytes=3 * gib)
+        for rows in ([floor], [floor, ordinary, follower]):
+            ordered = [(self.root / str(row["pid"]), row) for row in rows]
+            reading = gate.queue_read_from(replace(inputs, ordered=ordered), policy)
+            publish_fixture_view(self.root / "buildlog" / "admission", reading, ADMISSION_NOW)
+            page = memory_feed.reading()
+            waiters = page["waiters"]
+            with self.subTest(rows=len(rows), check="place"):
+                self.assertEqual([row.get("place") for row in waiters], list(range(len(rows))))
+            with self.subTest(rows=len(rows), check="head"):
+                self.assertEqual([row["pid"] for row in waiters if row.get("first_in_line")],
+                                 [ordinary["pid"]] if len(rows) > 1 else [])
+                self.assertNotIn("head_room", waiters[0])
+            with self.subTest(rows=len(rows), check="reason"):
+                self.assertEqual(waiters[0]["reason"], "memory safety floor (3.0 GiB)")
+                local_waits = [wait for wait in waiters[0]["machine_waits"] if wait["machine"] == "natedev"]
+                self.assertEqual(codec.snapshot_value(local_waits),
+                                 [{"machine": "natedev", "place": {"kind": "OutsideMemoryLine"},
+                                   "reason": "memory safety floor (3.0 GiB)"}])
+                if len(rows) > 1:
+                    self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory"),
+                                  waiters[1]["machine_waits"])
+                    self.assertEqual(waiters[2]["reason"], "behind compiler: nextest, which waits for free memory")
+                    self.assertEqual([row["pid"] for row in waiters if row.get("show_reason")],
+                                     [ordinary["pid"], follower["pid"]])
+
     def test_fits_follows_the_walk_room_check(self) -> None:
         # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.
         reading = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
