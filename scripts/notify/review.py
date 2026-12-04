@@ -248,7 +248,6 @@ class QuestionKey:
     console_title: str = field(default="", compare=False, repr=False)
     title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
     console_filing: bool = field(default=False, compare=False, repr=False)
-    console_source: Literal["fields", "file"] = field(default="fields", compare=False, repr=False, kw_only=True)
 
     @property
     def digest(self) -> str:
@@ -1271,16 +1270,9 @@ def read_console_verdicts(path: Path) -> dict[str, object]:
         return {}
 
 
-def _console_approval_field(value: str, *, preserve_first_line_indent: bool = False) -> str:
-    text = "\n".join(line.rstrip() for line in value.split("\n"))
-    return text.strip("\n") if preserve_first_line_indent else text.strip()
-
-
 def console_rewrite_digest(context: QuestionReview, draft: ConsoleDraft) -> str:
-    title = _console_approval_field(draft.title)
-    text = _console_approval_field(draft.text, preserve_first_line_indent=context.key.console_source == "file")
-    return question_part_digest(("Console rewrite with filing whitespace", context.console_kind,
-                                 context.caption_layout, title, text))
+    return question_part_digest(("prepared Console rewrite", context.console_kind, context.caption_layout,
+                                 draft.title, draft.text))
 
 
 def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
@@ -1312,8 +1304,11 @@ def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft
     return False
 
 
-def save_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
-    path = console_verdict_path(context.key, context.console_kind)
+def save_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft, *, original: ConsoleDraft) -> bool:
+    key = context.key
+    if context.console_kind == "question" and original.title and key.text == original.title:
+        key = replace(key, text=draft.title)
+    path = console_verdict_path(key, context.console_kind)
     try:
         with lock_question_verdicts(path, time.monotonic() + review_timeout_seconds()):
             saved = read_console_verdicts(path)

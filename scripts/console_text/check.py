@@ -8,15 +8,16 @@ except FileNotFoundError:
 import argparse
 import re
 import sys
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast, get_args
+from typing import Literal, cast, get_args, override
 
 from scripts.notify import review
 
 Kind = Literal["question", "reply", "change", "proposal", "investigation answer",
                     "efficiency candidate", "list field", "image caption"]
+type RewritePreparation = Callable[[review.ConsoleDraft], review.ConsoleDraft] | Literal["as written"]
 
 _URL = re.compile(r"https?://[^\s<>()`]+")
 _PATH_PART = r"[\w.-]+"
@@ -125,13 +126,17 @@ def fast_check(text: str, kind: Kind) -> tuple[review.RuleFailure, ...]:
 
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
-          title: str = "", caption_layout: review.CaptionLayout | None = None) -> review.QuestionOutcome:
-    """Check a Console draft and suggest one verified rewrite on failure."""
+          title: str = "", caption_layout: review.CaptionLayout | None = None,
+          prepare_rewrite: RewritePreparation = "as written") -> review.QuestionOutcome:
+    """Check a prepared draft and suggest one verified rewrite on failure.
+
+    A filing path can supply a function that raises ValueError for a rewrite it cannot file.
+    """
     draft = review.ConsoleDraft(text, title)
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
     result = _check_draft(draft, kind, context, key)
     if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        return _check_rewrite(draft, kind, context, result)
+        return _check_rewrite(draft, kind, context, result, prepare_rewrite)
     return result
 
 
@@ -178,39 +183,40 @@ type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
 
 
 def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                   held: HeldDraft) -> HeldDraft:
+                   held: HeldDraft, prepare_rewrite: RewritePreparation) -> HeldDraft:
     if isinstance(held, review.QuestionReviewFailed) and not held.failures:
         return held
     rewritten = review.rewrite_console_text(context, draft, held)
     if rewritten == "no rewrite":
         return held
-    if kind == "change" and draft.text.startswith(f"## {draft.title}\n\n"):
-        rewritten = _prepare_change_rewrite(rewritten)
+    if prepare_rewrite != "as written":
+        try:
+            rewritten = prepare_rewrite(rewritten)
+        except ValueError:
+            return held
     if rewritten == draft or _draft_failures(rewritten, kind):
         return held
     if rewritten.has_separate_title != draft.has_separate_title:
         return held
     if not review.console_rewrite_passes(_model_context(context, rewritten), rewritten.full_text, original=draft):
         return held
-    if not review.save_approved_console_rewrite(context, rewritten):
+    if not review.save_approved_console_rewrite(context, rewritten, original=draft):
         return held
     details = held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details
     return review.QuestionRewriteSuggested(held.question, details, held.failures, checked_rewrite=rewritten)
 
 
-def _prepare_change_rewrite(rewritten: review.ConsoleDraft) -> review.ConsoleDraft:
-    """Apply the same whole-field trim as the change command before review."""
-    heading, heading_break, body = rewritten.text.partition("\n\n")
-    title = rewritten.title.strip()
-    steps, result_label, result = body.partition("\n\nYou see: ")
-    if not heading_break or not result_label or "\n\nYou see: " in result:
-        return rewritten
-    if not title or not heading.startswith("## ") or heading[3:].strip() != title:
-        return rewritten
-    return review.ConsoleDraft(f"## {title}\n\n{steps.strip()}{result_label}{result.strip()}", title)
+@dataclass(frozen=True)
+class ConsoleRefusal:
+    findings: str
+    rewrite_block: str
+
+    @override
+    def __str__(self) -> str:
+        return f"{self.findings}\n\n{self.rewrite_block}" if self.rewrite_block else self.findings
 
 
-def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> str:
+def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> ConsoleRefusal:
     findings: list[str] = []
     rewrite = ""
     for held in held_drafts:
@@ -221,16 +227,16 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
     message = "; ".join(findings)
     if finding_hint:
         message += f". {finding_hint}"
-    if rewrite:
-        message += ("\n\nThe Console check rewrote the draft.\n\n"
-                    f"{rewrite}\n\n"
-                    "Send this text again as written only if it is clear and keeps the same facts. "
-                    "Otherwise, send your own corrected text.")
-    return message
+    block = ("The Console check rewrote the draft.\n\n"
+             f"{rewrite}\n\n"
+             "Send this text again as written only if it is clear and keeps the same facts. "
+             "Otherwise, send your own corrected text.") if rewrite else ""
+    return ConsoleRefusal(message, block)
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
-            refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None) -> None:
+            refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None,
+            prepare_rewrite: RewritePreparation = "as written") -> None:
     """Refuse a failed draft. Use a sequence for separate fields that need only the fast check."""
     if isinstance(identity, str):
         key = review.QuestionKey(f"{kind}/{identity}", "") if identity else None
@@ -248,10 +254,10 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
             held_drafts.append((draft, result))
     for index, (draft, held) in enumerate(held_drafts):
         if held.failures or isinstance(held, review.QuestionAwaitingFacts):
-            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held)
+            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held, prepare_rewrite)
             break
     message = format_console_refusal(tuple(held for _, held in held_drafts))
-    if message:
+    if message.findings or message.rewrite_block:
         raise refusal(f"Revise the {kind} draft. {message}")
 
 
@@ -267,7 +273,7 @@ def main(arguments: Sequence[str]) -> int:
         if not draft.strip():
             raise ValueError("The draft is empty.")
         kind = cast(Kind, args.kind)
-        require(draft, kind, identity=review.QuestionKey(kind, str(path), console_source="file"))
+        require(draft, kind, identity=review.QuestionKey(kind, str(path)))
     except (OSError, ValueError) as error:
         print(f"Console text: {error}", file=sys.stderr)
         return 1

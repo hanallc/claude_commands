@@ -1208,7 +1208,7 @@ class LocalReviewTests(unittest.TestCase):
                         assert isinstance(outcome, review.QuestionRewriteSuggested)
                         self.assertEqual(outcome.checked_rewrite, review.ConsoleDraft(revised.body))
                         self.assertEqual(outcome.details, ())
-                        message = console_text.format_console_refusal((outcome,))
+                        message = str(console_text.format_console_refusal((outcome,)))
                         self.assertIn("rewrote", message)
                         self.assertIn(revised.body, message)
                         self.assertIn("same facts", message)
@@ -1483,7 +1483,7 @@ class LocalReviewTests(unittest.TestCase):
             outcome = console_text.check(text, "question", key=key, title=title)
             self.assertIsInstance(outcome, review.QuestionReviewFailed)
             assert isinstance(outcome, review.QuestionReviewFailed)
-            self.assertIn(revised.body, console_text.format_console_refusal((outcome,)))
+            self.assertIn(revised.body, str(console_text.format_console_refusal((outcome,))))
             revised_key = replace(key, text=revised_title, title_change=review.QuestionTitleChange(title))
             self.assertEqual(console_text.check(text, "question", key=revised_key, title=revised_title),
                              review.QuestionAccepted(text))
@@ -1541,11 +1541,13 @@ class LocalReviewTests(unittest.TestCase):
                 caption_layout: review.CaptionLayout) -> review.QuestionOutcome:
             return real_review(key, text, runner=runner, console_kind=console_kind, caption_layout=caption_layout)
 
-        for title in ("Layout preview", "    Panel labels"):
-            rewritten = "\n".join((title, *(f"Look for: {line}" for line in lines)))
+        for title, look_for in (("Layout preview", lines), ("    Panel labels", lines),
+                                ("The two panels", tuple(f"   {line}" for line in lines))):
+            model_rewrite = "\n".join((title, *(f"Look for: {line}" for line in look_for)))
+            rewritten = "\n".join((title.strip(), *(f"Look for: {line.strip()}" for line in look_for)))
             checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
             runner = ConsoleEditingReviewer((
-                {"title": "", "text": rewritten},
+                {"title": "", "text": model_rewrite},
                 verdict(checked) | {"preserves_original": True},
             ))
             with (self.subTest(title=title), mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
@@ -1554,7 +1556,17 @@ class LocalReviewTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as held:
                     _ = images.register(image, title, owner.id, "Layout", look_for=("See /tmp/layout.png.",))
                 self.assertIn(rewritten, str(held.exception))
-                record = images.register(image, title, owner.id, "Layout", look_for=lines)
+                self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{rewritten}"))
+                if look_for != lines:
+                    _, _, after_heading = str(held.exception).partition("The Console check rewrote the draft.\n\n")
+                    printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+                    copied_title, *copied_lines = printed.splitlines()
+                    self.assertEqual(printed, rewritten)
+                    copied_fields = tuple(line.removeprefix("Look for:") for line in copied_lines)
+                    record = images.register(image, copied_title, owner.id, "Layout",
+                                             look_for=tuple(f"   {line}" for line in copied_fields))
+                else:
+                    record = images.register(image, title, owner.id, "Layout", look_for=look_for)
                 self.assertEqual(record["title"], title.strip())
                 self.assertEqual(record["look_for"], [line.rstrip() for line in lines])
                 self.assertEqual(len(runner.prompts), 2)

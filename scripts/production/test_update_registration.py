@@ -1089,6 +1089,49 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
         self.assertEqual([row["question"] for row in self.question_rows()], [printed])
 
+    def test_questions_resend_uses_the_prepared_title_and_body(self) -> None:
+        notify = self.state / "notify"
+        body = "The panel opens.\n\nBoth labels fit."
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review_question(key, text, runner=runner, console_kind=console_kind)
+
+        for title, revised_title, indent in (("Open the panel?", "Open the panel?", "    "),
+                                             ("Open the settings?", "Keep the labels?", "")):
+            full_rewrite = f"## {revised_title}\n\n{body}"
+            edited = f"## {revised_title}\n\n{indent}{body}"
+            accepted: dict[str, object] = {"verdict": "send", "title": "", "action": None,
+                                           "questions": [], "failed_rules": []}
+            runner = ConsoleEditingReviewer((
+                {"title": revised_title, "text": body},
+                {**accepted, "body": full_rewrite, "preserves_original": True},
+                {**accepted, "body": edited},
+            ))
+            with (self.subTest(indent=indent), mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+                  mock.patch.object(review, "review_question", new=run),
+                  mock.patch.object(review, "GUIDE", self.root),
+                  mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+                  mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+                  mock.patch.object(review, "run_process", new=runner)):
+                state = self.question_state([{"text": title, "question": "Open /tmp/layout.toml. Both labels fit."}])
+                held = self.run_command("questions", "--state", str(state))
+                self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+                self.assertEqual(len(runner.prompts), 2)
+                report, _, after_heading = held.stdout.partition("\n\nThe Console check rewrote the draft.\n\n")
+                self.assertIn("omit-file-path: /tmp/layout.toml", report)
+                self.assertEqual(len(report.splitlines()), 1)
+                printed, _, _ = after_heading.partition("\n\nSend this text again as written")
+                self.assertEqual(printed, full_rewrite)
+                heading, _, copied_body = printed.partition("\n\n")
+                copied_title = heading.removeprefix("## ")
+                state = self.question_state([{"text": copied_title, "question": indent + copied_body}])
+                filed = self.run_command("questions", "--state", str(state))
+                self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+                self.assertEqual(len(runner.prompts), 3 if indent else 2)
+                if indent:
+                    self.assertTrue(runner.prompts[2].endswith(f"\nDraft:\n{edited}"))
+                self.assertIn(indent + copied_body, [row["question"] for row in self.question_rows()])
+
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
         with mock.patch.object(review, "review_question", return_value=held):

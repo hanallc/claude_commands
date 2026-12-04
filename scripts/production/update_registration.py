@@ -59,6 +59,7 @@ from scripts.lib.step_report import report
 from scripts.agents.remote import local_machine
 
 if TYPE_CHECKING:
+    from scripts.console_text import check as console_text
     from scripts.notify import review
 
 
@@ -779,6 +780,12 @@ class OpenQuestionWithoutText(NamedTuple):
 OpenForUserItem = OpenReminder | QuestionForReview | OpenQuestionWithoutText
 
 
+def _state_question_text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("The question needs text.")
+    return value
+
+
 class KeepOutstanding(NamedTuple):
     pass
 
@@ -805,10 +812,11 @@ class ShowrunnerState(NamedTuple):
 
 
 class RegistrationFailure(Exception):
-    def __init__(self, step: str, detail: str, *, preserve_line_breaks: bool = False) -> None:
-        super().__init__(detail)
+    def __init__(self, step: str, detail: str, *, rewrite_block: str = "") -> None:
+        super().__init__(f"{detail}\n\n{rewrite_block}" if rewrite_block else detail)
         self.step: str = step
-        self.preserve_line_breaks: bool = preserve_line_breaks
+        self.detail: str = detail
+        self.rewrite_block: str = rewrite_block
 
 
 def command(step: str, arguments: list[str], *, cwd: Path | None = None) -> str:
@@ -1017,9 +1025,10 @@ def judgment_state(path: Path | None, step: str) -> ShowrunnerState:
             except ValueError:
                 raise state_error(step, path, f"{key}.after", "YYYY-MM-DDTHH:MM") from None
             if "question" in item:
-                question = item["question"]
-                if not isinstance(question, str) or not question.strip():
-                    raise state_error(step, path, f"{key}.question", "nonempty text")
+                try:
+                    question = _state_question_text(item["question"])
+                except ValueError:
+                    raise state_error(step, path, f"{key}.question", "nonempty text") from None
                 items.append(QuestionForReview(cast(str, item["text"]), after, question, rank))
             else:
                 items.append(OpenQuestionWithoutText(cast(str, item["text"]), after, rank))
@@ -2154,6 +2163,40 @@ def _ask_recipient(production: QuestionScope, text: str, parts: QuestionParts,
         return _file_question(record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
 
 
+def _ask_text(title: str, parts: QuestionParts) -> str:
+    for option, value in (("--text", title), ("--ask", parts["ask"])):
+        checked = check_question_title(value)
+        if isinstance(checked, RefusedQuestionTitle):
+            raise ValueError(f"{option} {checked.reason}")
+    if parts["choices"] and (len(parts["choices"]) < 2 or not parts["recommend"].strip()):
+        raise ValueError("a question with choices needs at least two --choice and one --recommend")
+    return question_text(parts)
+
+
+def _prepare_ask_rewrite(draft: review.ConsoleDraft, original: QuestionParts) -> review.ConsoleDraft:
+    asked, *blocks = draft.text.split("\n\n")
+    parts = QuestionParts(ask=asked, context="", items=[], recommend="", choices=[])
+    if original["choices"]:
+        heading, *choices = (blocks.pop() if blocks else "").split("\n")
+        if heading != "Choices:" or not choices or any(not line.startswith("- ") for line in choices):
+            raise ValueError("The rewrite needs a choice section.")
+        parts["choices"] = [line[2:] for line in choices]
+    if original["recommend"]:
+        prefix, _, recommendation = (blocks.pop() if blocks else "").partition(": ")
+        if prefix != "Recommended" or not recommendation.strip():
+            raise ValueError("The rewrite needs a recommendation.")
+        parts["recommend"] = recommendation
+    if original["items"]:
+        items = re.split(r"\n(?=\d+\. )", blocks.pop() if blocks else "")
+        for number, item in enumerate(items, 1):
+            prefix, separator, words = item.partition(". ")
+            if not separator or prefix != str(number):
+                raise ValueError("The rewrite needs numbered items.")
+            parts["items"].append(words)
+    parts["context"] = "\n\n".join(blocks)
+    return replace(draft, text=_ask_text(draft.title, parts))
+
+
 @overload
 def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, rank: Ranking, *,
         identities: QuestionStaff | None = None,
@@ -2182,14 +2225,10 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
             _file_list_exchange(saved, identities.record)
             return saved
     asker = identities.asker(production, unit)
-    for option, title in (("--text", text), ("--ask", parts["ask"])):
-        checked = check_question_title(title)
-        if isinstance(checked, RefusedQuestionTitle):
-            raise RegistrationFailure("ask", f"{option} {checked.reason}")
-    # A question with choices names at least two and the one to take; an open question has none.
-    if parts["choices"] and (len(parts["choices"]) < 2 or not parts["recommend"].strip()):
-        raise RegistrationFailure("ask", "a question with choices needs at least two --choice and one --recommend")
-    question = question_text(parts)
+    try:
+        question = _ask_text(text, parts)
+    except ValueError as error:
+        raise RegistrationFailure("ask", str(error)) from error
     outstanding = outstanding_path(production)
     if not isinstance(outgoing, KeyedStaffQuestion) and any(
             entry["text"] == text for entry in open_entries(production, identities)):
@@ -2201,7 +2240,8 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     else:
         key = review.QuestionKey(production.name, text, title_change=outgoing.title_change)
     # The review can take a minute, so it runs before the lock: `questions` is not held up by it.
-    accepted = review_open_question(key, QuestionForReview(text, "", question, rank))
+    accepted = review_open_question(key, QuestionForReview(text, "", question, rank),
+                                    prepare_rewrite=lambda draft: _prepare_ask_rewrite(draft, parts))
     if isinstance(accepted, HeldRegistrationQuestion):
         retry = ""
         if isinstance(outgoing, QuestionFromStaff):
@@ -2209,8 +2249,8 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
             if quoted_title == text:
                 quoted_title = f"'{text}'"
             retry = f"\nTo change the title on a retry, pass --revise-title {quoted_title}."
-        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.details}{retry}",
-                                  preserve_line_breaks=accepted.includes_rewrite)
+        raise RegistrationFailure("ask", f"question held for review: {text}: {accepted.refusal.findings}{retry}",
+                                  rewrite_block=accepted.refusal.rewrite_block)
     now = datetime.now(production.zone)
     entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
@@ -2722,12 +2762,16 @@ def set_waiting_why(record: QuestionRecord, text: str) -> None:
         write_question_record(current)
 
 
+def _reply_text(text: str) -> str:
+    return text.strip()
+
+
 def answer_followup(entry: OutstandingItem, text: str, *, review_unavailable: str | None = None) -> None:
     """Move one pending follow-up into its answered exchanges."""
     pending = entry.pop("followup", None)
     if pending is None:
         raise RegistrationFailure("reply", f"{entry['text']}: no follow-up waits for a reply")
-    exchange = FollowupExchange(followup=pending["text"], reply=text.strip())
+    exchange = FollowupExchange(followup=pending["text"], reply=_reply_text(text))
     if review_unavailable is not None:
         exchange["review_unavailable"] = review_unavailable
     entry["followups"] = [*entry.get("followups", []), exchange]
@@ -2740,7 +2784,7 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
     exchange = len(entry.get("followups", []))
     answer_followup(entry, words, review_unavailable=review_unavailable)
     entry.setdefault("reply_log_positions", {})[str(exchange)] = len(events)
-    event = review_events.ReviewLog(datetime.now().astimezone(user_zone()), who, "Answer: " + words)
+    event = review_events.ReviewLog(datetime.now().astimezone(user_zone()), who, "Answer: " + _reply_text(words))
     entry["answered_at"] = event.time.isoformat()
     entry["review_log"] = review_events.encode((*events, event))
 
@@ -2805,6 +2849,7 @@ def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, wo
 def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
+    words = _reply_text(words)
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
     unavailable = None if repeated else review_console_reply(selected, words, key.request_id)
 
@@ -2854,7 +2899,8 @@ def reply_record(record: QuestionRecord, text: str, who: str, *, identities: Que
 def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
                          identities: QuestionStaff, question_id: str = '') -> Callable[[], None]:
     """Review the reply and return a function that checks and saves it."""
-    if not text.strip():
+    text = _reply_text(text)
+    if not text:
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
     selected, exchange = _native_reply_target(record, text, question_id)
@@ -2995,8 +3041,7 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
 
 
 class HeldRegistrationQuestion(NamedTuple):
-    details: str
-    includes_rewrite: bool
+    refusal: console_text.ConsoleRefusal
 
 
 class ReviewedQuestion(NamedTuple):
@@ -3013,20 +3058,31 @@ class ReviewUnavailableQuestion(NamedTuple):
 AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
-def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> AcceptedQuestion | HeldRegistrationQuestion:
+def _prepare_state_question_rewrite(draft: review.ConsoleDraft) -> review.ConsoleDraft:
+    checked = check_question_title(draft.title)
+    if isinstance(checked, RefusedQuestionTitle):
+        raise ValueError(checked.reason)
+    _ = _state_question_text(draft.text)
+    return draft
+
+
+def review_open_question(key: review.QuestionKey, item: QuestionForReview, *,
+                         prepare_rewrite: console_text.RewritePreparation = _prepare_state_question_rewrite
+                         ) -> AcceptedQuestion | HeldRegistrationQuestion:
     # Import the reviewer only when the command files a full question.
     from scripts.console_text import check as console_text
     from scripts.notify import review
 
-    outcome = console_text.check(item.question, "question", key=key, title=item.text)
+    outcome = console_text.check(item.question, "question", key=key, title=item.text,
+                                 prepare_rewrite=prepare_rewrite)
     if isinstance(outcome, review.QuestionAccepted):
         return ReviewedQuestion(item.text, outcome.question)
     if isinstance(outcome, review.QuestionReviewUnavailable):
         return ReviewUnavailableQuestion(item.text, outcome.question, outcome.reason)
-    return HeldRegistrationQuestion(question_review_details(outcome), isinstance(outcome, review.QuestionRewriteSuggested))
+    return HeldRegistrationQuestion(question_review_details(outcome))
 
 
-def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> str:
+def question_review_details(outcome: review.QuestionAwaitingFacts | review.QuestionReviewFailed) -> console_text.ConsoleRefusal:
     from scripts.console_text import check as console_text
 
     hint = ("Put any path that Nate must type in the backticked command after `Run this command:`."
@@ -3041,10 +3097,18 @@ def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> st
 
     item = open_item_key(record) or record.item["text"]
     key = review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
-    outcome = console_text.check(text, "reply", key=key)
+
+    def prepare_rewrite(draft: review.ConsoleDraft) -> review.ConsoleDraft:
+        prepared = _reply_text(new_item_answer.answer_text(draft.text, ""))
+        if new_item_answer.numbers(prepared) != new_item_answer.numbers(text):
+            raise ValueError("The rewrite changes the new item links.")
+        return replace(draft, text=prepared)
+
+    outcome = console_text.check(_reply_text(text), "reply", key=key, prepare_rewrite=prepare_rewrite)
     if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome),
-                                  preserve_line_breaks=isinstance(outcome, review.QuestionRewriteSuggested))
+        refusal = question_review_details(outcome)
+        raise RegistrationFailure("reply", "reply held for review: " + refusal.findings,
+                                  rewrite_block=refusal.rewrite_block)
     return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
 
 
@@ -3123,9 +3187,10 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
                 held.append((item.text, accepted))
         entries.append(entry)
     if held:
-        details = "; ".join(f"{title}: {refusal.details}" for title, refusal in held)
+        details = "; ".join(f"{title}: {item.refusal.findings}" for title, item in held)
+        rewrites = "\n\n".join(item.refusal.rewrite_block for _, item in held if item.refusal.rewrite_block)
         raise RegistrationFailure("questions", "question held for review: " + details,
-                                  preserve_line_breaks=any(refusal.includes_rewrite for _, refusal in held))
+                                  rewrite_block=rewrites)
     for stored in open_entries(production, identities):
         asker = stored.get("asked_by", "")
         if asker and stored["text"] not in items_by_text:
@@ -3290,10 +3355,10 @@ def main() -> int:
         return 1
     except (staff.StaffRefused, RegistrationFailure, InputError, Refusal, OSError, ValueError, json.JSONDecodeError) as error:
         step = error.step if isinstance(error, RegistrationFailure) else action
-        detail = str(error)
-        if not isinstance(error, RegistrationFailure) or not error.preserve_line_breaks:
-            detail = detail.replace("\n", "; ")
-        report(step, "failed", detail)
+        detail = error.detail if isinstance(error, RegistrationFailure) else str(error)
+        report(step, "failed", detail.replace("\n", "; "))
+        if isinstance(error, RegistrationFailure) and error.rewrite_block:
+            print(f"\n{error.rewrite_block}")
         return 2
 
 

@@ -1064,13 +1064,13 @@ New answers mark the navigation entry until the user visits the page.
   The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
   List fields and efficiency candidates use the model only to compare the facts in the two drafts.
   If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
-  The registration command keeps the line breaks in the printed rewrite.
+  The registration command prints the rewrite verbatim after its report line.
   The writer can also send their own corrected text.
   The cache accepts the checked rewrite for the request without a model call for seven days.
-  A resend with `--revise-title` can use the approval under the former title.
-  The change check applies the command's whole-field trim before it reviews the rewrite.
-  The approval key trims each field and removes trailing whitespace from each line.
-  It keeps indentation after the first line. For text from a file, it also keeps indentation on the first line.
+  A rewrite with a revised question title uses the key for that title.
+  The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
+  If the command cannot file the prepared fields, it shows the original refusal.
+  The approval key uses the exact prepared title and body.
   If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
   An edit to the rewrite follows the normal check. If the rewrite fails or the model is unavailable, the refusal shows the original findings.
   A quote that differs from the draft keeps the draft on hold.
