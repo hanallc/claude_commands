@@ -12,11 +12,16 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 70
+    "daily_limit_usd": 70,
+    "limit_reserve_usd": 56
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
-    "head_stall_alert_minutes": 9
+    "cloud_gate_slots": 49,
+    "gpu_test_slots": 75,
+    "head_stall_alert_minutes": 9,
+    "max_runs.natedev.claude_commands": 52,
+    "max_runs.natedev.hana": 51
   },
   "build_folders": {
     "roots.gate.mac-linux": 67
@@ -43,6 +48,14 @@
   },
   "cloud_gate": {
     "cap.trial": 80,
+    "enabled": 53,
+    "gpu_instance_types": 79,
+    "gpu_size_trial_box_extra_usd": 73,
+    "gpu_size_trial_spot_max_usd_per_hour": 80,
+    "hana_gpu_instance_types": 92,
+    "hana_gpu_route_enabled": 3,
+    "hana_gpu_spot_max_usd_per_hour": 91,
+    "instance_types.default": 62,
     "machines": 62,
     "max_gate_minutes": 37,
     "test_machines": 78
@@ -55,6 +68,7 @@
     "gate_time_limit_factor": 5
   },
   "hana_aws": {
+    "enabled": 34,
     "source_allowed_ignored": 1
   },
   "lint": {
@@ -63,6 +77,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
+    "offload": 65,
     "probe_timeout_s": 26
   },
   "send": {

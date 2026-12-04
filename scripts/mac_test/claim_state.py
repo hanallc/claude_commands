@@ -341,6 +341,7 @@ class RemoteJobClaim(ClaimOwnerRecord):
     mac_watch_origin: NotRequired[MacWatchOrigin]
     cleanup_pending: NotRequired[bool]
     cleanup_request_id: NotRequired[str]
+    cleanup_given_back: NotRequired[Literal[True]]
     # A takeover saves the ended owner here, so a failed cleanup gives the claim back to it.
     cleanup_previous_pid: NotRequired[int]
     cleanup_previous_proc_start: NotRequired[str]
@@ -948,6 +949,8 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         if values["cleanup_pending"] is not True:
             raise StateReadError(f"{path} has an invalid cleanup_pending")
         remote["cleanup_pending"] = True
+        if values.get("cleanup_given_back") is True:
+            remote["cleanup_given_back"] = True
         if "cleanup_request_id" in values:
             request_id = required_string(values, "cleanup_request_id", path)
             if not request_id:

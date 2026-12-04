@@ -147,7 +147,10 @@ class RepositoryClaimTests(unittest.TestCase):
         _ = registry.write_text(
             "targets=mac,linux,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
             + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE
+            + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "enabled.mac=on\nenabled.linux=on\nenabled.natedev=on\n"
+            + "lanes.mac.hana=1\nlanes.mac.project=1\nlanes.mac.claude_commands=1\n"
+            + "lanes.linux.project=1\nlanes.linux.other=1\n" + UNREACHABLE_WAIT_FIXTURE
         )
         private = copies_environment(self.root)
         _ = shutil.copy2(Path(private["CONF_DIR"]) / "build_folders.conf", self.root / "build_folders.conf")
@@ -522,7 +525,8 @@ class RepositoryClaimTests(unittest.TestCase):
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace(
             "targets=mac,linux,natedev", "targets=mac,linux,darwin,natedev")
-            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n")
+            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n"
+            + "enabled.darwin=on\nlanes.darwin.project=1\n")
         root = self.repository("project", "https://github.com/nate/project.git")
         identity = eligibility.repository_identity(root)
         if not isinstance(identity, eligibility.KnownRepository):
@@ -542,7 +546,9 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def test_target_state_includes_each_repository_claim(self) -> None:
         registry = self.root / "build_targets.conf"
-        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,').replace('.linux=', '.linux-one=').replace('=linux.conf', '=linux-one.conf'))
+        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,')
+                                .replace('.linux=', '.linux-one=').replace('.linux.', '.linux-one.')
+                                .replace('=linux.conf', '=linux-one.conf'))
         _ = (self.root / "linux.conf").rename(self.root / "linux-one.conf")
         root = self.repository("project", "https://github.com/nate/project.git")
         other = self.repository("other", "https://github.com/nate/other.git")

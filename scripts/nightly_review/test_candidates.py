@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.nightly_review import candidates
 from scripts.nightly_review.candidates import Candidate, TimeGain, TokenGain, Unmeasured
-from scripts.production import staff
+from scripts.production import staff, the_list
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 # Importable once candidates has put scripts/lib on the path.
@@ -226,6 +226,7 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[2].split(" | ")[0]), (0, "| recommended"))
 
     def test_outcome_writes_each_state_on_its_own_line_and_a_rerun_changes_nothing(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
         ledger = self.root / "ledger.md"
         head = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time [gain/week: 38 min waiting] [by: unit-1]"
         other = "- 2026-10-05 config: Other [gain/week: 2 min waiting] — proposed"
@@ -257,6 +258,26 @@ class CandidatesTests(unittest.TestCase):
                               ["outcome", "P2", "declined"], ["outcome", "E0", "declined"], ["outcome", "E2", "kept"]):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_main(arguments)[0], 2)
+
+        with self.subTest(state="declined", operation="ledger only"):
+            keeper = fixture_member("producer", name="morty")
+            _ = write_config_fixture(self.root / "config/console.conf", f"page.list.owner={keeper.id}\n")
+            _ = ledger.write_text(f"{head} — proposed\n")
+            title = "Run the GPU tests 8 at a time"
+            report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+            destination = the_list.file_report(keeper.id, report, title, owner=keeper.id, producer=keeper.id,
+                                               unit="", source="efficiency ledger")
+            identity = f"L{destination.number}"
+            before = the_list.load(keeper.id, identity)
+            self.assertIs(before.state, the_list.ItemState.NEW)
+            declined = f"{head} — declined"
+            self.assertEqual(candidates.record_ledger_outcome("E1", "declined", "", ledger), (True, declined))
+            self.assertEqual(ledger.read_text(), declined + "\n")
+            self.assertEqual(the_list.load(keeper.id, identity), before)
+            self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"E1 unchanged: {declined}\n", ""))
+            after = the_list.load(keeper.id, identity)
+            self.assertEqual((after.state, after.closing_words),
+                             (the_list.ItemState.CLOSED, "The efficiency ledger records: declined."))
 
     def test_cli_ledger_writes_exclude_a_review_writer_from_the_read_through_the_write(self) -> None:
         ledger = self.root / "ledger.md"

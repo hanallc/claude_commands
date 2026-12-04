@@ -52,6 +52,7 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.build_queue.queue_fixture import QueueFixture, write_memory_config
 from scripts.build_queue.test_snapshot_codec import service_snapshot
+from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, commit_config_fixture, config_environment, write_config_fixture, write_pressure_reading
 
 WAIT = wait_reply(records.NeedsMemory(), 1, "head", "free memory")
@@ -404,7 +405,7 @@ print("placement image", flush=True)
                     waiting = replace(WAIT, position=2, text="behind #1", snapshot=snapshot)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(waiting)
-                    expected = (f"reason: behind #1 · head {name} needs 2.0 GiB"
+                    expected = (f"reason: behind {name}, which waits for free memory"
                                 if isinstance(order, records.HeldBehindHead) else f"reason: behind {name}")
                     self.assertIn(expected, output.getvalue().split("; "))
             with self.subTest(head_label=label):
@@ -435,7 +436,7 @@ print("placement image", flush=True)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(decoded)
                     reason, = [part for part in output.getvalue().split("; ") if part.startswith("reason: ")]
-                    self.assertEqual(reason, f"reason: behind #1 · head {label} needs 2.0 GiB")
+                    self.assertEqual(reason, f"reason: behind {label}, which waits for free memory")
 
     def test_wait_lines_name_the_head_and_identify_the_current_build(self) -> None:
         for position, label, expected, reason in (
@@ -445,7 +446,7 @@ print("placement image", flush=True)
             (2, "42: test", "head 42: test needs 12.3 GiB", ""),
             (1, "hana CI · hana-linux-2: test", "this build is the queue head", ""),
             (1, "hana: test", "this build is the queue head", "it edits the merged checkout"),
-            (3, "first: nextest", "behind #2 · compiler: nextest", ""),
+            (3, "first: nextest", "behind compiler: nextest, which waits for another step just started", ""),
         ):
             with self.subTest(position=position, label=label), AdmissionFixture() as fixture:
                 waiting = replace(WAIT, position=position, head=label,
@@ -460,7 +461,9 @@ print("placement image", flush=True)
                     follower = fixture.request(need=GIB)
                     _ = fixture.server.handle_request(follower)
                     fixture.free(15 * GIB)
-                    _ = fixture.run_pass()
+                    next_start = records.NextStartAt(fixture.clock.now() + 10)
+                    with mock.patch.object(gate, "start_spacing_after", return_value=next_start):
+                        _ = fixture.run_pass()
                     self.assertIn(first.episode, fixture.server.reservations)
                     reply = fixture.server.waiters[follower.episode].last_reply
                     assert isinstance(reply, wire.Wait)

@@ -80,22 +80,27 @@ It adds that duration to the current time.
 The rate includes valid spans before and after a weekly reset and skips the refill span.
 The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
-An in-use Claude account qualifies only if the forecast falls before its weekly reset and within the configured lead time.
-The lead time check uses a strict limit.
+An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
+The quota check sends at most one expiry push per account per weekly period.
 Both pushes use the same scheduled move coverage rule.
 Role history removes consumed entries from coverage.
-The phone push title names the account and the estimated time in the user's zone, such as `claude3 runs out Sun 11-22 07:00 EST`.
-Its action is `Type /agents move <role> <account>`, and it has no body.
+The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
+The roles use the Accounts page names and order.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
+The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
 
-`config/showrunners.conf` sets `claude_expiry.alert_hours=12` and `claude_expiry.repeat_hours=2`.
-Both settings require whole numbers from 1 to 168, including host overrides.
-The quota check skips expiry pushes during silence and saves no attempt.
-The first quota check after silence uses the current forecast.
+`config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
+The threshold and its host overrides require whole numbers from 1 to 100.
+The quota check skips expiry pushes during silence or when the Alerts switch is off.
+The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
-The repeat interval starts at the attempt time.
-A clear send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the repeat interval ends.
-Changes to the forecast or scheduled coverage keep the attempt for that weekly window.
+A confirmed send failure releases the attempt so the next check can retry.
+If a previous attempt exists, the check restores it.
+A timeout or output error after the sender starts keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 The expiry template needs a current approval and uses the approved text without live review.
 
 ## Preventive login reminders
@@ -859,7 +864,12 @@ After the weekly reset, a low reading in the new window can show an alert again.
 If a reading has no reset time, Clear keeps the last reset time in the account's clear record.
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
-The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
+The Accounts table shows the account, quota, usage rate, run-out time, role, next move, weekly reset, available resets, and credit settings.
+The **resets** column shows the saved Fable reset count for Claude and the available reset credits for Codex.
+A dash means the count is unknown.
+The Claude usage request includes `cedar_ember=1`.
+The reader sums `resets_left` for grants with `gives_back_weekly` set to `true`.
+It saves the count with the usage reading.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
@@ -1273,6 +1283,7 @@ The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the i
 The default is five minutes.
 If a peer read fails, the timer keeps the last saved observation and reports one line.
 The page reads the local workstation first and the peer second.
+
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
@@ -1293,6 +1304,17 @@ A locked machine always appears.
 A missing, unreadable, or stale observation shows no row.
 If no machine has a row to show, the page hides the table.
 For a locked row, run `github-warmup` in a terminal on the named machine.
+
+## Moves card and dialog
+
+The card and dialog read the same move progress records during each refresh.
+The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
+Each running row's result cell shows **Show** and a compact progress bar.
+While a move waits for the quota check, the card and row show the same wait message.
+**Close** hides the card in the open page. **Show** opens the card for that move again.
+The page keeps the card closed across refreshes.
+When the move ends, the dialog replaces progress with the result and enables **Clear**.
+The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
 
 ## Token end dates
 

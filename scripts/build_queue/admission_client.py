@@ -1765,17 +1765,10 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     if isinstance(cause, records.MemoryPressure) and cause.condition == "some":
         return ("some memory pressure",)
     if isinstance(cause, records.BehindHead):
-        return (f"behind {snapshot_codec.select_queue_name(cause.head_name)}",)
+        return (records.blocking_waiter_text(snapshot_codec.select_queue_name(cause.head_name)),)
     if isinstance(cause, records.ReadyForAdmission):
         return ("admission refresh",)
     return (records.reason_phrase(cause, ()),)
-
-
-def blocking_waiter_text(place: str, label: str, need_gib: float) -> str:
-    """Show the blocking step's position and memory need."""
-    if place == "behind #1":
-        label = f"head {label} needs {need_gib:.1f} GiB"
-    return " · ".join(part for part in (place, label) if part)
 
 
 @dataclass(frozen=True)
@@ -1995,7 +1988,9 @@ class WaitOutput:
             what = snapshot_codec.row_what(blocker.get("what", ""), blocker.get("step", ""))
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
-            reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB),)
+            # The service omits the free-memory phrase for a blocker in place one.
+            phrase = snapshot.blocker_phrase or (records.FREE_MEMORY_WAIT if reply.text == "behind #1" else "")
+            reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
         behind = isinstance(cause, records.BehindHead)

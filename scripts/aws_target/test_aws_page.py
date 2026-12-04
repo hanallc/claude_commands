@@ -1,7 +1,7 @@
 """Check the published AWS table and quota case instructions."""
 
 from collections.abc import Mapping
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -13,15 +13,18 @@ import re
 import os
 import shutil
 import subprocess
+import time
 from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import aws_page, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table
+from scripts.aws_target import (
+    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
+)
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli
-from scripts.lib import conf
+from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
@@ -263,6 +266,71 @@ class AwsPageLaunchStateTests(PageCostFixture):
                           settings.number('billed_hours_gap_max_ratio')), (3, 5, 0.2))
         self.assertEqual(conf.read('cloud_gate').words('spot_candidate_regions'), ('us-east-1',))
 
+    def test_quiet_publish_reads_the_changed_gpu_types(self) -> None:
+        from scripts.build_targets import target_config
+
+        folder = self.root / 'page'
+        _ = conf.path('aws_page').write_text(f'output_folder={folder}\n')
+        leaf = folder / aws_page.PAGE_NAME
+        size = 'g6.4xlarge'
+        stamp = self.now
+        read_log = self.root / 'page-config-reads.log'
+        reading = {'region': 'us-east-1', 'read_at': stamp, 'standard_vcpus': '64', 'gpu_vcpus': '32'}
+        price = {'region': 'us-east-1', 'zone': 'us-east-1a', 'instance_type': 'g6.2xlarge',
+                 'usd_per_hour': '0.16', 'read_at': stamp}
+        snapshot = self.state / 'spot-prices.json'
+        _ = snapshot.write_text(json.dumps({'regions': [reading], 'prices': [price]}))
+        output = StringIO()
+        with (redirect_stdout(output),
+              mock.patch.object(time, 'time', return_value=stamp),
+              mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
+              mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
+            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertNotIn(size, leaf.read_text())
+            self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
+            with conf_reads.record_reads(read_log):
+                self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            self.assertIn(size, leaf.read_text())
+            tables = spot_table.spot_tables(self.state, stamp, settings_path=self.settings)
+            self.assertEqual(tables.prices[1].rows, (('us-east-1', '0.1600', 'price not read yet'),))
+            self.assertEqual(tables.prices[1].not_sold, frozenset())
+            self.assertTrue('price not read yet' in leaf.read_text())
+            for requested, other_offer, expected, marked in (
+                (('g6.2xlarge',), True, 'price not read yet', False),
+                (('g6.2xlarge', size), False, spot_table.NOT_SOLD, True),
+            ):
+                with self.subTest(requested=requested, other_offer=other_offer):
+                    if other_offer:
+                        other = {**price, 'region': 'us-east-2', 'zone': 'us-east-2a', 'instance_type': size}
+                        _ = snapshot.write_text(json.dumps({
+                            'regions': [{**reading, 'requested_types': list(requested)}], 'prices': [price, other],
+                        }))
+                    else:
+                        def read_aws(operation: str, *args: str, service: str = 'ec2') -> dict[str, object]:
+                            if operation == 'describe-spot-price-history':
+                                self.assertEqual(service, 'ec2')
+                                self.assertEqual(tuple(item for item in args if item.startswith('g6.')), requested)
+                                return {'SpotPriceHistory': [{
+                                    'AvailabilityZone': price['zone'], 'InstanceType': price['instance_type'],
+                                    'SpotPrice': price['usd_per_hour'],
+                                    'Timestamp': datetime.fromtimestamp(stamp, UTC).isoformat(),
+                                }]}
+                            self.assertEqual(operation, 'get-service-quota')
+                            self.assertEqual(service, 'service-quotas')
+                            return {'Quota': {'Value': 32}}
+
+                        with (mock.patch.object(AwsCli, 'call', side_effect=read_aws),
+                              mock.patch.object(aws_target, 'read_snapshot_quota_requests', return_value=())):
+                            self.assertEqual(aws_target.snapshot(self.settings, self.state, clock=lambda: stamp), 0)
+                    gpu_prices = spot_table.spot_tables(self.state, stamp, settings_path=self.settings).prices[1]
+                    self.assertEqual(gpu_prices.rows, (('us-east-1', '0.1600', expected),))
+                    self.assertEqual(gpu_prices.not_sold, frozenset({(0, 2)}) if marked else frozenset())
+        registry = conf.repository_root() / 'config/live_settings.conf'
+        readers = conf.read(registry).words('readers')
+        page_stems = {pair.removesuffix(':aws-page') for pair in readers if pair.endswith(':aws-page')}
+        self.assertEqual(set(read_log.read_text().splitlines()) - page_stems, set())
+        self.assertEqual(output.getvalue(), '')
+
 
 class AwsPageSpendCardTests(unittest.TestCase):
     """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
@@ -454,7 +522,8 @@ class AwsCombinedTableTests(PageCostFixture):
             {'region': region, 'subnets': [{'id': 'subnet-' + region, 'zone': region + 'a'}]} for region in regions
         ]}))
         readings = [
-            {'region': region, 'read_at': now - age, 'standard_vcpus': '137', 'gpu_vcpus': '8' if quota_history and region != 'us-east-2' else '32'}
+            {'region': region, 'read_at': now - age, 'standard_vcpus': '137',
+             'gpu_vcpus': '8' if quota_history and region != 'us-east-2' else '32', 'requested_types': (*standard, gpu)}
             for region, age in zip(regions, (240, 7201, 240), strict=True)
         ]
         failures = [{'region': regions[0], 'at': now - 120, 'read': 'price', 'error': 'FixtureError'}]

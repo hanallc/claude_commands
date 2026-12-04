@@ -25,6 +25,7 @@ from scripts.aws_target import cloud_gate, config as aws_config, console_help, l
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
+from scripts.lib.file_lock import exclusive
 from scripts.review_links import console_theme, page_frame, record_table, review_link
 
 PAGE_NAME = 'aws_prices.html'
@@ -800,10 +801,13 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
 
 
 def publish_configured() -> int:
-    """Publish the page from the AWS target state folder; the hourly job calls this."""
+    """Publish the page from saved AWS readings and live configuration."""
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    _ = publish(ssh_target_state_directory('aws'), int(time.time()), output_folder(), settings_path=conf.path('aws_target'))
+    folder = output_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    with exclusive(folder / '.aws-page.lock'):
+        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=conf.path('aws_target'))
     return 0
 
 
@@ -818,13 +822,18 @@ def page_url() -> str:
 
 class Arguments(argparse.Namespace):
     command: str = 'link'
+    quiet: bool = False
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Publish the AWS page, or print its link.')
     _ = parser.add_argument('command', choices=('publish', 'link'))
-    if parser.parse_args(argv, namespace=Arguments()).command == 'publish':
-        _ = publish_configured()
+    _ = parser.add_argument('--quiet', action='store_true', help='Publish without printing the link.')
+    args = parser.parse_args(argv, namespace=Arguments())
+    if args.command == 'publish':
+        status = publish_configured()
+        if status or args.quiet:
+            return status
     print(page_url())
     return 0
 

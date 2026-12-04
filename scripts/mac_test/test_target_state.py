@@ -405,6 +405,8 @@ class TargetStateTests(IsolatedTargetState):
 
     def test_mac_linux_backoff_uses_the_state_path_without_a_registry_entry(self) -> None:
         target = eligibility.MAC_LINUX_TARGET
+        _ = self.config.write_text("".join(line for line in self.config.read_text().splitlines(keepends=True)
+                                           if target not in line))
         self.assertNotIn(target, self.config.read_text())
         now = NOW.timestamp()
         directory = self.directory(target)

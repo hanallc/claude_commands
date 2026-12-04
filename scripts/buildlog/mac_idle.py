@@ -314,30 +314,75 @@ class MacStateUnreadable:
     reason: str
 
 
+@dataclass(frozen=True)
+class FreshMacWork:
+    probe_started_at: float
+
+
+class NoFreshMacWork:
+    """No fresh work observation exists for this host."""
+
+
+NO_FRESH_MAC_WORK = NoFreshMacWork()
+
+
+def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ...], host: str, now: float
+                       ) -> FreshMacWork | NoFreshMacWork:
+    from scripts.mac_test import claim_state, mac_test
+
+    work = read_record(paths.mac_state / mac_test.MAC_WORK_OBSERVATIONS)
+    if not work:
+        return NO_FRESH_MAC_WORK
+    stale = mac_idle_alert.read_idle_config().stale_seconds
+    latest: float | None = None
+    for claim in claims:
+        observed = work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record)))
+        if not isinstance(observed, dict):
+            continue
+        sample = cast(dict[str, object], observed)
+        at_value = sample.get("observed_at")
+        if sample.get("host") == host and mac_idle_alert.nonnegative_time(at_value):
+            at = cast(float, at_value)
+            if 0 <= now - at <= stale:
+                latest = at if latest is None else max(at, latest)
+    return FreshMacWork(probe_started_at=latest) if latest is not None else NO_FRESH_MAC_WORK
+
+
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
              ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
-    """Use the claim owner's live rule and its saved work reading; never contact the Mac."""
-    from scripts.mac_test import mac_test
+    """Read saved work before checking claim owners. Do not contact the Mac."""
+    from scripts.mac_test import eligibility, mac_test
 
     try:
         claims = tuple(mac_test.read_claims(mac_test.StatePaths(paths.mac_state)))
+        host = eligibility.read_target_settings().text("host") if claims else ""
+        work = fresh_work_on_host(paths, claims, host, now) if claims else NO_FRESH_MAC_WORK
         live = tuple(claim for claim in claims
-                     if mac_test.run_holds_work(claim.record))
+                     if claim.record.get("remote_host", host) == host and mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
-        if (any("work_idle_since" not in claim.record for claim in live)
+        if (isinstance(work, NoFreshMacWork) and any("work_idle_since" not in claim.record for claim in live)
                 or isinstance(block, mac_test.PendingMacBlock)
                 and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
             return NatedevJobOnMac()
         try:
-            until = float((paths.mac_state / "unreachable_until").read_text())
+            with (paths.mac_state / "unreachable_until").open() as backoff:
+                until = float(backoff.read())
+                backoff_written = os.fstat(backoff.fileno()).st_mtime
         except FileNotFoundError:
-            until = 0.0
+            until = backoff_written = 0.0
         if not math.isfinite(until):
             return MacStateUnreadable("unreachable_until is not finite")
+        if until > now and (isinstance(work, NoFreshMacWork) or backoff_written > work.probe_started_at):
+            return MacUnreachable(until)
+        try:
+            failed_at = (paths.mac_state / "failed_probe").stat().st_mtime
+        except FileNotFoundError:
+            failed_at = None
+        if isinstance(work, FreshMacWork) and (failed_at is None or failed_at <= work.probe_started_at):
+            return NatedevJobOnMac()
         if until > now:
             return MacUnreachable(until)
-        failed_probe = (paths.mac_state / "failed_probe").exists()
-        if not failed_probe:
+        if failed_at is None:
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
@@ -349,7 +394,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             config = mac_test.read_config()
             if config.ci_repo and isinstance(mac_test.ci_activity(config), mac_test.CiMacJobRunning):
                 return NatedevJobOnMac()
-        if failed_probe:
+        if failed_at is not None:
             return MacUnreachable(until)
         return FreeMac(sum(mac_test.run_is_kept(claim.record) for claim in claims))
     except (OSError, ValueError, UnicodeError) as error:
