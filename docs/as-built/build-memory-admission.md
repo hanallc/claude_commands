@@ -703,6 +703,8 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
+The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
+The card starts closed.
 The Build limits table shows a lane box for each repository and target.
 The box shows the lane limit beside marks for runs, kept places, and waits.
 The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
@@ -740,6 +742,7 @@ It refreshes the Mac claim counts on each Mac facts refresh.
 
 The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
 `limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
+Each machine heading shows these facts in `.build-limit-facts` below its state.
 The heading shows the battery icon with its percentage.
 The heading dims the battery icon and percentage when the machine uses mains power.
 The battery tooltip shows the charge and whether the machine uses the battery.
@@ -761,6 +764,16 @@ A waiting step's hover puts each field on its own line: the wait time, the reaso
 `can run on` is one line that names the targets that can take the step now.
 A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
+A waiting row with several candidates shows each candidate's reason in its note and hover.
+The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
+When natedev must wait for an AWS answer, the row shows that wait as the reason for natedev.
+For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
+When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
+The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
+The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
+Publication checks that the assignment still holds the Mac. Settlement clears the reason before the next placement pass.
+A candidate can show a busy hold from an earlier waiter. Retry decisions and Mac busy holds use the original eligibility.
+The note and hover use the same wording for AWS spending limits.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.
@@ -3075,7 +3088,29 @@ The CI summary and hand-made Mac Linux runs have no `Folder` field.
 The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
 A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
-Its hover names those machines in words under `Runs on`, after the `Waits for` reason.
+Hover a target in the Machine cell to see `Runs on`, `Place`, and `Waiting for`.
+Each line shows the target icon, the place in that target's queue, and the current wait.
+The feed counts placement waits in admission order for each target.
+The AWS slot queue uses its published order and its own count.
+An AWS launch with a reserved slot shows a dash for its place. It uses no place in the slot queue.
+The feed uses the admission reason for natedev and the placement reason for remote targets when available.
+A specific placement reason, such as a disk wait, takes priority.
+The Mac line names an applicable build hold when placement reports `blocked` or gives no reason.
+The feed matches the hold to the target in the Machine tooltip.
+A pinned step uses its named target when placement has no target list.
+The hold text names the holder, the end time, and any recorded reason.
+A build hold permits work from the session that owns the hold.
+The hold owner's row and Machine tooltips show the step's wait.
+Without a placement reason, the Mac line can name an active claim for the step's repository.
+The feed uses the repository scope that placement records for the Mac.
+For older rows without a recorded scope, the feed reads the current Git configuration once per folder in each reading.
+A hold or outage for the whole Mac applies to all repositories.
+The Machine tooltip shows a dash if the queue has no reason for a target.
+A target outside the step's route has no line in the Machine tooltip.
+The row tooltip keeps its Because field.
+A feed refresh updates the open Machine tooltip. The tooltip closes if the row has no machine entries.
+The Machine tooltip shows `Pending` for placement ranks while a queue move waits for confirmation from the feed.
+The row hover still shows the overall place and wait.
 A machine with no icon shows its name as text in its machine color.
 An icon keeps the 20 px text line, so it does not make a row taller, and a row of icons never wraps.
 `fitWalkDetails` measures the Step header and the running step names.
@@ -3130,6 +3165,7 @@ Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
 The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
+The Build limits card scrolls out of view before the Running header holds below the Builds title.
 The Running card clips the opaque band to its edges during cap changes.
 The band is one header row high. The header and band leave the view at the end of the Running rows.
 The scroll handler uses cached bounds. It adjusts the header offset during release.
@@ -3261,14 +3297,16 @@ The admission service admits each running step on its own machine. No per-row pr
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
-The caller and Builds page show the blocking step's recorded wait phrase.
-They show the blocker's memory need at each position when it waits for memory.
+The first waiting row on the Builds page shows its reason below its label.
+The caller and the Builds page describe a wait behind a step as “behind {step}, which waits for {reason}”.
+The text uses the same reason as the blocking row.
 A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
+The Builds page follows recorded blocker identities when a move changes the row order.
 Otherwise, the next admission pass publishes the order and place numbers.
 The move makes an admission pass due at once.
 The next pass updates the wait reasons.
 A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
-The caller uses the previous display for older replies that have no blocker phrase.
+If the reply omits the reason for a blocker in place one, the caller uses “free memory”.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles

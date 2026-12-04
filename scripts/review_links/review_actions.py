@@ -23,7 +23,7 @@ from scripts.nightly_review import candidates
 from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
-from scripts.review_links import question_path, question_record, reply_tokens, review_events
+from scripts.review_links import picture_links, question_path, question_record, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
@@ -211,7 +211,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
                     and key in the_list.load(destination.keeper, item_id).reviews):
                 change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
             return destination
-    except (the_list.ListError, staff.StaffRefused) as error:
+    except (the_list.ListError, staff.StaffRefused, picture_links.PictureWordsUnavailable) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 
 

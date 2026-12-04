@@ -1128,7 +1128,11 @@ function readFilterKeys(params,saved){
   }
  }
 }
-function place(){return readPlace(placeParams());}
+function place({revealOnLoad=false}={}){
+ const top=readPlace(placeParams());
+ if(revealOnLoad && !history.state?.recordTable) revealKey=linkedItem;
+ return top;
+}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
@@ -1156,7 +1160,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
-  if(itemWithKey(item)){openCard(item);revealKey=item;}
+  if(itemWithKey(item)){openCard(item);if(options.mount) revealKey=item;}
   else if(inlineView && !options.keepItemOnMissingLink) opened.clear();
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
@@ -1488,6 +1492,16 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   (closedHiddenItem || revealedLinkedItem!==previousReveal || owner!==previousOwner || show!==previousShow ||
    filterNames.some(name=>filters[name]!==previousFilters[name])))
   writePlace(pushPlace,top);
+ if(!options.mount && revealKey){
+  if(revealKey!==linkedItem) revealKey='';
+  else if(openItem?.dataset.key===revealKey && !openItem.hidden){
+   revealKey='';
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
+  }
+ }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
   const row=visibleRecordRow(openItem);
   if(row && rowMotion.size){
@@ -1519,6 +1533,7 @@ function writePlace(push=false,top){
 function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
+ if(!options.mount) revealKey='';
  const top=place();
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
@@ -1532,6 +1547,11 @@ function saveDeparturePlace(){
   query=currentWords();
   writePlace(false,scrollY);
  }else history.replaceState(placeState(scrollY),'');
+}
+function scrollRecordRow(row){
+ row.style.scrollMarginTop='16px';
+ if(typeof measurePageActions==='function') measurePageActions();
+ row.scrollIntoView({block:'start',behavior:'instant'});
 }
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
  keepItemOnMissing=options.keepItemOnMissingLink}={}){
@@ -1574,13 +1594,10 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  if(!focusTarget) return;
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
- row.style.scrollMarginTop='16px';
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
- // A header resize can precede its observer callback.
- if(typeof measurePageActions==='function') measurePageActions();
- row.scrollIntoView({block:'start',behavior:'instant'});
+ scrollRecordRow(row);
  row.dataset.recordHighlight='';
  highlightedRow=row;
  highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
@@ -1627,7 +1644,8 @@ function resetFilters(){
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
  if(boundRoots.has(content)) return;boundRoots.add(content);

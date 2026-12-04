@@ -280,7 +280,7 @@ It releases the lock when no live claim remains.
 - The watcher reads the claims under `state.lock` and releases the lock before SSH.
   It checks activity once per host, using the recorded `remote_host` or the configured host for a process-bound claim.
   It updates or releases only the exact claim it read.
-- The startup probe saves the historical mirror root and the Mac's `IOPlatformUUID` with the exact claim.
+- The startup probe saves the mirror root, the Mac's `IOPlatformUUID`, and the boot session UUID with the exact claim.
   The holder records the fixed checkout separately.
 - For early release, the watcher confirms that the owner ended and takes the lease for the saved mirror root.
   The remote check reads the Mac identity before it opens the fence.
@@ -290,6 +290,12 @@ It releases the lock when no live claim remains.
   When the count is zero, the release path removes the fence and releases the claim.
   Work in another repository does not delay this release.
   The SSH call, the read-only check, and the held-fence diagnostic use `leftover_timeout_s`.
+- A verified new boot of the same Mac permits release of the exact kept claim before the idle deadline.
+  The watcher checks the boot again before it scans the saved mirror for live work.
+  It requires that scan even if the saved folder has no keep file.
+  Cleanup keeps any saved verdict. The boot probe leaves the queue backoff in place.
+  A held fence, live work in the mirror, or unconfirmed cleanup keeps the claim.
+  The original boot and unavailable boot evidence use the existing release rules.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
   A complete zero count with a missing fence uses the idle rule.
@@ -445,6 +451,14 @@ Missing and stale readings never clear a push.
 A later outage gets new marks and keys.
 
 The claim watcher records `work_idle_since` from its existing activity check.
+The watcher records each claim's observed work with the host and the probe start time.
+The idle watch reads fresh work observations for the configured Mac before it checks claim holders.
+The observations use the same stale limit as idle readings.
+Fresh work makes the Mac busy even when the claim holder has ended.
+The same observations can take precedence over a failed probe or active backoff.
+A newer outage marker applies even when a claim holder lives.
+A live working holder for the configured Mac still counts as busy when no fresh work observation exists.
+An ended holder with no fresh work observation still counts as a kept claim.
 Cargo, rustc, cargo-nextest, and test binaries under `deps/` count as work.
 Other executables under `target/` count as apps.
 An app can retain a claim while no work runs.
@@ -1173,3 +1187,29 @@ The claim and mirror lease still make the final decision under their locks.
 Read access alone does not make a mirror busy.
 A working directory, a mapped file, or a file open for writing still makes it busy.
 Unavailable scans and unreadable lease groups keep their protection.
+
+### Mac restart proof
+
+Run this command from a showrunner session on natedev.
+Use local checkouts and choose tests that will still run when you restart the Mac.
+
+```bash
+~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
+  --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
+  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
+```
+
+Start with both machines answering and with no kept claim or machine alarm.
+Restart the Mac once when the command prints `restart the Mac now`.
+Unlock FileVault if startup requires it.
+
+The proof matches the native queue row by its unique Verify command.
+Before the prompt, the proof checks the saved claim for the exact native attempt.
+The claim and queue authorization show that the attempt can start.
+Direct evidence of native process launch is unavailable.
+
+`PASS` requires a new boot from the same Mac and settlement of the original guest attempt.
+Each original command must report a lost run or pass after the proof sees its replacement attempt on the new boot.
+Both machines must pass a fresh test. No kept claim or machine alarm can remain, including an unsent outage notice.
+A failure names the check and includes its last evidence.

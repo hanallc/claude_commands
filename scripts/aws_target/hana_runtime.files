@@ -150,6 +150,7 @@ scripts/lib/process_group.py
 scripts/lib/process_start.py
 scripts/lib/process_stat.py
 scripts/lib/process_stop.py
+scripts/lib/public_items.py
 scripts/lib/python_startup/sitecustomize.py
 scripts/lib/registry_rows.py
 scripts/lib/release_waiter.py
