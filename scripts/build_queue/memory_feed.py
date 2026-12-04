@@ -4795,9 +4795,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
             wait_reason_places.add(place)
-            if blocker := admission_records.behind_place(cause, waiting, follower_place=place,
-                                                        blocker_places=blocker_places):
-                wait_reason_places.add(blocker)
+            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+                                                     blocker_places=blocker_places)
+            if isinstance(blocker, admission_records.BlockerAtPlace):
+                wait_reason_places.add(blocker.place)
             reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
                                                             blocker_places=blocker_places)
         else:

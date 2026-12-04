@@ -5206,6 +5206,58 @@ const refresh = createPageRefresh(tick);
                     row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
                     self.assertEqual(row["reason"], expected)
 
+    def test_caller_and_page_use_the_recorded_owner_at_the_second_link(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 3
+            other = fixture.request(since=since)
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, session_id=other.identity.session_id, unit="builds"))
+            middle = fixture.request(since=since + 1)
+            middle = replace(middle, identity=replace(middle.identity, unit="queue"))
+            follower = fixture.request()
+            for request in (other, head, middle, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            saved = fixture.server.waiters
+            head_owner = admission_records.waiter_owner(saved[head.episode].row)
+            links = {
+                admission_records.waiter_owner(saved[middle.episode].row): saved[head.episode].row,
+                admission_records.waiter_owner(saved[follower.episode].row): saved[middle.episode].row,
+            }
+            admission_pass = gate.admission_pass
+
+            def chain_pass(inputs: admission_records.QueueInputs, now: float,
+                           policy: admission_records.AdmissionPolicy) -> gate.PassResult:
+                result = admission_pass(inputs, now, policy)
+                rows: list[gate.PassRow] = []
+                for row in result.rows:
+                    if row.owner == head_owner:
+                        row = replace(row, reason=admission_records.NeedsMemory(),
+                            decision=replace(row.decision, order_hold=admission_records.NoOrderHold()))
+                    elif (blocker := links.get(row.owner)) is not None:
+                        row = replace(row, reason=admission_records.BehindHead(
+                            blocker.get("unit", ""), blocker["since"], blocker.get("session_id", "")),
+                            decision=replace(row.decision, order_hold=admission_records.HeldBehindHead(blocker)))
+                    rows.append(row)
+                return replace(result, rows=tuple(rows))
+
+            with mock.patch.object(gate, "admission_pass", side_effect=chain_pass):
+                _ = fixture.run_pass()
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in reading.view.waiting],
+                             [request.owner.pid for request in (other, head, middle, follower)])
+            wait = saved[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for free memory"
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(wait)
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            self.assertEqual(row["reason"], expected)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
         for package, module, alias in cases:
