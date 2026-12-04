@@ -1,6 +1,7 @@
 """Read the published records for the Build limits section."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -8,6 +9,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
+from functools import lru_cache
 from threading import Thread
 from pathlib import Path
 from typing import Literal, cast, final
@@ -36,7 +38,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "table": "Build limits by repository and machine",
     "repository": "Repository",
     "local": "natedev",
-    "mac": "Mac",
+    "mac": "mac",
     "aws": "AWS",
     "not_available": "Not available",
     "count": "{used} of {limit}",
@@ -130,6 +132,47 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
 PAGE_WORDS = {key: text for key, text in WORDS.items() if isinstance(key, str) and isinstance(text, str)}
 WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitWords)}
 
+ADMISSION_SETTINGS = "build_admission"
+HANA_GPU_TESTS = "hana GPU tests"
+CLOUD_GATE_REPOSITORY = "claude_commands"
+
+
+@dataclass(frozen=True)
+class LaneSetting:
+    key: str
+    value: str
+    minimum: str | None
+    maximum: str | None
+
+
+def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
+    """Map each editable cell to one existing setting and its bounds."""
+    settings: dict[str, dict[str, LaneSetting]] = {"natedev": {}, "aws": {}}
+    entries = config.settings
+    if not isinstance(entries, dict):
+        return settings
+    local_keys = [(match[1], key) for key in entries
+                  if (match := re.fullmatch(r"max_runs\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
+    cells = {
+        "natedev": [*local_keys, (HANA_GPU_TESTS, "gpu_test_slots")],
+        "aws": [(CLOUD_GATE_REPOSITORY, "cloud_gate_slots")],
+    }
+    for machine, rows in cells.items():
+        for name, key in rows:
+            entry = entries.get(key)
+            if entry is None or conf.host_override(config.source, entries, key) is not None:
+                continue
+            bounds = re.fullmatch(r"# whole:\s*([+-]?[0-9]+)?\s*\.\.\s*([+-]?[0-9]+)?", entry.limit)
+            if bounds is None or not re.fullmatch(r"[+-]?[0-9]+", entry.value):
+                continue
+            live = config.origin(key, str)
+            if not isinstance(live, conf.UsableLiveValue):
+                continue
+            low, high = bounds.groups()
+            settings[machine][name] = LaneSetting(key, live.value, low, high)
+    return settings
+
+
 HISTORY_SECONDS = 30 * 24 * 60 * 60
 
 
@@ -202,6 +245,8 @@ class MachineLimits:
     unattributed_note: str = ""
     facts: str = ""
     unattributed_kept: int = 0
+    battery: machine_facts.Battery | None = None
+    off_repositories: frozenset[str] = field(default_factory=frozenset[str])
 
 
 @dataclass(frozen=True)
@@ -214,6 +259,10 @@ class BuildLimits:
     unplaced: WaitGroups
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
     mac_linux: MachineLimits | None = None
+    lane_settings: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
+    lane_read_at: float = 0.0
+    aws_hana_gpu: Metric | None = None
+    shared_aws_gate_repositories: frozenset[str] = field(default_factory=frozenset[str])
 
 
 def recorded_origin(identity: str) -> str:
@@ -319,14 +368,33 @@ class WaitingCheckout:
     may_wait_on_mac: bool = False
 
 
+@dataclass(frozen=True)
+class ScalerCheckout:
+    folder: str
+    execution: str
+
+
+type QueueCheckout = CheckoutUse | WaitingCheckout | ScalerCheckout
+
+
+def running_scaler_target(step: records.RunningStep) -> str:
+    """Name the scaler target that holds the running step."""
+    if step.started_at > 0 and step.assignment_host:
+        for candidate in step.placement_candidates:
+            destination = candidate.destination
+            if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
+                return destination.target
+    return ""
+
+
 def waiting_cause(step: records.WaitingStep) -> records.WaitingStepReason:
     return step.reason.cause if isinstance(step.reason, records.HeadAdmissionStatus) else step.reason
 
 
-def active_checkouts(reading: records.QueueRead) -> frozenset[CheckoutUse | WaitingCheckout]:
+def active_checkouts(reading: records.QueueRead) -> frozenset[QueueCheckout]:
     occupancy = reading.explanation.local_occupancy
     reservations = occupancy.reservations if occupancy is not None else reading.explanation.decided_from.reservations
-    checkouts: set[CheckoutUse | WaitingCheckout] = {
+    checkouts: set[QueueCheckout] = {
         CheckoutUse(item["worktree"], wire.Owner(item["pid"], item["start_time"]),
                     item.get("reservation_id", item["admitted_at"]))
         for item in reservations if item["worktree"]
@@ -334,12 +402,14 @@ def active_checkouts(reading: records.QueueRead) -> frozenset[CheckoutUse | Wait
     checkouts.update(WaitingCheckout(step.folder, step.pid, step.since,
                          isinstance(step.route, (target_config.MacOnly, target_config.PinnedTarget)))
                      for step in reading.view.waiting if step.folder)
+    checkouts.update(ScalerCheckout(entry.step.folder, records.execution_group(entry.step, entry.owner))
+                     for entry in reading.explanation.running if running_scaler_target(entry.step))
     if isinstance(reading, wire.CloudQueueRead):
         checkouts.update(CheckoutUse(row.identity.folder, row.owner) for row in reading.cloud if row.identity.folder)
     return frozenset(checkouts)
 
 
-def refresh_queue_origins(origins: Origins, checkouts: frozenset[CheckoutUse | WaitingCheckout]) -> Origins:
+def refresh_queue_origins(origins: Origins, checkouts: frozenset[QueueCheckout]) -> Origins:
     return origins.refresh({use.folder for use in checkouts},
         mac_folders={use.folder for use in checkouts if isinstance(use, WaitingCheckout) and use.may_wait_on_mac})
 
@@ -516,7 +586,7 @@ def background_once(now: float, reading: records.QueueRead) -> Background:
                       safe_read(lambda: refresh_queue_origins(Origins(), active_checkouts(reading))))
 
 
-type RefreshKey = date | frozenset[CheckoutUse | WaitingCheckout] | tuple[HanaRoute, ...] | targets.TargetSnapshot
+type RefreshKey = date | frozenset[QueueCheckout] | tuple[HanaRoute, ...] | targets.TargetSnapshot
 
 
 @dataclass(frozen=True)
@@ -612,12 +682,13 @@ class MacHeading:
     unattributed: int = 0
     kept: int = 0
     note: str = ""
+    off_repositories: frozenset[str] = field(default_factory=frozenset[str])
 
 
 @dataclass(frozen=True)
 class MacReading:
     claims: tuple[MacClaim, ...] = ()
-    limits: Mapping[str, int] = field(default_factory=dict[str, int])
+    limits: Mapping[str, int] | Literal[ReadingState.UNAVAILABLE] = field(default_factory=dict[str, int])
     claims_readable: bool = False
 
 
@@ -671,17 +742,30 @@ def read_mac(snapshot: targets.TargetSnapshot, origins: Origins) -> MacReading:
         session = record["submitting_session"] if not record.get("cleanup_pending") and not kept else ""
         use = MacClaimUse.KEPT if kept else MacClaimUse.WORKING
         claims.append(MacClaim(scope, 1, session, use))
-    configured: dict[str, int] = {}
-    if origins.source_names:
-        settings = conf.read(target.settings)
-        for name in {name for names in origins.source_names.values() for name in names}:
-            try:
-                policy = eligibility.linux_only_policy(settings, eligibility.KnownRepository(name), Path(), "", "check")
-                if isinstance(policy, eligibility.KnownRepository):
-                    configured[name] = 1
-            except conf.Unusable:
-                continue
-    return MacReading(tuple(claims), configured, claims_readable=True)
+    path = conf.path(target.settings)
+    stamp = conf.file_stamp(path)
+    limits: Mapping[str, int] | Literal[ReadingState.UNAVAILABLE] = ReadingState.UNAVAILABLE
+    if isinstance(stamp, conf.ConfigurationStamp):
+        scopes = frozenset(name for names in origins.source_names.values() for name in names)
+        try:
+            limits = configured_mac_limits(path, stamp, scopes)
+        except conf.Unusable:
+            pass
+    return MacReading(tuple(claims), limits, claims_readable=True)
+
+
+@lru_cache(maxsize=16)
+def configured_mac_limits(path: Path, stamp: conf.ConfigurationStamp,
+                          known_scopes: frozenset[str]) -> Mapping[str, int]:
+    """Reuse the Mac claim rules for one version of the settings file."""
+    settings = conf.read(path, load=conf.read_bytes)
+    entries = settings.settings
+    if settings.stamp != stamp or not isinstance(entries, dict):
+        raise conf.Unusable("The Mac settings file is unavailable or changed during the read.")
+    scopes = {key.removeprefix("linux_only.") for key in entries if key.startswith("linux_only.")}
+    return {name: 1 for name in scopes | known_scopes
+            if isinstance(eligibility.linux_only_policy(settings, eligibility.KnownRepository(name), Path(), "",
+                                                        "check"), eligibility.KnownRepository)}
 
 
 @final
@@ -841,7 +925,9 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
             show_free = False
 
     limits_by_row: dict[str, dict[str, int]] = {}
-    for scope, limit in mac.limits.items():
+    rules_readable = mac.limits is not ReadingState.UNAVAILABLE
+    limits: Mapping[str, int] = {} if mac.limits is ReadingState.UNAVAILABLE else mac.limits
+    for scope, limit in limits.items():
         if name := mac_row_name(scope):
             limits_by_row.setdefault(name, {})[scope] = limit
 
@@ -861,27 +947,31 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
             row.mac.limit = first.limit
             row.mac.policy = CellPolicy.CONFIGURED
 
-    if show_free:
+    if show_free and rules_readable:
         for name, scopes in limits_by_row.items():
             if name in rows and name not in by_row and len(scopes) == 1:
-                limit = next(iter(scopes.values()))
                 cell = rows[name].mac
-                cell.used, cell.limit, cell.policy = 0, limit, CellPolicy.CONFIGURED
+                cell.used, cell.limit, cell.policy = 0, next(iter(scopes.values())), CellPolicy.CONFIGURED
+    off: frozenset[str] = frozenset()
+    if mac.claims_readable and rules_readable:
+        off = frozenset(rows.keys() - limits_by_row.keys() - by_row.keys())
     return MacHeading(len(unattributed), kept_count(unattributed),
-                      "A Mac claim has no repository name that this page can show." if missing_scope else "")
+                      "A Mac claim has no repository name that this page can show." if missing_scope else "", off)
 
 
-def facts_line(saved: machine_facts.SavedFacts | machine_facts.FactsUnread, machine: machine_facts.Machine, now: float,
-               zone: tzinfo) -> str:
-    """One line of link delay, load and battery under a machine heading."""
+def machine_facts_display(saved: machine_facts.SavedFacts | machine_facts.FactsUnread,
+                          machine: machine_facts.Machine, now: float,
+                          zone: tzinfo) -> tuple[str, machine_facts.Battery | None]:
+    """Read the facts line and the battery shown under the machine heading."""
     if isinstance(saved, machine_facts.FactsUnread) or machine not in saved["machines"]:
-        return PAGE_WORDS["facts_missing"]
+        return PAGE_WORDS["facts_missing"], None
     if now - saved["written"] > machine_facts.STALE_SECONDS:
-        return PAGE_WORDS["facts_stale"].format(time=datetime.fromtimestamp(saved["written"], zone).strftime("%H:%M"))
+        sampled = datetime.fromtimestamp(saved["written"], zone).strftime("%H:%M")
+        return PAGE_WORDS["facts_stale"].format(time=sampled), None
     facts = saved["machines"][machine]
     state = facts["state"]
     if state != "read" and state != "load_unreadable":
-        return PAGE_WORDS["facts_" + state]
+        return PAGE_WORDS["facts_" + state], None
     parts: list[str] = []
     link_ms = facts["link_ms"]
     if link_ms is not None:
@@ -892,12 +982,7 @@ def facts_line(saved: machine_facts.SavedFacts | machine_facts.FactsUnread, mach
     battery = facts["battery"]
     if battery == "unreadable":
         parts.append(PAGE_WORDS["facts_battery_unreadable"])
-    elif battery != "no_battery":
-        # On mains the machine does not use its battery; a full charge says so.
-        word = ("facts_battery_in_use" if not battery["mains"]
-                else "facts_battery_full" if battery["percent"] >= 100 else "facts_battery_mains")
-        parts.append(PAGE_WORDS[word].format(percent=battery["percent"]))
-    return " · ".join(parts)
+    return " · ".join(parts), battery if isinstance(battery, dict) else None
 
 
 def build_limits(reading: records.QueueRead, snapshots: target_availability.Snapshots,
@@ -905,7 +990,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  names: Mapping[str, str], saved: Background, zone: tzinfo, *,
                  mac: MacReading | None = None,
                  facts: machine_facts.SavedFacts | machine_facts.FactsUnread = machine_facts.FactsUnread.VALUE,
-                 cap_bytes: int | None = None) -> BuildLimits:
+                 cap_bytes: int | None = None, hana_gpu_runs: int = 0,
+                 settings: Mapping[str, Mapping[str, LaneSetting]] | None = None,
+                 lane_read_at: float = 0.0) -> BuildLimits:
     explanation = reading.explanation
     occupancy = explanation.local_occupancy
     inputs = replace(explanation.decided_from,
@@ -914,6 +1001,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     local_note = PAGE_WORDS["admission_restart"] if occupancy is None else ""
     policy = explanation.policy.repository_runs
     local = inputs.local_machine
+    settings = {machine: cells for machine, cells in (settings or {}).items()
+                if machine != "natedev" or local == "natedev"}
     prefix = local + "."
     local_limits = {key.removeprefix(prefix): limit for key, limit in policy.by_machine_and_repository.items()
                     if key.startswith(prefix)}
@@ -921,6 +1010,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     history = saved.history if isinstance(saved.history, frozenset) else ()
     rows: dict[str, RepositoryRow] = {}
     local_waits: WaitGroups = {}
+    hana_gpu_waits: WaitGroups = {}
+    aws_hana_gpu_waits: WaitGroups = {}
     mac_waits: WaitGroups = {}
     mac_linux_waits: WaitGroups = {}
     aws_waits: WaitGroups = {}
@@ -956,9 +1047,23 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     def remote_wait(machine: str, name: str, *, scaler: bool = False) -> WaitGroups:
         if machine == "mac-linux":
             return row(name).mac_linux.waits if name else mac_linux_waits
+        if machine == "hana-gpu" and name == "hana":
+            return aws_hana_gpu_waits
         if scaler or machine in saved.aws_targets:
             return row(name).aws.waits if name else aws_waits
         return unplaced
+
+    for name in settings.get("natedev", {}):
+        if name != HANA_GPU_TESTS:
+            _ = row(name)
+    for name in settings.get("aws", {}):
+        _ = row(name)
+    if HANA_GPU_TESTS in settings.get("natedev", {}):
+        _ = row("hana")
+    aws_hana_gpu = Metric("gpu", 0, 0) if isinstance(saved.hana, tuple) else None
+    if hana_gpu_runs or "hana-gpu" in saved.aws_targets:
+        _ = row("hana")
+        aws_hana_gpu = Metric("gpu", hana_gpu_runs, gpu.slots)
 
     for key in local_limits:
         origin = recorded_origin(key)
@@ -1005,6 +1110,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         if label := clean_label(recorded_unit, names.get(session, ""), session_name, name):
             cell.other.append(label)
 
+    shared_gate_rows = {CLOUD_GATE_REPOSITORY}
     policy_wait_indices: dict[str, int] = {}
     local_policy_waits: list[LocalPolicyWait] = []
     waiting_origins = {(waiter["pid"], waiter["since"]): origin for _, waiter in reading.ordered
@@ -1021,6 +1127,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         if isinstance(entry, wire.CloudRow):
             if isinstance(entry.wait, wire.CloudSlotWait):
                 name = short_name(origins.resolve("", entry.identity.folder))
+                if name:
+                    shared_gate_rows.add(name)
                 destination = row(name).aws.waits if name else metric_waits.setdefault("cloud", {})
                 record_wait(destination, entry.wait, visible.name)
             continue
@@ -1032,6 +1140,12 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         checkout = origins.resolve("", step.folder)
         origin = "" if recorded and checkout and recorded != checkout else recorded or checkout
         name = short_name(origin or recorded_origin(step.project)) or policy_label(step.project)
+        scaler_targets = {candidate.destination.target for candidate in step.placement_candidates
+                          if candidate.destination.provider == "scaler"
+                          and not isinstance(candidate.eligibility, placement.FixedExclusion)}
+        if scaler_targets and name:
+            shared_gate_rows.add(name)
+            _ = row(name)
         machine = reason.machine if isinstance(reason, records.RunLimitWait) else pinned
         if isinstance(reason, records.RunLimitWait) and machine == local:
             if not origin and not (recorded and checkout) and name and step.project == reason.repository:
@@ -1046,16 +1160,15 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             mac_name = mac_row_name(scope)
             destination = row(mac_name).mac.waits if mac_name else mac_waits
         elif machine != local:
-            scaler = any(candidate.destination.provider == "scaler"
-                and candidate.destination.target == machine for candidate in step.placement_candidates)
-            destination = remote_wait(machine, name, scaler=scaler)
+            destination = remote_wait(machine, name, scaler=machine in scaler_targets)
         elif isinstance(reason, records.GpuSlotWait):
-            if name:
-                destination = row(name).natedev.waits
-            elif len(gpu.repositories) == 1 and (gpu_name := policy_label(next(iter(gpu.repositories)))):
-                destination = row(gpu_name).natedev.waits
+            if not name and len(gpu.repositories) == 1:
+                gpu_key = next(iter(gpu.repositories))
+                name = short_name(recorded_origin(gpu_key)) or policy_label(gpu_key)
+            if name == "hana":
+                destination = hana_gpu_waits
             else:
-                destination = local_waits
+                destination = row(name).natedev.waits if name else local_waits
         elif name:
             destination = row(name).natedev.waits
         elif isinstance(reason, (records.BuildSpaceLow, records.BuildSpaceUnreadable)):
@@ -1076,34 +1189,52 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     cloud_slots = saved.cloud_slots
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
+
+    def record_cloud_run(name: str, label: str) -> None:
+        shared_gate_rows.add(name)
+        cell = row(name).aws
+        if name == "hana" and aws_hana_gpu is None and isinstance(saved.hana, ReadingState):
+            return
+        cell.policy = CellPolicy.NO_LIMIT
+        cell.other_used += 1
+        if label:
+            cell.other.append(label)
+        cell.note = PAGE_WORDS["uses_cloud"]
+
+    scaler_executions: set[str] = set()
+    for entry in explanation.running:
+        step = entry.step
+        if not running_scaler_target(step):
+            continue
+        execution = records.execution_group(step, entry.owner)
+        if execution in scaler_executions:
+            continue
+        scaler_executions.add(execution)
+        if name := short_name(origins.resolve(step.project, step.folder)):
+            record_cloud_run(name, clean_label(names.get(step.session_id, ""), step.unit, step.session_name, name))
     if isinstance(reading, wire.CloudQueueRead):
         cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
+            name = short_name(origins.resolve("", cloud.identity.folder))
+            if name:
+                shared_gate_rows.add(name)
             if isinstance(cloud.wait, wire.CloudSlotWait):
                 if isinstance(cloud.wait.state, ReservedCloudSlot):
                     cloud_used += 1
                     cloud_waiting += 1
                 continue
             cloud_used += 1
-            origin = origins.resolve("", cloud.identity.folder)
-            name = short_name(origin)
             if not name:
                 cloud_origin_missing = True
                 continue
-            cell = row(name).aws
-            if isinstance(saved.hana, ReadingState):
-                continue
-            cell.policy = CellPolicy.NO_LIMIT
-            cell.other_used += 1
-            label = clean_label(cloud_names.get(cloud.owner, ""), cloud.identity.unit, name)
-            if label:
-                cell.other.append(label)
-            cell.note = PAGE_WORDS["uses_cloud"]
+            record_cloud_run(name, clean_label(cloud_names.get(cloud.owner, ""), cloud.identity.unit, name))
         # The service count also holds runs on a scaler target, which have no cloud row.
         cloud_used = max(cloud_used, reading.cloud_slots_used)
 
     # Every Hana target uses the same AWS lifecycle controller.
     hana = () if isinstance(saved.hana, ReadingState) else tuple(dict.fromkeys(saved.hana))
+    hana_cpu_rows = {name for capacity in hana if (name := short_name(recorded_origin(capacity.repository)))}
+    shared_gate_rows.difference_update(hana_cpu_rows)
     for capacity in hana:
         if name := short_name(recorded_origin(capacity.repository)):
             cell = row(name).aws
@@ -1143,9 +1274,16 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
 
     for key in sorted(gpu.repositories):
         if name := bound_rows.get(key) or short_name(recorded_origin(key)) or policy_label(key):
-            row(name).natedev.gpu = Metric("gpu", gpu_used if occupancy is not None else None, gpu.slots)
+            row(name).natedev.gpu = Metric("gpu", gpu_used if occupancy is not None else None, gpu.slots,
+                                          waits=hana_gpu_waits if name == "hana" else {})
+    if hana_gpu_waits and row("hana").natedev.gpu is None:
+        row("hana").natedev.gpu = Metric("gpu", None, None, waits=hana_gpu_waits)
 
     for name, item in rows.items():
+        if (isinstance(saved.hana, tuple) and name not in shared_gate_rows
+                and item.aws.policy is CellPolicy.UNRESOLVED and not item.aws.waits
+                and name not in hana_cpu_rows):
+            item.aws.limit = 0
         if name in keys_by_row and not unresolved_policy:
             item.natedev.policy = CellPolicy.CONFIGURED if keys_by_row[name] else CellPolicy.NO_LIMIT
         if unresolved_policy and item.natedev.other_used:
@@ -1158,7 +1296,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.used = cell.other_used
                 cell.other.clear()
                 cell.other_used = 0
-            if cell.used or cell.limit is not None or cell.waits or cell.runs or cell.other_used or cell.gpu:
+            if cell.used or cell.limit not in (0, None) or cell.waits or cell.runs or cell.other_used or cell.gpu:
                 item.quiet = False
         if item.mac_linux.waits:
             item.quiet = False
@@ -1169,12 +1307,16 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             item.natedev.used = None
             item.natedev.note = local_note
         if cloud_origin_missing:
-            item.aws.used = None
-            item.aws.runs.clear()
             item.aws.other_used = 0
             item.aws.other.clear()
-            item.aws.show_marks = item.aws.limit is None
+            if name in shared_gate_rows:
+                item.aws.used = None
+                item.aws.runs.clear()
+                item.aws.show_marks = item.aws.limit is None
 
+    if aws_hana_gpu_waits:
+        aws_hana_gpu = (replace(aws_hana_gpu, waits=aws_hana_gpu_waits) if aws_hana_gpu is not None
+                        else Metric("gpu", None, None, waits=aws_hana_gpu_waits))
     mac_heading = place_mac_counts(mac, rows, names) if mac is not None else MacHeading()
     room = explanation.room
     memory_used = room.cap_use / records.GIB if isinstance(room, records.MemoryRoom) else None
@@ -1187,7 +1329,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         limits.append(Metric("disk", disk.free_gib, disk.floor_gib, "GiB", "minimum", disk_waits))
     elif disk_waits:
         limits.append(Metric("disk", None, None, waits=disk_waits))
-    aws_active = cloud_used or any(isinstance(capacity.used, int) and capacity.used for capacity in hana)
+    aws_active = cloud_used or hana_gpu_runs or any(isinstance(capacity.used, int) and capacity.used for capacity in hana)
     aws_state = (PAGE_WORDS["in_use"] if aws_active else
                  PAGE_WORDS["not_available"] if saved.hana is ReadingState.UNAVAILABLE else "")
     cloud = Metric("cloud", cloud_used if isinstance(cloud_slots, int) else None,
@@ -1195,16 +1337,21 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                    unreadable=cloud_slots is ReadingState.UNAVAILABLE, reserved_waiting=cloud_waiting)
     first_rows = {"claude_commands": 0, "hana": 1}
 
-    def facts_text(machine: machine_facts.Machine) -> str:
-        return facts_line(facts, machine, explanation.now, zone)
-
+    local_facts, local_battery = machine_facts_display(facts, "natedev", explanation.now, zone)
+    mac_facts, mac_battery = machine_facts_display(facts, "mac", explanation.now, zone)
+    aws_facts, aws_battery = machine_facts_display(facts, "aws", explanation.now, zone)
     show_mac_linux = bool(mac_linux_waits) or any(item.mac_linux.waits for item in rows.values())
     return BuildLimits(MachineLimits(local_state(snapshots, local, bool(inputs.reservations), zone),
-                                    (*limits, *shared), local_waits, unattributed, local_note, facts_text("natedev")),
+                                    (*limits, *shared), local_waits, unattributed, local_note, local_facts,
+                                    battery=local_battery),
                        MachineLimits(mac_state(snapshots, zone), (), mac_waits, mac_heading.unattributed,
-                                     mac_heading.note, facts_text("mac"), unattributed_kept=mac_heading.kept),
-                       MachineLimits(aws_state, (cloud, saved.aws_money), aws_waits, facts=facts_text("aws")),
+                                     mac_heading.note, mac_facts, unattributed_kept=mac_heading.kept,
+                                     battery=mac_battery, off_repositories=mac_heading.off_repositories),
+                       MachineLimits(aws_state, (cloud, saved.aws_money), aws_waits, facts=aws_facts,
+                                     battery=aws_battery),
                        tuple(sorted(rows.values(), key=lambda item: (first_rows.get(item.name, len(first_rows)),
                                                                      item.name.casefold(), item.name))),
                        saved.history is ReadingState.UNAVAILABLE, unplaced,
-                       mac_linux=MachineLimits("", (), mac_linux_waits) if show_mac_linux else None)
+                       mac_linux=MachineLimits("", (), mac_linux_waits) if show_mac_linux else None,
+                       lane_settings=settings, lane_read_at=lane_read_at, aws_hana_gpu=aws_hana_gpu,
+                       shared_aws_gate_repositories=frozenset(shared_gate_rows))

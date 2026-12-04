@@ -9,7 +9,9 @@ if __name__ == "__main__":
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from enum import IntEnum
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -17,15 +19,28 @@ import platform
 import re
 import subprocess
 import sys
+import time
 
-from scripts.lib import conf
+from scripts.build_queue import limits_view
+from scripts.lib import conf, live_settings, main_publish, tune, user_zone
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/tune"
 DECIMAL_VALUE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
         str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
-CREDIT_USE = (TUNE[0], str(Path(__file__).resolve()))
+CONSOLE_TUNE = (TUNE[0], str(Path(__file__).resolve()))
+CREDIT_USE = CONSOLE_TUNE
+WHOLE_VALUE = re.compile(r"[+-]?[0-9]+")
+CHANGED_LIMIT = "The limit changed. Check the current value and try again."
+
+
+class BuildSaveExit(IntEnum):
+    """Exit codes for the Builds Save command."""
+
+    SAVED = 0
+    REFUSED = 2
+    CONFLICT = 3
 
 
 @dataclass(frozen=True)
@@ -36,6 +51,13 @@ class Saved:
 @dataclass(frozen=True)
 class Refused:
     """The page rejected the request."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class SaveConflict:
+    """The user saw an older value."""
 
     reason: str
 
@@ -69,6 +91,7 @@ class TunableSetting:
 
 
 SETTINGS_PAGE = "settings"
+BUILDS_PAGE = "builds"
 SETTINGS: dict[tuple[str, str], TunableSetting] = {
     (SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY): TunableSetting("accounts", "Settings", Decimal(1), Decimal(90), Decimal(1)),
 }
@@ -78,12 +101,15 @@ SETTINGS: dict[tuple[str, str], TunableSetting] = {
 class TuneOutcome:
     """The tune result and the live setting read after the attempt."""
 
-    result: Saved | Refused | SaveFailed
+    result: Saved | Refused | SaveConflict | SaveFailed
     live: conf.UsableLiveValue[str] | conf.UnavailableValue
+    live_read_at: float | None = None
 
 
-def save(page: str, key: str, value: str) -> TuneOutcome:
+def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutcome:
     """Check the registered setting, publish it, and read its live value."""
+    if page == BUILDS_PAGE:
+        return _save_build_limit(key, value, shown_value)
     if (setting := SETTINGS.get((page, key))) is None:
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
@@ -96,6 +122,87 @@ def save(page: str, key: str, value: str) -> TuneOutcome:
     if isinstance(live, conf.RecoveredValue):
         live = conf.UnavailableValue(live.reason)
     return TuneOutcome(result, live)
+
+
+def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
+    """Validate the form and report the result of the journal Save."""
+    document = limits_view.ADMISSION_SETTINGS
+    read_at = time.time()
+    cells = limits_view.lane_settings(conf.read(document))
+    setting = next((item for rows in cells.values() for item in rows.values() if item.key == key), None)
+    if setting is None:
+        reason = "The live limit is unavailable or this page cannot change it."
+        return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
+    live = conf.UsableLiveValue(setting.value)
+    if len(shown_value) > 64 or not WHOLE_VALUE.fullmatch(shown_value):
+        return TuneOutcome(Refused("Send the limit shown on the Builds page."), live, read_at)
+    try:
+        number = _live_decimal(value)
+        _ = live_settings.editable_setting(document, key, number)
+        local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
+    except (OSError, ValueError) as error:
+        return TuneOutcome(Refused(str(error)), live, read_at)
+    result = publish_build_limit(key, number, shown_value, local_time)
+    if isinstance(result, BuildLimitChanged):
+        return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
+    read_at = time.time()
+    current = conf.read(document).origin(key, _live_decimal)
+    if isinstance(current, conf.RecoveredValue):
+        current = conf.UnavailableValue(current.reason)
+    return TuneOutcome(result, current, read_at)
+
+
+class BuildLimitChanged(Exception):
+    """The journal found a different limit from the one the user saw."""
+
+    def __init__(self, value: str, read_at: float) -> None:
+        super().__init__(CHANGED_LIMIT)
+        self.value: str = value
+        self.read_at: float = read_at
+
+
+def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -> None:
+    """Compare the displayed value at the journal and publish the accepted change."""
+    document = limits_view.ADMISSION_SETTINGS
+
+    def check_displayed(current: str) -> None:
+        if not WHOLE_VALUE.fullmatch(current):
+            raise conf.Unusable("The current limit is not a whole number.")
+        if int(current) != int(shown_value):
+            raise BuildLimitChanged(current, time.time())
+
+    def describe(current: str) -> str:
+        # The journal calls this before it records a change, while it holds the lock.
+        check_displayed(current)
+        return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
+                f"The user changed {key} on the Builds page.\n\n"
+                f"User-Approved: Save on the Builds page, {local_time}, {key} {current} to {value}")
+
+    saved = live_settings.stage_save(live_settings.WaitingChange(document, key, value, ""), describe=describe)
+    if isinstance(saved, live_settings.UnchangedSave):
+        # The journal confirmed that the requested value was already live.
+        check_displayed(value)
+        return
+    _ = live_settings.start_readers(document)
+    _ = live_settings.write_mac(document, key, value, order=saved.order)
+
+
+def publish_build_limit(key: str, value: str, shown_value: str,
+                        local_time: str) -> Saved | SaveFailed | BuildLimitChanged:
+    command = (*CONSOLE_TUNE, "--build-limit", "--", key, value, shown_value, local_time)
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return SaveFailed(" ".join(str(error).split()))
+    if done.returncode == BuildSaveExit.CONFLICT:
+        observed = done.stdout.split()
+        if len(observed) == 2 and WHOLE_VALUE.fullmatch(observed[0]):
+            try:
+                read_at = float(observed[1])
+            except ValueError:
+                return SaveFailed("The journal did not report when it read the limit.")
+            return BuildLimitChanged(observed[0], read_at)
+    return _publish_result(done)
 
 
 def _live_decimal(value: str) -> str:
@@ -120,6 +227,10 @@ def _publish(command: tuple[str, ...], *, why: str, user_words: str) -> Saved | 
                               capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
+    return _publish_result(done)
+
+
+def _publish_result(done: subprocess.CompletedProcess[str]) -> Saved | SaveFailed:
     if done.returncode:
         lines = done.stderr.strip().splitlines()
         return SaveFailed(" ".join(lines[-1].split()) if lines else f"Tune exited {done.returncode}.")
@@ -127,13 +238,14 @@ def _publish(command: tuple[str, ...], *, why: str, user_words: str) -> Saved | 
 
 
 def main(arguments: list[str] | None = None) -> int:
-    """Publish one account's credit switch through tune."""
+    """Publish a console Save through the settings journal."""
     from scripts.build_hold.override_guard import refuse_overrides
-    from scripts.lib import live_settings, main_publish, tune
     from scripts.whoami.note_file import InvalidAccountLabel
 
     refuse_overrides(Path(__file__), "review_links/console_tune.py")
     argv = sys.argv[1:] if arguments is None else arguments
+    if argv[:1] == ["--build-limit"]:
+        return build_limit_main(argv)
     parser = argparse.ArgumentParser(description=main.__doc__)
     _ = parser.add_argument("credit_use_for", metavar="account")
     _ = parser.add_argument("value", choices=("on", "off"))
@@ -157,6 +269,47 @@ def main(arguments: list[str] | None = None) -> int:
     except (conf.InvalidKey, conf.Unusable, main_publish.Refusal, OSError, UnicodeError) as error:
         print(f"tune: {error}", file=sys.stderr)
         return 2
+
+
+def build_limit_main(argv: list[str]) -> int:
+    """Publish a Builds limit on the machine that owns the journal."""
+    parser = argparse.ArgumentParser(description=build_limit_main.__doc__)
+    _ = parser.add_argument("--build-limit", action="store_true", required=True)
+    _ = parser.add_argument("key")
+    _ = parser.add_argument("value")
+    _ = parser.add_argument("shown_value")
+    _ = parser.add_argument("local_time")
+    try:
+        args = parser.parse_args(argv, namespace=BuildLimitArguments())
+        cells = limits_view.lane_settings(conf.read(limits_view.ADMISSION_SETTINGS))
+        if not any(setting.key == args.key for rows in cells.values() for setting in rows.values()):
+            raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
+        for value in (args.value, args.shown_value):
+            if len(value) > 64 or not WHOLE_VALUE.fullmatch(value):
+                raise conf.Unusable("Send whole numbers for the displayed and requested limits.")
+        if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
+            raise conf.Unusable("The local time must fit on one line.")
+        if platform.system() == "Darwin":
+            return main_publish.forward("review_links/console_tune.py", argv, label="tune",
+                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+        stage_build_limit(args.key, args.value, args.shown_value, args.local_time)
+        return BuildSaveExit.SAVED
+    except BuildLimitChanged as conflict:
+        print(conflict.value, conflict.read_at)
+        print(str(conflict), file=sys.stderr)
+        return BuildSaveExit.CONFLICT
+    except SystemExit as error:
+        return error.code if isinstance(error.code, int) else BuildSaveExit.REFUSED
+    except (conf.InvalidKey, conf.Unusable, main_publish.Refusal, OSError, UnicodeError) as error:
+        print(f"tune: {error}", file=sys.stderr)
+        return BuildSaveExit.REFUSED
+
+
+class BuildLimitArguments(argparse.Namespace):
+    key: str = ""
+    value: str = ""
+    shown_value: str = ""
+    local_time: str = ""
 
 
 if __name__ == "__main__":
