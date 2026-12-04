@@ -9139,6 +9139,31 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.free(60 * GIB)
             _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
 
+    def test_direct_cargo_alias_blocks_placement_for_the_same_folder(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        with PlacementFixture() as fixture:
+            folder = fixture.root / "target"
+            folder.mkdir()
+            alias = fixture.root / "alias"
+            alias.symlink_to(folder, target_is_directory=True)
+            direct = replace(fixture.request(need=GIB), argv=("cargo", "nextest", "--target-dir", str(alias)))
+            granted = only_admitted(fixture.server.handle_request(direct))
+            fixture.allow_next_start()
+
+            request = local_cargo_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, cargo_folder=placement.CargoFolder(folder)))
+            peer = fixture.connect(request)
+            waiting, = peer.replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            assert isinstance(waiting.wait, wire.Wait), waiting.wait
+            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON)
+            self.assertEqual(fixture.server.reservations[direct.episode].cargo_folder, placement.CargoFolder(folder))
+
+            fixture.release(granted)
+            _ = fixture.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+
     def test_gpu_floor_wait_never_takes_the_head_or_a_line_place(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(60 * GIB)

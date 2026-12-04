@@ -14,7 +14,7 @@ import time
 import uuid
 
 from scripts.build_hold.override_guard import SharedStateWriteRefused
-from scripts.build_queue import admission_protocol, admission_records, person_actions, queue_snapshot
+from scripts.build_queue import admission_protocol, admission_records, admission_service, person_actions, queue_snapshot
 from scripts.buildlog import store
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
@@ -39,9 +39,14 @@ class SelectedStep:
 def waiting_positions(reading: admission_records.QueueRead) -> dict[int, admission_records.WaitingStep]:
     """Use the same place numbers as the Builds page."""
     kept = {place.position for place in reading.numbered_held_places(memory_admit.waiter_order)}
-    waiting = iter(reading.view.waiting)
-    return {position: next(waiting) for position in range(1, len(reading.view.waiting) + len(kept) + 1)
-            if position not in kept}
+    positions: dict[int, admission_records.WaitingStep] = {}
+    position = 1
+    for step in admission_service.numbered_waiting_view(reading).view.waiting:
+        while position in kept:
+            position += 1
+        positions[position] = step
+        position += 1
+    return positions
 
 
 def select_step(directory: Path, selector: str) -> SelectedStep | admission_records.HeldPlace | admission_records.NoWaiter:

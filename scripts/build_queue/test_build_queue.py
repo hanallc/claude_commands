@@ -281,6 +281,28 @@ class QueueTests(unittest.TestCase):
                     (3, "build bump: use /build:bump <position|session|folder>\n", ""))
         self.assertEqual(self.bumps(), [])
 
+    def test_numeric_bump_skips_the_gpu_floor_wait(self) -> None:
+        floor = self.waiter(100, "gpu")
+        ordinary = self.waiter(200, "ordinary")
+        published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
+        reading = published.reading
+        floor_step, ordinary_step = reading.view.waiting
+        self.assertEqual((floor_step.pid, ordinary_step.pid), (floor.owner.pid, ordinary.owner.pid))
+        floor_step = replace(floor_step, reason=records.NeedsMemory())
+        (floor_path, floor_row), ordinary_entry = reading.ordered
+        reading = replace(reading, view=replace(reading.view, waiting=(floor_step, ordinary_step)),
+                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}), ordinary_entry])
+        queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
+                                          wire.encode_reply(wire.ViewReply(reading)).encode())
+
+        self.assertEqual(self.bump_output("1")[0], 0)
+        step_key = self.fixture.server.waiters[ordinary.episode].row.get("move_id", "")
+        self.assertTrue(step_key)
+        bump, = self.bumps()
+        self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 1), "ordinary"))
+        self.assertEqual(self.bump_output("2")[0], 3)
+        self.assertEqual(self.bumps(), [bump])
+
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:
         _ = self.waiter(100, "head")
         tail = self.waiter(200, "tail")

@@ -2767,13 +2767,20 @@ class WaitingAdmission:
     cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
 
 
+def canonical_cargo_folder(folder: placement.CargoFolder) -> placement.CargoFolder:
+    try:
+        return placement.CargoFolder(folder.path.resolve())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot resolve the Cargo folder: {error}") from error
+
+
 def requested_cargo_folder(request: wire.AdmitRequest | wire.LaunchRequest
                            ) -> placement.CargoFolder | placement.NoCargoFolder:
     if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.LocalPlace):
         boundary = request.argv.index("--") if "--" in request.argv else len(request.argv)
         output = Path(cargo_target_config.cargo_path_argument(list(request.argv[:boundary]), "--target-dir"))
         if output.is_absolute():
-            return placement.CargoFolder(output)
+            return canonical_cargo_folder(placement.CargoFolder(output))
     return placement.NoCargoFolder()
 
 
@@ -9162,9 +9169,9 @@ done
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
                     and any(candidate.destination.provider == "local" for candidate in request.constraints.candidates)):
                 try:
-                    canonical = placement.CargoFolder(folder.path.resolve())
-                except (OSError, ValueError) as error:
-                    return [wire.Refused(f"cannot resolve the Cargo folder: {error}")]
+                    canonical = canonical_cargo_folder(folder)
+                except ValueError as error:
+                    return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
             if previous is None:
                 self._retire_previous_verify_wait(request)
