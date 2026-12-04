@@ -1665,8 +1665,63 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             +'<span role="status" data-send-status hidden></span></form>')
 
 
+def question_log_replies(item: ReviewItem, record: update_registration.QuestionRecord) -> dict[int, int]:
+    """Find each answer's Ask in the Review log."""
+    asks = change_page.native_asks(item.log)
+    tagged = {entry.feedback_request_id: index for index, entry in enumerate(item.log)
+              if index in asks and entry.feedback_request_id}
+    answer_ids = {question_path.answer_log_id(identifier): index for identifier, index in tagged.items()}
+    replies = {index: answer_ids[entry.feedback_request_id] for index, entry in enumerate(item.log)
+               if entry.feedback_request_id in answer_ids and entry.words.startswith('Answer: ')}
+    used_asks = set(replies.values())
+    fields = record.item
+    exchanges = fields.get('followups', [])
+    positions = fields.get('reply_log_positions', {})
+    if not exchanges:
+        return replies
+    saved_length = len(review_events.decode(fields.get('review_log', '')))
+    offset = len(item.log) - saved_length
+    copies = {copy.followup_index: copy.log_index for copy in item.followup_log_copies}
+    unpositioned: dict[int, int] = {}
+    for index, exchange in enumerate(exchanges):
+        position = positions.get(str(index), -1)
+        identifier = exchange.get('question_id', '')
+        has_position = 0 <= position < saved_length
+        if not has_position and not identifier:
+            continue
+        limit = offset + position if has_position else len(item.log)
+        ask = tagged.get(identifier, -1)
+        if ask < 0:
+            candidates = [index for index, words in asks.items() if offset <= index < limit
+                          and index not in used_asks and not item.log[index].feedback_request_id
+                          and words.split() == exchange['followup'].split()]
+            if len(candidates) == 1:
+                ask, = candidates
+        if not offset <= ask < limit:
+            continue
+        answer_words = 'Answer: ' + exchange['reply']
+        if has_position:
+            event = item.log[limit]
+            if (limit in replies or event.words != answer_words
+                    or event.feedback_request_id not in ('', question_path.answer_log_id(identifier))):
+                continue
+            replies[limit] = ask
+            used_asks.add(ask)
+            continue
+        answer = copies.get(index, -1)
+        if answer < 0:
+            candidates = [index for index in range(ask + 1, len(item.log))
+                          if item.log[index].words == answer_words and not item.log[index].feedback_request_id]
+            if len(candidates) == 1:
+                answer, = candidates
+        if answer >= 0 and answer not in replies and answer not in unpositioned:
+            unpositioned[answer] = ask
+            used_asks.add(ask)
+    return replies | unpositioned
+
+
 def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
-    rows: list[str] = []
+    rows: dict[int, str] = {}
     response = item.response
     handoff = item.exchange_handoff
     filed_copies = item.filed_followup_log_indices
@@ -1683,10 +1738,24 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
         if inputs.linked_change is not None:
             actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
         actor = inputs.names.html(entry.who, actor_label)
-        rows.append(f'<li data-log-index="{index}"><time datetime="{time}">'
-                    +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                    +html.escape(words)+' <small>— '+actor+'</small></span></li>')
-    return ''.join(reversed(rows))
+        rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
+                       +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
+                       +html.escape(words)+' <small>— '+actor+'</small></span></li>')
+    if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        return ''.join(reversed(rows.values()))
+    asks = change_page.native_asks(item.log)
+    display_copies = {copy.log_index for copy in item.followup_log_copies}
+    replies: dict[int, list[str]] = {}
+    for answer, ask in question_log_replies(item, item.source.record).items():
+        if ask not in rows or answer not in rows:
+            continue
+        if answer in display_copies:
+            late = any(index > ask and item.log[index].time <= item.log[answer].time for index in asks)
+        else:
+            late = any(ask < index < answer for index in asks)
+        if late:
+            replies.setdefault(ask, []).append(rows.pop(answer))
+    return ''.join(rows[index] + ''.join(replies.get(index, [])) for index in reversed(rows))
 
 
 def for_you_details(item: ReviewItem, row: for_you.ForYouRow, inputs: ReviewBodyInputs) -> str:
