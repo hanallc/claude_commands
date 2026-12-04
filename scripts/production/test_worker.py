@@ -4981,6 +4981,32 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_a_worker_whose_pending_park_close_finished(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
+    def test_park_retry_accepts_a_closed_worker_from_before_terminal_ids(self) -> None:
+        row, pane, park = self.worker_ready_to_park()
+        launch = progress_history.ParkedWorkerLaunch(str(row.current_session), "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(park.run, row.id, park.instance, park.stage, launch=launch))
+        self.fixture.world.remove_pane(pane)
+        path, record = self.detached_record(row, "stop-after-legacy-park")
+        record.update(status="running", pid=34718, pane_dispatch_id=park.instance)
+        atomic_file.write_text_atomic(path, json.dumps(record))
+
+        closed = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
+        self.assertIsInstance(closed, worker_panes.Closed)
+        stopped = worker_lifecycle.read_json_object(path)
+        self.assertNotIn("worker_park_confirmed", stopped)
+        stopped.update(status="finished", stop_pass_requested=True, stop_reason="Stop the fixture check",
+                       exit_code=143, completion_pending=True, finished_at=datetime.now(timezone.utc).isoformat())
+        atomic_file.write_text_atomic(path, json.dumps(stopped))
+        with patch.object(detached_runs, "_stopped_group_has_ended", return_value=True):
+            _ = detached_runs.main(["deliver", str(path)])
+
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        result = self.command("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                              "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(result, (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], park.instance)
+
     def worker_ready_to_park(self) -> tuple[staff.StaffRow, str, worker_panes.ParkWaitingPass]:
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

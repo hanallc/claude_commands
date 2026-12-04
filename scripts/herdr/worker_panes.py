@@ -2513,14 +2513,15 @@ def close(parent: StaffId, name: WorkerName, *,
                 saved = progress_history.parked_worker_launch(passed)
                 if (passed.get("instance_id") == park.instance and passed.get("parked_completion_id") == park.stage
                         and isinstance(saved, progress_history.ParkedWorkerLaunch) and saved.thread == row.current_session):
-                    if isinstance(observed, ClosedWorker):
-                        fields = pass_recorder.object_dict(passed.get("parked_launch")) or {}
-                        terminal = _text(fields, "terminal_id")
-                        if not terminal or any(_text(item, "terminal_id") in ("", terminal) for item in read.panes):
-                            return _uncertain(row, "the parked terminal's closure is unconfirmed")
-                    confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
-                                   import_module("scripts.agents.detached_runs").confirm_worker_park)
-                    confirm(park.run, row, passed)
+                    fields = pass_recorder.object_dict(passed.get("parked_launch")) or {}
+                    terminal = _text(fields, "terminal_id")
+                    if (isinstance(observed, ClosedWorker) and terminal
+                            and any(_text(item, "terminal_id") in ("", terminal) for item in read.panes)):
+                        return _uncertain(row, "the parked terminal's closure is unconfirmed")
+                    if not isinstance(observed, ClosedWorker) or terminal:
+                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
+                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
+                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()

@@ -881,6 +881,7 @@ Exits 76 and 77 also include instructions for the next action.
 A committed slice stop cancels the verified owning pass unless the worker parked for the result.
 Parking saves confirmation in each pending run record after the pane closes.
 A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
+A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
 A confirmed park keeps the pass active for result delivery and its DONE reply.
