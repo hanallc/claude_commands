@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -26,7 +26,8 @@ from time import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.adhoc_review.legacy import READ_ERRORS, migrate_once
+from scripts.adhoc_review.legacy import READ_ERRORS, count_file, migrate_count, migrate_once
+from scripts.adhoc_review.legacy import review_root as _review_root
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -271,10 +272,6 @@ def director_batch_bytes() -> int:
     return conf.read("send").whole("director_batch_bytes")
 
 
-def _review_root() -> Path:
-    return Path.home() / ".local/state/adhoc_review"
-
-
 def _legacy_hold_directory() -> Path:
     return _review_root() / ".holds"
 
@@ -435,7 +432,7 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: bool) -> bool:
+def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: bool, schedule: bool = True) -> bool:
     """Move old review messages to their recipient's fixed batch."""
     path = key.state_path
     source = _legacy_hold_directory() / (BatchRecipientKey(session).value + ".json")
@@ -459,10 +456,10 @@ def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: b
                 updated = replace(state, typed_at=typed, messages=(*state.messages, *messages),
                                   legacy_sources=(*state.legacy_sources, identity),
                                   ready=state.ready or release_now, release_legacy=release_now)
-                state = updated if release_now else _schedule_pending(key, updated, time())
+                state = _schedule_pending(key, updated, time()) if schedule and not release_now else updated
                 if state is updated:
                     _write_state(path, state)
-            elif not release_now:
+            elif schedule and not release_now:
                 _ = _schedule_pending(key, state, time())
             source.unlink(missing_ok=True)
 
@@ -471,28 +468,97 @@ def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: b
     return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
 
 
+def _deferred_clears() -> Path:
+    return _review_root() / ".legacy-clears"
+
+
+def _has_legacy_review(row: StaffRow, session: str) -> bool:
+    paths = [_legacy_hold_directory() / (session + ".json")]
+    if session != row.id:
+        paths.append(count_file(session))
+    for path in paths:
+        with suppress(FileNotFoundError):
+            _ = path.stat()
+            return True
+    return False
+
+
+def _move_legacy_review(row: StaffRow, session: str, *, schedule: bool = True) -> None:
+    migrate_count(count_file(session), count_file(row.id))
+    try:
+        _ = import_legacy_review(BatchRecipientKey(row.id), session,
+                                 release_now=row.kind != "producer", schedule=schedule)
+    except READ_ERRORS as error:
+        print(f"saved review messages: {error}", file=sys.stderr)
+
+
+def _update_deferred_clear(row: StaffRow, session: str) -> None:
+    receipt = _deferred_clears() / session
+    if _has_legacy_review(row, session):
+        write_text_atomic(receipt, row.id)
+    else:
+        receipt.unlink(missing_ok=True)
+
+
+def migrate_legacy_before_clear(row: StaffRow, session: str) -> None:
+    """Move the old files without waiting for a lock or starting a timer."""
+    with suppress(*READ_ERRORS):
+        if not _has_legacy_review(row, session):
+            return
+    with suppress(*READ_ERRORS):
+        write_text_atomic(_deferred_clears() / session, row.id)
+    with suppress(*READ_ERRORS):
+        _move_legacy_review(row, session, schedule=False)
+    with suppress(*READ_ERRORS):
+        _update_deferred_clear(row, session)
+
+
 def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
-                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY) -> None:
-    """Move every matched legacy hold to its fixed staff batch."""
+                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY) -> bool:
+    """Move legacy files for current, fixed, and deferred session IDs."""
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
-        return
-    paths = tuple(_legacy_hold_directory().glob("*.json"))
-    if not paths:
-        return
+        return True
+    root = _review_root()
+    done = root / ".legacy-sweep-v1"
+    deferred = set(_deferred_clears().glob("*"))
+    sessions = {path.name for path in deferred if not path.name.startswith(".")}
+    if not done.exists():
+        sessions.update(path.name for path in root.glob("*") if not path.name.startswith(".") and path.is_file())
+        sessions.update(path.stem for path in _legacy_hold_directory().glob("*.json") if not path.name.startswith("."))
+    if not sessions:
+        return True
     from scripts.production import staff
 
     try:
         record = read_staff()
+        with file_lock.exclusive(root / ".legacy-sweep.lock", wait=False) as acquired:
+            if acquired is file_lock.LockResult.BUSY:
+                return False
+            run_deploy_sweep = not done.exists()
+            matched = False
+            for session in sorted(sessions):
+                try:
+                    receipt = _deferred_clears() / session
+                    if not run_deploy_sweep and receipt not in deferred:
+                        continue
+                    row = record.by_member_reference(session)
+                    if row is None and receipt in deferred:
+                        row = record.rows_by_id.get(staff.StaffId(receipt.read_text(encoding="utf-8")))
+                    if row is not None:
+                        matched = True
+                        if _has_legacy_review(row, session) or receipt in deferred:
+                            _move_legacy_review(row, session)
+                            _update_deferred_clear(row, session)
+                except READ_ERRORS as error:
+                    print(f"saved review messages: {error}", file=sys.stderr)
+            if run_deploy_sweep and matched:
+                done.touch()
+            return not any(_deferred_clears().glob("[!.]*"))
     except staff.StaffAbsent:
-        return
-    for path in paths:
-        row = record.by_current_session(path.stem)
-        if row is None:
-            continue
-        try:
-            _ = import_legacy_review(BatchRecipientKey(str(row.id)), path.stem, release_now=row.kind != "producer")
-        except READ_ERRORS as error:
-            print(f"saved review messages: {error}", file=sys.stderr)
+        return False
+    except READ_ERRORS as error:
+        print(f"saved review messages: {error}", file=sys.stderr)
+        return False
 
 
 def kept_once(key: str) -> bool:

@@ -3763,6 +3763,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(source.read_text(encoding="utf-8"), bad)
         self.assertEqual(errors.getvalue().count(f"legacy review migration: {source}:"), 1)
 
+    def test_an_invalid_migration_marker_does_not_block_a_ready_batch(self) -> None:
+        at = self.producer_batch()
+        ready = "Report in the ready batch."
+        self.assertEqual(self.send_producer(ready).outcome, "kept")
+        reports = write_legacy_hold(self.root, "recipient", at.timestamp())
+        marker = self.root / ".local/state/adhoc_review/.holds/.recipient.json.migration-failed"
+        _ = marker.write_bytes(b"\xff")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.release_producer_batch(at + timedelta(seconds=60))
+        delivered, = self.relayed
+        for report in (ready, *reports):
+            self.assertEqual(self.batch_text(delivered).count(report), 1)
+        self.assertEqual(errors.getvalue().count(f"legacy review migration: {marker}:"), 1)
+
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
         at = self.producer_batch()
         args = ("--key", "producer-acceptance", "--repeat-minutes", "30")

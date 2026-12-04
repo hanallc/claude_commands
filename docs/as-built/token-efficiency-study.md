@@ -22,7 +22,7 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
 - Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
 
-Review counts and holds use the staff ID from the current staff record. An unstaffed session uses its session ID. The first read under the staff key moves a legacy file. If the move fails, the reader leaves the file and logs the error once. A late write from the old session ID after a clear can leave the count one write behind. A session ID that moves to another staff member can cause the same lag. Both races are rare.
+Review counts and holds use the staff ID from the current staff record. An unstaffed session uses its session ID. The first reader sweeps legacy files for known session IDs. A clear tries to move the old files before it changes the session ID. If a lock is busy, the next reader uses a local record to retry. When both count files exist, the reader keeps the newer count by file write time. If a move fails, the reader leaves the file and logs the error once. The count can lag by one write after a clear or when a session ID changes owners.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

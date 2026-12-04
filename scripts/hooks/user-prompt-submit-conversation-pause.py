@@ -181,7 +181,7 @@ def main(*, budgeted: bool = False) -> None:
         from scripts.production import staff
 
         try:
-            review_hold.sweep_legacy_reviews(staff.local_snapshot)
+            _ = review_hold.sweep_legacy_reviews(staff.local_snapshot)
         except (OSError, ValueError, staff.StaffRefused) as error:
             print(f"saved review messages: {error}", file=sys.stderr)
         if typed:

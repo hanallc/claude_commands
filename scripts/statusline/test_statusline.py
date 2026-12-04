@@ -894,6 +894,29 @@ class ForYouStatusTests(unittest.TestCase):
 
 
 class AdhocItemsTests(unittest.TestCase):
+    def test_read_after_the_staff_copy_updates_keeps_the_newer_count(self) -> None:
+        session = staff.StaffId("new-review-session")
+        member = replace(UNIT, current_session=session)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
+            path = adhoc_items.count_file(member.id)
+            path.parent.mkdir(parents=True)
+            _ = path.write_text("67", encoding="utf-8")
+            os.utime(path, ns=(1, 1))
+            with (patch.object(staff, "local_by_current_session", return_value=None),
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
+                  patch.object(sys, "argv", ["adhoc_items.py", "66"])):
+                adhoc_items.main()
+            legacy = adhoc_items.count_file(session)
+            os.utime(legacy, ns=(2, 2))
+
+            self.assertEqual(assignment.read_adhoc(session, staff.StaffSnapshot((member,))).value, "66 adhoc items")
+            self.assertFalse(legacy.exists())
+            self.assertEqual(path.stat().st_mtime_ns, 2)
+            _ = legacy.write_text("65", encoding="utf-8")
+            os.utime(legacy, ns=(1, 1))
+            self.assertEqual(assignment.read_adhoc(session, staff.StaffSnapshot((member,))).value, "66 adhoc items")
+            self.assertFalse(legacy.exists())
+
     def test_first_staff_read_moves_the_legacy_count_once(self) -> None:
         member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
         record = staff.StaffSnapshot((member,))

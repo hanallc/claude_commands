@@ -9,16 +9,11 @@ import os
 import sys
 from pathlib import Path
 
-from scripts.adhoc_review.legacy import migrate_once
+from scripts.adhoc_review.legacy import count_file as count_file
+from scripts.adhoc_review.legacy import migrate_count, read_count_value
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-
-
-def count_file(identity: str) -> Path:
-    if not identity or Path(identity).name != identity or identity.startswith("."):
-        raise ValueError("invalid review session ID")
-    return Path.home() / ".local/state/adhoc_review" / identity
 
 
 def count_paths(session_id: str, member: staff.StaffRow | None) -> tuple[Path, Path]:
@@ -35,7 +30,10 @@ def _session_count_paths(session_id: str) -> tuple[Path, Path]:
 
 
 def row(session_id: str) -> str:
+    from scripts.message import review_hold
+
     try:
+        _ = review_hold.sweep_legacy_reviews(staff.local_snapshot)
         return read_count(*_session_count_paths(session_id))
     except (OSError, ValueError, staff.StaffRefused):
         return ""
@@ -43,26 +41,12 @@ def row(session_id: str) -> str:
 
 def read_row(path: Path) -> str:
     """Read the count and report any read error to the caller."""
-    text = path.read_text(encoding="utf-8").strip()
-    if not text.isdecimal():
-        raise ValueError("The adhoc count must be a whole number.")
-    return format_count(int(text))
+    return format_count(read_count_value(path))
 
 
 def read_count(path: Path, legacy: Path) -> str:
     """Read the staff count after moving any legacy count."""
-    def move() -> None:
-        if path.exists():
-            legacy.unlink(missing_ok=True)
-            return
-        try:
-            _ = read_row(legacy)
-            _ = legacy.replace(path)
-        except FileNotFoundError:
-            pass
-
-    if legacy != path:
-        migrate_once(legacy, path.parent / ".counts.lock", move)
+    migrate_count(legacy, path)
     return read_row(path)
 
 

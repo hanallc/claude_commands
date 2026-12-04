@@ -6479,7 +6479,7 @@ def send(options: Options) -> Result:
         return off
     if not options.director_release:
         try:
-            review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
+            _ = review_hold.sweep_legacy_reviews(staff.local_snapshot, message_kind=options.message_kind)
         except (OSError, ValueError, staff.StaffRefused) as error:
             print(f"saved review messages: {error}", file=sys.stderr)
     once = options.key if options.once_per_key else None
@@ -7104,10 +7104,12 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):
-        row = staff.authority_snapshot().by_id(identity)
+        membership = staff.authority_snapshot()
+        row = membership.by_id(identity)
         if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
+        _ = review_hold.sweep_legacy_reviews(lambda: membership)
         _ = review_hold.import_legacy_review(key, str(row.current_session), release_now=row.kind != "producer")
         return release_saved_batch(key, FixedStaffLookup(identity, row.kind),
                                    review_hold.director_pause(row, directory=STATE), urgent_id=urgent_id)
@@ -8392,6 +8394,7 @@ def main(argv: list[str]) -> int:
                     membership = staff.local_snapshot()
                 except staff.StaffAbsent:
                     membership = staff.StaffSnapshot(())
+                _ = review_hold.sweep_legacy_reviews(lambda: membership)
                 result = release_legacy_review(session, membership)
             except (OSError, ValueError, staff.StaffRefused) as error:
                 result = Result("failed", f"saved review messages: {error}")

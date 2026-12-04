@@ -24,7 +24,7 @@ def main() -> None:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
-    review_hold.sweep_legacy_reviews(lambda: record)
+    _ = review_hold.sweep_legacy_reviews(lambda: record)
     review_hold_delivery.migrate_legacy_review(record, session)
     row = record.by_current_session(session)
     if row is not None and row.kind in ("unit", "showrunner") and any(
