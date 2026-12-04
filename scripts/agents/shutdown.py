@@ -460,8 +460,8 @@ def _remote_role_workers(key: str, identities: list[str]) -> int:
     return 0
 
 
-def _decode_role_order_reply(output: bytes | str) -> RoleOrderResult:
-    text = output.decode("utf-8") if isinstance(output, bytes) else output
+def _decode_role_order_reply(output: bytes) -> RoleOrderResult:
+    text = output.decode("utf-8")
     line, newline, remainder = text.partition("\n")
     if not newline or remainder:
         raise ValueError("The studio role order reply must be one complete line.")
@@ -469,11 +469,12 @@ def _decode_role_order_reply(output: bytes | str) -> RoleOrderResult:
     if not isinstance(decoded, dict):
         raise ValueError("The studio role order reply is invalid.")
     result = cast(dict[str, object], decoded)
-    code, detail, saved = result.get("code"), result.get("detail"), result.get("order")
-    if not isinstance(code, int) or not isinstance(detail, str):
+    code, detail, saved = result.get("code"), result.get("detail"), result["order"]
+    if type(code) is not int or not isinstance(detail, str):
         raise ValueError("The studio role order reply is invalid.")
     deliveries = broadcast.decode_session_deliveries(result.get("deliveries"))
-    return RoleOrderResult(code, detail, RoleOrder.decode(json.dumps(saved)) if saved else None, deliveries)
+    order = None if saved is None else RoleOrder.decode(json.dumps(saved))
+    return RoleOrderResult(code, detail, order, deliveries)
 
 
 ROLE_ORDER_READY = "studio-order-ready"
@@ -552,10 +553,14 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
                 raise StudioOrderNotSent(
                     "The studio role order was not sent. The write exceeded the SSH startup allowance.")
             try:
-                output, _ = child.communicate(timeout=started + seconds - time.monotonic())
+                try:
+                    return child.communicate(timeout=started + seconds - time.monotonic())[0]
+                except subprocess.TimeoutExpired:
+                    # The timeout can omit output when both pipes close before SSH exits.
+                    child.kill()
+                    return child.communicate()[0]
             except OSError as error:
                 raise StudioOrderUnconfirmed() from error
-            return output
         finally:
             if child.poll() is None:
                 child.kill()
@@ -573,13 +578,9 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
     arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
                  str(owner_seconds), roster.sender_address(caller)]
     try:
-        output: bytes | str = _role_order_ssh(arguments, started=started, seconds=seconds,
-                                              startup_seconds=budget.ssh_start_seconds)
+        output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds)
     except StudioOrderNotSent as error:
         return RoleOrderResult(1, str(error))
-    except subprocess.TimeoutExpired as error:
-        # A complete report can arrive before SSH returns the exit status.
-        output = error.stdout or b""
     try:
         return _decode_role_order_reply(output)
     except (ValueError, TypeError, KeyError) as error:

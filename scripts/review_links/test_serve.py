@@ -44,7 +44,7 @@ from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, ThreadingMock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, ThreadingMock, call, patch
 
 
 from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, Self, TextIO, TypedDict, cast, override
@@ -17756,27 +17756,42 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
         origin = f"http://127.0.0.1:{self.port}"
         deliveries = (broadcast.SessionDelivery("ready", "sent"), broadcast.SessionDelivery("slow", "not confirmed"))
-
         for startup, exit_status_delayed in ((0, False), (ssh_start_seconds, False), (ssh_start_seconds, True)):
-            with self.subTest(startup=startup, exit_status_delayed=exit_status_delayed):
-                def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> bytes:
+            request_fd, input_fd = os.pipe()
+            with (self.subTest(startup=startup, exit_status_delayed=exit_status_delayed),
+                  os.fdopen(request_fd, "rb") as request_pipe, os.fdopen(input_fd, "wb") as stdin):
+                started = time.monotonic()
+                mac_clock = Mock(wraps=time, monotonic=lambda: started)
+                stdout_fd = 17
+                kill = Mock()
+                child = MagicMock(stdin=stdin, stdout=Mock(fileno=Mock(return_value=stdout_fd)), kill=kill)
+                popen = Mock(return_value=child)
+                captured = b""
+
+                def exchange(*, timeout: float | None = None) -> tuple[bytes, bytes]:
+                    nonlocal captured
+                    if timeout is None:
+                        return captured, b""
+                    command = cast(list[str], popen.call_args.args[0])
+                    request = request_pipe.readline().decode()
+                    self.assertTrue(request.endswith("\n"))
+                    payload = cast(list[str], json.loads(request))
+                    arguments = [shlex.split(command[-1])[-1], *payload]
                     self.assertEqual(arguments[:4], ["_role-order-confirm", "pause", "units", ""])
                     self.assertEqual(arguments[5:], [str(owner_seconds), "codex:mac-caller"])
-                    self.assertGreater(seconds, owner_seconds + startup)
-                    self.assertEqual(seconds, owner_seconds + ssh_start_seconds + reply_seconds)
-                    self.assertEqual(startup_seconds, ssh_start_seconds)
+                    self.assertGreater(timeout, owner_seconds + startup)
+                    self.assertEqual(timeout, owner_seconds + ssh_start_seconds + reply_seconds)
                     owner_started = started + startup
                     owner_clock = Mock(wraps=time, monotonic=lambda: owner_started,
                                        time=lambda: time.time() + startup - 2)
                     output_buffer = io.StringIO()
-                    request = io.StringIO(json.dumps(arguments[1:]) + "\n")
                     with (patch.object(staff, "is_owner", return_value=True),
                           patch.object(shutdown, "time", owner_clock),
                           patch.object(worker_lifecycle, "time", owner_clock),
                           patch.object(operation_deadline, "time", owner_clock),
                           patch.object(shutdown, "_apply_role_workers", return_value=shutdown.RoleWorkerResult(set(), [])),
                           patch.object(broadcast, "broadcast_all", return_value=deliveries) as deliver,
-                          patch.object(sys, "stdin", request),
+                          patch.object(sys, "stdin", io.StringIO(request)),
                           redirect_stdout(output_buffer), ThreadPoolExecutor(max_workers=1) as owner):
                         code = owner.submit(shutdown.main, arguments[:1]).result(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(code, 0, output_buffer.getvalue())
@@ -17785,17 +17800,25 @@ addEventListener('DOMContentLoaded', async () => {
                         caller=roster.CodexThread("mac-caller"), queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
                     ready, _, output = output_buffer.getvalue().partition("\n")
                     self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
+                    captured = output.encode()
                     if exit_status_delayed:
-                        raise subprocess.TimeoutExpired("ssh", seconds, output=output.encode())
-                    return output.encode()
+                        raise subprocess.TimeoutExpired("ssh", timeout)
+                    return captured, b""
 
+                child.configure_mock(**{"__enter__.return_value": child, "communicate.side_effect": exchange})
                 with (patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "_role_order_path", return_value=self.root / f"order-{startup}-{exit_status_delayed}.json"),
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(serve, "builds_operator", return_value=True),
                       patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
-                      patch.object(shutdown, "_role_order_ssh", side_effect=relay)):
+                      patch.object(shutdown, "other_machine", return_value="natedev"),
+                      patch.object(shutdown, "time", mac_clock),
+                      patch.object(shutdown, "_wait_for_role_order_ready", return_value=True) as ready,
+                      patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=popen,
+                                                               TimeoutExpired=subprocess.TimeoutExpired))):
                     status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
+                ready.assert_called_once_with(stdout_fd, started + ssh_start_seconds)
+                self.assertEqual(kill.call_count, int(exit_status_delayed))
                 self.assertEqual(status, 200, content)
                 payload = cast(dict[str, object], json.loads(content))
                 self.assertEqual(payload["state"], "saved")

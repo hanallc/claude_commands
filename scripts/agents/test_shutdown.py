@@ -191,7 +191,9 @@ class StudioRoleOrderTests(StaffTestCase):
         with os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin:
             os.set_blocking(input_read, False)
             poll = Mock(return_value=None)
-            child = MagicMock(stdin=stdin, poll=poll)
+            kill = Mock()
+            child = MagicMock(stdin=stdin, poll=poll, kill=kill)
+            captured = b""
 
             def write(descriptor: int, payload: memoryview[int]) -> int:
                 nonlocal now
@@ -199,10 +201,20 @@ class StudioRoleOrderTests(StaffTestCase):
                     now = started + newline_seconds
                 return os.write(descriptor, payload)
 
-            def exchange(*, timeout: float) -> tuple[bytes, bytes]:
+            def exchange(*, timeout: float | None = None) -> tuple[bytes, bytes]:
+                nonlocal captured
+                if timeout is None:
+                    kill.assert_called_once_with()
+                    poll.return_value = -signal.SIGKILL
+                    return captured, b""
                 payload = os.read(request.fileno(), 4096)
                 self.assertTrue(payload.endswith(b"\n"))
-                code, output = report(timeout, payload)
+                try:
+                    code, output = report(timeout, payload)
+                except subprocess.TimeoutExpired as error:
+                    if isinstance(error.stdout, bytes):
+                        captured = error.stdout
+                    raise
                 child.returncode = code
                 poll.return_value = code
                 return output, b""
@@ -245,6 +257,40 @@ class StudioRoleOrderTests(StaffTestCase):
         result = self._mac_order_report(expired_report, newline_seconds=9)
         self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
 
+    def test_mac_recovers_an_expired_order_report_after_ssh_closes_both_output_pipes(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=3\n"
+                                 + "studio_order_reply_seconds=0.1\n")
+        report = b'{"code": 1, "detail": "The studio role order expired.", "order": null, "deliveries": []}\n'
+        program = ("import os, signal, sys\n"
+                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
+                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
+                   + f"os.write(1, {report!r})\n"
+                   + "os.close(1)\nos.close(2)\nsignal.pause()\n")
+
+        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int) -> subprocess.Popen[bytes]:
+            self.assertEqual(command[0], "ssh")
+            return subprocess.Popen([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr)
+
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(shutdown, "other_machine", return_value="natedev"),
+              patch.object(shutdown, "subprocess", Mock(wraps=subprocess, PIPE=subprocess.PIPE, Popen=start_ssh,
+                                                       TimeoutExpired=subprocess.TimeoutExpired))):
+            result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+        self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
+
+    def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
+        for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
+                      b'{"code": 0, "detail": "", "order": [], "deliveries": []}\n',
+                      b'{"code": 0, "detail": "", "deliveries": []}\n'):
+            def invalid_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
+                self.assertEqual(timeout, 62)
+                self.assertTrue(payload.startswith(b'["pause", "units",'))
+                return 0, reply
+
+            with self.subTest(reply=reply), self.assertRaises(shutdown.StudioOrderUnconfirmed):
+                _ = self._mac_order_report(invalid_report, newline_seconds=9)
+
     def test_mac_reports_unconfirmed_for_an_incomplete_json_line(self) -> None:
         def incomplete_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
             self.assertEqual(timeout, 62)
@@ -281,7 +327,7 @@ class StudioRoleOrderTests(StaffTestCase):
             with os.fdopen(descriptor, "rb") as high_stream:
                 _ = os.write(ready.fileno(), (shutdown.ROLE_ORDER_READY + "\n").encode())
                 child = MagicMock(stdin=stdin, stdout=high_stream, returncode=0,
-                                  communicate=Mock(return_value=(b'{"code": 0, "detail": "", "deliveries": []}\n', b"")))
+                                  communicate=Mock(return_value=(b'{"code": 0, "detail": "", "order": null, "deliveries": []}\n', b"")))
                 child.configure_mock(**{"__enter__.return_value": child})
                 with (patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
