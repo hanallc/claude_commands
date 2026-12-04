@@ -207,8 +207,9 @@ class CiPollTests(unittest.TestCase):
     def check_rerun_log_after_stop(self, repo: str, first_run: int) -> None:
         runs = f"repos/{repo}/actions/runs"
         append_line = store.append_line
-        for run_id, append_completed in ((first_run, False), (first_run + 1, True)):
-            with self.subTest(append_completed=append_completed):
+        cases = ((first_run, False, False), (first_run + 1, True, False), (first_run + 2, True, True))
+        for run_id, append_completed, sync_fails in cases:
+            with self.subTest(append_completed=append_completed, sync_fails=sync_fails):
                 self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, run_id)]}
                 prior_requests = list(self.reruns)
                 prior_rows = self.rerun_records()
@@ -224,12 +225,31 @@ class CiPollTests(unittest.TestCase):
                 expected = [*prior_requests, ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]]
                 self.assertEqual(self.reruns, expected)
                 self.gh_routes[runs] = {"workflow_runs": []}
+                if sync_fails:
+                    self.check_rerun_log_sync_failure()
                 ci.check_runner_losses()
                 ci.check_runner_losses()
                 events = self.rerun_records()[len(prior_rows):]
                 self.assertEqual([(row["run_id"], row["attempt"], row["outcome"]) for row in events],
                                  [(run_id, 1, "requested" if append_completed else "unconfirmed")])
                 self.assertEqual(self.reruns, expected)
+
+    def check_rerun_log_sync_failure(self) -> None:
+        recovery = self.root / "ci_recovery.json"
+        before = recovery.read_bytes()
+        log = self.root / "ci" / f"{store.month(time.time())}.jsonl"
+        log_stat = log.stat()
+        fsync = os.fsync
+
+        def fail_log_sync(descriptor: int) -> None:
+            if os.path.samestat(os.fstat(descriptor), log_stat):
+                raise OSError("Fixture could not sync the rerun log")
+            fsync(descriptor)
+
+        with mock.patch.object(os, "fsync", new=fail_log_sync):
+            with self.assertRaisesRegex(OSError, "Fixture could not sync the rerun log"):
+                ci.check_runner_losses()
+        self.assertEqual(recovery.read_bytes(), before)
 
     def test_minute_ignores_other_failures_and_retries_cold_credentials(self) -> None:
         repo = "hanallc/hana"
@@ -290,25 +310,78 @@ class CiPollTests(unittest.TestCase):
             self.assertIn(annotations, self.gh_paths)
             self.assertEqual(self.reruns, [])
 
-        with self.subTest(finding="F006"):
-            self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, 6)]}
-            self.refuse_cold_rerun = True
+        for run_id, at_budget_end in ((6, False), (7, True)):
+            with self.subTest(refusal_at_budget_end=at_budget_end):
+                self.check_cold_refusal(repo, run_id, at_budget_end)
+        for run_id, partial in ((8, "no failed job"), (9, "unfinished failure"), (10, "unfinished success")):
+            with self.subTest(incomplete_jobs=partial):
+                self.check_incomplete_jobs(repo, run_id, partial)
+
+    def check_cold_refusal(self, repo: str, run_id: int, at_budget_end: bool) -> None:
+        listing = f"repos/{repo}/actions/runs"
+        self.gh_routes[listing] = {"workflow_runs": [self.runner_loss_run(repo, run_id)]}
+        self.refuse_cold_rerun = True
+        request_count = len(self.reruns)
+        prior_rows = self.rerun_records()
+        elapsed = 0.0
+
+        def clock() -> float:
+            return elapsed
+
+        def refuse_rerun(args: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal elapsed
+            result = self.fake_run(args, **options)
+            if at_budget_end and args[:3] == ["gh", "run", "rerun"] and result.returncode:
+                elapsed += cast(float, options["timeout"])
+            return result
+
+        with (mock.patch.object(time, "monotonic", new=clock),
+              mock.patch.object(subprocess, "run", new=refuse_rerun)):
             ci.check_runner_losses()
-            self.assertEqual(len(self.reruns), 1)
-            self.assertEqual(self.rerun_records(), [])
+            self.assertEqual(len(self.reruns) - request_count, 1)
+            self.assertEqual(self.rerun_records(), prior_rows)
             self.warm_code = 0
             ci.check_runner_losses()
             ci.check_runner_losses()
-            command = ["gh", "run", "rerun", "6", "--failed", "--repo", repo]
-            self.assertEqual(self.reruns, [command, command])
-            self.assertEqual([(row["run_id"], row["outcome"]) for row in self.rerun_records()], [(6, "requested")])
+        command = ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
+        self.assertEqual(self.reruns[request_count:], [command, command])
+        events = self.rerun_records()[len(prior_rows):]
+        self.assertEqual([(row["run_id"], row["outcome"]) for row in events], [(run_id, "requested")])
+
+    def check_incomplete_jobs(self, repo: str, run_id: int, partial: str) -> None:
+        listing = f"repos/{repo}/actions/runs"
+        run = self.runner_loss_run(repo, run_id)
+        self.gh_routes[listing] = {"workflow_runs": [run]}
+        jobs_path = f"{listing}/{run_id}/attempts/1/jobs"
+        complete = cast(dict[str, list[dict[str, object]]], self.gh_routes[jobs_path])
+        job = complete["jobs"][0]
+        incomplete = {
+            "no failed job": [{**job, "conclusion": "success"}],
+            "unfinished failure": [{**job, "status": "in_progress", "conclusion": None}],
+            "unfinished success": [job, {"id": run_id + 100, "status": "in_progress", "conclusion": "success"}],
+        }
+        self.gh_routes[jobs_path] = {"jobs": incomplete[partial]}
+        prior_requests = list(self.reruns)
+        ci.check_runner_losses()
+        self.assertEqual(self.reruns, prior_requests)
+        self.gh_routes[jobs_path] = complete
+        ci.check_runner_losses()
+        self.assertEqual(self.reruns, [*prior_requests, ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]])
 
     def test_minute_budget_stops_a_slow_pass_and_retries_unchecked_attempts(self) -> None:
+        for newest, repeat_timeout in ((2, False), (4, True)):
+            with self.subTest(repeat_timeout=repeat_timeout):
+                self.check_minute_budget(newest, repeat_timeout)
+
+    def check_minute_budget(self, newest: int, repeat_timeout: bool) -> None:
         repo = "hanallc/hana"
         runs = f"repos/{repo}/actions/runs"
-        self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, 2), self.runner_loss_run(repo, 1)]}
-        newest_jobs = f"{runs}/2/attempts/1/jobs"
-        older_jobs = f"{runs}/1/attempts/1/jobs"
+        older = newest - 1
+        self.gh_routes[runs] = {"workflow_runs": [self.runner_loss_run(repo, newest), self.runner_loss_run(repo, older)]}
+        newest_jobs = f"{runs}/{newest}/attempts/1/jobs"
+        older_jobs = f"{runs}/{older}/attempts/1/jobs"
+        self.gh_paths.clear()
+        self.reruns.clear()
         elapsed = 0.0
         delay = True
         timeouts: list[float] = []
@@ -334,11 +407,16 @@ class CiPollTests(unittest.TestCase):
             self.assertEqual(self.gh_paths, [runs])
             self.assertEqual(timeouts, [19])
             self.assertEqual(self.reruns, [])
-            delay = False
+            delay = repeat_timeout
             ci.check_runner_losses()
-        self.assertLess(self.gh_paths.index(newest_jobs), self.gh_paths.index(older_jobs))
+            if repeat_timeout:
+                self.assertEqual(timeouts, [19, 19])
+                self.assertEqual(self.reruns, [["gh", "run", "rerun", str(older), "--failed", "--repo", repo]])
+                delay = False
+                ci.check_runner_losses()
+        self.assertLess(self.gh_paths.index(older_jobs), self.gh_paths.index(newest_jobs))
         self.assertEqual(self.reruns, [["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
-                                      for run_id in (2, 1)])
+                                      for run_id in (older, newest)])
 
 
 if __name__ == "__main__":

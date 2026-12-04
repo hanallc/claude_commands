@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -10,7 +12,7 @@ from typing import override
 from unittest import mock
 
 from scripts.build_queue import head_stall
-from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory_stop, sample
+from scripts.buildlog import cli, machine_facts, machine_watch, memory_stop, sample
 from scripts.buildlog.test_index import point_root_at
 
 
@@ -23,10 +25,15 @@ class CliSampleTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         point_root_at(self, Path(temporary) / "buildlog")
-        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses", new=self.list_ci))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", new=self.github))
 
-    def list_ci(self) -> None:
-        self.github_paths.extend(f"repos/{repo}/actions/runs" for repo in ci.REPOS)
+    def github(self, args: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if args == ["github-warm-status"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        self.assertEqual(args[:4], ["gh", "api", "-X", "GET"], str(options))
+        self.github_paths.append(args[4])
+        run = {"id": 1234, "run_attempt": 1, "status": "queued", "conclusion": None}
+        return subprocess.CompletedProcess(args, 0, json.dumps({"workflow_runs": [run]}), "")
 
     def test_minute_sample_lists_ci_on_natedev(self) -> None:
         now = time.time()

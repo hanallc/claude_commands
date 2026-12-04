@@ -120,6 +120,7 @@ class _RepoRecovery(TypedDict):
     requested: dict[str, int]
     verdicts: NotRequired[dict[str, dict[str, _AttemptVerdict]]]
     unwritten: NotRequired[dict[str, _RerunEvidence]]
+    deferred: NotRequired[dict[str, int]]
 
 
 class _JobAnnotation(TypedDict):
@@ -452,6 +453,12 @@ def _log_rerun(repo: str, run_id: int, evidence: _RerunEvidence, outcome: str) -
     })
 
 
+def _clear_deferred(recovery: _RepoRecovery, key: str, attempt: int) -> None:
+    deferred = recovery.get("deferred", {})
+    if deferred.get(key) == attempt:
+        del deferred[key]
+
+
 def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
     for repo, recovery in state.items():
         unwritten = recovery.get("unwritten", {})
@@ -459,10 +466,15 @@ def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
             continue
         for key, evidence in unwritten.items():
             run_id = int(key)
+            log = _rerun_log(evidence)
             # A stop after the append can leave the request marked as unwritten.
-            if not any(row.get("kind") == "ci_rerun" and row.get("repo") == repo and row.get("run_id") == run_id
-                       and row.get("attempt") == evidence["attempt"] for row in store.streamed_rows(_rerun_log(evidence))):
+            if any(row.get("kind") == "ci_rerun" and row.get("repo") == repo and row.get("run_id") == run_id
+                   and row.get("attempt") == evidence["attempt"] for row in store.streamed_rows(log)):
+                with log.open("rb") as stream:
+                    os.fsync(stream.fileno())
+            else:
                 _log_rerun(repo, run_id, evidence, "unconfirmed")
+            _clear_deferred(recovery, key, evidence["attempt"])
         unwritten.clear()
         write_locked_atomic(path, json.dumps(state))
 
@@ -491,7 +503,7 @@ def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _Rer
     else:
         if result.returncode == 0:
             outcome = "requested"
-        elif "gh auth login" in result.stderr and not budget.warm():
+        elif "gh auth login" in result.stderr:
             del requested[key]
             del unwritten[key]
             write_locked_atomic(path, json.dumps(state))
@@ -500,6 +512,7 @@ def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _Rer
             print(f"buildlog ci rerun: {repo}/{run_id}: {result.stderr.strip()}")
     _log_rerun(repo, run_id, evidence, outcome)
     del unwritten[key]
+    _clear_deferred(recovery, key, evidence["attempt"])
     if outcome == "requested":
         recovery.setdefault("verdicts", {}).setdefault(key, {})[str(evidence["attempt"])] = "requested"
     write_locked_atomic(path, json.dumps(state))
@@ -518,18 +531,16 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
     verdicts = recovery.setdefault("verdicts", {})
     if requested.get(key, 0) >= attempt or str(attempt) in verdicts.get(key, {}):
         return
-    jobs = [job for job in _attempt_jobs(repo, run_id, attempt, budget.get)
-            if job["conclusion"] not in _SAFE_CONCLUSIONS]
-    if (not jobs or any(job["status"] != "completed" or job["conclusion"] != "failure" for job in jobs)
-            or not all(_runner_loss(repo, job, budget) for job in jobs)):
-        verdicts.setdefault(key, {})[str(attempt)] = "rejected"
-        write_locked_atomic(path, json.dumps(state))
+    all_jobs = _attempt_jobs(repo, run_id, attempt, budget.get)
+    jobs = [job for job in all_jobs if job["conclusion"] not in _SAFE_CONCLUSIONS]
+    if not jobs or any(job["status"] != "completed" for job in all_jobs):
         return
-    if key in requested:
+    runner_lost = all(job["conclusion"] == "failure" and _runner_loss(repo, job, budget) for job in jobs)
+    if runner_lost and key in requested:
         # Check a later attempt only to log its loss.
         _log_rerun(repo, run_id, _rerun_evidence(attempt, jobs), "already_requested")
         requested[key] = attempt
-    elif _jobs_in_rerun_window(jobs):
+    elif runner_lost and _jobs_in_rerun_window(jobs):
         if not budget.warm():
             return
         current = cast(GhRun, budget.get(f"repos/{repo}/actions/runs/{run_id}", {}))
@@ -537,6 +548,7 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
             _submit_rerun(repo, run_id, _rerun_evidence(attempt, jobs), budget, state, path)
             return
     verdicts.setdefault(key, {})[str(attempt)] = "rejected"
+    _clear_deferred(recovery, key, attempt)
     write_locked_atomic(path, json.dumps(state))
 
 
@@ -550,20 +562,31 @@ def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _Repo
         return
     recovery = state.setdefault(repo, {"requested": {}})
     verdicts = recovery.setdefault("verdicts", {})
+    deferred = recovery.setdefault("deferred", {})
     listed = {str(run["id"]) for run in runs}
-    expired = verdicts.keys() - listed
+    expired = (verdicts.keys() | deferred.keys()) - listed
     if expired:
         for key in expired:
-            del verdicts[key]
+            _ = verdicts.pop(key, None)
+            _ = deferred.pop(key, None)
         write_locked_atomic(path, json.dumps(state))
+    # Keep the listing order for new attempts. Retry deferred attempts in the order they last stopped.
+    retry_order = {(key, attempt): index for index, (key, attempt) in enumerate(deferred.items(), 1)}
     cutoff = time.time() - _RECENT_RUN_SECONDS
-    for run in runs:
+    for run in sorted(runs, key=lambda run: retry_order.get((str(run["id"]), run["run_attempt"]), 0)):
         if (run["status"] != "completed" or run["conclusion"] != "failure"
                 or epoch(run["updated_at"]) < cutoff):
             continue
+        _ = budget.timeout()
         try:
             _recover_run(repo, run, budget, state, path)
-        except GhError as error:
+        except (GhError, _BudgetExhausted) as error:
+            key = str(run["id"])
+            _ = deferred.pop(key, None)
+            deferred[key] = run["run_attempt"]
+            write_locked_atomic(path, json.dumps(state))
+            if isinstance(error, _BudgetExhausted):
+                raise
             if budget.warm():
                 print(f"buildlog ci rerun: {repo}: {error}")
 
