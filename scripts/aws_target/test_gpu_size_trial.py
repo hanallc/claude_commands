@@ -3049,7 +3049,7 @@ print('\n200', end='')
             self.assertEqual(parse_qs(first.query)['uploadId'], ['fixture+/='])
             self.assertEqual([parse_qs(urlsplit(url).query)['partNumber'] for url in parts],
                              [[str(number)] for number in range(1, 39)])
-            if case == 'Spot reclaimed':
+            if case in ('Spot reclaimed', 'regional Spot reclaimed'):
                 instance = f'i-fixture-{len(self.fake.launches)}'
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
@@ -3084,6 +3084,7 @@ print('\n200', end='')
             ('uploaded', home, 0, ''),
             ('Spot reclaimed', home, 1, 'Spot reclaimed: Fixture reclaimed the box'),
             ('plan upload refused', home, 1, 'Prepare the archive multipart upload: AwsUnavailable'),
+            ('regional Spot reclaimed', remote, 1, 'Spot reclaimed: Fixture reclaimed the box'),
             ('regional upload', remote, 0, ''),
         ):
             with self.subTest(case=case):
@@ -3105,10 +3106,10 @@ print('\n200', end='')
                                  int(case == 'plan upload refused'))
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertFalse(ledger.gate_is_open(booking))
-                if case == 'Spot reclaimed':
-                    self.assertEqual(self.fake.events.count('get-object:archive-build.json'), 1)
+                if case in ('Spot reclaimed', 'regional Spot reclaimed'):
+                    self.assertEqual(self.fake.events[event_start:].count('get-object:archive-build.json'), 1)
                     self.assertEqual(booking.allowance_usd, before_upload[-1].allowance_usd)
-                elif case == 'regional upload':
+                if launch_region == remote:
                     self.assertEqual(booking.region, remote)
                     launch = self.fake.launches[-1]
                     command = next(line for line in ledger.text(launch, 'UserData').splitlines()
@@ -3123,6 +3124,7 @@ print('\n200', end='')
                     self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname,
                                      f'{bucket}.s3.{remote}.amazonaws.com')
                     self.assertIn((home, 'fixture-bucket', archive_key + '.upload.json'), self.fake.put_locations)
+                if case == 'regional upload':
                     self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.180374'), places=5)
                 elif case == 'uploaded':
                     # The verified 5 GB object costs less than the 100 GiB reserve.
@@ -5044,7 +5046,9 @@ print('\n200', end='')
                     else:
                         self.worker.execute(folder, self.deployment)
                 self.fake.fail_head_suffix = ''
-                online = trial.read_json(folder / 'online.json')
+                online_path = folder / 'online.json'
+                saved_online = online_path.read_bytes()
+                online = trial.read_json(online_path)
                 self.assertEqual(ledger.mapping(online['confirmed_inputs'])['bucket'], {'name': name, 'region': remote})
                 self.assertEqual((folder / 'closure.export').is_file(), local_inputs)
                 setup['put-bucket-tagging'] = {'TagSet': [{'Key': key, 'Value': value} for key, value in tags.items()
@@ -5056,9 +5060,9 @@ print('\n200', end='')
                     else:
                         with self.assertRaisesRegex(ValueError, 'Ohio GPU input fallback.*Start a new GPU trial'):
                             self.worker.execute(folder, self.deployment)
-                resumed = trial.read_json(folder / 'online.json')
-                self.assertEqual(resumed['bucket'], 'fixture-bucket')
                 if local_inputs:
+                    resumed = trial.read_json(online_path)
+                    self.assertEqual(resumed['bucket'], 'fixture-bucket')
                     confirmation = ledger.mapping(resumed['confirmed_inputs'])
                     self.assertEqual(confirmation['bucket'], {'name': 'fixture-bucket', 'region': home})
                     objects = ledger.mapping(confirmation['objects'])
@@ -5068,8 +5072,15 @@ print('\n200', end='')
                                     if line.startswith('download closure.export '))
                     self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname, f'fixture-bucket.s3.{home}.amazonaws.com')
                 else:
-                    self.assertNotIn('confirmed_inputs', resumed)
+                    self.assertEqual(online_path.read_bytes(), saved_online)
                     self.assertEqual(self.fake.launches[launches:], [])
+                    setup['put-bucket-tagging'] = {'TagSet': [{'Key': key, 'Value': value} for key, value in tags.items()]}
+                    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        self.worker.execute(folder, self.deployment)
+                    launch, = self.fake.launches[launches:]
+                    download = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                    if line.startswith('download closure.export '))
+                    self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname, f'{name}.s3.{remote}.amazonaws.com')
 
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'

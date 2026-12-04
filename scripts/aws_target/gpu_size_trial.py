@@ -4771,17 +4771,13 @@ class GpuTrialWorker:
             if online.get('uploaded') and not local_inputs:
                 target = saved.region
             bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), target)
+            if saved != home and bucket == home and not local_inputs:
+                raise ValueError('The Ohio GPU input fallback needs the local inputs. Start a new GPU trial.')
             if bucket != saved:
                 for name in ('uploaded', 'shared_inputs_valid_through', 'confirmed_inputs', 'input_refresh_pending'):
                     _ = online.pop(name, None)
             online.update(bucket=bucket.name, bucket_region=bucket.region,
                           result_bucket=home.name, result_bucket_region=home.region)
-            if saved != home and bucket == home and not local_inputs:
-                reason = 'The Ohio GPU input fallback needs the local inputs. Start a new GPU trial.'
-                save_online_trial(path, online)
-                cloud_gate.save(folder / 'online-result.json',
-                                {'trial': online['trial'], 'status': 'input unavailable', 'reason': reason})
-                raise ValueError(reason)
         _ = online.setdefault('bucket', home.name)
         _ = online.setdefault('bucket_region', home.region)
         save_online_trial(path, online)

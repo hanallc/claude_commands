@@ -1148,7 +1148,7 @@ Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
 If a late write blocks deletion, teardown verifies the stack and bucket again before it retries.
 Teardown removes `gate-deployment.json` with the other local deployment records.
-Run `deploy.py down --workload gates --approve-destroy` to remove the regional GPU input buckets.
+Run `deploy.py down --workload gates --approve-destroy` to remove the regional Hana input buckets.
 After it removes the scaler and the stacks, teardown finds the regional buckets by deployment name.
 It verifies the account owner, deployment tag, and workload tag.
 It aborts incomplete uploads, empties each bucket, and deletes it.
@@ -1870,12 +1870,12 @@ A separate policy statement permits the configured GPU types with the existing t
 The CPU gate statement remains unchanged.
 
 After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
-Run `deploy.py up --workload gates --approve-resources` once to install the regional GPU bucket grant.
-This grant permits creation and setup of the deployment's EU and US GPU input buckets.
+Run `deploy.py up --workload gates --approve-resources` once to install the grant for regional Hana input buckets.
+This grant permits creation and setup of the deployment's EU and US input buckets.
 The grant lists bucket names from `spot_candidate_regions` and binds creation to each bucket's region.
 It permits object operations only under the root `requests/gpu-size-trial/` prefix in each listed bucket.
 The command creates the home bucket as part of the home stack.
-The first GPU run in a supported region creates that region's input bucket.
+The first Hana run in a supported region outside Ohio creates that region's input bucket.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
@@ -1916,7 +1916,8 @@ A checksum in the new object name lets the worker keep the old upload until it s
 A failed substitute ends bootstrap and prints the last Nix output lines.
 Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
-The worker uploads the payload, source, and Cargo home to the box's regional bucket.
+Hana CPU and GPU runs in supported regions outside Ohio read their inputs from the box's regional bucket.
+The worker uploads the payload, source, and Cargo home to that bucket.
 The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
 The worker applies the home bucket's encryption, public access block, TLS policy, lifecycle, and tags.
 The lifecycle expires objects after `artifact_days` and aborts incomplete multipart uploads after one day.
@@ -1942,8 +1943,9 @@ It preserves the remaining transfer charges from the latest bill.
 Later runs with regional inputs have no download transfer estimate.
 Runs that use the home bucket from another region retain the bundle download estimate.
 The worker checks the cost tag on a saved regional bucket before a new launch.
-If the check fails, the worker verifies the inputs in the Ohio bucket before signing the download links.
-If the local inputs are already gone, the worker stops and asks for a new trial.
+If the check fails and the local inputs remain, the worker verifies the inputs in the Ohio bucket before it signs the links.
+If the local inputs are gone, the worker stops and preserves the saved input bucket and upload evidence.
+When the saved bucket passes the check again, a retry can use its uploaded inputs.
 Cleanup keeps the prepared inputs while a retry can select another region.
 For a fixed destination, cleanup can remove local inputs after the worker confirms their bucket, keys, and checksums.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
@@ -1956,8 +1958,8 @@ The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_h
 The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
 The guest measures build minutes from Cargo start to exit on its monotonic clock.
 The guest reads the archive size after Cargo exits and publishes both measurements before upload.
-It uploads the archive through a presigned PUT under the run's request prefix in the bucket that stores the inputs.
-For archives over 5 GB, the worker prepares URLs for a multipart upload in that bucket.
+It uploads the archive through a presigned PUT under the run's request prefix in the home bucket.
+For archives over 5 GB, the worker prepares URLs for a multipart upload in the home bucket.
 The guest rejects redirects and checks the stored size through a presigned HEAD before it reports success.
 The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
 The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
