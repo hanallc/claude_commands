@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+from decimal import Decimal
 from pathlib import Path
 from unittest import TestCase, mock
 import tempfile
 
-from scripts.aws_target.config import account_settings_path, gate_deployment, gate_regions
+from scripts.aws_target.config import (
+    AwsOn, account_settings_path, cloud_gate_launch_switch, gate_deployment, gate_regions,
+    gate_spot_policy, lane_spot_policy, trial_spot_policy,
+)
 from scripts.lib import conf
 
 
@@ -22,6 +26,46 @@ class AccountSettingsPathTests(TestCase):
                 'CONF_DIR': str(root / 'checkout' / 'config'),
             }):
                 self.assertEqual(account_settings_path(), home / '.claude/config/aws_target.conf')
+
+
+class SpotPolicyTests(TestCase):
+    def test_an_older_live_config_uses_the_checkout_spot_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            _ = (root / 'build_targets.conf').write_text(
+                'enabled.claude-aws=on\nlanes.claude-aws.claude_commands=8\n')
+            _ = (root / 'cloud_gate.conf').write_text('regions=us-east-2\n')
+            with mock.patch.dict(os.environ), mock.patch.object(conf, 'directory', return_value=root):
+                _ = os.environ.pop('CONF_DIR', None)
+                self.assertEqual(cloud_gate_launch_switch(), AwsOn())
+                values = conf.read_or_repository('cloud_gate')
+                gate = gate_spot_policy(values)
+                self.assertEqual(gate.cap, Decimal('0.80'))
+                self.assertIn('c7a.8xlarge', gate.types)
+                self.assertNotIn('g4dn.2xlarge', gate.types)
+                trial = trial_spot_policy(values)
+                self.assertEqual(trial.cap, Decimal('1.00'))
+                self.assertIn('g4dn.2xlarge', trial.types)
+                hana_gpu = lane_spot_policy('hana-gpu.hana.gpu_tests', values)
+                self.assertEqual(hana_gpu.cap, Decimal('0.25'))
+                self.assertEqual(hana_gpu.types, trial.types)
+                hana_cpu = lane_spot_policy('hana-gpu.hana', values)
+                self.assertEqual(hana_cpu.cap, Decimal('0.25'))
+                self.assertEqual(hana_cpu.types, gate.types)
+
+    def test_spot_policy_refuses_a_missing_key_in_a_fixture_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {'CONF_DIR': folder}):
+            path = Path(folder) / 'cloud_gate.conf'
+            settings = {
+                'machines': 'c7a.8xlarge cpu 32',
+                'test_machines': 'g4dn.2xlarge gpu 8',
+                'cap.trial': '1.00',
+            }
+            for missing in settings:
+                with self.subTest(key=missing):
+                    _ = path.write_text(''.join(f'{key}={value}\n' for key, value in settings.items() if key != missing))
+                    with self.assertRaisesRegex(conf.Unusable, f"{missing}='<missing>'"):
+                        _ = trial_spot_policy(conf.read_or_repository('cloud_gate'))
 
 
 class GateRegionTests(TestCase):

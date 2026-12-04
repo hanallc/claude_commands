@@ -1337,6 +1337,31 @@ finally:
                          + self.local_time(self.repository_claim("cargo-liner")["since"]))
         self.assertEqual(lines[2:], ["no block", "CI's Mac switch: not configured"])
 
+    def test_only_an_assigned_mac_claim_reaches_launch_permission_with_the_switch_off(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.build_queue import admission_protocol as wire, placement
+
+        worktree = self.repository("hana")
+        mirror = claim_state.mac_repository_identity(str(worktree))
+        assert isinstance(mirror, claim_state.ResolvedMacMirror)
+        repository = mirror.claim_repository()
+        assert isinstance(repository, claim_state.MacRepositoryIdentity)
+        owner = self.start_child()
+        started = process_identity.process_start(owner.pid)
+        assert isinstance(started, process_identity.Started)
+        scope = claim_state.RepositoryScope(mirror.mirror_name, mirror.key)
+        assignment = placement.PlacementAssignment("episode", "attempt", placement.PlacementDestination(
+            "mac", "mac", "fixture-mac", scope), execution_identity.SourceKeyKnown("source"),
+            placement.SubmittingOwner("fixture", owner.pid, started.start), NoOwningSession(), time.time())
+        self.write_config(mac_enabled="off")
+
+        self.assert_command(self.claim_in(owner.pid, "hana tests", worktree), 12, "The mac lane is off\n")
+        self.assertEqual(self.claim_names(), [])
+        result = self.command("claim", "--pid", str(owner.pid), "--what", "hana tests", "--worktree", str(worktree),
+            "--mac-repository", json.dumps(repository.record()), "--assignment", wire.encode_reply(wire.Assignment(assignment)))
+        self.assert_command(result, 0, "claimed\n")
+        self.assertEqual(self.repository_claim("hana")["attempt"], assignment.attempt)
+
     def test_second_claim_for_one_repository_is_busy(self) -> None:
         hana = self.repository("hana")
         (hana / "crates").mkdir()
@@ -1801,8 +1826,8 @@ for arguments in (
         self.assertEqual(self.logged_arguments("send-delivered"), [])
 
     def test_pending_block_waits_on_other_or_unrecorded_claim_beside_own_claim(self) -> None:
-        own_repository = self.repository("alpha")
-        other_repository = self.repository("beta")
+        own_repository = self.repository("hana")
+        other_repository = self.repository("cargo-liner")
         owner = self.start_child()
         other = self.start_child()
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-a"}

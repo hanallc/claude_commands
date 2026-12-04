@@ -81,8 +81,8 @@ class SpotPolicy:
 
 def lane_spot_limits(registry: conf.ConfigRead, lane: str) -> tuple[machines.MachineKind, Decimal]:
     """Read the required kind and hourly cap from the target registry."""
-    kind = target_config.live_target_value(registry, f'needs.{lane}', machines.machine_kind)
-    cap = target_config.live_target_value(registry, f'cap.{lane}', machines.spot_cap)
+    kind = registry.value(f'needs.{lane}', machines.machine_kind, recover_invalid=False)
+    cap = registry.value(f'cap.{lane}', machines.spot_cap, recover_invalid=False)
     return kind, cap
 
 

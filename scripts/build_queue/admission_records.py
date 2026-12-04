@@ -2044,7 +2044,12 @@ def configuration_diagnostics(messages: Iterable[str]) -> tuple[ConfigurationDia
     return tuple(ConfigurationDiagnostic(message) for message in dict.fromkeys(messages))
 
 
-def read_memory_config(*, report: bool = True, registry: conf.ConfigRead | None = None) -> MemoryConfig:
+class StepRequestWithoutLocalLanes(_FieldlessTag):
+    """A step request uses estimate settings. The service applies local lane policy."""
+
+
+def read_memory_config(*, report: bool = True,
+                       registry: conf.ConfigRead | StepRequestWithoutLocalLanes | None = None) -> MemoryConfig:
     """Resolve the live configuration for one admission decision."""
     with conf.diagnostics(report=False) as messages:
         settings_read = conf.read("build_admission")
@@ -2091,14 +2096,20 @@ def read_memory_config(*, report: bool = True, registry: conf.ConfigRead | None 
                      for key in values if key.startswith("peak_hold_seconds.")}
             first_peaks = {key.removeprefix("program_first_peak_gib."): gib(key)
                            for key in values if key.startswith("program_first_peak_gib.")}
-            registry = conf.read("build_targets") if registry is None else registry
-            run_limits = {
-                f"natedev.{name}": target_config.lane_count(limit)
-                for name, limit in target_config.repository_lanes(registry, "natedev").items()
-            }
-            gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
-                         target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
-            exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+            gpu_tests = NO_GPU_TESTS
+            repository_runs = RepositoryRunLimits()
+            if not isinstance(registry, StepRequestWithoutLocalLanes):
+                registry = conf.read("build_targets") if registry is None else registry
+                run_limits = {
+                    f"natedev.{name}": target_config.lane_count(limit)
+                    for name, limit in target_config.repository_lanes(registry, "natedev").items()
+                }
+                gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
+                             target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
+                gpu_tests = GpuTestSlots(None, frozenset(gpu_lanes), by_repository=gpu_lanes)
+                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
+                    enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:
                 first_peaks["cargo"] = gib("program_first_peak_gib.cargo")
             config = MemoryConfig(
@@ -2106,9 +2117,7 @@ def read_memory_config(*, report: bool = True, registry: conf.ConfigRead | None 
                                        progress_lookahead_percent=number("progress_lookahead_percent"),
                                        agent_swap_share_percent=whole("agent_swap_share_percent"),
                                        build_reserve_share_percent=whole("build_reserve_share_percent"),
-                                       gpu_tests=GpuTestSlots(None, frozenset(gpu_lanes), by_repository=gpu_lanes),
-                                       repository_runs=RepositoryRunLimits(run_limits, exempt_unit, configured=True,
-                                           enabled=target_config.target_enabled(registry, "natedev"))),
+                                       gpu_tests=gpu_tests, repository_runs=repository_runs),
                 ci_memory_slice=value("ci_memory_slice", _ci_slice_name),
                 ci_label=value("ci_label", _ci_label),
                 test_phase_margin=test_margin(),

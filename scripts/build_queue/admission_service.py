@@ -5970,11 +5970,14 @@ class AdmissionServer:
         settings = self._placement_settings(request, destination)
         with conf.report_key_changes():
             generation = _provider_configuration().generation(destination.target, settings)
+        switch_check = (target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                        if self._replaces_lost_mac_attempt(request, destination)
+                        else target_config.MacSwitchCheck.BEFORE_CLAIM)
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind)
+            request.constraints.command_kind, mac_switch_check=switch_check)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -6314,13 +6317,20 @@ class AdmissionServer:
         from scripts.mac_test import eligibility
 
         policies: dict[placement.HostEvidenceKey, _MacStepPolicy] = {}
+        name = target.name if isinstance(target, target_config.SshTarget) else "mac"
         for key in cycle.keys:
             sent = key.command_kind
             kind = eligibility.recorded_step_kind(key.step) if isinstance(sent, placement.CommandKindNotSent) else sent
             if kind in placement.STEP_COMMAND_KINDS:
                 try:
-                    policies[key] = build_targets.step_policy(target, Path(key.repository), key.package, kind,
-                        backoff=eligibility.NO_BACKOFF, configuration=configuration)
+                    for step in eligibility.remote_step_kinds(kind):
+                        result = eligibility.mac_step_eligibility(configuration, Path(key.repository), key.package,
+                            build_targets.remote_verb(cast(placement.StepCommandKind, step)), name,
+                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check)
+                        if isinstance(result, eligibility.IneligibleMacStep):
+                            policies[key] = target_config.ExcludedTarget(target, result.reason)
+                            break
+                        policies[key] = result
                 except (OSError, UnicodeError, ValueError) as error:
                     policies[key] = placement.HostEvidenceUnavailable(key, cycle.observed_at, str(error))
         return policies
@@ -6342,7 +6352,9 @@ class AdmissionServer:
                           and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
                                          claim_state.MacMirrorIdentity)})
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, mirrors)
+        recovering_run = any(key.mac_switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                             for key in cycle.keys)
+        probe = self._probe_mac_host(name, settings, mirrors, recovering_run=recovering_run)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -6356,7 +6368,8 @@ class AdmissionServer:
                     self.mac_disk_shortages[settings.host] = replace(shortage, reading=reading)
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
-    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],
+    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str], *,
+                        recovering_run: bool,
                         ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
@@ -6365,7 +6378,7 @@ class AdmissionServer:
         outage = self.mac_outages.get(name)
         awaiting_answer = outage is not None and not outage.recovery_observed
         if (not target_config.target_enabled(_provider_configuration().read("build_targets"), name)
-                and not mirrors and not awaiting_answer):
+                and not mirrors and not awaiting_answer and not recovering_run):
             return _MacHostExcluded("off")
         recover = self._begin_mac_backoff_probe(name)
         try:
@@ -6419,7 +6432,8 @@ class AdmissionServer:
         settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
         capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
                                     configuration=reading.settings.configuration,
-                                    mac_scope=key.destination.scope, recover_mac_backoff=True)
+                                    mac_scope=key.destination.scope, recover_mac_backoff=True,
+                                    switch_check=key.mac_switch_check)
         if capacity == "blocked":
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
@@ -6577,7 +6591,7 @@ class AdmissionServer:
                 and target.platform == "macos"):
             mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
                                            session=key.session, configuration=configuration,
-                                           mac_scope=destination.scope)
+                                           mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
         if paths.platform == "macos":
@@ -7296,6 +7310,11 @@ done
                     elif (after_outage is None and isinstance(permitted, placement.AllowedHost)
                           and isinstance(evidence, placement.FreshHostEvidence)):
                         permitted = self._wait_for_new_host_evidence(evidence.key, "the target reading predates the outage")
+                    elif (isinstance(permitted, placement.AllowedHost)
+                          and isinstance(evidence, placement.FreshHostEvidence)
+                          and evidence.key.mac_switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                          and not evidence.probe_answered):
+                        permitted = placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT)
                 try:
                     if lane_reason := self._lane_exclusion(request, destination):
                         permitted = placement.TemporaryExclusion(lane_reason)
@@ -7322,8 +7341,23 @@ done
                         placement.FixedExclusion("no local candidate"))
         return placement.FixedExclusion("local admission is unavailable")
 
+    def _replaces_lost_mac_attempt(self, request: wire.PlacementRequest,
+                                   destination: placement.PlacementDestination) -> bool:
+        """Match a Mac retry to an authorized attempt that its coordinator reported lost."""
+        if destination.provider != "mac":
+            return False
+        return any(saved.state == placement.ClosedAssignment("lost")
+            and isinstance(saved.permission, placement.PermissionConsumed)
+            and isinstance(report := saved.terminal_report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, placement.AttemptLost)
+            and report.outcome.evidence is placement.MacOutage.MAC_STATUS_MISSING
+            and (saved.assignment.episode, saved.assignment.owner, saved.assignment.since,
+                 saved.assignment.source_key, saved.assignment.destination)
+            == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
+            for saved in self.assignments.values())
+
     def _lane_exclusion(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> str:
-        """Check the current switch and lane before new work uses a target."""
+        """Check the current lane and the switch for new work."""
         from scripts.mac_test.eligibility import KnownRepository
         from scripts.mac_test.claim_state import RepositoryScope
 
@@ -7332,8 +7366,9 @@ done
         off = "mac_linux_off" if guest else "off"
         recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
         try:
-            if not target_config.target_enabled(registry, destination.target,
-                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch):
+            if (not target_config.target_enabled(registry, destination.target,
+                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch)
+                    and not self._replaces_lost_mac_attempt(request, destination)):
                 return off
         except conf.Unusable as error:
             return f"{off}. {error}"
@@ -8336,7 +8371,10 @@ done
             if lane_reason := self._lane_exclusion(submitted, destination):
                 if destination.provider == "scaler" and lane_reason == "off":
                     lane_reason = "The AWS scaler is off"
-                return self._placement_status(assignment, lane_reason)
+                refused = self._placement_status(assignment, lane_reason)
+                if destination.provider == "mac":
+                    return replace(refused, permission=placement.NoLaunchPermission(lane_reason))
+                return refused
         except conf.Unusable as error:
             return self._placement_status(assignment, str(error))
         if (not reference.claim_id or reference.episode != assignment.episode or reference.attempt != assignment.attempt

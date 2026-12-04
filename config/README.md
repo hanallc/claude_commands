@@ -501,6 +501,11 @@ Each machine entry gives its instance type, kind and vCPUs.
 Add `off` as the fourth word to exclude the type from new launches.
 The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
+If the live file lacks one of these keys, the reader uses the value from the tested checkout.
+This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
+If `CONF_DIR` selects a fixture file, a missing key in that file causes a refusal.
+An invalid live value also causes a refusal.
 It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.

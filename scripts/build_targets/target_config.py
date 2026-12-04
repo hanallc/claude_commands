@@ -155,6 +155,13 @@ SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
+class MacSwitchCheck(Enum):
+    """Select when to check the switch for new Mac work."""
+
+    BEFORE_CLAIM = auto()
+    AT_LAUNCH_PERMISSION = auto()
+
+
 def live_target_value[T](registry: conf.ConfigRead, key: str, convert: Callable[[str], T]) -> T:
     """Read a required value from the live target registry."""
     if not isinstance(registry.settings, dict):
@@ -272,6 +279,21 @@ def command_configuration() -> Generator[None]:
         yield
     finally:
         COMMAND_CONFIGURATION.reset(token)
+
+
+def read_registry(path: Path | None = None, *, repository_if_fixture_missing: bool = False) -> conf.ConfigRead:
+    """Read the registry once during a command with shared configuration."""
+    current = COMMAND_CONFIGURATION.get()
+    if not isinstance(current, CommandConfiguration):
+        if path is None and repository_if_fixture_missing:
+            return conf.read_or_repository("build_targets")
+        return conf.read("build_targets" if path is None else path)
+    registry = conf.path("build_targets") if path is None else path
+    if path is None and repository_if_fixture_missing and "CONF_DIR" in os.environ and not registry.exists():
+        return conf.read_or_repository("build_targets")
+    if registry not in current.configurations:
+        current.configurations[registry] = conf.read(registry)
+    return current.configurations[registry]
 
 
 def require_target_name(target: str) -> None:
@@ -408,14 +430,7 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
         raise ConfigError("expected one selected target")
     selected = selected or target_name
     if isinstance(configuration, conf.UseConfiguredValue):
-        registry = conf.path("build_targets") if path is None else path
-        current = COMMAND_CONFIGURATION.get()
-        if isinstance(current, CommandConfiguration):
-            if registry not in current.configurations:
-                current.configurations[registry] = conf.read(registry)
-            configuration = current.configurations[registry]
-        else:
-            configuration = conf.read(registry)
+        configuration = read_registry(path)
     names = _registry_value(configuration, "targets", _target_names, purpose)
     pinned = bool(selected and selected not in names and selected in pinned_target_names(configuration))
     targets: list[RegisteredTarget] = []

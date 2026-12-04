@@ -183,10 +183,9 @@ def target_eligibility(
 
 def local_lane_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
     """Report whether the local switch and repository lane permit new work."""
-    from scripts.lib import conf
     from scripts.mac_test import eligibility
 
-    registry = conf.read("build_targets")
+    registry = target_config.read_registry()
     if not target_config.target_enabled(registry, target.name):
         return ExcludedTarget(target, "off")
     repository = eligibility.repository_identity(repo_root)
@@ -201,11 +200,10 @@ def mac_policy_eligibility(
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Read repository policy when a configured target uses macOS."""
     from scripts.mac_test import eligibility
-    from scripts.lib import conf
 
     results: list[EligibleTarget | ExcludedTarget] = []
     repository = eligibility.repository_identity(repo_root)
-    registry = conf.read("build_targets")
+    registry = target_config.read_registry()
     for target in configured:
         if isinstance(target, LocalTarget):
             results.append(local_lane_eligibility(target, repo_root))

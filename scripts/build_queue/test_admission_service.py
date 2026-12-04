@@ -9,7 +9,10 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.admission_protocol_v1_fixture import parse_reply as decode_legacy
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, ScopeActivityReader, ScopeProcesses
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
+from scripts.lint.memory_test_support import (
+    UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, admission_configuration_fixture,
+    admission_policy_fixture, fake_memory_readings, write_pressure_reading,
+)
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
@@ -115,6 +118,50 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
+    def test_switch_off_refuses_a_new_mac_launch_and_authorizes_the_lost_run(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, adopt_assignment, assignment_for, authorize_mac,
+            consume_permission, mac_outage_report, placement_request, publish_candidate,
+        )
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            registry = conf.path("build_targets")
+            _ = write_config_fixture(registry, UNREACHABLE_WAIT_FIXTURE)
+            original = placement_request(fixture)
+            authorized = authorize_mac(fixture, original)
+            fresh = placement_request(fixture, session=OwningSession("new-run"), scope=RepositoryScope("other"))
+            _ = publish_candidate(fixture, fresh)
+            offer = assignment_for(fixture, fresh)
+            claim = adopt_assignment(fixture, fresh, offer)
+
+            _ = write_config_fixture(registry, "enabled.mac=off\n")
+            refused, = fixture.server.handle_request(consume_permission("new", offer, claim))
+            assert isinstance(refused, wire.DispatchStatus), refused
+            self.assertEqual(refused.permission, placement.NoLaunchPermission("off"))
+
+            report = mac_outage_report(authorized, fixture.clock.now())
+            fixture.clock.advance(UNREACHABLE_WAIT_FIXTURE_SECONDS)
+            closed, = fixture.server.handle_request(report)
+            assert isinstance(closed, wire.DispatchStatus), closed
+            self.assertEqual(closed.state, placement.ClosedAssignment("lost"))
+            self.assertIsInstance(fixture.server.handle_request(original)[0], wire.PlacementWait)
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, original)
+            replacement = assignment_for(fixture, original)
+            self.assertNotEqual(replacement.attempt, authorized.assignment.attempt)
+            claim = adopt_assignment(fixture, original, replacement)
+            _ = write_config_fixture(registry, "lanes.mac.hana=0\n")
+            refused, = fixture.server.handle_request(consume_permission("closed-lane", replacement, claim))
+            assert isinstance(refused, wire.DispatchStatus), refused
+            self.assertEqual(refused.permission, placement.NoLaunchPermission(placement.LANE_CLOSED))
+
+            _ = write_config_fixture(registry, "lanes.mac.hana=1\n")
+            _ = adopt_assignment(fixture, original, replacement)
+            self.assertEqual(fixture.server.handle_request(consume_permission("replacement", replacement, claim)),
+                             [wire.FirstAuthorization(replacement, claim)])
+
     def test_hana_gpu_tests_share_the_total_lane_and_have_their_own_limit(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
         from scripts.build_targets.target_config import PinnedTarget

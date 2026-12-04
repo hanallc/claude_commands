@@ -916,7 +916,7 @@ class StatusTests(IsolatedBuildTargetTest):
                                 targets.Held("hana", "render checks", SINCE, targets.ExpiresAt(END),
                                              targets.HolderSession("hana-session")),
                             )
-        reader.assert_called_once_with(self.settings)
+        reader.assert_called_once_with(self.settings, target="mac")
         self.assertEqual(calls, [config])
         self.assertEqual(block.read_bytes(), before)
 

@@ -9,7 +9,7 @@ from typing import Literal
 from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON
+from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
 from scripts.mac_test.claim_state import ClaimScope
 
 SubmittingSession = OwningSession | NoOwningSession
@@ -501,6 +501,7 @@ class HostEvidenceKey:
     settings: ProviderSettings = ConfiguredProviderSettings()
     local_hold_owner: SubmittingOwner | NoLocalHoldOwner = NoLocalHoldOwner()
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
+    mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
 
 
 @dataclass(frozen=True)

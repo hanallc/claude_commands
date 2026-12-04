@@ -2297,7 +2297,11 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
 
         registry = conf.read("build_targets")
         target = "mac-linux" if mac_kind is MacClaimKind.GUEST else paths.target
-        if (not target_config.target_enabled(registry, target)
+        # Admission checks the switch when it authorizes an assigned Mac start.
+        assigned_mac = (paths.platform == "macos" and mac_kind is MacClaimKind.MIRROR
+                        and not isinstance(assignment, UnassignedClaim)
+                        and assignment.destination.provider == "mac" and assignment.destination.target == paths.target)
+        if (not target_config.target_enabled(registry, target) and not assigned_mac
                 or isinstance(scope, RepositoryScope) and isinstance(target_config.lane_limit(registry, target,
                     KnownRepository(scope.name, scope.key).policy_name), target_config.ClosedLane)):
             return ClaimDenied(12, f"The {target} lane is off")
@@ -3015,6 +3019,7 @@ def free_now(
     = claim_state.RESOLVE_MAC_REPOSITORY,
     mac_scope: ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
     recover_mac_backoff: bool = False,
+    switch_check: target_config.MacSwitchCheck = target_config.MacSwitchCheck.BEFORE_CLAIM,
 ) -> FreeNowAnswer:
     """Whether a claim for repo_root's repository made now could start a Mac run.
 
@@ -3025,18 +3030,20 @@ def free_now(
     from scripts.mac_test import eligibility
     from scripts.buildlog import repository
 
+    registry = target_config.read_registry()
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
     if paths.target == eligibility.MAC_LINUX_TARGET:
-        if not eligibility.mac_linux_enabled(conf.read("build_targets")):
+        if not eligibility.mac_linux_enabled(registry):
             return "off"
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
     elif guest:
-        if not target_config.target_enabled(conf.read("build_targets"), eligibility.MAC_LINUX_TARGET):
+        if not target_config.target_enabled(registry, eligibility.MAC_LINUX_TARGET):
             return "off"
     else:
-        if not target_config.target_enabled(conf.read("build_targets"), paths.target):
+        if (not target_config.target_enabled(registry, paths.target)
+                and switch_check is target_config.MacSwitchCheck.BEFORE_CLAIM):
             return "off"
         target_settings = (eligibility.read_target_settings(settings)
                            if isinstance(configuration, conf.UseConfiguredValue) else configuration)
@@ -3074,7 +3081,7 @@ def free_now(
     lane = "mac-linux" if guest else paths.target
     if isinstance(scope, RepositoryScope):
         name = eligibility.KnownRepository(scope.name, scope.key).policy_name
-        if isinstance(target_config.lane_limit(conf.read("build_targets"), lane, name), target_config.ClosedLane):
+        if isinstance(target_config.lane_limit(registry, lane, name), target_config.ClosedLane):
             return "off"
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):

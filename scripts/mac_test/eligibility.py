@@ -280,7 +280,7 @@ def config_path() -> Path:
 def unreachable_wait_seconds(registry: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> int:
     """Read how long a machine can stay silent before its run ends as unreachable."""
     if isinstance(registry, conf.UseConfiguredValue):
-        registry = conf.read_or_repository("build_targets")
+        registry = target_config.read_registry(repository_if_fixture_missing=True)
     return registry.whole(UNREACHABLE_WAIT_KEY)
 
 
@@ -293,7 +293,7 @@ def probe_settings(configuration: conf.ConfigRead,
 def configured_ssh_target(target: str) -> target_config.SshTarget:
     """Resolve an SSH target before access to its coordination state."""
     if target == MAC_LINUX_TARGET:
-        return mac_linux_target(conf.read("build_targets"))
+        return mac_linux_target(target_config.read_registry())
     return target_config.configured_ssh_target(target)
 
 
@@ -344,7 +344,7 @@ def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS, *, targe
     values["mirror_busy_backoff_s"] = str(conf.read("mac_test").number("mirror_busy_backoff_s"))
     values["abandoned_session_minutes"] = str(conf.read("mac_test").whole("abandoned_session_minutes"))
     return OffloadConfig(
-        enabled=target_config.target_enabled(conf.read("build_targets"), target),
+        enabled=target_config.target_enabled(target_config.read_registry(), target),
         connection=connection_settings(config),
         probe_timeout_s=config.number("probe_timeout_s"),
         unreachable_backoff_s=config.number("unreachable_backoff_s"),
@@ -556,6 +556,7 @@ def recorded_step_kind(step: str) -> str:
 def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Path, package: str,
                          verb: MacVerb, target: str = "", *, kind: str = "",
                          backoff: BackoffState | ReadBackoff = READ_BACKOFF,
+                         switch_check: target_config.MacSwitchCheck = target_config.MacSwitchCheck.BEFORE_CLAIM,
                          mac_repository: claim_state.MacMirrorIdentity | claim_state.WholeMacScope
                          | ResolveMacRepository = RESOLVE_MAC_REPOSITORY
                          ) -> KnownRepository | IneligibleMacStep:
@@ -563,8 +564,9 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     platform = configured_ssh_target(target).platform if target else "macos"
     if not target_config.uses_legacy_mac_layout(platform):
         return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
-    registry = conf.read("build_targets")
-    if not target_config.target_enabled(registry, target or "mac"):
+    registry = target_config.read_registry()
+    if (not target_config.target_enabled(registry, target or "mac")
+            and switch_check is target_config.MacSwitchCheck.BEFORE_CLAIM):
         return IneligibleMacStep("off")
     # A late import: most importers of this module never ask about a Mac step.
     from scripts.mac_test import claim_state
