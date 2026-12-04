@@ -1443,7 +1443,7 @@ The difference subtracts the full values before rounding.
 If a marked difference or its sum rounds to zero, it shows as “less than 0.1 hours.”
 The Hana reserved column shows the hours set aside for Hana where the check uses them.
 If the bill for a row is due, the billed hours and the difference show a dash in “All rows.”
-The shared region filter includes all regions with an hours check.
+The hours tables show checks for configured regions.
 
 The AWS page shows the same tables, published by `aws_page.publish`.
 The user renamed it from AWS prices to AWS on 2026-11-15, because it holds spend, prices and quotas.
@@ -1519,7 +1519,10 @@ The user approved the combined table on 2026-11-18.
 6. One legend, the snapshot lines, and the quota case instructions follow the table.
    A page refresh keeps the horizontal scroll position.
 
-A region filter at the top of the page shows all regions by default; the user asked for it on 2026-11-14 through builds.
+The region filter shows all configured regions by default.
+The publisher reads `spot_candidate_regions` from `cloud_gate.conf` for the filters and regional tables.
+The Geography row uses the groups in that list.
+The publisher leaves historical costs and account totals in the cost records.
 When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.

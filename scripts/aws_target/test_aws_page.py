@@ -118,7 +118,7 @@ class AwsGpuQuotaSummaryTests(PageCostFixture):
                                for region, reading in history.items()],
         }))
         tables = spot_table.spot_tables(self.state, self.now, settings_path=self.settings)
-        return aws_page.quota_history_data(tables, self.now)['gpu_summary']
+        return aws_page.quota_history_data(tables, self.now, {read.region for read in tables.regions})['gpu_summary']
 
     def test_summary_has_no_open_request_without_request_history(self) -> None:
         for history in (
@@ -404,20 +404,46 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
         end = ledger_test_support.instant('2026-01-15T00:00:00Z')
         start = end - 86400
         size = 'm7a.8xlarge'
-        with ledger.CostLedger(self.state).transaction():
-            pass
-        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
-            (ledger.UsageTypeCost(f'USE1-SpotUsage:{size}', Decimal(1), Decimal(2), 'Hrs'),))
+        retired = ('ap-south-1', 'ca-central-1', 'sa-east-1')
+        candidates = ('us-east-1', 'eu-north-1')
+        self.configure_gate(f'regions={" ".join((*candidates, *retired))}\n'
+                            + f'spot_candidate_regions={" ".join(candidates)}')
+        ledger.CostLedger(self.state).record_inventory(ledger.ResourceInventory(start, (), 'fixture', builder_removed=True))
+        usage = tuple(ledger.UsageTypeCost(f'{prefix}-SpotUsage:{size}', Decimal(1), Decimal(2), 'Hrs')
+                      for prefix in ('USE1', 'APS3', 'CAN1', 'SAE1'))
+        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(4), Decimal(0), Decimal(0), usage)
         ledger_test_support.write_settled_bill(self.state, charge, self.settings)
-        _ = (self.state / 'charges' / '2026-01-13.json').write_text('{bad json\n')
+        request = ledger.SpotPlacementRequest(ledger.SpotPlacementScope.REGION,
+            ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, (size,), retired)
+        ledger.write_spot_placement_scores(self.state, (ledger.SpotPlacementSample(request, now, (
+            ledger.SpotPlacementScore(ledger.SpotPlacementRegion(retired[0]), 9),
+        )),), now)
+        requests = [quota_requests.OpenQuotaRequest(region, 'L-FIXTURE', 'Fixture Spot', '32', 'PENDING', '', '')
+                    for region in (*candidates, *retired)]
+        quota_requests.save(self.state, {row.quota: (row,) for row in requests}, now, complete=True)
 
-        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
-        payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
-        hours = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))['hours']
-        self.assertEqual(hours['kind'], 'comparison')
-        assert hours['kind'] == 'comparison', hours
-        self.assertEqual([(row['kind'], row['cells'][:4]) for row in hours['rows']],
-                         [('compared', [size, 'us-east-1', '2.0', '0.0'])])
+        tables = spot_table.spot_tables(self.state, now, settings_path=self.settings)
+        self.assertGreaterEqual(tables.hours.checked_regions, frozenset(retired))
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                if malformed:
+                    _ = (self.state / 'charges' / '2026-01-13.json').write_text('{bad json\n')
+                page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+                source = page.read_text()
+                payload = source.split('<script id="aws-prices-data" type="application/json">', 1)[1]
+                data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
+                for region in retired:
+                    self.assertNotIn(region, source)
+                self.assertEqual(data['regions'], list(candidates))
+                self.assertEqual(set(data['region_names']), set(candidates))
+                self.assertIn(['eu-north-1', 'Region', 'Missing', 'Missing', 'Missing'], data['placement_scores']['rows'])
+                if not malformed:
+                    self.assertEqual(data['spend']['tiles'][1]['usd'], '$4.00')
+                hours = data['hours']
+                self.assertEqual(hours['kind'], 'comparison')
+                assert hours['kind'] == 'comparison', hours
+                self.assertEqual([(row['kind'], row['cells'][:4]) for row in hours['rows']],
+                                 [('compared', [size, 'us-east-1', '2.0', '0.0'])])
 
     def test_late_bill_changes_go_to_their_own_section_and_spend_names_only_a_day_over_the_limit(self) -> None:
         self.text_setting('accounting_zone', 'America/Los_Angeles')
@@ -503,7 +529,7 @@ class AwsCombinedTableTests(PageCostFixture):
         self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
 
     def fixture_page(self, *, blocked: bool = False, quota_history: tuple[dict[str, object], ...] = (),
-                     no_offer: str = '') -> Path:
+                     no_offer: str = '', extra_regions: tuple[str, ...] = ()) -> Path:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         regions = ('us-east-1', 'us-east-2', 'eu-west-1')
         standard = ('c7a.4xlarge', 'm7a.8xlarge')
@@ -511,7 +537,8 @@ class AwsCombinedTableTests(PageCostFixture):
         config = self.root / 'cloud_gate.conf'
         self.configure_gate('max_gate_minutes=60\n')
         for key, value in (
-            ('spot_candidate_regions', ' '.join(reversed(regions))), ('machines', machine_entries(standard)),
+            ('spot_candidate_regions', ' '.join(reversed((*regions, *extra_regions)))),
+            ('machines', machine_entries(standard)),
             ('test_machines', machine_entries((gpu,), 'gpu')),
         ):
             ledger_test_support.text_setting(config, key, value)
@@ -551,8 +578,10 @@ class AwsCombinedTableTests(PageCostFixture):
         return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
-                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '') -> None:
-        page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer)
+                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
+                           extra_regions: tuple[str, ...] = ()) -> None:
+        page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer,
+                                 extra_regions=extra_regions)
         probe = """<script>
 (async () => {
   const result = document.createElement("p");
@@ -796,8 +825,8 @@ class AwsCombinedTableTests(PageCostFixture):
     const placementRows = () => [...placement.querySelectorAll("tbody tr")];
     check(placement.previousElementSibling.id === "prices-quotas", "Placement follows Prices and quotas");
     check(placementRows()[0].cells[3].textContent === "9 / 9 / 1", "Placement sample renders");
-    check(placementRows().some(row => row.cells[0].textContent === "us-west-1")
-          && table().tBodies[0].rows.length === 3, "A region with only scores does not get a price row");
+    check(!placementRows().some(row => row.cells[0].textContent === "us-west-1")
+          && table().tBodies[0].rows.length === 3, "An unconfigured region shows in neither table");
     check(table().tHead.rows.length === 2, "Default grouped headers");
     check(table().tHead.rows[0].cells[5].textContent === "c7a.4xlarge (16 vCPUs)", "Type vCPU count");
     check(table().tHead.rows[1].cells[0].textContent === "Spot USD/h", "Spot unit");
@@ -1032,7 +1061,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(!table(), "A marked lower bill stays out of the visible table");
     check(cells(details().querySelector("tbody tr")) === "m7a.8xlarge|us-west-1|0.0|2.1|-2.1",
           "All rows shows the marked lower bill and its negative difference");
-""")
+""", extra_regions=('us-west-1',))
 
     def test_hours_answer_sums_the_displayed_differences(self) -> None:
         limit = Decimal('.15')
@@ -1056,7 +1085,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "The filtered row still matches the answer");
 """)
 
-    def test_hours_keep_unbilled_rows_and_regions_from_all_checks(self) -> None:
+    def test_hours_keep_unbilled_rows_and_filters_follow_configuration(self) -> None:
         limit = Decimal('.2')
         checks = {
             ('c7a.4xlarge', 'us-west-2'): run_cost.hours_check(None, Decimal('1.25'), limit),
@@ -1076,9 +1105,11 @@ class AwsCombinedTableTests(PageCostFixture):
     const cells = [...details.querySelector("tbody tr").cells].map(cell => cell.textContent);
     check(cells.join("|") === "c7a.4xlarge|us-west-2|—|1.2|—", "The unbilled row keeps its recorded hours");
     check(document.querySelector("#regions [data-region='us-west-2']"), "The filter includes the unbilled region");
-    check(document.querySelector("#regions [data-region='ca-west-1']"),
-          "The filter includes a region with a check and no displayed row");
-""")
+    const chips = id => [...document.querySelectorAll(`#${id} button:not(.all)`)].map(chip => chip.textContent);
+    check(chips("geographies").join() === "us,eu", "Geography follows the configured regions");
+    check(chips("regions").join() === "us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1",
+          "The filter includes a configured region without a check and excludes an unconfigured region with a check");
+""", extra_regions=('us-west-2', 'eu-north-1'))
 
 
 class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
@@ -1187,13 +1218,13 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         table = cast(aws_page.TableData, data['table'])
         self.assertEqual(table['title'], '32-vCPU gate break-even')
         self.assertEqual(table['region_axis'], 'rows')
-        self.assertEqual(data['regions'], [east, west, north, candidate_only])
-        self.assertEqual([row[0] for row in table['rows']], [east, west, north])
+        self.assertEqual(data['regions'], [east, west, candidate_only])
+        self.assertEqual([row[0] for row in table['rows']], [east, west])
         self.assertEqual(table['rows'][0], [east, 'c7a.4xlarge', '0.6000', '10.0', '0.1000',
                                            'm7a.8xlarge', '1.8000', '5.0', '0.1500', '0.0100 or more'])
         self.assertEqual(table['rows'][1], [west, 'c7a.4xlarge', '0.6000', '10.0', '0.1900',
                                            *(['—'] * 4), 'no current price'])
-        self.assertEqual(table['rows'][2], [north, *(['—'] * 8), 'no current price'])
+        self.assertNotIn(north, source)
 
         page = cast(aws_page.PageData, payload(source, 'aws-prices-data'))
         gates = next(costs for costs in page['runs'] if costs['scope'] == 'gate')
@@ -1364,6 +1395,7 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
             request = quota_requests.OpenQuotaRequest('us-east-2', 'L-FIXTURE', 'Fixture Spot',
                 '32', 'PENDING', '', '')
             quota_requests.save(self.state, {request.quota: (request,)}, now + 1, complete=True)
+            self.configure_gate('spot_candidate_regions=us-east-2 test-new-region')
             second = aws_page.publish(self.state, now + 1, self.root / 'page', settings_path=self.settings).read_text()
         script = first.rsplit('<script>', 1)[1].split('</script>', 1)[0].replace(page_frame.REFRESH_SCRIPT, '')
         fixture = r'''
