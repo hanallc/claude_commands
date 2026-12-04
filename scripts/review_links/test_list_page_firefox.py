@@ -435,7 +435,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         second = self.add("Check the second item", number=2)
         last = self.add("Check the last item", number=3)
         peer = self.add("Check the second item's related link", number=4)
-        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number, last.number)}, source="morty")
+        self.add_after(second, first.number)
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (last.number,)}, source="morty")
         _ = the_list.update(MORTY.id, second.id, {"related_to": (peer.number,)}, source="morty")
         reason = "The Sequence changed. Open the item again."
         with patch.object(the_list, "save_sequence_unlink", side_effect=the_list.ListError(reason)):
@@ -687,7 +688,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
   'Each column has the same line.');
 ''', open_number=2)
         self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, "L3")), (1, 2))
-        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, (3,))
+        self.assertEqual(the_list.load(MORTY.id, "L3").related_to, (4,))
+        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_picture_delete_waits_for_undo_and_restores_a_refusal(self) -> None:

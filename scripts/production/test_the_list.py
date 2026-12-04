@@ -373,7 +373,7 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
         self.assertNotIn(end.number, the_list.after_links(MORTY.id))
 
-    def test_sequence_follows_after_links_and_includes_only_direct_related_links(self) -> None:
+    def test_sequence_follows_after_links_and_includes_related_links_on_the_open_item(self) -> None:
         after = the_list.SequenceLink(2, 1, the_list.LinkOrder.AFTER)
         related = the_list.SequenceLink(2, 3, the_list.LinkOrder.RELATED)
         remote = the_list.SequenceLink(3, 4, the_list.LinkOrder.RELATED)
@@ -382,10 +382,18 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(index.steps(2), ((1,), (2, 3)))
         self.assertEqual(index.group(1), (after,))
         self.assertEqual(index.steps(1), ((1,), (2,)))
-        self.assertEqual(index.group(4), (remote,))
-        self.assertEqual(index.steps(4), ((3, 4),))
-        self.assertEqual(index.group(3), (related, remote))
-        self.assertEqual(index.steps(3), ((2, 3, 4),))
+        self.assertEqual(index.group(4), ())
+        self.assertEqual(index.steps(4), ((4,),))
+        self.assertEqual(index.group(3), (remote,))
+        self.assertEqual(index.steps(3), ((3, 4),))
+
+    def test_sequence_excludes_an_incoming_related_link(self) -> None:
+        related = the_list.SequenceLink(4, 2, the_list.LinkOrder.RELATED)
+        index = the_list.SequenceLinkIndex((related,))
+        self.assertEqual(index.group(2), ())
+        self.assertEqual(index.steps(2), ((2,),))
+        self.assertEqual(index.group(4), (related,))
+        self.assertEqual(index.steps(4), ((2, 4),))
 
     def test_link_item_adds_a_related_or_after_link_and_refuses_bad_numbers(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
@@ -426,12 +434,16 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.load(MORTY.id, later.id), loaded)
         request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([parallel.number, "related", [later.number]]))
         _ = the_list.save_sequence_add(MORTY.id, first.id, request)
-        self.assertEqual(the_list.load(MORTY.id, parallel.id).related_to, (later.number,))
+        saved = the_list.load(MORTY.id, later.id)
+        self.assertEqual(saved.related_to, (parallel.number,))
+        self.assertEqual(the_list.load(MORTY.id, parallel.id), parallel)
+        _ = the_list.save_sequence_add(MORTY.id, first.id, request)
+        self.assertEqual(the_list.load(MORTY.id, later.id), saved)
         links, _ = the_list.folder_sequence_links(MORTY.id)
         for item in (first, peer):
             self.assertEqual(links.steps(item.number), (tuple(column), (later.number,)))
         self.assertEqual(links.steps(later.number), (tuple(column), (later.number, parallel.number)))
-        self.assertEqual(links.steps(parallel.number), ((later.number, parallel.number),))
+        self.assertEqual(links.steps(parallel.number), ((parallel.number,),))
         with self.assertRaisesRegex(the_list.ListError, "The Sequence changed"):
             _ = the_list.save_sequence_add(MORTY.id, later.id, replace(request, request=uuid4().hex))
 
@@ -482,12 +494,13 @@ class TheListTests(unittest.TestCase):
         remote = self.add("Keep the remote link")
         target = self.add("Unlink this item", changes={"related_to": (remote.number,)})
         source = self.add("Open this item", changes={"related_to": (target.number, local.number)})
+        _ = the_list.update(MORTY.id, target.id, {"related_to": (remote.number, source.number)}, source="morty")
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([target.number, [link.fields() for link in links.group(source.number)]])
         request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
         saved = the_list.save_sequence_unlink(MORTY.id, source.id, request)
         self.assertEqual(saved.related_to, (local.number,))
-        self.assertEqual(the_list.load(MORTY.id, target.id).related_to, (remote.number,))
+        self.assertEqual(the_list.load(MORTY.id, target.id).related_to, (remote.number, source.number))
         self.assertEqual(the_list.save_sequence_unlink(MORTY.id, source.id, request), saved)
 
     def test_sequence_parallel_add_refuses_an_unreadable_step(self) -> None:
@@ -508,7 +521,8 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual(the_list.load(MORTY.id, added.id), added)
         _ = path.write_bytes(stored)
         _ = the_list.save_sequence_add(MORTY.id, later.id, request)
-        self.assertEqual(the_list.load(MORTY.id, added.id).related_to, (before.number,))
+        self.assertEqual(the_list.load(MORTY.id, before.id).related_to, (added.number,))
+        self.assertEqual(the_list.load(MORTY.id, added.id), added)
 
     def test_sequence_unlink_uses_a_readable_survivor(self) -> None:
         bad = self.add("Read this record")

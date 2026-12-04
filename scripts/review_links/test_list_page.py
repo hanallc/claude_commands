@@ -1049,7 +1049,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.assertEqual(json.loads(sequence.attrib["data-sequence-links"]),
                          [[source.number, hub.number, "related"]])
         hub_markup = snapshot.split(f'data-number="{hub.number}"', 1)[1].split('</tbody>', 1)[0]
-        self.assertEqual(sequence_numbers(sequence_section(hub_markup)), [list(range(1, 35))])
+        hub_sequence = sequence_section(hub_markup)
+        self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
+        self.assertNotIn("data-linked-items", hub_sequence.attrib)
 
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
@@ -1102,7 +1104,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.add_after(waiting, before.number)
         _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         paused = self.add("Check the third item", next_check=overdue, marks=frozenset({the_list.ItemMark.PAUSED}))
-        _ = the_list.update(MORTY.id, paused.id, {"related_to": (before.number,)}, source="morty")
+        before = the_list.update(MORTY.id, before.id, {"related_to": (paused.number,)}, source="morty")
         new = self.add("Check the fourth item", the_list.ItemState.NEW, next_check=overdue)
         self.add_after(new, before.number)
         self.assertIs(the_list.load(MORTY.id, new.id).state, the_list.ItemState.NEW)

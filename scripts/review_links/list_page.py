@@ -1984,7 +1984,7 @@ class ListLinks:
         return group
 
     def has_sequence(self, number: int) -> bool:
-        return bool(self._sequence_with_holds.touching((number,)))
+        return bool(self._sequence_with_holds.group(number))
 
     @staticmethod
     def of_records(entries: Iterable[ListRecord],
@@ -2134,13 +2134,13 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
                   + KILL_ICON + '</button>') if sequence.links else ''
         if found is None:
             href = html.escape(item_link(entry.keeper, number))
-            return (container + f'<span class="sequence-top"><a data-list-linked-card aria-haspopup="dialog" href="{href}">'
+            return (container + '<span class="sequence-top"><a class="list-number-reference"'
+                    + f' data-list-linked-card aria-haspopup="dialog" href="{href}">'
                     + f'#{number} not found</a>{remove}</span></li>')
         you = '<span class="sequence-here">this item</span>' if here else ''
         href = item_card_href(ListRecord(entry.keeper, found))
-        link = f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
-        if here:
-            link = f'<a href="{href}">#{number}</a>'
+        dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
+        link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
         icon = type_icon(the_list.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
@@ -5233,7 +5233,7 @@ padding-left:8px;border-left:2px solid var(--accent)}
 border-radius:6px;font-size:13px}
 .sequence-item.here{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .sequence-top{display:flex;align-items:center;gap:6px}
-.sequence-top a{color:var(--accent);font-size:14px;font-weight:600}
+.sequence-top>a{font-size:14px}
 .sequence-top .list-type{margin:0}
 .sequence-top [data-unlink-item]{flex:none;min-height:26px;margin-left:auto}
 .sequence-here+[data-unlink-item]{margin-left:0}
@@ -5306,6 +5306,7 @@ stroke-linejoin:round}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
 a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
+''' + item_links.NUMBER_STYLE + '''
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
 .item-picture-thumbnails{display:flex;gap:8px;margin-top:8px}

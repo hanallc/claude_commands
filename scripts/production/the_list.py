@@ -7097,9 +7097,10 @@ class SequenceLinkIndex:
         return group
 
     def group(self, number: int) -> tuple[SequenceLink, ...]:
-        """Follow the full After chain and include this item's direct Related links."""
+        """Follow the full After chain and include the Related links on this item."""
         after = self._after_group(number)
-        related = tuple(link for link in self._by_member.get(number, ()) if link.order is LinkOrder.RELATED)
+        related = tuple(link for link in self._by_member.get(number, ())
+                        if link.order is LinkOrder.RELATED and link.item == number)
         return tuple(sorted((*after, *related))) if related else after
 
     def members(self, number: int) -> set[int]:
@@ -7366,14 +7367,12 @@ def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageR
                        follow=None, review_keys=(), locked_store=store)
 
 
-def _readable_sequence_member(keeper: staff.StaffId, numbers: Iterable[int]) -> int | None:
+def _readable_sequence_members(keeper: staff.StaffId, numbers: Iterable[int]) -> Iterator[ListItem]:
     for number in numbers:
         try:
-            _ = load(keeper, f"L{number}")
+            yield load(keeper, f"L{number}")
         except (ListError, OSError, UnicodeError):
             continue
-        return number
-    return None
 
 
 def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
@@ -7390,6 +7389,12 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             raise ListError(f"Item {number} does not exist.") from None
         if _previous_page_request(added, request) is not NoPageRequest.ABSENT:
             return item
+        anchor = None
+        if order is LinkOrder.RELATED:
+            readable = tuple(_readable_sequence_members(keeper, sorted(column, key=lambda member: member != item.number)))
+            if any(_previous_page_request(member, request) is not NoPageRequest.ABSENT for member in readable):
+                return item
+            anchor = next(iter(readable), None)
         links, _ = folder_sequence_links(keeper)
         steps = links.steps(item.number)
         if column not in steps:
@@ -7401,17 +7406,19 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             for before in column:
                 changed = _wait_after(keeper, changed, before)
         else:
-            anchor = _readable_sequence_member(keeper, sorted(column, key=lambda member: member != item.number))
             if anchor is None:
                 raise ListError("This step has no readable item to link to.")
-            changed = replace(added, related_to=(*added.related_to, anchor))
-            combined = sorted({*links.group(item.number), *links.group(number), *SequenceLink.of(changed)})
+            if number in anchor.related_to:
+                raise ListError(f"Item {number} is already linked.")
+            link = SequenceLink(anchor.number, number, LinkOrder.RELATED)
+            combined = sorted({*links.group(item.number), *links.group(number), link})
             proposed = _sequence_layout(combined, number, SequenceLinkIndex(combined).after_steps)
             step = steps.index(column)
             if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
                 raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
+            changed = replace(anchor, related_to=(*anchor.related_to, number))
         _save_sequence_links(store, changed, request)
-        return item
+        return load(keeper, identity) if changed.number == item.number else item
 
 
 def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
@@ -7421,11 +7428,12 @@ def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ..
     remaining = {member for link in group for member in (link.item, link.target)} - {number}
     if len(remaining) < 2:
         return kept
-    anchor = _readable_sequence_member(keeper, sorted(remaining, key=lambda member: (member != source, member)))
+    anchor = next(_readable_sequence_members(keeper, sorted(remaining, key=lambda member: (member != source, member))), None)
     if anchor is None:
         return kept
     index = SequenceLinkIndex(kept)
-    kept.update(SequenceLink(anchor, member, LinkOrder.RELATED) for member in remaining - index.members(anchor))
+    kept.update(SequenceLink(anchor.number, member, LinkOrder.RELATED)
+                for member in remaining - index.members(anchor.number))
     return kept
 
 

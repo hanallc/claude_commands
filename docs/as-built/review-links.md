@@ -2683,7 +2683,7 @@ The row, the Sequence box, the top-priority band, and the Org chart show `No ETA
 A Paused item shows a dash in each of these places.
 
 The **Sequence** follows the full chain of After links from the open item (List 2257).
-It shows Related links that directly involve the open item.
+It shows the Related links saved on the open item.
 Each step has a left line and a **Step N** header.
 A step with two or more items adds **In parallel** to its header.
 A box shows the type icon, number, title, state, ETA, and owner.
@@ -2698,9 +2698,10 @@ A missing record shows `#N not found`.
 On a narrow page, the steps go down the page.
 
 The plus at the right adds After links from the selected item to the selected step.
-The plus below adds a Related link to a readable member of the step.
+The plus below saves a Related link from a readable member of the step to the selected item.
+The List uses the open item when it is in the step.
 The List checks that the selected item will share the step with all its members.
-Open the linked member to see the new Related link if it does not involve the open item.
+Open the member that owns the new link to see the selected item.
 Both controls open a search field for item numbers or words.
 The field searches page rows and excludes items in the group.
 The Unlink control hides a box at once.

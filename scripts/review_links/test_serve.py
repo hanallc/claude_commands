@@ -16966,6 +16966,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
+            after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
             status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
             self.assertEqual((status, state), (202, "held"), first)
             self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
@@ -16975,12 +16978,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
             self.assertCountEqual(self.hold_states(), ["joined", "undone"])
-        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
         _, target = self.list_keeper_item("Keep the other item")
-        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, source.id, {"blocked_by": (after,)}, source="morty")
         joined_request = send_hold.new_hold_id()
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
@@ -16998,7 +17002,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
                 self.assertEqual((status, result.get("hold_state")), (404, "undone"))
                 self.assertEqual(reopened.sequence_unlinks(), {})
-        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
