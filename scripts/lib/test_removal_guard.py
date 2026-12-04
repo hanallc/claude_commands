@@ -17,11 +17,13 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
+from scripts.build_targets.target_config import SshTarget
 from scripts.buildlog import repository
 from scripts.disks import cleanup_old_folders
 from scripts.lib import build_folders, cargo_output, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test import eligibility, offload
 from scripts.production import staff
 
 
@@ -114,6 +116,14 @@ class RemovalGuardTests(unittest.TestCase):
             with self.subTest(path=output), guard.check(output) as checked:
                 self.assertIs(checked.form, form)
 
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/mirror\n")
+        mirror = self.home / ".local/state/mac-test/mirror/.claude"
+        mirror.parent.mkdir(parents=True)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(mirror.exists())
+
     def test_guard_matches_a_former_unit_name(self) -> None:
         staff_file = self.fixture / "staff.json"
         self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
@@ -167,7 +177,8 @@ class RemovalGuardTests(unittest.TestCase):
 
     def test_parent_must_be_empty(self) -> None:
         parent = self.root / "sample" / "unit"
-        self.assert_refused(parent, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assertIs(self.guard().match_planned_path(parent), removal_guard.Form.EMPTY_UNIT)
+        self.assert_refused(parent, removal_guard.RefusalReason.PARENT_NOT_EMPTY)
         self.target.rmdir()
         with self.guard().check(parent) as checked:
             removal_guard.remove(checked)
@@ -214,9 +225,9 @@ class RemovalGuardTests(unittest.TestCase):
         legacy = self.root / "claude/scratch"
         child = legacy / "old"
         child.mkdir(parents=True)
-        self.assert_refused(child, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(child, removal_guard.RefusalReason.UNAPPROVED_UNIT)
         child.rmdir()
-        self.assert_refused(legacy, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(legacy, removal_guard.RefusalReason.UNAPPROVED_UNIT)
 
     def test_user_removal_root_is_refused_before_resolution(self) -> None:
         guard = self.guard()
@@ -227,11 +238,137 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertEqual(result.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
         resolve.assert_not_called()
 
-    def test_unknown_repo_unit_and_extra_depth_refuse(self) -> None:
-        for path in (self.root / "unknown" / "unit" / "short",
-                     self.root / "sample" / "unknown" / "short", self.target / "debug"):
-            path.mkdir(parents=True)
-            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+    def test_make_and_removal_agree_on_repo_unit_and_form(self) -> None:
+        guard = self.guard()
+        for path, reason, message in (
+            (self.root / "nixos/unit/short", removal_guard.RefusalReason.UNAPPROVED_REPO,
+             "repo name is not approved: nixos"),
+            (self.root / "sample/unknown/short", removal_guard.RefusalReason.UNAPPROVED_UNIT,
+             "unit name is not approved: unknown"),
+            (self.target / "debug", removal_guard.RefusalReason.UNMATCHED_FORM,
+             "path does not match a configured form"),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(removal_guard.Refused) as planned:
+                    _ = guard.match_planned_path(path)
+                self.assertEqual((planned.exception.reason, str(planned.exception)), (reason, message))
+                self.assertFalse(path.exists())
+                path.mkdir(parents=True)
+                with self.assertRaises(removal_guard.Refused) as removal, guard.check(path):
+                    self.fail("the guard approved the folder")
+                self.assertEqual((removal.exception.reason, str(removal.exception)), (reason, message))
+
+    def test_planned_form_accepts_missing_paths_and_refuses_parent_links(self) -> None:
+        guard = self.guard()
+        missing_leaf = self.target.with_name("42")
+        missing_repo = self.root / "empty"
+        planned = missing_repo / "spare" / "short"
+        self.assertIs(guard.match_planned_path(missing_leaf), removal_guard.Form.NUMBER)
+        self.assertIs(guard.match_planned_path(planned), removal_guard.Form.SHORT)
+        self.assertFalse(missing_leaf.exists())
+        self.assertFalse(missing_repo.exists())
+        self.assert_refused(missing_leaf, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        missing_repo.symlink_to(self.root / "sample", target_is_directory=True)
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = guard.match_planned_path(planned)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+
+    def test_planned_mac_mirror_uses_the_configured_root(self) -> None:
+        root = self.home / "configured/mirror"
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/configured/mirror\n")
+        guard = self.guard()
+        mirror = root / "sample"
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(root.parent.exists())
+            root.parent.symlink_to(self.fixture, target_is_directory=True)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(mirror)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+            root.parent.unlink()
+            root.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(mirror.exists())
+            mirror.mkdir()
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(self.home / ".local/state/mac-test/mirror/sample")
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            alias = root / "empty"
+            alias.symlink_to(mirror, target_is_directory=True)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(alias)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        moved = root.rename(root.with_name("moved"))
+        root.symlink_to(moved, target_is_directory=True)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              self.assertRaises(removal_guard.Refused) as refused):
+            _ = guard.match_planned_path(mirror)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+
+    def test_planned_mac_mirror_inside_build_uses_the_mirror_form(self) -> None:
+        build = self.home / "build"
+        build.mkdir()
+        _ = self.config.write_text("removal.path_templates=" + " ".join(
+            str(build.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/build/mirrors\n")
+        names = removal_guard.KnownNames(frozenset(("mirrors", "sample")), frozenset(("sample", "unit")))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), build), build_top=build, names=names)
+        root = build / "mirrors"
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.matching_form(("mirrors", "sample")), removal_guard.Form.EMPTY_UNIT)
+            self.assertIs(guard.match_planned_path(root / "sample"), removal_guard.MirrorForm.MAC)
+            self.assertFalse(root.exists())
+            root.mkdir()
+            self.assertIs(guard.match_planned_path(root / "sample"), removal_guard.MirrorForm.MAC)
+            self.assertIs(guard.match_planned_path(build / "sample/unit/short"), removal_guard.Form.SHORT)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(root)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.PROTECTED_PATH)
+
+    def test_planned_linux_mirror_checks_the_repository_key_and_slot(self) -> None:
+        with self.config.open("a", encoding="utf-8") as settings:
+            _ = settings.write("# whole: 1..64\nnames.repository_key_length=12\n")
+            _ = settings.write("repo_word.claude_commands=claude\n")
+        guard = self.guard()
+        repo = eligibility.KnownRepository(".claude", "https://example.invalid/tools/claude_commands")
+        target = SshTarget("mac-linux", "linux", self.fixture / "mac-linux.conf")
+        with mock.patch.object(eligibility, "configured_ssh_target", return_value=target):
+            mirror = self.home / offload.remote_mirror(repo, target="mac-linux", slot=2)
+        root = self.home / offload.linux_mirror_root()
+        self.assertEqual(mirror.parent.parent, root)
+        self.assertRegex(mirror.parent.name, r"^claude_commands-[a-f0-9]{12}$")
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            self.assertFalse(root.exists())
+            root.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            self.assertFalse(mirror.parent.exists())
+            mirror.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            for path, reason in (
+                (root / "unknown-0123456789ab" / mirror.name, removal_guard.RefusalReason.UNAPPROVED_REPO),
+                (root / "claude_commands-01234567" / mirror.name, removal_guard.RefusalReason.UNMATCHED_FORM),
+                (mirror.with_name("mac-linux-s0"), removal_guard.RefusalReason.UNMATCHED_FORM),
+                (root, removal_guard.RefusalReason.PROTECTED_PATH),
+            ):
+                with self.subTest(path=path):
+                    with self.assertRaises(removal_guard.Refused) as refused:
+                        _ = guard.match_planned_path(path)
+                    self.assertIs(refused.exception.reason, reason)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_outside_path_below_a_file_is_outside_root(self) -> None:
+        outside = self.fixture / "file"
+        outside.touch()
+        self.assert_refused(outside / "sample", removal_guard.RefusalReason.OUTSIDE_ROOT)
+        inside = self.root / "sample" / "spare"
+        inside.touch()
+        self.assert_refused(inside / "short", removal_guard.RefusalReason.UNVERIFIED_PATH)
 
     def test_path_with_parent_step_refuses_before_resolution(self) -> None:
         path = self.target / ".." / self.target.name
@@ -604,16 +741,17 @@ class RemovalGuardTests(unittest.TestCase):
         for path, form in cases:
             with self.subTest(path=path):
                 path.mkdir(parents=True, exist_ok=True)
+                self.assertEqual(guard.match_planned_path(path), form)
                 with guard.check(path) as checked:
                     self.assertEqual(checked.form, form)
         ci = self.root / "sample" / "CI"
         for path in (ci / "short", self.root / "sample" / "Main" / "42"):
             path.mkdir()
-            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            self.assert_refused(path, removal_guard.RefusalReason.UNMATCHED_FORM)
         (ci / "short").rmdir()
         (ci / "42").rmdir()
-        self.assert_refused(ci, removal_guard.RefusalReason.OUTSIDE_ROOT)
-        self.assert_refused(self.root / "sample", removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(ci, removal_guard.RefusalReason.UNMATCHED_FORM)
+        self.assert_refused(self.root / "sample", removal_guard.RefusalReason.PARENT_NOT_EMPTY)
         empty_repo = self.root / "empty"
         empty_repo.mkdir()
         with guard.check(empty_repo) as checked:
