@@ -128,6 +128,25 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result, promotion.PublishedMain(tip))
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
 
+        with self.subTest(change="live configuration"):
+            self.write(self.checkout, "config/live_settings.conf", "readers=user_zone:aws-page\n")
+            self.write(self.checkout, "config/user_zone.conf", "zone=UTC\n")
+            _ = self.git("add", "config", cwd=self.checkout)
+            _ = self.git("commit", "-m", "Change the zone", cwd=self.checkout)
+            _ = self.git("push", "origin", "production", cwd=self.checkout)
+            target = self.git("rev-parse", "HEAD", cwd=self.checkout)
+            _ = self.git("fetch", "origin", "production", cwd=self.promote)
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), target)
+                self.assertEqual((self.promote / "config/user_zone.conf").read_text(), "zone=UTC\n")
+
+            with (mock.patch.dict(os.environ, {**self.env, "CONF_DIR": str(self.promote / "config")}, clear=True),
+                  mock.patch.object(main_publish, "launch_reader", side_effect=launch) as start):
+                promotion.ApprovedPromotion(target).install(self.promote, tip)
+            start.assert_called_once_with("aws-page")
+
     def test_standard_promotion_holds_a_tip_with_a_workflow_and_no_ci_record(self) -> None:
         workflow = ".github/workflows/ci.yml"
         self.write(self.checkout, workflow, "name: CI\n")

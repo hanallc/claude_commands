@@ -1262,7 +1262,11 @@ A batch can contain one item.
    Refuse the batch and name the item if it cannot resolve to a commit.
    Record each item's argument line and resolved commit in Git's internal directory, in batch order.
    Normalize shell quoting and keep the argument order.
-   Refuse a resend unless it matches the full saved row list in order.
+   If the rows differ, retire a stale record under the merge lock and start the new batch.
+   Changed rows can start a new gate if the refreshed origin merge branch contains none of the saved checkpoints.
+   Restore any missing drop result before retiring the old record.
+   Keep the record if the batch cannot verify its state or restore the drop result.
+   If origin contains a saved checkpoint, require the full saved row list in order.
 4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.
    Identify unpublished checkpoint merges by their subjects and second parents.
    Otherwise, start the gate at the showrunner's current merge branch tip and merge and test the pending rows again.
@@ -1273,8 +1277,11 @@ A batch can contain one item.
    Retest if main changes the push tip, except for settings-only main moves.
    Fast-forward the showrunner checkout only after a push and only when the checkout is clean and its tip is an ancestor.
 7. Complete each item's branch cleanup, receipt, review record, scratch cleanup and director result.
-   Retire the batch record after completion, or after a stop with no green tip or saved drop.
-   Keep a green record after a failed push so the same gate can resume it.
+   Retire the batch record after completion.
+   Stop cleanup keeps a pending record if the run started a push or the cached origin branch contains a saved checkpoint.
+   Stop cleanup preserves the green tip and saved drop for a matching resend.
+   The publisher holds the merge lock until it exits, including after the batch process dies.
+   The next batch checks refreshed origin before it retires a record for changed rows.
    If record removal fails, report a warning and continue.
 
 A stop during test preparation, a red test or a main conflict returns every pending item.
@@ -1316,7 +1323,9 @@ On a matching resend, keep the dropped row out of the batch and check that each 
 The resend restores a missing drop result and does not print the notice again.
 It rebuilds survivors in order and runs every configured merge command.
 A red survivor gate stops the batch. The existing main advance policy also applies to survivors.
-If a survivor rebuild stops before publication, resend the same full batch.
+After a stop, resend the same full batch to resume its survivors.
+Send changed rows for a new gate if refreshed origin contains none of the saved checkpoints.
+The batch verifies or restores the drop result before the new gate.
 A retained green batch or a batch with a recorded drop cannot drop another row.
 A matching resend with an exact green tip can resume the push.
 If a resumed gate reports red, the batch returns every pending row for retry.
