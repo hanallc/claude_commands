@@ -646,38 +646,96 @@ def fence_holders(path, timeout=None):
 '''
 
 
-STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '''import pathlib, signal, sys, time
+STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '''import ctypes, errno, pathlib, signal, sys, time
 
 path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
+PROC_PGRP_ONLY = 2
+PROC_PIDTBSDINFO = 3
+SZOMB = 5
 
-def confirmed_groups():
-    candidates = {}
+class ProcessInfo(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint32), ("status", ctypes.c_uint32),
+                ("exit_status", ctypes.c_uint32), ("pid", ctypes.c_uint32),
+                ("parent_pid", ctypes.c_uint32), ("uid", ctypes.c_uint32),
+                ("gid", ctypes.c_uint32), ("real_uid", ctypes.c_uint32),
+                ("real_gid", ctypes.c_uint32), ("saved_uid", ctypes.c_uint32),
+                ("saved_gid", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
+                ("file_count", ctypes.c_uint32), ("group_id", ctypes.c_uint32),
+                ("job_count", ctypes.c_uint32), ("terminal", ctypes.c_uint32),
+                ("terminal_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
+                ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64)]
+
+def process_member(library, pid):
+    info = ProcessInfo()
+    size = ctypes.sizeof(info)
+    ctypes.set_errno(0)
+    if library.proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, ctypes.byref(info), size) != size:
+        error = ctypes.get_errno()
+        if error in (errno.ESRCH, errno.ENOENT):
+            return None
+        raise OSError(error, "cannot read the start fence process identity")
+    if info.status == SZOMB:
+        return None
+    return info.group_id, info.start_seconds, info.start_microseconds
+
+def group_members(library, group):
+    ctypes.set_errno(0)
+    size = library.proc_listpids(PROC_PGRP_ONLY, group, None, 0)
+    if size <= 0:
+        raise OSError(ctypes.get_errno(), "cannot list the start fence process group")
+    pid_size = ctypes.sizeof(ctypes.c_int)
+    pids = (ctypes.c_int * (size // pid_size + 32))()
+    capacity = ctypes.sizeof(pids)
+    ctypes.set_errno(0)
+    used = library.proc_listpids(PROC_PGRP_ONLY, group, pids, capacity)
+    error = ctypes.get_errno()
+    if error or not 0 <= used < capacity:
+        raise OSError(error, "cannot list the complete start fence process group")
+    members = {}
+    for pid in pids[:used // pid_size]:
+        if pid > 0 and (member := process_member(library, pid)) is not None and member[0] == group:
+            members[pid] = member
+    return members
+
+def signal_if_member(library, group, members, number):
+    if not any(process_member(library, pid) == member for pid, member in members.items()):
+        return False
+    try:
+        os.killpg(group, number)
+    except ProcessLookupError:
+        return False
+    return True
+
+def stop_fence_groups():
+    holders = fence_holders(path)
+    if not holders:
+        return
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    candidates = {pid: process_member(library, int(pid)) for pid in holders}
+    groups = {}
     for pid in fence_holders(path):
-        try:
-            candidates[pid] = os.getpgid(int(pid))
-        except ProcessLookupError:
-            continue
-    if not candidates:
-        return set()
-    groups = {candidates[pid] for pid in fence_holders(path) if pid in candidates}
+        if (member := candidates.get(pid)) is not None:
+            groups.setdefault(member[0], {})[int(pid)] = member
     if any(group <= 1 or group == os.getpgrp() for group in groups):
         raise OSError("the start fence holder has no separate process group")
-    return groups
 
-def signal_groups(groups, number):
-    for group in groups:
-        try:
-            os.killpg(group, number)
-        except ProcessLookupError:
-            continue
+    signalled = {}
+    for group, holders in groups.items():
+        members = group_members(library, group)
+        # The original holder confirms the group after the member scan.
+        original_holders = {pid: member for pid, member in holders.items() if members.get(pid) == member}
+        if signal_if_member(library, group, original_holders, signal.SIGTERM):
+            signalled[group] = members
+    if signalled:
+        time.sleep(1)
+        killed = [signal_if_member(library, group, members, signal.SIGKILL)
+                  for group, members in signalled.items()]
+        if any(killed):
+            time.sleep(1)
 
 try:
-    groups = confirmed_groups()
-    if groups:
-        signal_groups(groups, signal.SIGTERM)
-        time.sleep(1)
-        signal_groups(groups, signal.SIGKILL)
-        time.sleep(1)
+    stop_fence_groups()
 except OSError as error:
     sys.exit(str(error))
 '''
@@ -3818,13 +3876,8 @@ class LeftoverCheckMode(Enum):
 
 
 def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           fence: Path | None = None,
-                           observe: bool | LeftoverCheckMode = LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES,
+                          mode: LeftoverCheckMode, fence: Path | None = None,
                           mirror_root: MacMirrorRoot | None = None, saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER) -> str:
-    # Accept the existing observation option at the call boundary.
-    mode = observe
-    if isinstance(observe, bool):
-        mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
@@ -3966,8 +4019,8 @@ def check_leftovers(config: SshConnectionSettings, host: str, repository: Mirror
                    saved_folder: SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
                    fence_setup: str = "", observe: bool = False) -> LeftoverCheckResult:
     """End and count one mirror's work on its recorded host."""
-    script = (leftover_check_script(repository, target, slot, saved_folder=saved_folder, observe=True) if observe
-              else leftover_check_script(repository, target, slot, saved_folder=saved_folder))
+    mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+    script = leftover_check_script(repository, target, slot, mode=mode, saved_folder=saved_folder)
     return read_leftovers(config, host, fence_setup + script, target).result
 
 
@@ -3991,7 +4044,8 @@ def settle_pending_start(controller: ProcessController, config: OffloadConfig, h
             return StartSettled(checked)
         return StartUnsettled("the original remote start has not settled", checked)
     record = fixed_folder_record(identity, target, controller.claim_scope_key)
-    checks = leftover_check_script(repository, target, slot, saved_folder=record, observe=observe)
+    mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
+    checks = leftover_check_script(repository, target, slot, mode=mode, saved_folder=record)
     command = start_fence_command(identity, target, settle=True, scope_key=controller.claim_scope_key) + " || exit 1\n" + checks
     observed = read_leftovers(connection, host, command, target)
     if (isinstance(observed.result, LeftoversEnded)
@@ -4134,7 +4188,7 @@ def check_finished_fixed_offload(controller: ProcessController, config: OffloadC
         return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
     setup = dispatch_fence_setup(identity, request.target, controller.claim_scope_key,
                                  fence_wait=CommandTimeLimit(connection.leftover_timeout_s))
-    checks = leftover_check_script(repository, request.target, request.slot, observe=True)
+    checks = leftover_check_script(repository, request.target, request.slot, mode=LeftoverCheckMode.OBSERVE)
     return read_leftovers(connection, config.host, setup + checks, request.target).result
 
 

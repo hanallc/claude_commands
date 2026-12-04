@@ -2901,11 +2901,12 @@ def release_exact_claims(
                                  .with_suffix(".lock") if fence_pending else None)
                         command = offload.leftover_check_script(
                             offload.mac_cleanup_scope(saved), paths.target, 1, fence=fence,
-                            observe=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
+                            mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
                             mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None)
                     else:
                         _, slot = claim_state.legacy_linux_claim_name(path)
-                        command = offload.leftover_check_script(remote_work.repository, paths.target, slot)
+                        command = offload.leftover_check_script(
+                            remote_work.repository, paths.target, slot, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
                     command += "\n"
                 else:
                     command = ""
@@ -2916,7 +2917,7 @@ def release_exact_claims(
                     root = MacMirrorRoot(origin["mirror_root"])
                     fence = offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
                     observation = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target,
-                                                                fence=fence, observe=True, mirror_root=root)
+                                                                fence=fence, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                         report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
                 elif fence_pending:

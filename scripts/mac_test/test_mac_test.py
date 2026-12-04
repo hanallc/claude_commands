@@ -4184,19 +4184,28 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
                     self.assertEqual(stderr.getvalue(), f"cannot release: the remote start fence {reason}\n")
 
     def test_stopped_copy_signals_only_the_start_fence_process_groups(self) -> None:
-        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"])
-
-    def test_stopped_copy_kills_the_group_after_term_ends_the_fence_holders(self) -> None:
-        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"], holders_end_on_term=True)
-
-    def test_stopped_copy_does_not_signal_a_pid_that_lost_the_fence(self) -> None:
-        self.check_stopped_copy_groups(expected=["2344 SIGTERM", "2344 SIGKILL"], pid_loses_fence=True)
+        cases = {
+            "the fence holders stay": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False),
+            "another group member stays": (["2344 SIGTERM", "2344 SIGKILL"], True, False, False),
+            "a PID loses the fence": (["2344 SIGTERM", "2344 SIGKILL"], False, True, False),
+            "new work reuses the group ID": (["2344 SIGTERM"], True, False, True),
+        }
+        for case, (expected, holders_end_on_term, pid_loses_fence, group_reused) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                paths = mac_test.StatePaths(root / "state")
+                paths.directory.mkdir()
+                with mock.patch.object(self, "root", root), mock.patch.object(self, "paths", paths), \
+                     mock.patch.dict(os.environ, {"HOME": directory, "MAC_TEST_STATE_DIR": str(paths.directory)}):
+                    self.check_stopped_copy_groups(expected=expected, holders_end_on_term=holders_end_on_term,
+                                                   pid_loses_fence=pid_loses_fence, group_reused=group_reused)
 
     def test_stopped_copy_refuses_a_different_mac_before_signalling(self) -> None:
         self.check_stopped_copy_groups(expected=[], replacement_mac=True)
 
     def check_stopped_copy_groups(self, *, expected: list[str], holders_end_on_term: bool = False,
-                                  pid_loses_fence: bool = False, replacement_mac: bool = False) -> None:
+                                  pid_loses_fence: bool = False, replacement_mac: bool = False,
+                                  group_reused: bool = False) -> None:
         from scripts.copies import copies
         from scripts.mac_test import eligibility, offload
         from scripts.mac_test.offload_test_commands import write_shell
@@ -4220,7 +4229,7 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
         lock.parent.mkdir(parents=True)
         lock.touch()
         member = self.root / "group-member"
-        if holders_end_on_term:
+        if holders_end_on_term and not group_reused:
             member.touch()
         write_shell(self.root / "lsof", r'''
 if [[ ${!#} == "$FENCE_FILE" ]]; then
@@ -4240,7 +4249,7 @@ else
 fi
 ''')
         write_shell(self.root / "pgrep", 'exit 1\n' if replacement_mac else 'printf "4567\\n"\n')
-        python = f'''import os, pathlib, signal, sys, time
+        python = f'''import ctypes, errno, os, pathlib, signal, struct, sys, time
 
 def group_of(pid):
     assert pid in (2345, 2346), pid
@@ -4254,9 +4263,42 @@ def signal_group(group, number):
         print(group, signal.Signals(number).name, file=log)
     if number == signal.SIGKILL or {holders_end_on_term!r}:
         pathlib.Path("ended").touch()
-    if number == signal.SIGKILL and {holders_end_on_term!r}:
+    if number == signal.SIGKILL and {group_reused!r}:
+        pathlib.Path("replacement-signalled").touch()
+    if number == signal.SIGKILL and {holders_end_on_term!r} and not {group_reused!r}:
         pathlib.Path("group-member").unlink()
 
+class Libproc:
+    def proc_listpids(self, selector, group, buffer, size):
+        assert (selector, group) == (2, 2344), (selector, group)
+        pids = [2346] if {pid_loses_fence!r} else [2345, 2346]
+        if pathlib.Path("group-member").exists():
+            pids.append(2349)
+        if buffer is None:
+            return len(pids) * ctypes.sizeof(ctypes.c_int)
+        buffer[:len(pids)] = pids
+        return len(pids) * ctypes.sizeof(ctypes.c_int)
+
+    def proc_pidinfo(self, pid, flavor, argument, buffer, size):
+        assert (flavor, argument, size) == (3, 1, 136), (flavor, argument, size)
+        ended = pathlib.Path("ended").exists()
+        replacement = ended and pid == 2345 and {group_reused!r}
+        if ended and not replacement and not (pid == 2349 and pathlib.Path("group-member").exists()):
+            ctypes.set_errno(errno.ESRCH)
+            return 0
+        group = group_of(pid) if pid in (2345, 2346) else 2344
+        info = bytearray(size)
+        struct.pack_into("=I", info, 4, 2)
+        struct.pack_into("=I", info, 100, group)
+        struct.pack_into("=QQ", info, 120, 100, pid + replacement)
+        ctypes.memmove(buffer, bytes(info), size)
+        return size
+
+def open_libproc(path, *, use_errno):
+    assert path == "/usr/lib/libproc.dylib" and use_errno
+    return Libproc()
+
+ctypes.CDLL = open_libproc
 os.getpgid = group_of
 os.killpg = signal_group
 os.getpgrp = lambda: 2347
@@ -4284,6 +4326,7 @@ exec(program)
                                                    remote_work=stopped)
         groups = self.root / "groups"
         self.assertEqual(groups.read_text().splitlines() if groups.exists() else [], expected)
+        self.assertFalse((self.root / "replacement-signalled").exists())
         self.assertFalse(member.exists())
         self.assertFalse((self.root / "signals").exists())
         if replacement_mac:
@@ -4326,10 +4369,10 @@ exec(program)
                 self.assertTrue(pending.exists())
 
                 def end_work(repository: offload.MirrorScope, target: str, slot: int, *,
-                             fence: Path, observe: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
+                             fence: Path, mode: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
                     self.assertEqual((repository, target, slot), (offload.ALL_MIRRORS, self.paths.target, 1))
                     self.assertEqual(self.root / fence, fence_directory / (pending.name + ".lock"))
-                    self.assertIs(observe, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
+                    self.assertIs(mode, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
                     self.assertIsNone(mirror_root)
                     return f"# ended-work\nprintf 'leftovers={leftovers}\\nrc=0\\n'"
 
@@ -4385,7 +4428,7 @@ exec(program)
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:
             result = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "", remote_work=stopped)
         check.assert_called_once_with(offload.ALL_MIRRORS, self.paths.target, 1,
-                                      fence=None, observe=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
+                                      fence=None, mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
         self.assertEqual(result, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(self.read_claim(), record)
 
