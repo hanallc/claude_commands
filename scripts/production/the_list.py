@@ -1072,10 +1072,8 @@ class ListItem:
             return
         if isinstance(self.native_question, NativeQuestionItem) and next(_unread_question_replies(self), None) is not None:
             return
-        # A Question can close when Mark read keeps newer updates unread.
+        # A Closed item can have an unread answer after its last close.
         for entry in reversed(self.log):
-            if isinstance(entry.what, MarkedReadKeepingUpdates):
-                return
             if isinstance(entry.what, (QuestionAnswered, ReturnedAnswer)):
                 if entry.time == self.unread_since:
                     return
@@ -8084,6 +8082,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
+            if state is ItemState.CLOSED:
+                read_event = MarkedRead()
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if changed:
             return item
@@ -8178,8 +8178,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
     The same write saves a notice that asks the item's producer for the next step, as Mark read does.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        if item.state is ItemState.CLOSED and ask_id not in _kept_question_ask_ids(item):
-            _open(item)
+        _open(item)
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError("This ask is no longer open.")
         ask = _item_ask(item, ask_id)
@@ -8359,18 +8358,11 @@ def has_open_followup(item: ListItem) -> bool:
                                  and entry.what.followup and entry.what.question_id in pending for entry in item.log)
 
 
-def _kept_question_ask_ids(item: ListItem) -> frozenset[str]:
-    return frozenset(change.what.ask.ask_id for change in question_read_kept_changes(item)
-                     if isinstance(change.what, AskOpened))
-
-
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks with a staff target that nate can answer."""
-    asks = open_asks(item)
-    if asks and item.state is ItemState.CLOSED:
-        kept = _kept_question_ask_ids(item)
-        asks = tuple(ask for ask in asks if ask.ask_id in kept)
-    return tuple(ask for ask in asks if members.by_id(ask.target) is not None)
+    """Find the asks nate can answer on an open item with a staff target for each ask."""
+    if item.state is ItemState.CLOSED:
+        return ()
+    return tuple(ask for ask in open_asks(item) if members.by_id(ask.target) is not None)
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

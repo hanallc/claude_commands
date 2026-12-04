@@ -4010,35 +4010,37 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
         with self.subTest(change="Go ask after the read form opens"):
+            news = console.NewsRequest(self.root / "reviews")
+            previous = list_page.waiting_updates(news)
             item = self.answered_list_question()
-            with self.studio_review_server() as origin:
+            with (patch.object(settings_page, "studio_shows_closed", return_value=True),
+                  self.studio_review_server() as origin):
                 self.open_studio_review_fixture(origin, "#show=answered")
                 self.studio_review_check(f"await openRow(row({item.number}));")
-                ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
-                                       what="Run the gate.", why="The layout fits.", config=False,
-                                       requester=MORTY.id, source=MORTY.name)
+                _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
+                                     what="Run the gate.", why="The layout fits.", config=False,
+                                     requester=MORTY.id, source=MORTY.name)
                 self.studio_review_check(r"""
  const item=()=>row(ITEM_NUMBER);
  const detail=()=>recordDetails(item());
  detail().querySelector('[value="read"]').click();
  await until(()=>item()?.dataset.state==='Closed');
- const updates=detail().querySelector('[data-kept-question-updates]');
- check(recordIsOpen(item()) && !item().hidden && item().dataset.unread==='true',
-       'The Closed Question stays open with news.');
- check(updates?.querySelector('summary')?.textContent.includes('New updates'),'The Closed Question offers Show.');
- updates?.querySelector('summary').click();
- const go=updates?.querySelector('[data-go-form] button');
- check(updates?.open && go?.textContent==='Go' && !go.disabled,'Show reveals the open Go.');
+ check(item().hidden && item().dataset.unread==='false','The read Question leaves Answered.');
 """.replace("ITEM_NUMBER", str(item.number)))
-            root = self.root / "reviews"
-            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
-            fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page=studio_page.PAGE_PATH)
-            go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+                self.open_studio_review_fixture(origin, "?show=closed")
+                self.studio_review_check(r"""
+ const item=()=>row(ITEM_NUMBER);
+ await until(()=>item() && !item().hidden);
+ const detail=await openRow(item());
+ check(detail.querySelector('[data-closed-note]'),'The Question opens as a Closed card.');
+ check(!detail.querySelector('[data-kept-question-updates], [data-go-form]'),
+       'The Closed card has no update notice or Go form.');
+""".replace("ITEM_NUMBER", str(item.number)))
             saved = the_list.load(MORTY.id, item.id)
             self.assertIs(saved.state, the_list.ItemState.CLOSED)
-            self.assertEqual(saved.asks[0].go_id, go_id)
-            self.assertFalse(any(update.startswith(f"{MORTY.id}/{item.id}/")
-                                 for update in list_page.waiting_updates(console.NewsRequest(root))))
+            self.assertIs(saved.unread_at, the_list.NoTimestamp.UNSET)
+            self.assertFalse(any(isinstance(change.what, the_list.MarkedReadKeepingUpdates) for change in saved.log))
+            self.assertEqual(list_page.waiting_updates(news), previous)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_need_you_total_counts_the_question_chips(self) -> None:
@@ -4420,7 +4422,7 @@ window.fetch=()=>new Promise(resolve=>{
  if(read()?.disabled) return failures;
  read().click();
  await until(()=>row(ITEM_NUMBER)?.dataset.state==='Closed');
- check(row(ITEM_NUMBER)?.dataset.unread==='true','The park stays unread.');
+ check(row(ITEM_NUMBER)?.dataset.unread==='false','Closing the Question reads the park.');
 """.replace("ITEM_NUMBER", str(item.number)))
 
         with self.subTest(change="producer status and then a park"):
@@ -4440,7 +4442,7 @@ window.fetch=()=>new Promise(resolve=>{
  if(read.disabled) return failures;
  read.click();
  await until(()=>item()?.dataset.state==='Closed');
- check(item().dataset.unread==='true','The park stays unread after Mark read.');
+ check(item().dataset.unread==='false','Mark read closes the Question and reads the park.');
 """.replace("ITEM_NUMBER", str(item.number)))
 
         with self.subTest(change="another reply on a Closed Question"):
@@ -9880,9 +9882,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             self.assertIs(read.state, the_list.ItemState.CLOSED)
             self.assertFalse(the_list.unread_answer_ids(read))
             self.assertEqual(the_list.feedback_requests(read)[fresh["request"]].words, words)
-            self.assertEqual(list_page.waiting_updates(news),
-                             previous | {f"{MORTY.id}/{question.id}/{parked_at.isoformat()}"})
-            self.assertEqual(list_page.saved_action_state(MORTY.id, question.id, status=status)["unread"], "true")
+            self.assertEqual(list_page.waiting_updates(news), previous)
+            self.assertEqual(list_page.saved_action_state(MORTY.id, question.id, status=status)["unread"], "false")
 
         with self.subTest(change="unattributed update"):
             question = self.read_answered_list_question()
