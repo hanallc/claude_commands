@@ -1933,11 +1933,18 @@ The worker signs input links for the bucket's region and sends results to the ho
 The worker checks shared inputs in S3 before it takes any input lock.
 If an input needs a copy or upload, the worker locks its region and object key.
 It checks S3 again under that lock and skips the transfer if it can reuse the input.
-The worker takes the locks in closure, source, and Cargo home order.
-Bucket writes use a shared lock that lets teardown take exclusive access.
+Each transfer takes its input lock before the shared bucket write lock.
+The bucket write lock lets teardown take exclusive access.
+The closure copy takes the account lock after those locks.
+The worker uploads source and then Cargo home while it copies the closure.
+The closure path seeds the home bucket before the copy if the closure is missing there.
+The worker uploads the payload and manifest after both paths succeed.
+If either path fails, the worker reports the error after the other path ends.
 The worker logs the time and holder before it waits for an input lock.
 It logs the wait duration when it takes the lock.
 It also logs the time when it skips an upload.
+For each shared transfer, it logs the UTC start time, destination region, and size in GB.
+At the end, it logs the UTC time and elapsed seconds.
 The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
 The reservation counts against the current spending periods while the worker holds that input lock.
 Before a spending decision, the ledger checks the lock for each pending copy without waiting.
