@@ -2467,6 +2467,8 @@ def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> progress_history.
 def close(parent: StaffId, name: WorkerName, *,
           lock: WorkerLockHold | WorkerLockAtUse = WorkerLockAtUse.ACQUIRE,
           park: ParkWaitingPass | CloseEndedPane = CloseEndedPane.CHECK) -> Closed | Kept | UncertainWorker:
+    from scripts.direct import progress_history
+
     with ExitStack() as operations:
         held = operations.enter_context(worker_lock(parent, name, blocking=True)) if isinstance(lock, WorkerLockAtUse) else lock
         if isinstance(held, Kept):
@@ -2496,8 +2498,6 @@ def close(parent: StaffId, name: WorkerName, *,
                 if isinstance(permission, Kept):
                     return permission
                 if isinstance(park, ParkWaitingPass):
-                    from scripts.direct import progress_history
-
                     assert isinstance(observed, OpenWorker)
                     try:
                         launch = _parked_launch(observed, client)
@@ -2507,12 +2507,14 @@ def close(parent: StaffId, name: WorkerName, *,
                         return Kept("the worker pass changed before parking")
                 if not client.close_terminal_pane(observed.pane, observed.terminal):
                     return _uncertain(row, "pane close is incomplete")
-                if isinstance(park, ParkWaitingPass):
-                    passed = worker_pass(row, park.run, record=record)
-                    if passed.get("instance_id") == park.instance:
-                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
-                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
-                        confirm(park.run, row, passed)
+            if isinstance(park, ParkWaitingPass) and worker_run(row, record=record) == park.run:
+                passed = worker_pass(row, park.run, record=record)
+                saved = progress_history.parked_worker_launch(passed)
+                if (passed.get("instance_id") == park.instance and passed.get("parked_completion_id") == park.stage
+                        and isinstance(saved, progress_history.ParkedWorkerLaunch) and saved.thread == row.current_session):
+                    confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
+                                   import_module("scripts.agents.detached_runs").confirm_worker_park)
+                    confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()

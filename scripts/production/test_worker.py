@@ -4978,6 +4978,9 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_a_parked_worker_without_a_prior_done(self) -> None:
         self.check_stopped_parked_worker(prior_done=False)
 
+    def test_stopped_run_restores_a_worker_whose_pending_park_close_finished(self) -> None:
+        self.check_stopped_parked_worker(prior_done=False, close_pending=True)
+
     def worker_ready_to_park(self) -> tuple[staff.StaffRow, str, worker_panes.ParkWaitingPass]:
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -5095,7 +5098,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.fixture.world.locations[reopened]["agent_status"] = "done"
             self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
 
-    def check_stopped_parked_worker(self, *, prior_done: bool) -> None:
+    def check_stopped_parked_worker(self, *, prior_done: bool, close_pending: bool = False) -> None:
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
@@ -5111,7 +5114,18 @@ class WorkerCommandTests(unittest.TestCase):
             self.agent.without_done = not prior_done
             self.agent.complete(pane)
             self.agent.without_done = False
-            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+            if close_pending:
+                with patch.object(self.fixture.world, "close_terminal_pane", return_value=False) as close:
+                    self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+                    close.assert_called_once()
+                self.assertIn(pane, self.fixture.world.locations)
+                self.assertIsNone(worker_lifecycle.read_json_object(path).get("worker_park_confirmed"))
+                self.fixture.world.remove_pane(pane)
+                park = worker_panes.ParkWaitingPass(self.run_dir, instance, instance)
+                closed = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
+                self.assertIsInstance(closed, worker_panes.Closed)
+            else:
+                self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
             self.assertNotIn(pane, self.fixture.world.locations)
             self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
             record = worker_lifecycle.read_json_object(path)
