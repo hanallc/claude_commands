@@ -2335,7 +2335,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
                       earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
                       cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
     """Exclude earlier grants and count every provider claim."""
-    from scripts.aws_target.hana_placement_adapter import HanaGpuLaneEvidence, is_hana_gpu_test_claim
+    from scripts.aws_target.hana_placement_adapter import HanaGpuLaneEvidence, count_hana_gpu_test_claims
 
     claims = dict(grants)
     for grant_id in claims.keys() & earlier_grant_ids:
@@ -2351,9 +2351,11 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
         _ = claims.setdefault(claim_id, UNPINNED)
     if slots is not None and len(claims) >= slots:
         return placement.TemporaryExclusion("busy")
-    if test_slots is not None and sum(is_hana_gpu_test_claim(jobs[claim_id]) if claim_id in jobs
-                                     else claim_id not in cpu_grants for claim_id in claims) >= test_slots:
-        return placement.TemporaryExclusion("busy")
+    if test_slots is not None:
+        test_claims = count_hana_gpu_test_claims(jobs.values())
+        tests_without_job = sum(claim_id not in cpu_grants for claim_id in claims if claim_id not in jobs)
+        if test_claims + tests_without_job >= test_slots:
+            return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
         return placement.AllowedHost()
 

@@ -1838,19 +1838,19 @@ def gpu_claim_owner_ended(record: claim_state.RunRecord) -> bool:
     return not isinstance(running, process_start.Unreadable) and running != process_start.Started(record['proc_start'])
 
 
-def gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
+def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
     """Keep the slot until the owner ends and any pending cleanup has proof."""
     return (not gpu_claim_owner_ended(record) or (bool(record.get('cleanup_pending'))
             and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
 
 
-def live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Remove ended claims after cleanup. Hold the claim lock during this check."""
+def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
+    """Read claims that hold slots. Hold the claim lock during this check."""
     live: list[claim_state.HeldClaim] = []
     for held in claim_state.read_claims(paths):
-        if gpu_claim_needs_slot(held.record):
+        if _gpu_claim_needs_slot(held.record):
             live.append(held)
-        else:
+        elif remove_ended:
             held.path.unlink()
     return tuple(live)
 

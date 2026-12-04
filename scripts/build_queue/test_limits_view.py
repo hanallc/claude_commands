@@ -204,6 +204,39 @@ class BuildLimitsTests(unittest.TestCase):
             assert isinstance(routes.gpu, limits_view.HanaGpuCapacity)
             self.assertEqual(routes.gpu.claims, limits_view.HanaGpuClaims(len(kept), len(kept)))
 
+    def test_aws_gpu_lane_reads_cleanup_under_the_claim_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory}):
+                _ = write_config_fixture(root / "cloud_gate.conf")
+                _ = write_config_fixture(root / "build_targets.conf",
+                    "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
+                    + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=1\n")
+                paths = claim_state.state_paths("hana-gpu")
+                claim_id = "a" * 32
+                record: claim_state.RemoteJobClaim = {"claim_id": claim_id, "episode": "episode", "attempt": "attempt",
+                    "remote_host": "fixture-host", "submitting_session": "", "pid": 5, "proc_start": "start",
+                    "what": "Hana GPU test", "since": "2026-12-04T00:00:00+00:00", "worktree": directory}
+                with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
+                      mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed", return_value=False)):
+                    with claim_state.locked(paths.lock):
+                        gpu_size_trial.write_json(paths.run, record)
+                        during_update = limits_view.aws_routes()
+                        gpu_size_trial.write_json(paths.run, dict(record, cleanup_pending=True))
+                    after_update = limits_view.aws_routes()
+                    with claim_state.locked(paths.lock):
+                        kept, = gpu_size_trial.live_gpu_claims(paths)
+
+                self.assertEqual(kept.record["claim_id"], claim_id)
+                assert isinstance(during_update, limits_view.AwsRoutes)
+                assert isinstance(during_update.gpu, limits_view.HanaGpuCapacity)
+                self.assertIs(during_update.gpu.claims, limits_view.ReadingState.UNAVAILABLE)
+                saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                                               target_config.ClosedLane(), after_update, {}, limits_view.Origins())
+                shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
+                assert shown.aws_hana_gpu is not None
+                self.assertEqual(shown.aws_hana_gpu.used, 1)
+
     def test_cloud_lane_limit_keeps_its_state_through_the_cache(self) -> None:
         cases = (
             ("on", "0", target_config.ClosedLane(), 0, ""),

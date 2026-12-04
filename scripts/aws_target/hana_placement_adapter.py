@@ -1,7 +1,7 @@
 """Implement Hana placement behind the guest-safe boundary types."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
@@ -791,9 +791,9 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
-def is_hana_gpu_test_claim(job: str) -> bool:
+def count_hana_gpu_test_claims(jobs: Iterable[str]) -> int:
     # An old final claim can be either step. Count it until it ends.
-    return job in ('Hana GPU test', 'Hana GPU final')
+    return sum(job in ('Hana GPU test', 'Hana GPU final') for job in jobs)
 
 
 def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
@@ -808,7 +808,7 @@ def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
         return 'All Hana GPU claims are in use'
     if gpu_tests:
         test_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True))
-        test_claims = sum(is_hana_gpu_test_claim(job) for job in claim_jobs)
+        test_claims = count_hana_gpu_test_claims(claim_jobs)
         if test_limit is not None and test_claims >= test_limit:
             return 'All Hana GPU test claims are in use'
     return ''

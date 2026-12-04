@@ -560,13 +560,13 @@ def aws_routes() -> AwsRoutes | ReadingState:
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    claims = tuple(claim for claim in claim_state.read_claims(paths)
-                                   if gpu_size_trial.gpu_claim_needs_slot(claim.record))
+                    with claim_state.locked(paths.lock, wait=False):
+                        claims = gpu_size_trial.live_gpu_claims(paths, remove_ended=False)
                 except (OSError, claim_state.StateReadError):
                     occupancy = ReadingState.UNAVAILABLE
                 else:
-                    occupancy = HanaGpuClaims(len(claims), sum(
-                        hana_placement_adapter.is_hana_gpu_test_claim(claim.record["what"]) for claim in claims))
+                    occupancy = HanaGpuClaims(len(claims), hana_placement_adapter.count_hana_gpu_test_claims(
+                        claim.record["what"] for claim in claims))
                 gpu = HanaGpuCapacity(limit, occupancy, parent_lane_closed=parent_lane_closed)
         except (OSError, ValueError, KeyError):
             route_read_failed = True
