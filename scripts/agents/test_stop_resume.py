@@ -6154,7 +6154,9 @@ class StopResumeTests(unittest.TestCase):
         self.kill.assert_not_called()
 
     def test_a_live_process_completes_its_stay_at_the_clock_deadline(self) -> None:
-        stay_seconds = conf.read("shutdown").number("stay_seconds")
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "stay_seconds=10\n")
+        stay_seconds = conf.read(shutdown_config).number("stay_seconds")
         # The clock has less precision at 128 seconds than just below it.
         began = math.nextafter(128.0 - stay_seconds, math.inf)
         self.clock.elapsed = began
