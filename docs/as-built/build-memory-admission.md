@@ -708,7 +708,7 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 The feed uses `head_facts.priority_text()` for the page's `priority_text` line.
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `can run on`.
 `can run on` is one line that names the targets that can take the step now.
-A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
+A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
@@ -2966,7 +2966,10 @@ The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (
 The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
 The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
-A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
+The first running `Machine` cell shows the target icon.
+The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+The row tooltip uses `mac` and `mac-linux` in `Runs on`.
+Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
 A value under 10 shows one decimal; a larger value shows a whole percent.
 - A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
@@ -3029,7 +3032,7 @@ The machine colors apply to SVG symbols and to machine names outside the tooltip
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
-Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
+Every match in the map ignores case, so `AWS` uses the color for `aws`.
 The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
 The bar keeps the chart scale. The table moves right when there is room for more heading text.
 When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.

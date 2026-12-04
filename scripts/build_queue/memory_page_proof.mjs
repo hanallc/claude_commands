@@ -2568,7 +2568,7 @@ try {
           const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: test all', unit:'queue', caller:'impl3',
             used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
-            machine:'mac-linux', machine_name:'Mac', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
+            machine:'mac-linux', machine_name:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
             targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
@@ -2771,9 +2771,9 @@ try {
                   return cells;
                 })()`);
                 assert.deepEqual(guestCells, [
-                  ['mac-linux','Mac starting',null,'—'],
-                  ['mac-linux','Mac not confirmed',null,'—'],
-                  ['mac-linux','Mac',String(guest.pid),String(guest.vcpus)],
+                  ['mac-linux','mac-linux starting',null,'—'],
+                  ['mac-linux','mac-linux not confirmed',null,'—'],
+                  ['mac-linux','mac-linux',String(guest.pid),String(guest.vcpus)],
                 ]);
               }
             }
@@ -6017,7 +6017,7 @@ try {
         if (blocksComparison) {
           assert.ok(beforePage, 'The block comparison needs the previous page.');
           const blockReason='research P16 Hana palette Command-shortcut shots (kept binary, no cargo)';
-          const blockLine='natedev or Mac';
+          const blockLine='natedev or mac';
           const blocked=structuredClone(readings.spacing);
           Object.assign(blocked,{room:1.0,pressure:'some stall above its limit',psi:{some:31.0,full:6.2},
             mac_idle_alert:'MAC IDLE 8 min: 1 steps wait for the Mac. Blocked by research since 15:32 ('+blockReason
@@ -6029,7 +6029,7 @@ try {
                since:'since 15:20 EST',until:'expected release 16:00 EST'},
               {target:'natedev',state:'Held',reason:'cargo sweep of the shared target folder',holder:'cables',unit:'cables',
                showrunner:'builds',since:'start not recorded',until:'until released'}]});
-          blocked.waiters[0].runs_on='natedev or Mac';
+          blocked.waiters[0].runs_on='natedev or mac';
           const after=structuredClone(blocked);
           after.mac_idle_alert='';
           const contrast=`(() => {
@@ -6096,7 +6096,7 @@ try {
           }
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-          const lines=['natedev or Mac','natedev only','natedev only (Mac state unknown)'];
+          const lines=['natedev or mac','natedev only','natedev only (Mac state unknown)'];
           for (const [index,line] of lines.entries()) {
             const reading=structuredClone(after);
             reading.waiters[0].runs_on=line;
@@ -6122,7 +6122,7 @@ try {
             rows:[{label:'Queue cap',gib:17.1},{label:'− Builds',gib:1.5},{label:'− Build reserved',gib:8.5},
             {label:'= Free for builds',gib:7.1}]};
           const behind={...owner,name:'trunk nextest',unit:'trunk',detail:'trunk',pid:4243,need:2.0,
-            reason:'behind #1: the first step in line gets memory first',runs_on:'natedev or Mac'};
+            reason:'behind #1: the first step in line gets memory first',runs_on:'natedev or mac'};
           const head={...owner,place:1,first_in_line:true,why:'only 7.1 GiB is free for builds. It starts when 16.3 GiB is free.'};
           const second={...behind,place:2,why:'it is behind the first build in line, which gets memory first.'};
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
@@ -6347,7 +6347,7 @@ try {
         await navigate('memory_live.html');
         await show(readings.macroute);
         const routeLines = [
-          'natedev or Mac',
+          'natedev or mac',
           'edits the tree',
           'direct cargo command'];
         const routeTips = [];
@@ -6586,7 +6586,7 @@ try {
         mockState.build_reserve = {growth_bytes:bytes(10.125),share_percent:80,between_steps_bytes:0,unread_bytes:0};
         mockState.waiters = [
           {name:'fps test',unit:'fps',showrunner:'hana',since:shotAt-720,place:1,why:'memory',need:1,free:0,
-            runs_on:'natedev or Mac',first_in_line:true,head_room:{unavailable:'',rows:[{label:'Queue cap',gib:18.3},
+            runs_on:'natedev or mac',first_in_line:true,head_room:{unavailable:'',rows:[{label:'Queue cap',gib:18.3},
               {label:'− Builds',gib:10.2},
               {label:'− Build reserved',gib:8.1},{label:'= Free',gib:0}]}},
           {name:'cables build',unit:'cables',showrunner:'hana',since:shotAt-51*3600,

@@ -1605,7 +1605,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         tips, table = self.render_assignment_table(payload)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("mac-linux: not answering", text)
-        self.assertIn("Targets  Mac or natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  mac or natedev or mac-linux or hana-aws", text)
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("run", "mac")])
 
@@ -2905,7 +2905,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">Mac</span> starting</td>', table)
+                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -5553,7 +5553,7 @@ const refresh = createPageRefresh(tick);
                 self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
-        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or Mac"),
+        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
                               (target_availability.NotAllowed("creates a Linux install"), "natedev only"),
                               (target_availability.FitUnreadable("Mac state unreadable"), "natedev only"),
                               (target_availability.NoMacTarget(), "natedev only")):
@@ -5564,12 +5564,12 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
                                 (target_config.WRITES_TREE, "natedev only"),
-                                (target_config.MAC_ONLY, "Mac only"),
-                                (target_config.PinnedTarget("mac"), "Mac only"),
+                                (target_config.MAC_ONLY, "mac only"),
+                                (target_config.PinnedTarget("mac"), "mac only"),
                                 (target_config.PinnedTarget("natedev"), "natedev only")):
             with self.subTest(route=route), mock.patch.object(routes, "fit") as fit:
                 self.assertEqual(memory_feed.step_runs_on(route, routes, "nextest", "/fixture/hana", "hana").text(), expected)
-                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "Mac only")
+                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac only")
                 fit.assert_not_called()
         with mock.patch.object(routes, "fit", return_value=target_availability.Allowed("no block or claim recorded")):
             self.assertEqual(memory_feed.step_runs_on(target_config.ANY_ELIGIBLE_TARGET, routes, "nextest",
@@ -5579,8 +5579,8 @@ const refresh = createPageRefresh(tick);
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         reason = "it edits the merged checkout on natedev with mend and fmt, and the push goes from there"
         cases = (
-            (target_config.MAC_ONLY, "Mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("mac"), "Mac only", True, "build hold by research (hana) until released"),
+            (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
             (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
             (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
@@ -5606,7 +5606,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row.get("because"), because)
                     if mac_only:
                         self.assertEqual((row.get("runs_on"), row.get("mac_state")),
-                                         ("Mac only", "build hold by research (hana) until released"))
+                                         ("mac only", "build hold by research (hana) until released"))
                     else:
                         self.assertEqual(row.get("runs_on"), runs_on)
                         self.assertNotIn("mac_state", row)
@@ -5616,14 +5616,14 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
                               "mac_text": ""})
             self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
                              {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
     def macroute_page(self, *, local_reason: str = "") -> memory_feed.MemoryPage:
         """Build three rows from their recorded placement routes."""
@@ -5710,7 +5710,7 @@ const refresh = createPageRefresh(tick);
                 page = memory_feed.reading()
             row, = page["waiters"]
             self.assertEqual(row["pid"], request.owner.pid)
-            self.assertEqual(row.get("runs_on"), "natedev or Mac")
+            self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
     def verify_call_page(self) -> memory_feed.MemoryPage:
@@ -5935,7 +5935,7 @@ const refresh = createPageRefresh(tick);
             "",
             ""])
         self.assertEqual([row.get("runs_on") for row in page["waiters"]],
-                         ["natedev or Mac", "natedev only",
+                         ["natedev or mac", "natedev only",
                           "natedev only"])
 
     def test_head_room_rows_are_inside_the_queue_cap_and_add_up(self) -> None:
@@ -6153,7 +6153,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
-                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
+                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
     def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
@@ -6241,6 +6241,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(limits().mac.facts, "facts not sampled")
         _ = (self.root / "machine-facts.json").write_text(json.dumps(saved))
         shown = limits()
+        self.assertEqual(shown.words["mac"], "mac")
         self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
                          ("load 8.0/32", "link 3 ms · load 1.5/12 · battery 85% · not in use", "no box running"))
 
