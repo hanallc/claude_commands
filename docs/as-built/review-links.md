@@ -2152,7 +2152,9 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 Old Delivered links open the Studio with the Delivered filter selected.
 An open Delivered page refreshes into that filter after its drafts and pending saves clear.
+If a List read fails, the refresh leaves the open Delivered page in place.
 At startup, the server removes the old version record, its lock, and the Delivered entry in the console seen record.
+If the console seen lock is busy, the server starts and tries cleanup again at its next start.
 The List includes a Closed question item while it has an unread answer.
 
 The item row shows tags as low pills below the title.

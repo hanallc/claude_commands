@@ -125,6 +125,39 @@ def console_probe(actions: bytes) -> bytes:
 </script>"""
 
 
+def retired_delivered_page() -> bytes:
+    """Serve the refresh and draft checks from the retired Delivered script."""
+    return ('''<!doctype html><meta name="referrer" content="no-referrer">
+<meta data-page-status data-script-version="delivered-test">
+<form data-delivered data-request-timeout-seconds="10">
+<iframe class="delivered-item" src="/console-browser-old-item"></iframe>
+</form><script>''' + page_frame.REFRESH_SCRIPT + r'''
+const content=document.querySelector('[data-delivered]'),saving=false;
+const listDrafts=new Map(),reviewDraftsByItem=new Map();
+function deliveredHoldsReload(keys){
+ return saving || keys.some(key=>{
+  const draft=listDrafts.get(key);
+  return draft?.words || draft?.schedule || draft?.unconfirmed?.size || reviewDraftsByItem.get(key)?.size;
+ }) || [...content.querySelectorAll('.delivered-item')].some(card=>
+  card.hasAttribute('data-repair-delivery-pending') ||
+  keys.includes(card.dataset.itemKey) && card.contentDocument?.listItemHasWork?.());
+}
+async function refresh(_supersede,current){
+ const response=await fetch(location.pathname,{cache:'no-store',
+  signal:AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000)});
+ if(!response.ok) throw new Error('The delivered items are unavailable.');
+ const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ if(!current() || saving || window.frameElement?.hidden) return;
+ const form=page.querySelector('[data-delivered]');
+ if(!form) throw new Error('The delivered items are unavailable.');
+ const keys=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
+ const newer=reloadForNewScript(page,()=>deliveredHoldsReload(keys));
+ if(newer) return newer;
+ throw new Error('The refresh did not offer a new script version.');
+}
+</script>''').encode()
+
+
 def png_chunk(kind: bytes, data: bytes) -> bytes:
     chunk = kind + data
     return struct.pack(">I", len(data)) + chunk + struct.pack(">I", zlib.crc32(chunk))
@@ -7867,6 +7900,27 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("change_read", fields)
         return fields
 
+    def test_legacy_delivered_refresh_waits_for_a_complete_list_read(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "A List item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        path = the_list.folder(keeper.id) / f"{item.id}.md"
+        saved = path.read_text(encoding="utf-8")
+        headers = {"Accept": "*/*"}
+        place = serve.LEGACY_DELIVERED_PATH
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            _ = path.write_text("Unreadable List record", encoding="utf-8")
+            deferred = self.request(place, headers=headers)
+            _ = path.write_text(saved, encoding="utf-8")
+            refresh = self.request(place, headers=headers)
+            navigation = self.request(place, headers={**headers, "Sec-Fetch-Mode": "navigate"})
+        self.assertEqual(deferred.status, 503)
+        self.assertNotIn(b"data-script-version", deferred.body)
+        self.assertEqual(refresh.status, 200)
+        self.assertIn(f'data-delivered-key="{keeper.id}/{item.id}"'.encode(), refresh.body)
+        self.assertEqual(navigation.status, 303)
+        self.assertEqual(navigation.headers["location"], serve.STUDIO_DELIVERED_PLACE)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_legacy_delivered_links_open_the_studio_filter_and_item(self) -> None:
         _ = self.check_console_browser(console_probe(br"""
@@ -7900,9 +7954,16 @@ addEventListener('DOMContentLoaded', async () => {
  await until(()=>delivered(linked.contentDocument) && item(linked) && !item(linked).hidden &&
   linked.contentWindow.recordIsOpen?.(item(linked)), 'The old item URL did not open the fixture item in Delivered.');
  linked.remove();
- const oldPage=openFrame('/console/studio.html');
- await until(()=>typeof oldPage.contentWindow?.reloadForNewScript==='function','The refresh script did not load.');
+ const oldPage=openFrame('/console-browser-old-delivered');
+ const itemFrame=()=>oldPage.contentDocument?.querySelector('.delivered-item');
+ await until(()=>itemFrame()?.contentDocument?.listItemHasWork,'The refresh script did not load.');
  const old=oldPage.contentWindow;
+ const card=itemFrame();
+ card.dataset.itemKey=key;
+ const words=card.contentDocument.querySelector('textarea');
+ words.value='An unsaved draft.';
+ words.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
+ check(card.contentDocument.listItemHasWork(),'The item frame did not hold the draft.');
  old.history.replaceState(null,'','/console/delivered.html');
  const response=await old.fetch(old.location.pathname,{cache:'no-store'});
  const update=new old.DOMParser().parseFromString(await response.text(),'text/html');
@@ -7910,10 +7971,12 @@ addEventListener('DOMContentLoaded', async () => {
  check(response.ok && form,'The old tab did not receive a refresh marker.');
  const shown=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
  check(shown.includes(key),'The old tab cannot check for a draft on the item.');
- let draft=true;
- old.reloadForNewScript(update,()=>draft && shown.includes(key));
+ const result=await old.refresh(false,()=>true);
+ check(result.busy==='','The refresh did not wait for the item draft.');
  check(old.location.pathname==='/console/delivered.html','The old tab reloaded while a draft was open.');
- draft=false;
+ check(words.value==='An unsaved draft.','The draft changed during the refresh.');
+ words.value='';
+ words.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
  old.reloadWhenHoldEnds();
  await until(()=>old.location.pathname==='/console/studio.html' && delivered(oldPage.contentDocument),
   'The open tab did not reload into the Studio Delivered filter.');
@@ -8247,6 +8310,14 @@ addEventListener('DOMContentLoaded', async () => {
                 route = urlsplit(self.path)
                 if route.path == "/console-browser":
                     self.html_response(200, page)
+                    return None
+                if delivered_item and route.path == "/console-browser-old-delivered":
+                    self.html_response(200, retired_delivered_page())
+                    return None
+                if delivered_item and route.path == "/console-browser-old-item":
+                    self.html_response(200, ('<!doctype html><textarea aria-label="Words"></textarea><script>'
+                                             + page_frame.REFRESH_SCRIPT
+                                             + 'document.listItemHasWork=pageHoldsInput;</script>').encode())
                     return None
                 return super().send_head()
 
@@ -18677,6 +18748,23 @@ class SnapshotSweepTests(unittest.TestCase):
         with started_review_server(("127.0.0.1", 0), self.root):
             self.assertFalse(version.exists())
             self.assertFalse(lock.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
+
+    def test_server_start_skips_delivered_cleanup_when_the_seen_lock_is_busy(self) -> None:
+        version = self.root / ".review-link-version.json"
+        _ = version.write_text("{}", encoding="utf-8")
+        folder = change_page.console_folder(self.root)
+        seen = folder / console.SEEN_NAME
+        saved = {"delivered": ["old"], "studio": ["keep"]}
+        _ = seen.write_text(json.dumps(saved), encoding="utf-8")
+        with (file_lock.exclusive(folder / console.SEEN_LOCK), redirect_stderr(StringIO()) as errors,
+              started_review_server(("127.0.0.1", 0), self.root)):
+            self.assertTrue(version.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), saved)
+        self.assertEqual(errors.getvalue().splitlines().count(
+            "review-links Delivered cleanup: the console seen lock is busy"), 1)
+        with started_review_server(("127.0.0.1", 0), self.root):
+            self.assertFalse(version.exists())
             self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
 
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:

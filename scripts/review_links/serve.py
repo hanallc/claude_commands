@@ -1796,14 +1796,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
                 return None
-            old_page = f"http://{self.headers['Host']}{LEGACY_DELIVERED_PATH}"
             if (not delivered_item and self.command == "GET" and self.headers.get("Accept") == "*/*"
-                    and self.headers.get("Referer", "").partition("?")[0] == old_page):
-                # The old script needs this marker before it checks the script version.
-                # The item keys let its draft check run before it reloads into Studio.
-                with server.list_store_access(), server.staff_read_scope():
-                    keys = "".join(f'<span data-delivered-key="{html.escape(record.key, quote=True)}"></span>'
-                                   for record in list_page.records(include_closed=True))
+                    and self.headers.get("Sec-Fetch-Mode") != "navigate"):
+                try:
+                    with server.list_store_access(), server.staff_read_scope():
+                        rows = the_list.scan_list_records()
+                except (OSError, ValueError, RecursionError) as error:
+                    print(f"review-links Delivered refresh: {error}", file=sys.stderr)
+                    self.send_error(503)
+                    return None
+                # The old script checks these keys for drafts before it reloads.
+                keys = "".join(f'<span data-delivered-key="{html.escape(f"{row.keeper}/{row.item.id}")}"></span>'
+                               for row in rows)
                 self.html_response(200, (f'<div data-delivered>{keys}</div>'
                                          '<meta data-page-status data-script-version="studio-delivered">').encode())
                 return None

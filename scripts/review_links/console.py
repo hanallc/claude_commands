@@ -240,14 +240,17 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
 
 def remove_delivered_state(root: Path) -> None:
     """Remove the saved state of the retired Delivered page."""
-    (root / ".review-link-version.json").unlink(missing_ok=True)
-    (root / ".review-link-version.json.lock").unlink(missing_ok=True)
     folder = root / change_page.CONSOLE_FOLDER
     if (folder / SEEN_NAME).exists():
-        with file_lock.exclusive(folder / SEEN_LOCK):
+        with file_lock.exclusive(folder / SEEN_LOCK, wait=False) as result:
+            if result is file_lock.LockResult.BUSY:
+                print("review-links Delivered cleanup: the console seen lock is busy", file=sys.stderr)
+                return
             seen = _read_seen(folder)
             if seen.pop("delivered", None) is not None:
                 _write_seen(folder, seen)
+    (root / ".review-link-version.json").unlink(missing_ok=True)
+    (root / ".review-link-version.json.lock").unlink(missing_ok=True)
 
 
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
