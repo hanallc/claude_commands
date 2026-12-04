@@ -1799,7 +1799,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             if parse_qs(route.query).get("page") == ["delivered"]:
                 saved = [(key, value) for key, value in parse_qsl(route.query, keep_blank_values=True)
-                         if key not in ("page", "at.studio")]
+                         if key not in ("page", "at.delivered", "at.studio")]
                 query = urlencode([("page", "studio"), ("at.studio", STUDIO_DELIVERED_PLACE), *saved])
                 self.redirect(f"{route.path}?{query}")
                 return None
@@ -1818,6 +1818,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == LEGACY_DELIVERED_PATH or delivered_item:
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
+                return None
+            if (not delivered_item and self.command == "GET" and self.headers.get("Accept") == "*/*"
+                    and self.headers.get("Sec-Fetch-Mode") != "navigate"):
+                try:
+                    with server.list_store_access(), server.staff_read_scope():
+                        rows = the_list.scan_list_records(require_root=True)
+                except (OSError, ValueError, RecursionError) as error:
+                    print(f"review-links Delivered refresh: {error}", file=sys.stderr)
+                    self.send_error(503)
+                    return None
+                # The old script checks these keys for drafts before it reloads.
+                keys = "".join(f'<span data-delivered-key="{html.escape(f"{row.keeper}/{row.item.id}")}"></span>'
+                               for row in rows)
+                self.html_response(200, ('<!doctype html><title>Studio</title>'
+                                         f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
+                                         '<meta data-page-status data-script-version="studio-delivered">'
+                                         f'<div data-delivered>{keys}</div>').encode())
                 return None
             place = STUDIO_DELIVERED_PLACE
             if delivered_item:
@@ -5257,6 +5274,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
+            try:
+                console.remove_delivered_state(self.root)
+            except Exception as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"review-links Delivered cleanup: {detail}", file=sys.stderr)
             try:
                 tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
