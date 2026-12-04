@@ -21,6 +21,7 @@ import signal
 import stat
 import subprocess
 from enum import Enum, auto
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -56,6 +57,7 @@ TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
 # The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
+_TEST_RUN_PREFIX = "r"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -634,6 +636,75 @@ def _private_test_folders(root: Path) -> list[Path]:
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 
+@dataclass(frozen=True)
+class _ProcessParent:
+    parent_pid: int
+    start: str
+
+
+def _darwin_process_parents() -> dict[int, _ProcessParent]:
+    try:
+        rows = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,lstart=,stat="], text=True,
+            timeout=process_start.ps_read_timeout(process_start.STANDARD_PROCESS_READ_BUDGET),
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return {}
+    parents: dict[int, _ProcessParent] = {}
+    for row in rows.splitlines():
+        fields = row.split(None, 2)
+        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        identity = fields[2].rsplit(None, 1)
+        if len(identity) == 2 and not identity[1].startswith("Z"):
+            parents[int(fields[0])] = _ProcessParent(int(fields[1]), identity[0])
+    return parents
+
+
+def _running_ancestor_starts() -> dict[int, str]:
+    """Read this process and its parents as far as the process table permits."""
+    linux = os.uname().sysname == "Linux"
+    parents = {} if linux else _darwin_process_parents()
+    pid = os.getpid()
+    starts: dict[int, str] = {}
+    child_ticks = 0
+    while pid > 0 and pid not in starts:
+        if linux:
+            try:
+                _, close, tail = (Path("/proc") / str(pid) / "stat").read_bytes().rpartition(b")")
+                fields = tail.split()
+                if not close or fields[0] in {b"Z", b"X", b"x"} or not fields[1].isdigit() or not fields[19].isdigit():
+                    break
+                start_ticks = int(fields[19])
+                if starts and start_ticks > child_ticks:
+                    break
+                child_ticks = start_ticks
+                member = _ProcessParent(int(fields[1]), fields[19].decode("ascii"))
+            except (OSError, IndexError, ValueError):
+                break
+        elif pid in parents:
+            member = parents[pid]
+        else:
+            break
+        starts[pid] = member.start
+        pid = member.parent_pid
+    return starts
+
+
+def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[], dict[int, str]]) -> bool:
+    try:
+        with build_folder_lock.open_folder_parent(folder, root, create=False) as directory:
+            lease = _read_folder_lease(folder, directory)
+            pid = lease.get("pid")
+            start = lease.get("process_start")
+            return (lease.get("test_run") is True and lease.get("released") is not True
+                    and type(pid) is int and isinstance(start, str) and bool(start)
+                    and stat.S_ISDIR(os.stat(folder.name, dir_fd=directory, follow_symlinks=False).st_mode)
+                    and running_starts().get(pid) == start)
+    except (OSError, ValueError):
+        return False
+
+
 @contextmanager
 def use_build_root(root: Path) -> Generator[None]:
     """Use the same build root for the allocation and its consumer."""
@@ -1012,15 +1083,29 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
             raise InvalidFolderForm(f"{key}: unknown build folder form {value!r}")
 
 
+def _guard_live_root_in_test() -> bool:
+    return "CONF_DIR" in os.environ and (bool(os.environ.get(TEST_LIVE_BUILD_ROOT_ENV))
+                                        or active_test_run_folder() is not None)
+
+
 def _root_for_paths(*paths: Path) -> Path:
     """Check the paths against the live root and return the effective root for claims."""
-    if "CONF_DIR" in os.environ and active_test_run_folder() is not None:
+    if _guard_live_root_in_test():
         live = live_build_root()
         private = _private_test_folders(live)
+        # Read the live ancestry once per check. A process can lose an ancestor between calls.
+        running_starts = cache(_running_ancestor_starts)
+
+        @cache
+        def owns_folder(folder: Path) -> bool:
+            return _owns_test_run_folder(folder, live, running_starts)
+
         for path in paths:
             resolved = path.resolve()
             if ((Path(os.path.abspath(path)).is_relative_to(live) or resolved.is_relative_to(live))
-                    and not any(resolved.is_relative_to(folder) for folder in private)):
+                    and not any(resolved.is_relative_to(folder) for folder in private)
+                    and not any(owns_folder(folder) for folder in (resolved, *resolved.parents)
+                                if folder != live and folder.is_relative_to(live))):
                 raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
                                           + "Give the fixture a private build root.")
     return _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT)).resolve()
@@ -1846,8 +1931,7 @@ def may_remove_build_path(path: Path) -> bool:
 
 def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
     physical = path.resolve()
-    if ("CONF_DIR" in os.environ and active_test_run_folder() is not None
-            and path_within(live_build_root(), physical)):
+    if _guard_live_root_in_test() and path_within(live_build_root(), physical):
         return False
     root = _root_for_paths(physical)
     if path_within(root, physical):
@@ -3004,6 +3088,13 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
     if spec.kind == "fixed-repository":
         record.update(machine=spec.machine, repository=spec.repository)
         _set_fixed_lease_registration(record, registration)
+    # testing_folders._test_run_folder reserves this prefix for direct test runs.
+    if spec.kind == "legacy-unique" and spec.purpose == _TEST_RUN_PREFIX:
+        pid = spec.owner_pid or os.getpid()
+        started = (process_start.proc_table_start(pid, Path("/proc")) if os.uname().sysname == "Linux"
+                   else process_start.process_start(pid))
+        if isinstance(started, process_start.Started):
+            record.update(test_run=True, process_start=started.start)
     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
         if released:
             record = _read_folder_lease(path, directory)

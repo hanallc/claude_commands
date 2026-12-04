@@ -3394,6 +3394,77 @@ assert not loaded, loaded
                   self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(inner)):
                 pass
 
+    def test_nested_direct_run_uses_only_owned_run_folders(self) -> None:
+        live = self.root / "live"
+        shared = live / folders.TEST_RUNS_NAME
+        shared.mkdir(parents=True)
+        parent = testing_folders.PreparedTestRunsParent(shared)
+        probe = """
+from pathlib import Path
+import sys
+from scripts.lib import build_folders as folders
+
+action, target = sys.argv[1:]
+path = Path(target)
+if action == "use":
+    with folders.build_folder_use(path):
+        pass
+else:
+    request = folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(path))
+    with folders.temporary_build_folder(request, keep_on_exit=lambda: True) as work:
+        proof = work / "proof"
+        proof.write_text("fixture data")
+        with folders.build_folder_use(work):
+            print(proof.read_text())
+    folders.sweep_temporary_build_folders(path, wait=False)
+    print(", ".join(entry.name for entry in path.iterdir()))
+"""
+
+        with (testing_folders.test_run_folder(parent) as peer,
+              testing_folders.test_run_folder(parent) as outer):
+            inner = outer / "inner"
+            inner.mkdir()
+            link = outer / "peer-link"
+            link.symlink_to(peer, target_is_directory=True)
+            environment = {**os.environ, folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}
+            for name in (folders.TEST_RUN_FOLDER_ENV, folders.GATE_MODULE_FOLDER_ENV, folders.GATE_MODULE_TEMP_DIR):
+                _ = environment.pop(name, None)
+            marked = {**environment, folders.TEST_RUN_FOLDER_ENV: str(inner)}
+
+            def run(action: str, path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([sys.executable, "-S", "-c", probe, action, str(path)],
+                                      env=env, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+
+            def refuse(action: str, path: Path, env: dict[str, str]) -> None:
+                result = run(action, path, env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                target = str(path) if action == "use" else str(path / "probe-")
+                self.assertIn(f"LiveBuildRootInTest: {target}", result.stderr)
+
+            with self.subTest(owner="ancestor", marker="missing"):
+                result = run("allocate", inner, environment)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["fixture data", ""])
+
+            lease_path = folders.lease_path(peer)
+            lease = cast(dict[str, object], json.loads(lease_path.read_text()))
+            with subprocess.Popen([sys.executable, "-S", "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE) as owner:
+                start = process_start(owner.pid)
+                self.assertIsInstance(start, Started)
+                assert isinstance(start, Started)
+                _ = lease_path.write_text(json.dumps({**lease, "pid": owner.pid, "process_start": start.start}))
+                with self.subTest(owner="unrelated"):
+                    refuse("use", peer, marked)
+                with self.subTest(owner="unrelated", path="link"):
+                    refuse("use", link, marked)
+                with self.subTest(owner="unrelated", marker="missing", action="first allocation"):
+                    refuse("allocate", peer, environment)
+            with self.subTest(owner="ended"):
+                refuse("use", peer, marked)
+            with self.subTest(owner="none", path="shared parent"):
+                refuse("use", shared, marked)
+
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"
         run = private / folders.TEST_RUNS_NAME / "r1"
