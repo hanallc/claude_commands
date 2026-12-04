@@ -258,7 +258,11 @@ The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
 The stepper moves in 25k steps from 200k to 950k.
+The edit tooltip shows the exact window that Save writes and the compaction point it gives.
 Save adds the token reserve to the displayed value and writes the role's window to the model registry.
+Save validates the complete section before it writes.
+A refresh uses one registry snapshot for the role windows and model aliases.
+If the registry read fails, the page shows the error and keeps the last good windows, including confirmed saves.
 The change takes effect at the next session start.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.

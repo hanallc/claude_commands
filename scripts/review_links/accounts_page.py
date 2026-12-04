@@ -550,10 +550,8 @@ class RoleContextWindows:
 
     @classmethod
     def from_registry(cls, text: str) -> RoleContextWindows:
-        stored = models_registry.parse_registry(text).get(models_registry.COMPACT_WINDOWS, {})
         windows: dict[models_registry.CompactRole, int] = {}
-        for role in models_registry.COMPACT_ROLES:
-            value = autocompact.checked(stored.get(role, autocompact.AUTO))
+        for role, value in models_registry.checked_compact_windows(text).items():
             if value != autocompact.AUTO:
                 window = context_usage.parse_window(value)
                 if window is None:
@@ -568,6 +566,7 @@ class RoleCountsOnly(StrEnum):
 
 @dataclass(frozen=True)
 class ContextWindowSaved:
+    role: models_registry.CompactRole
     window: int
     notice: str = ""
 
@@ -582,12 +581,11 @@ def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveF
         return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
     try:
         saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
-        window = RoleContextWindows.from_registry(saved.text).windows[role]
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
     if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
-        return ContextWindowSaved(window, f"Max context is saved locally. Publication failed. {saved.detail}")
-    return ContextWindowSaved(window)
+        return ContextWindowSaved(saved.role, saved.window, f"Max context is saved locally. Publication failed. {saved.detail}")
+    return ContextWindowSaved(saved.role, saved.window)
 
 
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
@@ -1225,7 +1223,11 @@ def _context_cell(label: str, context: RoleContextWindows | RoleCountsOnly) -> s
     role = CONTEXT_ROLES_BY_LABEL.get(label)
     if role is None:
         return _cell("", "right")
-    current = context.windows.get(role)
+    return _context_cell_markup(role, context.windows.get(role))
+
+
+def _context_cell_markup(role: models_registry.CompactRole, current: int | None) -> str:
+    label = f"{role}s"
     window = CLAUDE_DEFAULT_CONTEXT_WINDOW if current is None else current
     value = context_usage.trigger_tokens(window)
     shown = (value + 500) // 1_000
@@ -1237,18 +1239,28 @@ def _context_cell(label: str, context: RoleContextWindows | RoleCountsOnly) -> s
     saved_window = "" if current is None else str(current)
     saved = _tip_target(f"context-value-{label}", "context-value",
                         f' data-context-value="{saved_window}"', text, tip)
+    draft_value = shown * 1_000
+    draft_tip = f"Saves {draft_value + CONTEXT_RESERVE:,} so the session compacts at {draft_value:,}"
     draft = _tip_target(f"context-draft-{label}", "context-value",
-                        f' data-context-draft="{value}" aria-live="polite"', text, tip)
+                        f' data-context-draft="{value}" aria-live="polite"', text, draft_tip)
     at_min = " disabled" if value <= CONTEXT_MIN else ""
     at_max = " disabled" if value >= CONTEXT_MAX else ""
-    save_disabled = " disabled" if not CONTEXT_MIN <= shown * 1_000 <= CONTEXT_MAX else ""
-    return _cell(saved + f'<div data-context-editor="{role}">'
+    save_disabled = " disabled" if not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
+    return (f'<td class="right" data-context-cell="{role}">' + saved + f'<div data-context-editor="{role}">'
                  + f'<button type="button" class="mv-action" data-context-step="-1"'
                  + f' aria-label="Decrease max context for {label}"{at_min}>−</button>'
                  + draft
                  + f'<button type="button" class="mv-action" data-context-step="1"'
                  + f' aria-label="Increase max context for {label}"{at_max}>+</button>'
-                 + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div>', "right")
+                 + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div></td>')
+
+
+def with_saved_context(page: bytes, role: models_registry.CompactRole, window: int) -> bytes:
+    """Update the cached cell for one confirmed save."""
+    before, cell, remainder = page.partition(f'<td class="right" data-context-cell="{role}">'.encode())
+    if not cell:
+        return page
+    return before + _context_cell_markup(role, window).encode() + remainder.partition(b"</td>")[2]
 
 
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
@@ -1975,10 +1987,12 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
     try:
-        context = RoleContextWindows.from_registry(models_registry.registry_text())
+        snapshot = models_registry.RegistryReadSnapshot.read()
+        context = RoleContextWindows.from_registry(snapshot.text)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+    with snapshot.share():
+        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
@@ -2330,21 +2344,21 @@ function contextSaveTip(value){
  const window=contextTokens.format(value+contextReserve);
  return `Saves ${window} so the session compacts at ${contextTokens.format(value)}`;
 }
-function setContextDraft(editor,value,tip){
+function setContextDraft(editor,value){
  const draft=editor.querySelector('[data-context-draft]');
  draft.dataset.contextDraft=String(value);
  draft.textContent=`${contextShown(value)}k`;
- draft.nextElementSibling.textContent=tip;
+ const shown=contextShown(value)*1000;
+ draft.nextElementSibling.textContent=contextSaveTip(shown);
  editor.querySelector('[data-context-step="-1"]').disabled=value<=contextMin;
  editor.querySelector('[data-context-step="1"]').disabled=value>=contextMax;
- const shown=contextShown(value)*1000;
  editor.querySelector('[data-context-save]').disabled=shown<contextMin || shown>contextMax;
  showCountTooltip(hoveredCountCell ?? countCell(document.activeElement));
 }
 function restoreContextDraft(editor){
  const saved=editor.closest('td').querySelector('[data-context-value]');
  const window=Number(saved.dataset.contextValue || contextDefaultWindow);
- setContextDraft(editor,window-contextReserve,saved.nextElementSibling.textContent);
+ setContextDraft(editor,window-contextReserve);
 }
 async function saveContext(editor,button,current){
  const fallback='Max context could not be saved.';
@@ -2394,7 +2408,7 @@ document.addEventListener('click',event=>{
  const steps=(current-contextMin)/contextStep;
  const nextStep=direction>0 ? Math.floor(steps)+1 : Math.ceil(steps)-1;
  const value=Math.max(contextMin,Math.min(contextMax,contextMin+nextStep*contextStep));
- setContextDraft(editor,value,contextSaveTip(value));
+ setContextDraft(editor,value);
 });
 let newestRequest = 0;
 const modelTooltip=document.querySelector('.model-tooltip');
@@ -2729,6 +2743,11 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
+  if(page.querySelector('[data-page-facts][data-read-error]')){
+   for(const cell of view.querySelectorAll('[data-context-cell]')){
+    fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`)?.replaceWith(cell.cloneNode(true));
+   }
+  }
   const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();

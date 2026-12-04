@@ -9,11 +9,12 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from pathlib import Path
@@ -337,15 +338,57 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
     return [] if value == autocompact.AUTO else ["--autocompact", value]
 
 
-def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
-    """Save one role window through the shared registry writer."""
+def checked_compact_windows(text: str) -> dict[CompactRole, str]:
+    """Read all role windows and reject invalid section headers and rows."""
+    from scripts.lib import autocompact
+
+    windows: dict[CompactRole, str] = {}
+    section_seen = False
+    for row in registry_rows.records(text):
+        content = row.line.partition("#")[0].strip()
+        if content.startswith("[") or (content.endswith("]") and "=" not in content):
+            if re.fullmatch(r"\[[^\[\]\s]+\]", content) is None:
+                raise ValueError(f"Invalid model registry section header {content!r}.")
+            if row.section == COMPACT_WINDOWS:
+                if section_seen:
+                    raise ValueError(f"Duplicate [{COMPACT_WINDOWS}] section.")
+                section_seen = True
+            continue
+        if row.section != COMPACT_WINDOWS:
+            continue
+        if row.key not in COMPACT_ROLES:
+            raise ValueError(f"[{COMPACT_WINDOWS}] has an invalid role {row.key!r}.")
+        if row.key in windows:
+            raise ValueError(f"[{COMPACT_WINDOWS}] has more than one {row.key} row.")
+        try:
+            windows[row.key] = autocompact.checked(row.value)
+        except autocompact.BadAutocompact as error:
+            raise ValueError(f"[{COMPACT_WINDOWS}] {row.key}: {error}") from error
+    return windows
+
+
+class SavedCompactWindow(NamedTuple):
+    role: CompactRole
+    window: int
+    publication: RegistryPublication
+    detail: str
+
+
+def save_compact_window(role: CompactRole, window: int) -> SavedCompactWindow:
+    """Validate the section and save one role through the shared registry writer."""
     from scripts.lib import autocompact
 
     value = autocompact.checked(str(window))
     path = registry_path()
     before = registry_text(path)
-    after = registry_rows.replay(before, [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")], False)
-    return save_registry(path, before, after, f"set {role} auto-compact window to {value}")
+    changes = [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")]
+
+    def edit(text: str) -> str:
+        _ = checked_compact_windows(text)
+        return registry_rows.replay(text, changes, False)
+
+    saved = save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}", edit_latest=edit)
+    return SavedCompactWindow(role, int(value), saved.publication, saved.detail)
 
 
 def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> LaunchSettings:
@@ -407,8 +450,39 @@ class FastForwardCheckFailed(OSError):
     """The check refused the move before any change to the checkout."""
 
 
+class RegistryReadSnapshot(NamedTuple):
+    path: Path
+    text: str
+
+    @classmethod
+    def read(cls) -> RegistryReadSnapshot:
+        path = registry_path()
+        return cls(path, registry_text(path))
+
+    @contextmanager
+    def share(self) -> Generator[None]:
+        """Use this registry text for all readers in the current operation."""
+        token = _registry_read_snapshot.set(self)
+        try:
+            yield
+        finally:
+            _registry_read_snapshot.reset(token)
+
+
+class ReadRegistryFile(NamedTuple):
+    """Read the live registry because the caller has no snapshot."""
+
+
+_registry_read_snapshot = ContextVar[RegistryReadSnapshot | ReadRegistryFile](
+    "registry_read_snapshot", default=ReadRegistryFile())
+
+
 def registry_text(registry: Path | None = None) -> str:
-    return conf_reads.read_text(registry or registry_path())
+    path = registry or registry_path()
+    snapshot = _registry_read_snapshot.get()
+    if isinstance(snapshot, RegistryReadSnapshot) and snapshot.path == path:
+        return snapshot.text
+    return conf_reads.read_text(path)
 
 
 def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
@@ -640,7 +714,8 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
-                  additive_catalog: bool = False, preserve_producer_rows: bool = False) -> SavedRegistry:
+                  additive_catalog: bool = False, preserve_producer_rows: bool = False,
+                  edit_latest: Callable[[str], str] | None = None) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
@@ -668,6 +743,9 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
+        if edit_latest is not None and latest != before:
+            before, after = latest, edit_latest(latest)
+            changes = registry_rows.changes(before, after)
         if preserve_producer_rows:
             existing = registry_rows.values(latest)
             changes = [row for row in changes if (row.section, row.key) not in existing]

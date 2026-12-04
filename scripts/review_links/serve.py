@@ -770,6 +770,7 @@ def _accounts_revision() -> AccountsRevision:
 class AccountsRenderAttempt:
     revision: AccountsRevision
     response: Future[bytes]
+    context_save_version: int
     following_response: Future[bytes] = field(default_factory=Future[bytes])
 
 
@@ -789,6 +790,19 @@ class AccountsPageCache:
     rendering: bool = False
     render_attempt: AccountsRenderAttempt | NoAccountsRender = NoAccountsRender.YET
     condition: threading.Condition = field(default_factory=threading.Condition)
+    context_save_lock: threading.Lock = field(default_factory=threading.Lock)
+    context_save_version: int = 0
+    context_saves: dict[models_registry.CompactRole, int] = field(default_factory=dict)
+
+    def save_context(self, role: str, tokens: str) -> accounts_page.ContextWindowSaved | accounts_page.Refused | accounts_page.SaveFailed:
+        with self.context_save_lock:
+            result = accounts_page.save_context(role, tokens)
+            if isinstance(result, accounts_page.ContextWindowSaved):
+                with self.condition:
+                    self.context_save_version += 1
+                    self.context_saves[result.role] = result.window
+                    self.page = accounts_page.with_saved_context(self.page, result.role, result.window)
+            return result
 
     def get(self) -> bytes:
         try:
@@ -843,14 +857,14 @@ class AccountsPageCache:
         previous = self.render_attempt
         # Give requests that waited for the previous attempt this render's response.
         response = previous.following_response if isinstance(previous, AccountsRenderAttempt) else Future[bytes]()
-        attempt = AccountsRenderAttempt(revision, response)
+        attempt = AccountsRenderAttempt(revision, response, self.context_save_version)
         self.render_attempt = attempt
         self.rendering = True
         return attempt
 
     def _render(self, attempt: AccountsRenderAttempt) -> bytes:
         try:
-            page = self._replace(attempt.revision)
+            page = self._replace(attempt)
         except BaseException as error:
             attempt.response.set_exception(error)
             raise
@@ -877,15 +891,19 @@ class AccountsPageCache:
         print(f"review-links accounts: {error}", file=sys.stderr)
         return self._page_with_error(message)
 
-    def _replace(self, revision: AccountsRevision) -> bytes:
+    def _replace(self, attempt: AccountsRenderAttempt) -> bytes:
         try:
             rendered = accounts_page.render_with_facts()
             with self.condition:
                 self.render_failed = False
                 self.recent_times.append(rendered.seconds)
                 self.page = rendered.with_recent_times(tuple(self.recent_times))
+                if self.context_save_version == attempt.context_save_version:
+                    self.context_saves.clear()
+                for role, window in self.context_saves.items():
+                    self.page = accounts_page.with_saved_context(self.page, role, window)
                 self.rendered_at = time.monotonic()
-                self.page_revision = revision
+                self.page_revision = attempt.revision
                 return self.page
         except (OSError, ValueError) as error:
             with self.condition:
@@ -4267,7 +4285,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         elif action == credit_fields:
             result = accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0])
         elif action == context_fields:
-            result = accounts_page.save_context(fields["context_role"][0], fields["context_tokens"][0])
+            result = server.accounts_cache.save_context(fields["context_role"][0], fields["context_tokens"][0])
         elif action == login_fields:
             result = accounts_page.read_logins_now()
         elif action == clear_moves_fields:

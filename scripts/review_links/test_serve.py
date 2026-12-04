@@ -17841,6 +17841,44 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
             self.assertIs(self.server.accounts_cache, cache)
 
+    def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nunit=283800\nworker=broken\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(status, 503)
+        self.assertEqual(registry.read_text(encoding="utf-8"), original)
+        self.assertIn(b"worker", content)
+
+    def test_accounts_keeps_a_confirmed_context_save_when_the_next_render_fails(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
+            cache = self.server.accounts_cache
+            self.assertIn(b'data-context-value="283800"', cache.get())
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 308000, "notice": ""}))
+            registry.unlink()
+            failed = cache.get()
+        self.assertIn(b'data-read-error="The Accounts render failed."', failed)
+        self.assertIn(b'data-context-value="308000"', failed)
+        self.assertNotIn(b'data-context-value="283800"', failed)
+
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),

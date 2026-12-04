@@ -37,6 +37,7 @@ codex_service_tier=fast
 
 `[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker.
 The Accounts Roles editor writes the role window through the shared registry writer.
+The editor rejects malformed section headers and invalid `[compact_windows]` rows before it writes.
 The new value takes effect at the next session start.
 `scripts/lib/autocompact.py` validates a token count from 100k to 1M.
 A valid count adds `--autocompact <tokens>` to the launch.

@@ -35,7 +35,7 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records
 from scripts.production import staff
@@ -2482,6 +2482,73 @@ window.fetch=(url,options)=>{
             recovered = cache.get()
             self.assertIn(b'data-context-value="308000"', recovered)
             self.assertNotIn(b"data-read-error=", recovered)
+
+    def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        cache = serve.AccountsPageCache()
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO()) as errors):
+            self.assertIn(b'data-context-value="283800"', cache.get())
+            _ = registry.write_text("[compact_windows\nunit=308000\n", encoding="utf-8")
+            failed = cache.get()
+        self.assertIn(b'data-read-error="The Accounts render failed."', failed)
+        self.assertIn(b'data-context-value="283800"', failed)
+        self.assertIn("Invalid model registry section header", errors.getvalue())
+
+    def test_accounts_refresh_uses_the_context_snapshot_for_session_model_aliases(self) -> None:
+        home = self.review_root.parent / "home"
+        (home / ".claude").mkdir(parents=True)
+        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        registry = configuration / "models.conf"
+        physical_reads = iter((first, newer))
+        read_paths: list[Path] = []
+        read_file = conf_reads.read_text
+        observed: list[accounts.ObservedSessionModel | accounts.SessionModelUnknown] = []
+
+        def read_text(path: str | os.PathLike[str]) -> str:
+            if Path(path) == registry:
+                read_paths.append(registry)
+                return next(physical_reads)
+            return read_file(path)
+
+        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
+                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
+            self.assertIsInstance(groups, dict)
+            self.assertTrue(include_workers and include_models and include_session_starts)
+            observed.append(model_reader.claude(home, "fixture-session"))
+            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
+
+        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+              patch.object(accounts, "latest_transcript", return_value=home / "turn.jsonl"),
+              patch.object(accounts.SessionModelReader, "_turn", return_value=accounts.SessionModelOptions("opus", "high")),
+              patch.object(accounts.SessionModelReader, "_claude_aliases", return_value={"opus": "claude-opus-5-5"}),
+              patch.object(conf_reads, "read_text", side_effect=read_text)):
+            page = accounts_page.page()
+        self.assertIn(b'data-context-value="283800"', page)
+        self.assertEqual(observed, [accounts.ObservedSessionModel("claude-opus-5-5", "high")])
+        self.assertEqual(read_paths, [registry])
+
+    def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            page = accounts_page.page()
+        self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
+        self.assertIn(b'id="context-draft-units-tip" hidden>Saves 284,000 so the session compacts at 251,000</span>', page)
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
