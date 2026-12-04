@@ -6,9 +6,10 @@ except FileNotFoundError:
     pass
 
 import argparse
+import ast
 import base64
 from importlib import import_module
-import inspect
+from inspect import currentframe
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -21,9 +22,8 @@ import fcntl
 from functools import cache, partial
 import hashlib
 import hmac
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
-import linecache
 import math
 import os
 from pathlib import Path
@@ -40,6 +40,7 @@ from threading import Event, Thread
 import time
 import tokenize
 import tomllib
+from types import CodeType, FunctionType
 from typing import BinaryIO, cast, final, Literal, Protocol, TypedDict, Unpack
 from urllib.parse import quote
 from uuid import uuid4
@@ -71,15 +72,25 @@ from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
 
-def _pin_guest_source(filename: str) -> None:
-    with tokenize.open(filename) as source:
-        lines = source.readlines()
-    # A checkout update must not invalidate the source of imported code.
-    linecache.cache[filename] = (sum(map(len, lines)), None, lines, filename)
+def _read_guest_source(filename: str) -> str | None:
+    with suppress(OSError, SyntaxError, UnicodeError):
+        with tokenize.open(filename) as source:
+            return source.read()
+    return None
 
 
-_pin_guest_source(__file__)
-_pin_guest_source(check_process_group.__code__.co_filename)
+def _imported_gpu_code() -> CodeType:
+    frame = currentframe()
+    try:
+        assert frame is not None and frame.f_back is not None
+        return frame.f_back.f_code
+    finally:
+        del frame
+
+
+_IMPORTED_GPU_CODE = _imported_gpu_code()
+_GPU_SOURCE = _read_guest_source(_IMPORTED_GPU_CODE.co_filename)
+_SIGNAL_SOURCE = _read_guest_source(check_process_group.__code__.co_filename)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2075,7 +2086,6 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         if timeout > 0:
             _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
                                 check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
-            (root / 'progress-sent').touch()
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
@@ -2252,8 +2262,6 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
     progress = path.with_name('progress.json')
     write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
     _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
-    with suppress(OSError):
-        progress.with_name('progress-sent').touch()
     # Leave time to publish the measurements if the worker cannot supply the links.
     plan_deadline = min(deadline, time.monotonic() + int(str(links['archive_plan_wait_seconds'])))
     plan_json = archive_transfer('Read multipart links', plan_deadline, '--retry', '30', '--retry-delay', '2',
@@ -2469,6 +2477,8 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     return result
 
 
+_GUEST_PROGRESS_MARKER = "(root / 'progress-sent').touch()"
+
 GUEST = r'''
 root = Path('/var/lib/gpu-size-trial')
 if sys.argv[1:] == ['--measure-output-sizes']:
@@ -2479,6 +2489,7 @@ links = read_json(root / 'links.json')
 deadline = math.inf
 if 'archive_get' in links:
     deadline = time.monotonic() + (int(str(links['archive_stop_at'])) - time.time()) - ARCHIVE_RUN_RESULT_PREPARE_SECONDS
+''' + _GUEST_PROGRESS_MARKER + r'''
 upload_gpu_progress(root, links, 'runner start', deadline=deadline)
 manifest = read_json(root / 'manifest.json')
 
@@ -2582,17 +2593,80 @@ finally:
 '''
 
 
+def _same_guest_code(candidate: CodeType, imported: CodeType) -> bool:
+    if (candidate != imported or candidate.co_exceptiontable != imported.co_exceptiontable
+            or candidate.co_flags != imported.co_flags):
+        return False
+    return all(_same_guest_code(left, right) for left, right in
+               zip(cast(tuple[object, ...], candidate.co_consts), cast(tuple[object, ...], imported.co_consts))
+               if isinstance(left, CodeType) and isinstance(right, CodeType))
+
+
+def _guest_source_error(filename: str) -> ValueError:
+    return ValueError(f'GpuGuestSourceMismatch: The GPU guest source differs from the imported code ({Path(filename).name}).')
+
+
+def _compile_guest_source(source: str | None, filename: str) -> tuple[ast.Module, CodeType]:
+    if source is None:
+        raise _guest_source_error(filename)
+    try:
+        tree = ast.parse(source, filename)
+        return tree, compile(tree, filename, 'exec', dont_inherit=True)
+    except SyntaxError as error:
+        raise _guest_source_error(filename) from error
+
+
+def _guest_definitions(source: str, tree: ast.Module) -> dict[str, str]:
+    lines = StringIO(source).readlines()
+    return {node.name: ''.join(lines[(node.decorator_list or [node])[0].lineno - 1:node.end_lineno])
+            for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+
+
+def _check_signal_source(tree: ast.Module, compiled: CodeType, function: FunctionType) -> None:
+    name = function.__name__
+    definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    codes = [code for code in cast(tuple[object, ...], compiled.co_consts)
+             if isinstance(code, CodeType) and code.co_name == name]
+    if len(definitions) == 1 and len(codes) == 1:
+        node, = definitions
+        code, = codes
+        args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        annotations = {arg.arg: ast.unparse(arg.annotation) for arg in args if arg.annotation is not None}
+        if node.returns is not None:
+            annotations['return'] = ast.unparse(node.returns)
+        if (not node.decorator_list and not node.args.defaults and not any(node.args.kw_defaults)
+                and annotations == function.__annotations__ and _same_guest_code(code, function.__code__)):
+            return
+    raise _guest_source_error(function.__code__.co_filename)
+
+
+@cache
+def _verified_guest_definitions() -> str:
+    filename = _IMPORTED_GPU_CODE.co_filename
+    tree, compiled = _compile_guest_source(_GPU_SOURCE, filename)
+    # The module code includes decorators, defaults, and class bodies.
+    if not _same_guest_code(compiled, _IMPORTED_GPU_CODE):
+        raise _guest_source_error(filename)
+    assert _GPU_SOURCE is not None
+    gpu = _guest_definitions(_GPU_SOURCE, tree)
+    signal_file = check_process_group.__code__.co_filename
+    tree, compiled = _compile_guest_source(_SIGNAL_SOURCE, signal_file)
+    functions = (check_process_group, _send_checked_group, send_process_group)
+    for function in functions:
+        _check_signal_source(tree, compiled, function)
+    assert _SIGNAL_SOURCE is not None
+    signals = _guest_definitions(_SIGNAL_SOURCE, tree)
+    names = ('mapping', 'read_json', 'write_json', 'open_regular_input', 'digest', 'checked', 'hardware_vulkan',
+             'trial_environment', '_trial_entry', 'remove_trial_folder', 'archive_arguments', 'junit_config',
+             'no_publish', 'gpu_output_sizes', 'measure_machine', 'string_list', 'verify_hana_nextest',
+             'gpu_memory_sample', 'upload_gpu_progress', 'gpu_test_counts', 'GpuCargoProgress', 'upload_final_gpu_progress',
+             'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
+             'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
+             'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
+    return '\n'.join([*(gpu[name] for name in names), *(signals[function.__name__] for function in functions)])
+
+
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
-    # Include the shared signal check because the guest runs without the repository.
-    definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
-                   _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, gpu_output_sizes,
-                   measure_machine, string_list,
-                   verify_hana_nextest, gpu_memory_sample, upload_gpu_progress, gpu_test_counts, GpuCargoProgress,
-                   upload_final_gpu_progress, read_test_environment, aws_timestamp,
-                   toml_value, hana_junit_arguments, record_junit_start, archive_transfer, archive_part_count,
-                   download_hana_archive, upload_hana_archive_parts, upload_hana_archive,
-                   check_process_group, _send_checked_group, send_process_group, wait_for_measured_cargo,
-                   run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager, suppress\n'
@@ -2616,7 +2690,7 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + f'ARCHIVE_MULTIPART_STEP = {ARCHIVE_MULTIPART_STEP!r}\n'
             + f'ARCHIVE_BUILD_REPORT = {ARCHIVE_BUILD_REPORT!r}\nARCHIVE_UPLOAD_INTERRUPTED = {ARCHIVE_UPLOAD_INTERRUPTED!r}\n'
             + f'REQUIRE_HARDWARE_VULKAN = {require_hardware_vulkan!r}\n'
-            + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
+            + _verified_guest_definitions() + GUEST)
 
 
 def _check_guest_program(guest: str | bytes) -> None:
@@ -2738,26 +2812,40 @@ cat > "$root/run" <<'GPU_RUN'
 #!/run/current-system/sw/bin/bash
 set -euo pipefail
 root=/var/lib/gpu-size-trial
-cd "$root"
-. ./runtime.env
-export PATH={shlex.quote(toolchain + '/bin')}:/run/current-system/sw/bin:$PATH
-export HOME=/home/gpu-trial CARGO_HOME=/var/lib/gpu-size-trial/cargo-home
-export TMPDIR=/var/lib/gpu-size-trial/tmp TMP=/var/lib/gpu-size-trial/tmp TEMP=/var/lib/gpu-size-trial/tmp
-export XDG_CACHE_HOME=/var/lib/gpu-size-trial/cache XDG_RUNTIME_DIR=/var/lib/gpu-size-trial/runtime
-mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
-export RUSTC={shlex.quote(toolchain + '/bin/rustc')} RUSTDOC={shlex.quote(toolchain + '/bin/rustdoc')}
-export GPU_TRIAL_CARGO={shlex.quote(toolchain + '/bin/cargo')}
-rm -f progress-sent
-status=0
-/run/current-system/sw/bin/python3 ./guest.py 2>guest.stderr || status=$?
-cat guest.stderr >&2 || true
-if [ "$status" -ne 0 ] && [ ! -e progress-sent ]; then
-    . ./progress.sh
-    progress_url=$(cat progress-url) || exit "$status"
-    last=$(awk '/[^[:space:]]/ {{line=$0}} END {{print line}}' guest.stderr) || last=
-    progress 'start failed' "${{last:-GPU guest exited with status $status}}"
-fi
-exit "$status"
+marker_reset=no
+report_run_exit() {{
+    status=$?
+    trap - EXIT
+    if [ "$marker_reset" = yes ]; then
+        cat "$root/guest.stderr" >&2 || true
+    fi
+    if [ "$status" -ne 0 ] && {{ [ "$marker_reset" = no ] || [ ! -e "$root/progress-sent" ]; }}; then
+        . "$root/progress.sh" || exit "$status"
+        progress_url=$(cat "$root/progress-url") || exit "$status"
+        last=
+        if [ "$marker_reset" = yes ]; then
+            last=$(awk '/[^[:space:]]/ {{line=$0}} END {{print line}}' "$root/guest.stderr") || last=
+        fi
+        progress 'start failed' "${{last:-GPU guest exited with status $status}}" || true
+    fi
+    exit "$status"
+}}
+trap report_run_exit EXIT
+export PATH=/run/current-system/sw/bin:$PATH
+rm -f "$root/progress-sent"
+marker_reset=yes
+(
+    cd "$root"
+    . ./runtime.env
+    export PATH={shlex.quote(toolchain + '/bin')}:/run/current-system/sw/bin:$PATH
+    export HOME=/home/gpu-trial CARGO_HOME=/var/lib/gpu-size-trial/cargo-home
+    export TMPDIR=/var/lib/gpu-size-trial/tmp TMP=/var/lib/gpu-size-trial/tmp TEMP=/var/lib/gpu-size-trial/tmp
+    export XDG_CACHE_HOME=/var/lib/gpu-size-trial/cache XDG_RUNTIME_DIR=/var/lib/gpu-size-trial/runtime
+    mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+    export RUSTC={shlex.quote(toolchain + '/bin/rustc')} RUSTDOC={shlex.quote(toolchain + '/bin/rustdoc')}
+    export GPU_TRIAL_CARGO={shlex.quote(toolchain + '/bin/cargo')}
+    exec /run/current-system/sw/bin/python3 ./guest.py
+) 2>"$root/guest.stderr"
 GPU_RUN
 chmod 700 "$root/run"
 {shlex.quote(system + '/bin/switch-to-configuration')} boot
@@ -4057,10 +4145,8 @@ class GpuTrialWorker:
         missing_region = 'bucket_region' not in online
         _ = online.setdefault('bucket_region', self.gates.api.region)
         if uploaded and (comparison or online.get('guest_sha256') == guest_hash):
-            if (online.get('closure_json_sha256', hashes.get('closure.json')) != closure_hash
-                    or online.get('public_paths_sha256') != public_hash):
-                self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes)
-            elif missing_region:
+            self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes)
+            if missing_region:
                 save_online_trial(online_path, online)
             return
         if not uploaded and 'public_paths' in closure and 'closure.json' not in hashes:
@@ -4075,6 +4161,8 @@ class GpuTrialWorker:
         before_upload = partial(record_upload_attempt, online_path, online)
         with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as transfers:
             staging = Path(directory)
+            guest_path = staging / 'guest.py'
+            _ = guest_path.write_text(guest, encoding='utf-8')
             with trial_payload(folder, staging, replacement=uploaded) as (payload, stream):
                 lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
                 prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
@@ -4124,7 +4212,6 @@ class GpuTrialWorker:
                         mapping(shared_fields['bundle_sizes'])[HANA_ARCHIVE_NAME] = (
                             folder / HANA_ARCHIVE_NAME).stat().st_size
                 hashes.update({'guest.py': guest_hash, 'closure.json': closure_hash})
-                _ = (staging / 'guest.py').write_text(guest)
                 # Keep the prepared manifest identity for local input cleanup.
                 uploaded_manifest = staging / 'manifest.json'
                 write_json(uploaded_manifest, manifest)
@@ -4138,7 +4225,7 @@ class GpuTrialWorker:
                     add_payload_member(archive, 'closure.json', closure_bytes)
                     if public_bytes:
                         add_payload_member(archive, 'public-paths', public_bytes)
-                    archive.add(staging / 'guest.py', arcname='guest.py')
+                    archive.add(guest_path, arcname='guest.py')
                     archive.add(uploaded_manifest, arcname='manifest.json')
                 stream.flush()
                 payload_hash = digest(payload)
@@ -4170,7 +4257,14 @@ class GpuTrialWorker:
     def repack_uploaded_payload(self, folder: Path, online: dict[str, object],
                                 closure_bytes: bytes, public_bytes: bytes) -> None:
         bucket = gpu_input_bucket(online)
-        timeout = ledger.instant(online, 'lifetime_minutes') * 60
+        lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
+        closure_hash = hashlib.sha256(closure_bytes).hexdigest()
+        public_hash = hashlib.sha256(public_bytes).hexdigest() if public_bytes else None
+        saved_closure_hash = online.get('closure_json_sha256')
+        if 'closure_json_sha256' not in online:
+            saved_closure_hash = mapping(read_json(folder / 'manifest.json')['sha256']).get('closure.json')
+        repack = saved_closure_hash != closure_hash or online.get('public_paths_sha256') != public_hash
+        timeout = self.trial_upload_timeout(online, lifetime_s, 3 if repack else 1)
         with TemporaryDirectory(prefix='repack-', dir=folder) as directory:
             old_payload = Path(directory) / 'saved.tar'
             payload = Path(directory) / 'payload.tar'
@@ -4178,8 +4272,20 @@ class GpuTrialWorker:
             self.download_trial_object(bucket, gpu_trial_input_key(online, 'payload.tar'), old_payload, timeout_s=timeout)
             if digest(old_payload) != ledger.text(online, 'payload_sha256'):
                 raise ValueError('The uploaded GPU payload differs from its saved SHA-256')
-            closure_hash = hashlib.sha256(closure_bytes).hexdigest()
-            with tarfile.open(old_payload, mode='r:') as saved, tarfile.open(payload, mode='w') as updated:
+            with tarfile.open(old_payload, mode='r:') as saved, ExitStack() as writes:
+                guests = [member for member in saved.getmembers() if Path(member.name) == Path('guest.py')]
+                if len(guests) != 1 or guests[0].name != 'guest.py' or not guests[0].isfile():
+                    raise ValueError('GpuGuestCompileError: The saved GPU payload needs one regular guest.py file.')
+                guest_file = saved.extractfile(guests[0])
+                assert guest_file is not None
+                with guest_file:
+                    guest = guest_file.read()
+                _check_guest_program(guest)
+                if _GUEST_PROGRESS_MARKER.encode() not in guest.splitlines():
+                    raise ValueError('GpuGuestCompileError: The saved GPU guest lacks the progress marker. Prepare a new GPU trial.')
+                if not repack:
+                    return
+                updated = writes.enter_context(tarfile.open(payload, mode='w'))
                 original = saved.extractfile('closure.json')
                 if original is None or original.read() != closure_bytes:
                     raise ValueError('The GPU closure differs from the saved payload. Prepare the trial again.')
@@ -4195,11 +4301,6 @@ class GpuTrialWorker:
                     if member.name in ('manifest.json', 'public-paths'):
                         continue
                     contents = saved.extractfile(member) if member.isfile() else None
-                    if member.name == 'guest.py':
-                        if contents is None:
-                            raise ValueError('The saved GPU guest program is not a regular file')
-                        _check_guest_program(contents.read())
-                        _ = contents.seek(0)
                     updated.addfile(member, contents)
                 write_json(manifest_path, manifest)
                 add_payload_member(updated, 'manifest.json', manifest_path.read_bytes())
@@ -4209,14 +4310,15 @@ class GpuTrialWorker:
                            'closure_json_sha256': closure_hash, 'manifest_sha256': digest(manifest_path)}
             _ = replacement.pop('request_keys', None)
             if public_bytes:
-                replacement['public_paths_sha256'] = hashlib.sha256(public_bytes).hexdigest()
+                replacement['public_paths_sha256'] = public_hash
             else:
                 _ = replacement.pop('public_paths_sha256', None)
             if 'bundle_sizes' in online:
                 replacement['bundle_sizes'] = {**mapping(online['bundle_sizes']), 'payload.tar': payload.stat().st_size}
             # Keep the saved payload usable until the new upload record is saved.
-            self.upload(bucket, gpu_trial_input_key(replacement, 'payload.tar'), payload, timeout)
-            self.upload(bucket, gpu_trial_input_key(replacement, 'manifest.json'), manifest_path, timeout)
+            files = [(gpu_trial_input_key(replacement, 'payload.tar'), payload),
+                     (gpu_trial_input_key(replacement, 'manifest.json'), manifest_path)]
+            self.upload_trial_inputs(replacement, files, lifetime_s, before_upload=lambda: None)
             if 'confirmed_inputs' in online:
                 confirmation = mapping(online['confirmed_inputs'])
                 if confirmation['bucket'] == asdict(bucket):

@@ -27,6 +27,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import tokenize
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
 import unittest
@@ -2497,6 +2498,8 @@ class FakeGpuAws:
             key = arguments[arguments.index('--key') + 1]
             if key.endswith('/progress.json'):
                 fail_read = self.fail_progress_read
+            elif key.startswith(trial.GPU_TRIAL_REQUEST_PREFIX):
+                fail_read = False
             else:
                 fail_read = self.fail_result
                 self.fail_result = False
@@ -2510,17 +2513,17 @@ class FakeGpuAws:
                     f'aws: [ERROR]: An error occurred ({code}) when calling the GetObject operation: Not Found')
             if key.endswith('/progress.json'):
                 self.on_progress_download(key)
-            if key not in self.objects:
+            if key not in objects:
                 code = 'NoSuchKey' if key.endswith('/progress.json') else '403'
                 return subprocess.CompletedProcess(arguments, 1, '',
                     f'An error occurred ({code}) when calling the GetObject operation: fixture')
             target = Path(arguments[arguments.index('--key') + 2])
             if self.interrupt_result_download and key.endswith('/finished.json'):
                 self.interrupted_result_targets.append(target)
-                _ = target.write_bytes(self.objects[key][:10])
+                _ = target.write_bytes(objects[key][:10])
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the GetObject operation: interrupted transfer')
-            _ = target.write_bytes(self.objects[key])
+            _ = target.write_bytes(objects[key])
             reply = {}
         elif operation == 'export-credentials' and service == 'configure':
             reply = {'AccessKeyId': 'ASIAFIXTUREKEY000000', 'SecretAccessKey': 'fixture-secret',
@@ -4768,8 +4771,15 @@ print('\n200', end='')
 
     def test_saved_legacy_upload_keeps_its_trial_payload_link(self) -> None:
         prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
+        with BytesIO() as stream:
+            with tarfile.open(fileobj=stream, mode='w') as payload:
+                for name in ('source.tar', 'cargo-home', 'closure.json', 'manifest.json'):
+                    payload.add(self.folder / name, arcname=name)
+                trial.add_payload_member(payload, 'guest.py', trial.guest_program().encode())
+            saved = stream.getvalue()
+        self.fake.objects[prefix + 'payload.tar'] = saved
         online: dict[str, object] = {'uploaded': True, 'trial': self.folder.name, 'bucket': 'fixture-bucket',
-                                     'payload_sha256': 'a' * 64}
+                                     'payload_sha256': hashlib.sha256(saved).hexdigest(), 'lifetime_minutes': 60}
         request: dict[str, object] = {'attempt': 'fixture-attempt', 'instance_type': self.fake.types[0],
                                      'started': int(self.fake.now), 'expires': int(self.fake.now) + 3600}
         for shared_closure in (False, True):
@@ -5698,12 +5708,16 @@ if name == 'curl':
     with Path(os.environ['FIXTURE_CURL_CALLS']).open('a') as calls:
         print(json.dumps(args), file=calls)
     if '-T' in args:
-        record = json.loads(Path(args[args.index('-T') + 1]).read_text())
+        path = Path(args[args.index('-T') + 1])
+        record = json.loads(path.read_text())
         event = 'progress ' + record['step']
         assert type(record['at']) is int, record
         if event != 'progress start failed':
             assert record['line'] == '', record
-        status = 7
+        if event == 'progress runner start':
+            assert path.with_name('progress-sent').is_file()
+        else:
+            status = 7
     else:
         destination = Path(args[args.index('-o') + 1])
         event = 'download ' + destination.name
@@ -5854,6 +5868,31 @@ sys.exit(status)
                 self.assertEqual(tuple(args[option:option + len(BOX_CURL_RETRY)]), BOX_CURL_RETRY)
                 url = next(arg for arg in args if arg.startswith('https://'))
                 self.assertEqual(parse_qs(urlsplit(url).query)['X-Amz-Security-Token'], [self.fake.session_token])
+
+        guest = trial.guest_program().replace('/var/lib/gpu-size-trial', str(root))
+        (root / 'manifest.json').unlink()
+        runtime = root / 'runtime.env'
+        for case, setup, events, error in (
+                ('missing runtime', None, ['progress start failed'], './runtime.env: No such file or directory'),
+                ('marker write fails', 'ln -s missing/marker progress-sent\n', ['progress start failed'], 'progress-sent'),
+                ('exit after progress', '', ['progress runner start'], 'manifest.json')):
+            with self.subTest(case=case):
+                if setup is None:
+                    runtime.unlink()
+                else:
+                    _ = runtime.write_text(setup)
+                _ = (root / 'guest.py').write_text(guest)
+                start = len(commands.read_text().splitlines())
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True, timeout=5, env=environment)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(commands.read_text().splitlines()[start:], events, result.stderr)
+                progress = trial.read_json(root / 'progress.json')
+                self.assertIn(error, result.stderr)
+                if events == ['progress start failed']:
+                    self.assertEqual(progress['step'], 'start failed')
+                    self.assertIn(error, str(progress['line']))
+                else:
+                    self.assertEqual(progress['step'], 'runner start')
 
     def test_hana_nextest_above_price_cap_refuses_before_launch(self) -> None:
         override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
@@ -6717,6 +6756,31 @@ sys.exit(status)
                 self.assertEqual(self.fake.launches, [])
                 del self.fake.expirations[prefix + name]
 
+        payload_key = prefix + 'payload.tar'
+        original_payload = self.fake.objects[payload_key]
+        online_path = self.folder / 'online.json'
+        original_online = trial.read_json(online_path)
+        for guest, error in ((b'  pass\n', 'program does not compile'),
+                             (b'# Older GPU guest\n', 'lacks the progress marker')):
+            with self.subTest(saved_guest=error), BytesIO() as stream:
+                with (tarfile.open(fileobj=BytesIO(original_payload)) as saved,
+                      tarfile.open(fileobj=stream, mode='w') as replacement):
+                    for member in saved:
+                        if member.name == 'guest.py':
+                            trial.add_payload_member(replacement, member.name, guest)
+                        else:
+                            replacement.addfile(member, saved.extractfile(member))
+                payload = stream.getvalue()
+                self.fake.objects[payload_key] = payload
+                trial.write_json(online_path, {**original_online, 'payload_sha256': hashlib.sha256(payload).hexdigest()})
+                uploads = list(self.fake.put_keys)
+                with self.assertRaisesRegex(ValueError, 'GpuGuestCompileError: .*' + error):
+                    self.worker.run_trial(self.folder, self.deployment, manifest)
+                self.assertEqual(self.fake.put_keys, uploads)
+                self.assertEqual(self.fake.launch_requests, [])
+        self.fake.objects[payload_key] = original_payload
+        trial.write_json(online_path, original_online)
+
         with self.subTest(name='old payload missing closure checksums'):
             old_key = prefix + 'payload.tar'
             old_upload = BytesIO()
@@ -7363,13 +7427,15 @@ sys.exit(status)
 
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             path = Path(directory) / 'gpu_size_trial.py'
-            _ = path.write_bytes(Path(trial.__file__).read_bytes())
+            original = Path(trial.__file__).read_text()
+            _ = path.write_text(original)
             spec = spec_from_file_location('scripts.aws_target.fixture_gpu_size_trial', path)
             assert spec is not None and spec.loader is not None
             fixture = module_from_spec(spec)
             try:
                 with mock.patch.dict(sys.modules, {spec.name: fixture}):
                     spec.loader.exec_module(fixture)
+                    self.assertNotIn(str(path), linecache.cache)
                     stamp = path.stat()
                     _ = path.write_text('raise RuntimeError("The checkout changed")\n')
                     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
@@ -7379,6 +7445,31 @@ sys.exit(status)
                 self.assertEqual(generated, guest)
             finally:
                 _ = linecache.cache.pop(str(path), None)
+
+            _ = path.write_text(original)
+            read_source = tokenize.open
+            for filename, previous, updated in (
+                    (path.name, "self.partial_line = b''", "self.partial_line = b'changed'"),
+                    ('process_group.py', 'if pid <= 1:', 'if pid <= 2:')):
+                with self.subTest(source_changed_during_import=filename):
+                    def source_at_import(name: str) -> StringIO:
+                        with read_source(name) as source:
+                            contents = source.read()
+                        if Path(name).name == filename:
+                            contents = contents.replace(previous, updated, 1)
+                        return StringIO(contents)
+
+                    fixture = module_from_spec(spec)
+                    with (mock.patch.dict(sys.modules, {spec.name: fixture}),
+                          mock.patch.object(tokenize, 'open', new=source_at_import)):
+                        spec.loader.exec_module(fixture)
+                        generate = cast(Callable[[], str], fixture.__dict__['guest_program'])
+                        with (mock.patch.object(trial, 'guest_program', new=generate),
+                              self.assertRaisesRegex(ValueError, 'GpuGuestSourceMismatch: .*' + re.escape(filename))):
+                            manifest = trial.read_json(self.folder / 'manifest.json')
+                            self.worker.run_trial(self.folder, self.deployment, manifest)
+                        self.assertEqual(self.fake.put_keys, [])
+                        self.assertEqual(self.fake.launch_requests, [])
 
     def test_guest_compile_error_refuses_the_trial_before_upload(self) -> None:
         _ = self.prepare_assigned_trial()
