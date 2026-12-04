@@ -2021,11 +2021,22 @@ The worker signs input links for the bucket's region and sends results to the ho
 The worker checks shared inputs in S3 before it takes any input lock.
 If an input needs a copy or upload, the worker locks its region and object key.
 It checks S3 again under that lock and skips the transfer if it can reuse the input.
-The worker takes the locks in closure, source, and Cargo home order.
-Bucket writes use a shared lock that lets teardown take exclusive access.
+Each transfer takes its input lock before the shared bucket write lock.
+The bucket write lock lets teardown take exclusive access.
+The closure copy takes the account lock after those locks.
+The worker uploads source and then Cargo home while it copies the closure.
+The closure path seeds the home bucket before the copy if the closure is missing there.
+The worker uploads the payload and manifest after both paths succeed.
+A failure or interrupt stops both transfer paths at the next lock check or transfer boundary.
+The copy aborts its multipart upload and settles its reservation if the stop occurs before completion.
+The main thread waits for both paths to end before it removes the staging files.
+The main thread records SIGINT during the batch so a second interrupt cannot interrupt the join.
+The worker reports the first error and logs any other transfer error.
 The worker logs the time and holder before it waits for an input lock.
 It logs the wait duration when it takes the lock.
 It also logs the time when it skips an upload.
+For each shared transfer, it logs the UTC start time, destination region, and size in GB.
+At the end, it logs the UTC time and elapsed seconds.
 The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
 The reservation counts against the current spending periods while the worker holds that input lock.
 Before a spending decision, the ledger checks the lock for each pending copy without waiting.
@@ -2571,10 +2582,14 @@ The worker removes its holder record before it releases the lock.
 A crash can leave the record. A waiter names the holder only if the PID and start identity match a live process.
 The next lock holder replaces a stale record.
 The worker writes `input-wait.json` in the trial folder when an input lock blocks.
+The file shows the latest wait if both transfer paths wait at the same time.
 The fields are `action` (`copy` or `upload`), `region`, `key`, `since` in epoch seconds, `pid`, and `start`.
 The `start` field has the process start identity or null if the worker cannot read it.
 Readers can ignore records whose PID and start identity do not match a live process.
-The worker removes the file when it acquires the lock or when an error or interrupt ends the wait.
+The worker removes the record when the wait ends if the file still names that input.
+It also removes its record if the directory sync fails after publication.
+Each path releases the wait record lock before it waits for its input lock.
+Each blocked transfer checks for a stop at least once a second.
 The stop cleanup tries to remove the file under the controller lock.
 If removal fails, it logs the error and continues the cleanup.
 The worker removes any remaining file under the controller lock when it starts or retries the trial.
