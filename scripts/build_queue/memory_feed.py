@@ -2581,7 +2581,7 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
-    aws = limits_view.aws_gate_state_text(step.aws_gate_refusal)
+    aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
     for candidate in step.placement_candidates:

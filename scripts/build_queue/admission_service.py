@@ -5921,9 +5921,7 @@ class AdmissionServer:
                 if (memory_fit := pending.memory_fit) is not None:
                     event.update(room=memory_fit.room, loan=memory_fit.loan, fit=memory_fit.fit)
                 if not isinstance(pending.aws_gate_refusal, records.NoAwsGateRefusal):
-                    from scripts.build_queue.limits_view import aws_gate_state_text
-
-                    event["aws_gate_state"] = aws_gate_state_text(pending.aws_gate_refusal)
+                    event["aws_gate_state"] = records.aws_gate_state_text(pending.aws_gate_refusal)
                 gate.append_queue_time(self.state_dir, cast(dict[str, object], codec.snapshot_value(event)), admitted_at)
                 self.fault("after_admitted_append")
             else:

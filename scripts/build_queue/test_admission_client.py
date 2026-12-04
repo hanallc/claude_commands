@@ -95,7 +95,9 @@ def setUpModule() -> None:
 
 class ClientTests(unittest.TestCase):
     def test_a_resource_wait_updates_the_terminal_when_the_aws_count_changes_or_clears(self) -> None:
-        with redirect_stderr(io.StringIO()) as terminal, mock.patch.object(terminal, "isatty", return_value=True):
+        with (mock.patch.dict(sys.modules, {"scripts.build_queue.limits_view": None}),
+              redirect_stderr(io.StringIO()) as terminal,
+              mock.patch.object(terminal, "isatty", return_value=True)):
             output = client.WaitOutput(local_reason="")
             wait = wire.PlacementResourceWait("natedev", "blocked", aws_gate_refusal=records.AwsGateLimitReached(8, 8))
             output.resource_wait(wait)

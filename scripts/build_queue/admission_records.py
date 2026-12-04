@@ -1363,6 +1363,21 @@ class AwsGateLimitReached:
 
 AwsGateRefusal = NoAwsGateRefusal | AwsGateOff | AwsGateLimitReached
 
+AWS_LABEL = "AWS"
+OFF_LABEL = "off"
+CLOUD_GATE_REPOSITORY = "claude_commands"
+USAGE_COUNT_FORMAT = "{used} of {limit}"
+
+
+def aws_gate_state_text(state: AwsGateRefusal) -> str:
+    """Use the Build limits labels for the AWS gate state."""
+    if isinstance(state, AwsGateOff):
+        return f"{AWS_LABEL}: {OFF_LABEL}"
+    if isinstance(state, AwsGateLimitReached):
+        count = USAGE_COUNT_FORMAT.format(used=state.used, limit=state.limit)
+        return f"{AWS_LABEL} {CLOUD_GATE_REPOSITORY}: {count}"
+    return ""
+
 
 @dataclass(frozen=True)
 class WaitingStep:
