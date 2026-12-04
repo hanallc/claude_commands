@@ -3407,11 +3407,13 @@ If AWS turns off while local lint waits, admission refuses the request with the 
 If the claim ends or the owner differs, the local request follows ordinary admission order.
 Hand runs and size comparisons use ordinary admission for input preparation.
 The feed uses the assignment's claim ID to find the GPU trial folder.
-While `input-wait.json` exists, the running row shows the lock holder's trial, action, and start time in the user's zone.
-The feed matches the holder's region and key and checks its process.
+While the waiter process in `input-wait.json` runs with the recorded `pid` and `start`, the running row shows the lock holder's trial, action, and start time in the user's zone.
+The feed ignores a waiter record whose process ended or whose start differs.
+The feed matches the holder's region and key, and accepts the holder only when its `pid` runs with the recorded `start`.
 If the feed cannot confirm a live holder, the row shows `waits for an unknown holder`.
-Before launch, a future `capacity_retry_at` in `online.json` makes the row show the latest capacity round and its recorded outcome.
-The hover shows the same text under `Waits for` and puts record paths and keys under `Details`.
+Before launch, the row shows the latest capacity round and its recorded outcome until the earlier of `stop_at` and `capacity_retry_at` in `online.json`.
+A latest round with the outcome `stop time reached`, `budget stop` or `launched` shows no capacity wait.
+The hover shows `Waits for` once, with the wait text, and puts each record path and key on its own `Details` line.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
 Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.
 After launch, `launch.json` supplies the actual instance type when it has that field.
