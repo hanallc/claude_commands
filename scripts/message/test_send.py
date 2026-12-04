@@ -6502,6 +6502,36 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertIn("Read the review.", queued)
             self.assertNotIn(notice.text, queued)
 
+    def test_codex_startup_drains_only_its_studio_order_with_the_pause_lock_busy(self) -> None:
+        thread = "studio-recipient"
+        other_thread = "other-recipient"
+        self.staff_member(thread, "Stopped unit")
+        self.staff_member(other_thread, "Other unit")
+        member = replace(self.staff_rows[thread], worktree=staff.PresentWorktree("natedev", self.root))
+        self.staff_rows[thread] = member
+        order = shutdown.studio_role_message("pause", "units")
+        other_order = shutdown.studio_role_message("resume", "units")
+        review = "Read the review."
+        address = f"staff:{member.id}"
+        other_address = f"staff:{self.staff_rows[other_thread].id}"
+        for message in (send.Message(address, "nate", "Studio order", order, None, studio_order=True),
+                        send.Message(address, "reviewer", "Review", review, None),
+                        send.Message(other_address, "nate", "Studio order", other_order, None, studio_order=True)):
+            send.enqueue(message, "session unavailable", send.now(), recipient=send.StableRecipient(message.to))
+
+        owner = send.CodexQueueOwner(thread)
+        startup = send.CodexHookContext("SessionStart")
+        with review_hold.pause_lock(member.id), redirect_stdout(io.StringIO()) as codex:
+            delivered = send.pending(owner, emit=True, output=startup)
+            self.assertIn(order, delivered)
+            self.assertNotIn(review, delivered)
+            self.assertNotIn(other_order, delivered)
+            self.assertEqual(send.pending(owner, emit=True, output=startup), "")
+        self.assertEqual(cast(dict[str, dict[str, str]], json.loads(codex.getvalue()))["hookSpecificOutput"],
+                         {"hookEventName": "SessionStart", "additionalContext": delivered})
+        self.assertIn(review, send.pending(owner, output=startup))
+        self.assertIn(other_order, send.pending(send.CodexQueueOwner(other_thread), output=startup))
+
     def test_studio_broadcast_keeps_unplaced_staff_notice_when_rosters_time_out(self) -> None:
         thread = "stopped-thread"
         self.staff_member(thread, "Stopped unit")

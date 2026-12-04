@@ -3536,19 +3536,17 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
     native = to if isinstance(to, str) and to.startswith("session:") else f"session:{own}" if own else ""
     with ExitStack() as locks:
         hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause = review_hold.NoDirectorPause()
+        studio_orders_only = False
         director = director_recipient(owner)
         if transfer is not None:
             hold = transfer.hold
         elif isinstance(director, staff.StaffRow):
             if isinstance(output, CodexHookContext) or to is None:
-                if not locks.enter_context(review_hold.try_pause_lock(director.id)):
-                    if isinstance(notice, StudioStartupNotice):
-                        with locked():
-                            return _deliver_pending_text("", notice, output, emit=emit)
-                    return ""
+                studio_orders_only = not locks.enter_context(review_hold.try_pause_lock(director.id))
             else:
                 _ = locks.enter_context(review_hold.pause_lock(director.id))
-            hold = current_director_hold(director.id, local=codex_startup)
+            if not studio_orders_only:
+                hold = current_director_hold(director.id, local=codex_startup)
         _ = locks.enter_context(locked())
         entries: list[QueuedMessage] = []
         receipts: dict[int, str] = {}
@@ -3572,7 +3570,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     continue
                 entry = row.message
                 owner = _saved_mailbox_key(entry)
-                if explicit_staff:
+                if studio_orders_only and not entry.get("studio_order", False):
+                    matches = False
+                elif explicit_staff:
                     matches = bool(own) and owner == to
                 elif ("claude_recipient" in entry or entry["to"].startswith(("uds:", "staff:"))
                         or owner.startswith("staff:")):
