@@ -647,7 +647,8 @@ def fence_holders(path, timeout=None):
 '''
 
 
-STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '''import ctypes, errno, pathlib, signal, sys, time
+STOP_FENCE_GROUPS_PROGRAM = FENCE_HOLDER_PROGRAM + '\n' + process_group.process_group_signal_source() + '''
+import ctypes, errno, pathlib, signal, sys, time
 
 path = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
 PROC_PGRP_ONLY = 2
@@ -719,12 +720,13 @@ def signal_if_member(library, group, members, number, errors, *, unreadable=()):
         if current != member:
             continue
         try:
-            # The group ID stays in use while a recorded member lives.
-            # Reuse here requires the last member to exit and the system to allocate the ID again.
-            os.killpg(group, number)
+            # Before TERM or KILL, a checked member can exit or leave after the identity check.
+            # The signal can then reach only new children or a group that reused the ID.
+            # Signals to single PIDs also risk PID reuse and miss later children.
+            send_process_group(group, number)
         except ProcessLookupError:
             return False
-        except OSError as error:
+        except (OSError, ValueError) as error:
             errors.append(f"start fence process group {group}, {number.name}: {error}")
             break
         return True

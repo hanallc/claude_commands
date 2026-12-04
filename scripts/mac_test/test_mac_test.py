@@ -3165,6 +3165,7 @@ class FenceGroupFailure(Enum):
     HOLDERS_EXIT_DURING_SCAN = "holders exit during scan"
     UNREADABLE_HOLDER_CLOSES_FENCE = "unreadable holder closes fence"
     SIGNAL_DENIED = "signal denied"
+    CALLER_GROUP = "caller group at signal time"
 
 
 class StoppedCopyGroupCase(TypedDict):
@@ -4275,6 +4276,9 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
             "a denied signal preserves the earlier identity error": {
                 "expected": ["2344 SIGTERM"], "unreadable_pids": (2345,), "failure": FenceGroupFailure.SIGNAL_DENIED,
             },
+            "the target is the caller's group at signal time": {
+                "expected": [], "failure": FenceGroupFailure.CALLER_GROUP,
+            },
         }
         for case, options in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -4433,7 +4437,8 @@ def open_libproc(path, *, use_errno):
 ctypes.CDLL = open_libproc
 os.getpgid = group_of
 os.killpg = signal_group
-os.getpgrp = lambda: 2347
+groups_at_check = iter((os.getpgrp(), 2344) if {failure is FenceGroupFailure.CALLER_GROUP!r} else ())
+os.getpgrp = lambda: next(groups_at_check, 2347)
 time.sleep = lambda _seconds: None
 program = sys.argv.pop(1)
 exec(program)
@@ -4474,8 +4479,12 @@ exec(program)
             result = results[0]
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertNotIn("dispatch_start_settled=", result.stdout)
-            self.assertIn("PID 2349" if failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN else "PID 2345",
-                          result.stderr)
+            if failure is FenceGroupFailure.CALLER_GROUP:
+                self.assertIn("start fence process group 2344, SIGTERM: refusing to signal the caller's own process group",
+                              result.stderr.splitlines())
+            else:
+                self.assertIn("PID 2349" if failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN else "PID 2345",
+                              result.stderr)
             if failure is FenceGroupFailure.SIGNAL_DENIED:
                 self.assertIn("SIGTERM: [Errno 1] fixture refused the group signal", result.stderr)
             self.assertIsInstance(answer, mac_test.ClaimReleaseRefused)
