@@ -5715,7 +5715,9 @@ if name == 'curl':
         if event != 'progress start failed':
             assert record['line'] == '', record
         if event == 'progress runner start':
-            assert path.with_name('progress-sent').is_file()
+            assert not path.with_name('progress-sent').is_file()
+            if failure == 'runner-progress':
+                status = 22
         else:
             status = 7
     else:
@@ -5874,7 +5876,9 @@ sys.exit(status)
         runtime = root / 'runtime.env'
         for case, setup, events, error in (
                 ('missing runtime', None, ['progress start failed'], './runtime.env: No such file or directory'),
-                ('marker write fails', 'ln -s missing/marker progress-sent\n', ['progress start failed'], 'progress-sent'),
+                ('marker write fails', 'ln -s missing/marker progress-sent\n',
+                 ['progress runner start', 'progress start failed'], 'progress-sent'),
+                ('first PUT fails', '', ['progress runner start', 'progress start failed'], 'manifest.json'),
                 ('exit after progress', '', ['progress runner start'], 'manifest.json')):
             with self.subTest(case=case):
                 if setup is None:
@@ -5883,16 +5887,18 @@ sys.exit(status)
                     _ = runtime.write_text(setup)
                 _ = (root / 'guest.py').write_text(guest)
                 start = len(commands.read_text().splitlines())
-                result = subprocess.run(['bash'], input=run, capture_output=True, text=True, timeout=5, env=environment)
+                fixture = {**environment, 'FIXTURE_BOOT_FAILURE': 'runner-progress'} if case == 'first PUT fails' else environment
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True, timeout=5, env=fixture)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(commands.read_text().splitlines()[start:], events, result.stderr)
                 progress = trial.read_json(root / 'progress.json')
                 self.assertIn(error, result.stderr)
-                if events == ['progress start failed']:
+                if events[-1] == 'progress start failed':
                     self.assertEqual(progress['step'], 'start failed')
                     self.assertIn(error, str(progress['line']))
                 else:
                     self.assertEqual(progress['step'], 'runner start')
+                    self.assertTrue((root / 'progress-sent').is_file())
 
     def test_hana_nextest_above_price_cap_refuses_before_launch(self) -> None:
         override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
@@ -6760,8 +6766,10 @@ sys.exit(status)
         original_payload = self.fake.objects[payload_key]
         online_path = self.folder / 'online.json'
         original_online = trial.read_json(online_path)
+        early_marker_guest = b"from pathlib import Path\nroot = Path('.')\n(root / 'progress-sent').touch()\n"
         for guest, error in ((b'  pass\n', 'program does not compile'),
-                             (b'# Older GPU guest\n', 'lacks the progress marker')):
+                             (b'# Older GPU guest\n', 'lacks the progress marker'),
+                             (early_marker_guest, 'lacks the progress marker after upload')):
             with self.subTest(saved_guest=error), BytesIO() as stream:
                 with (tarfile.open(fileobj=BytesIO(original_payload)) as saved,
                       tarfile.open(fileobj=stream, mode='w') as replacement):
@@ -7448,14 +7456,18 @@ sys.exit(status)
 
             _ = path.write_text(original)
             read_source = tokenize.open
-            for filename, previous, updated in (
-                    (path.name, "self.partial_line = b''", "self.partial_line = b'changed'"),
-                    ('process_group.py', 'if pid <= 1:', 'if pid <= 2:')):
-                with self.subTest(source_changed_during_import=filename):
+            for filename, replacement in (
+                    (path.name, ("self.partial_line = b''", "self.partial_line = b'changed'")),
+                    ('process_group.py', ('if pid <= 1:', 'if pid <= 2:')),
+                    (path.name, None)):
+                with self.subTest(source=filename, unavailable=replacement is None):
                     def source_at_import(name: str) -> StringIO:
                         with read_source(name) as source:
                             contents = source.read()
                         if Path(name).name == filename:
+                            if replacement is None:
+                                raise FileNotFoundError(name)
+                            previous, updated = replacement
                             contents = contents.replace(previous, updated, 1)
                         return StringIO(contents)
 

@@ -72,11 +72,16 @@ from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
 
-def _read_guest_source(filename: str) -> str | None:
+@dataclass(frozen=True)
+class _GuestSourceUnavailable:
+    """The worker could not read the guest source at import."""
+
+
+def _read_guest_source(filename: str) -> str | _GuestSourceUnavailable:
     with suppress(OSError, SyntaxError, UnicodeError):
         with tokenize.open(filename) as source:
             return source.read()
-    return None
+    return _GuestSourceUnavailable()
 
 
 def _imported_gpu_code() -> CodeType:
@@ -2074,6 +2079,19 @@ def gpu_memory_sample() -> dict[str, int]:
     return {}
 
 
+def _record_gpu_progress_sent(root: Path) -> None:
+    marker = root / 'progress-sent'
+    try:
+        if not marker.is_file():
+            marker.touch(exist_ok=False)
+    except OSError as error:
+        try:
+            print(f'Cannot write the GPU progress marker: {error}', file=sys.stderr, flush=True)
+        finally:
+            # The upload can run in a reporter thread.
+            os._exit(1)
+
+
 def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '', *,
                         deadline: float = math.inf, **counts: Unpack[GpuTestCounts]) -> None:
     url = links.get('progress')
@@ -2083,11 +2101,13 @@ def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: s
         path = root / 'progress.json'
         write_json(path, {'step': step, 'at': int(time.time()), 'line': line, **gpu_memory_sample(), **counts})
         timeout = min(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS, deadline - time.monotonic())
-        if timeout > 0:
-            _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
-                                check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
+        if timeout <= 0:
+            return
+        _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(timeout), '-T', str(path), url],
+                           check=True, stderr=subprocess.DEVNULL, timeout=timeout if deadline < math.inf else None)
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        return
+    _record_gpu_progress_sent(root)
 
 
 def gpu_test_counts(frame: bytes) -> GpuTestCounts:
@@ -2262,6 +2282,7 @@ def upload_hana_archive_parts(path: Path, size: int, links: dict[str, object], d
     progress = path.with_name('progress.json')
     write_json(progress, {'step': ARCHIVE_MULTIPART_STEP, 'at': int(time.time()), 'line': str(size)})
     _ = archive_transfer('Request multipart links', deadline, '-T', str(progress), str(links['progress']))
+    _record_gpu_progress_sent(progress.parent)
     # Leave time to publish the measurements if the worker cannot supply the links.
     plan_deadline = min(deadline, time.monotonic() + int(str(links['archive_plan_wait_seconds'])))
     plan_json = archive_transfer('Read multipart links', plan_deadline, '--retry', '30', '--retry-delay', '2',
@@ -2477,8 +2498,6 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     return result
 
 
-_GUEST_PROGRESS_MARKER = "(root / 'progress-sent').touch()"
-
 GUEST = r'''
 root = Path('/var/lib/gpu-size-trial')
 if sys.argv[1:] == ['--measure-output-sizes']:
@@ -2489,7 +2508,6 @@ links = read_json(root / 'links.json')
 deadline = math.inf
 if 'archive_get' in links:
     deadline = time.monotonic() + (int(str(links['archive_stop_at'])) - time.time()) - ARCHIVE_RUN_RESULT_PREPARE_SECONDS
-''' + _GUEST_PROGRESS_MARKER + r'''
 upload_gpu_progress(root, links, 'runner start', deadline=deadline)
 manifest = read_json(root / 'manifest.json')
 
@@ -2606,8 +2624,8 @@ def _guest_source_error(filename: str) -> ValueError:
     return ValueError(f'GpuGuestSourceMismatch: The GPU guest source differs from the imported code ({Path(filename).name}).')
 
 
-def _compile_guest_source(source: str | None, filename: str) -> tuple[ast.Module, CodeType]:
-    if source is None:
+def _compile_guest_source(source: str | _GuestSourceUnavailable, filename: str) -> tuple[ast.Module, CodeType]:
+    if isinstance(source, _GuestSourceUnavailable):
         raise _guest_source_error(filename)
     try:
         tree = ast.parse(source, filename)
@@ -2647,19 +2665,20 @@ def _verified_guest_definitions() -> str:
     # The module code includes decorators, defaults, and class bodies.
     if not _same_guest_code(compiled, _IMPORTED_GPU_CODE):
         raise _guest_source_error(filename)
-    assert _GPU_SOURCE is not None
+    assert isinstance(_GPU_SOURCE, str)
     gpu = _guest_definitions(_GPU_SOURCE, tree)
     signal_file = check_process_group.__code__.co_filename
     tree, compiled = _compile_guest_source(_SIGNAL_SOURCE, signal_file)
     functions = (check_process_group, _send_checked_group, send_process_group)
     for function in functions:
         _check_signal_source(tree, compiled, function)
-    assert _SIGNAL_SOURCE is not None
+    assert isinstance(_SIGNAL_SOURCE, str)
     signals = _guest_definitions(_SIGNAL_SOURCE, tree)
     names = ('mapping', 'read_json', 'write_json', 'open_regular_input', 'digest', 'checked', 'hardware_vulkan',
              'trial_environment', '_trial_entry', 'remove_trial_folder', 'archive_arguments', 'junit_config',
              'no_publish', 'gpu_output_sizes', 'measure_machine', 'string_list', 'verify_hana_nextest',
-             'gpu_memory_sample', 'upload_gpu_progress', 'gpu_test_counts', 'GpuCargoProgress', 'upload_final_gpu_progress',
+             'gpu_memory_sample', '_record_gpu_progress_sent', 'upload_gpu_progress', 'gpu_test_counts',
+             'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
              'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
@@ -2693,9 +2712,9 @@ def guest_program(*, require_hardware_vulkan: bool = True) -> str:
             + _verified_guest_definitions() + GUEST)
 
 
-def _check_guest_program(guest: str | bytes) -> None:
+def _check_guest_program(guest: str | bytes) -> CodeType:
     try:
-        _ = compile(guest, 'guest.py', 'exec')
+        return compile(guest, 'guest.py', 'exec')
     except SyntaxError as error:
         location = f'Line {error.lineno}: {error.msg}'
         raise ValueError(f'GpuGuestCompileError: The GPU guest program does not compile. {location}') from error
@@ -2819,7 +2838,7 @@ report_run_exit() {{
     if [ "$marker_reset" = yes ]; then
         cat "$root/guest.stderr" >&2 || true
     fi
-    if [ "$status" -ne 0 ] && {{ [ "$marker_reset" = no ] || [ ! -e "$root/progress-sent" ]; }}; then
+    if [ "$status" -ne 0 ] && {{ [ "$marker_reset" = no ] || [ ! -f "$root/progress-sent" ]; }}; then
         . "$root/progress.sh" || exit "$status"
         progress_url=$(cat "$root/progress-url") || exit "$status"
         last=
@@ -4127,7 +4146,7 @@ class GpuTrialWorker:
         comparison = isinstance(mode, GpuSizeComparison)
         standard_spot = isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.STANDARD
         guest = guest_program(require_hardware_vulkan=not standard_spot)
-        _check_guest_program(guest)
+        _ = _check_guest_program(guest)
         guest_hash = hashlib.sha256(guest.encode()).hexdigest()
         with (open_regular_input(folder / 'closure.json') as descriptor,
               os.fdopen(descriptor, 'rb', closefd=False) as record):
@@ -4280,9 +4299,11 @@ class GpuTrialWorker:
                 assert guest_file is not None
                 with guest_file:
                     guest = guest_file.read()
-                _check_guest_program(guest)
-                if _GUEST_PROGRESS_MARKER.encode() not in guest.splitlines():
-                    raise ValueError('GpuGuestCompileError: The saved GPU guest lacks the progress marker. Prepare a new GPU trial.')
+                compiled = _check_guest_program(guest)
+                if not any(isinstance(code, CodeType) and code.co_name == _record_gpu_progress_sent.__name__
+                           for code in cast(tuple[object, ...], compiled.co_consts)):
+                    reason = 'The saved GPU guest lacks the progress marker after upload.'
+                    raise ValueError(f'GpuGuestCompileError: {reason} Prepare a new GPU trial.')
                 if not repack:
                     return
                 updated = writes.enter_context(tarfile.open(payload, mode='w'))
