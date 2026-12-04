@@ -373,6 +373,9 @@ The `failed_probe` mark keeps the alert visible when the watch finds no work.
 The line says that the last probe failed.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
+The outage clock starts when the watch first reads an unreachable or unreadable state.
+The first failed reading after an upgrade resets an outage clock from an older version.
+The watch keeps this time across failed readings until a good reading ends the outage.
 The unreadable state sends no message or phone push.
 
 The machine watch, `scripts/buildlog/machine_watch.py`, sends the phone push. See [build-targets.md](build-targets.md).
@@ -443,6 +446,14 @@ Missing and stale readings never clear a push.
 A later outage gets new marks and keys.
 
 The claim watcher records `work_idle_since` from its existing activity check.
+The watcher records each claim's observed work with the host and the probe start time.
+The idle watch reads fresh work observations for the configured Mac before it checks claim holders.
+The observations use the same stale limit as idle readings.
+Fresh work makes the Mac busy even when the claim holder has ended.
+The same observations can take precedence over a failed probe or active backoff.
+A newer outage marker applies even when a claim holder lives.
+A live working holder for the configured Mac still counts as busy when no fresh work observation exists.
+An ended holder with no fresh work observation still counts as a kept claim.
 Cargo, rustc, cargo-nextest, and test binaries under `deps/` count as work.
 Other executables under `target/` count as apps.
 An app can retain a claim while no work runs.
@@ -1151,6 +1162,9 @@ Unknown remote memory remains unknown and creates no local memory charge.
 One `mirror_busy_backoff_s` key in `mac_test.conf` serves both Mac and AWS targets.
 Each target stores `mirror-busy-<repository>.until` beside its unreachable backoff record.
 A mirror busy refusal during copy writes this time.
+The Mac idle watch suppresses idle alerts during an active mirror busy backoff.
+It shows `MAC IDLE WATCH: busy for <repository> until <HH:MM>.` with the latest end time.
+The watch also shows the backoff with fresh work or an outage.
 If the mirror lease is busy, the caller also writes this time.
 A `mirror-use` busy refusal after copy becomes `BusyMacDecline`, without a lost run.
 A successful copy removes the repository's refusal time.

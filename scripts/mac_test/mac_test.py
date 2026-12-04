@@ -308,6 +308,7 @@ class ActivityCheckFailed:
 
 
 MacActivity = MacActive | MacIdle | ActivityCheckFailed
+MAC_WORK_OBSERVATIONS = "work-observations.json"
 
 
 @dataclass(frozen=True)
@@ -1747,19 +1748,44 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
     if paths.platform == "linux":
         # The Linux controller must confirm remote cleanup before claim removal.
         return True
-    activity: dict[str, MacActivity] = {}
+    activity: dict[str, tuple[float, MacActivity]] = {}
     traffic: dict[str, transfer_bytes.TransferLedger] = {}
     for claim in claims:
         host = claim_host(claim.record, config)
         if host not in activity:
             traffic[host] = transfer_bytes.TransferLedger()
             with transfer_bytes.measure_transfers(traffic[host]):
-                activity[host] = check_mac_activity(config, host)
+                started = utc_now().timestamp()
+                activity[host] = (started, check_mac_activity(config, host))
     now = utc_now()
+    work_path = paths.directory / MAC_WORK_OBSERVATIONS
+    previous_work: dict[str, object] = {}
+    if any(isinstance(answer, ActivityCheckFailed) for _, answer in activity.values()):
+        try:
+            previous_work = read_json_object(work_path) or {}
+        except StateReadError:
+            pass
+    work: dict[str, object] = {}
     for claim in claims:
         host = claim_host(claim.record, config)
+        started, answer = activity[host]
+        key = claim_state.pending_start_key(claim_state.claim_identity(claim.record))
+        if isinstance(answer, MacActive) and answer.work > 0:
+            work[key] = {"host": host, "observed_at": started}
+        elif isinstance(answer, ActivityCheckFailed) and key in previous_work:
+            work[key] = previous_work[key]
+    try:
+        if work:
+            write_json(work_path, work)
+        else:
+            work_path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Mac work observation could not be saved: {error}", flush=True)
+    for claim in claims:
+        host = claim_host(claim.record, config)
+        _, answer = activity[host]
         with transfer_bytes.measure_transfers(traffic[host]):
-            if watch_claim(paths, config, claim, activity[host], now, holds):
+            if watch_claim(paths, config, claim, answer, now, holds):
                 watched = True
     return watched
 
