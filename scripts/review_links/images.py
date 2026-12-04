@@ -871,6 +871,13 @@ def answer_question(root: Path, identity: str, question_id: str, text: str) -> N
     file_exchange(root, identity)
 
 
+def picture_request(answer: str, feedback: str) -> tuple[str, ...]:
+    """Send Feedback asks for a new picture; words with Approved ask for one when they imply a change."""
+    if answer == "feedback":
+        return (NEW_PICTURE_REQUEST,)
+    return (change_page.PICTURE_CHANGE_LINE,) if feedback else ()
+
+
 def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) -> str:
     """Build the answer for a current picture."""
     origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
@@ -880,9 +887,7 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
         *(f"{label or 'Image'}: {origin}{image_path(record, file)}" for label, file in shown_files(record)),
         f"Title: {record['title']}", *image_store.look_for_message_lines(record), f"For: {record['subject']}",
         *((f"List item: {record['list_item']}",) if "list_item" in record else ()),
-        *((NEW_PICTURE_REQUEST,) if answer == "feedback" else ()),
-        "After you act on it, delete the image: "
-        + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))
+        *picture_request(answer, feedback)))
 
 
 def answered_question_ids(record: image_store.ImageRecord) -> set[str]:
@@ -952,8 +957,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                 message += "\nFeedback: " + feedback
             if "list_item" in saved:
                 message += "\nList item: " + saved["list_item"]
-            if answer == "feedback":
-                message += "\n" + NEW_PICTURE_REQUEST
+            message += "".join("\n" + line for line in picture_request(answer, feedback))
         else:
             # Keep the original question round when a request started before the store moved.
             legacy = folder / (".review-link-feedback-" + key.removeprefix("review:"))

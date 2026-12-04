@@ -77,6 +77,10 @@ DELIVERY_PREFIX = ".review-link-delivery-"
 REVIEW_DELIVERY_KEY_PREFIX = "review:"
 CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
 IMAGE_QUESTION_ROW_PREFIX = "Images "
+# A question or words with Approved on a picture bring the changed picture when they imply a change.
+PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
+                       "Send text alone only when nothing changes. "
+                       "Send the new picture the same way as the first one.")
 
 
 class BrowserManifest(TypedDict):
@@ -520,7 +524,9 @@ class SavedQuestionDelivery:
 
     def matches_message(self, message: str) -> bool:
         if not self.source.row.startswith("List item "):
-            return message == self.message
+            # Picture questions saved before the change line carry the summary without it.
+            title = self.title.removesuffix("\n" + PICTURE_CHANGE_LINE)
+            return message in (self.message, f"{self.heading}\n{title}\n{self.message_body}")
         parts = message.split("\n", 2)
         if len(parts) != 3:
             return False
@@ -562,7 +568,7 @@ def image_question_target(path: Path, image: image_store.ImageRecord) -> Questio
     command = ('~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py answer '
                + '--id {item} --question {question_id} --text "<answer>"')
     owner = staff.StaffId(image["owner"])
-    summary = "\n".join((image["title"], *image_store.look_for_message_lines(image)))
+    summary = "\n".join((image["title"], *image_store.look_for_message_lines(image), PICTURE_CHANGE_LINE))
     return QuestionDeliveryTarget(path, image["id"], owner, IMAGE_QUESTION_ROW_PREFIX + image["id"],
                                   summary, command, owner)
 

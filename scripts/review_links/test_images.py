@@ -1483,23 +1483,22 @@ class ImagesTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), record["id"])
         return urlencode({"image": record["id"], "token": token, "feedback": feedback, "action": action})
 
-    def test_only_feedback_requests_a_new_picture(self) -> None:
-        for action, first, feedback, lines in (
-                ("approved", "your image is approved.", "", ()),
-                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",)),
+    def test_feedback_requests_a_new_picture_and_approved_words_bring_the_change_line(self) -> None:
+        for action, first, feedback, lines, request in (
+                ("approved", "your image is approved.", "", (), ()),
+                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",),
+                 (change_page.PICTURE_CHANGE_LINE,)),
                 ("feedback", "your image is not approved. The feedback follows.", "  The counts are wrong. ",
-                 ("Feedback: The counts are wrong.",))):
+                 ("Feedback: The counts are wrong.",),
+                 ("Show the user a new picture unless the feedback asks you to skip it.",))):
             with self.subTest(action=action, feedback=feedback):
                 self.sent.clear()
-                request = ("Show the user a new picture unless the feedback asks you to skip it.",) if action == "feedback" else ()
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
                     f"From the user (via the Mockups page): {first}", *lines,
                     f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
-                    "Title: After: the panel.", "For: Phase console-images", *request,
-                    "After you act on it, delete the image: "
-                    + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))])
+                    "Title: After: the panel.", "For: Phase console-images", *request))])
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
                 self.assertNotIn(record["id"], images.render(self.status).decode())
 
@@ -1916,9 +1915,7 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
             f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
             "Title: Panel counts", "Look for:", "- Check the counts.", "- Check their order.",
             "For: Phase console-images",
-            "Show the user a new picture unless the feedback asks you to skip it.",
-            "After you act on it, delete the image: "
-            + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}")))
+            "Show the user a new picture unless the feedback asks you to skip it.")))
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
         self.assertTrue((folder / "image.png").is_file())
         self.assertIn("feedback_at", image_store.read_record(folder))
@@ -2205,8 +2202,13 @@ class ImageQuestionTests(ImagesFixture):
         assert self.owner is not None
         self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
-        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n", self.sent[0][2])
+        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n"
+                      + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
         self.assertIn(f"--id {record['id']} --question Q1 --text", self.sent[0][2])
+        saved = change_page.image_question_target(folder / image_store.RECORD, stored).saved(questions[0])
+        self.assertTrue(saved.matches_message(self.sent[0][2]))
+        # A question saved before the change line still matches its delivery.
+        self.assertTrue(saved.matches_message(self.sent[0][2].replace(f"\n{change_page.PICTURE_CHANGE_LINE}", "")))
         # An unrelated feedback mark must not prevent the answer from returning.
         stored['feedback_at'] = datetime.now(UTC).isoformat()
         image_store.write_record(folder, stored)
