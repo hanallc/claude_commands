@@ -445,6 +445,14 @@ Missing and stale readings never clear a push.
 A later outage gets new marks and keys.
 
 The claim watcher records `work_idle_since` from its existing activity check.
+The watcher records each claim's observed work with the host and the probe start time.
+The idle watch reads fresh work observations for the configured Mac before it checks claim holders.
+The observations use the same stale limit as idle readings.
+Fresh work makes the Mac busy even when the claim holder has ended.
+The same observations can take precedence over a failed probe or active backoff.
+A newer outage marker applies even when a claim holder lives.
+A live working holder for the configured Mac still counts as busy when no fresh work observation exists.
+An ended holder with no fresh work observation still counts as a kept claim.
 Cargo, rustc, cargo-nextest, and test binaries under `deps/` count as work.
 Other executables under `target/` count as apps.
 An app can retain a claim while no work runs.
