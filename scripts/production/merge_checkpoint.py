@@ -245,7 +245,7 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
-    pass_fds = CHECKPOINT_MERGE_LOCK_FDS.get() if args[:2] == ("push", "origin") else ()
+    pass_fds = CHECKPOINT_MERGE_LOCK_FDS.get() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
     return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
                                                                pass_fds=pass_fds))
 
