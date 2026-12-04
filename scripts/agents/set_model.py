@@ -16,7 +16,7 @@ from typing import cast
 
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import conf, models_registry, operation_deadline, registry_rows
+from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
@@ -44,7 +44,6 @@ class Role:
 @dataclass(frozen=True)
 class ScreenChecks:
     delay: float
-    reads: int
     pane_timeout: float
 
 
@@ -201,65 +200,37 @@ def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
     return ScreenModel()
 
 
-def _new_output(before: tuple[str, ...], after: tuple[str, ...]) -> tuple[str, ...]:
-    if not before:
-        return after
-    if not after:
-        return ()
-    # Keep the longest unchanged suffix of the earlier screen.
-    for start in range(len(before)):
-        common = len(before) - start
-        if before[start:] == after[:common]:
-            return after[common:]
-    return ()
-
-
-def _claude_receipt(lines: tuple[str, ...], previous_model: str) -> ScreenModel:
-    current = ScreenModel(previous_model)
-    for line in lines:
-        line = line.lstrip(" │└╰⎿●•").rstrip()
-        if result := re.match(rf"(?:Set model to |Model set to |Kept model as )({_CLAUDE_MODEL})(?=\s|\(|\[|$)", line):
-            effort = re.search(r"\(effort: (\w+)\)|with (\w+) effort", line)
-            current = ScreenModel(_claude_model_key(result[1]), "" if effort is None else effort[1] or effort[2])
-        if result := re.match(r"Set effort level to ([\w-]+)(?=\s|:|$)", line):
-            current = ScreenModel(current.model, result[1].lower())
-    return current
-
-
-def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str, before: tuple[str, ...],
-                           command: str, target: models_registry.LaunchSettings, checks: ScreenChecks, *,
-                           require_effort: bool, previous_model: str = "") -> str:
-    wanted = _claude_model_key(target.model)
-    prompt_pattern = re.compile(r"^ {0,2}[❯>][ \xa0](.*)$")
-    saw_command = False
-    for _ in range(checks.reads):
-        time.sleep(operation_deadline.remaining(checks.delay))
-        after = client.command_screen(pane, terminal, target=identity)
-        lines = _new_output(before, after.history)
-        for index, line in enumerate(lines):
-            if prompt := prompt_pattern.fullmatch(line):
-                lines = lines[index + 1:]
-                following = next((row for row in lines if row.strip()), "")
-                continuation = following.startswith("  ") and not following.lstrip().startswith("⎿")
-                if prompt[1] != command or continuation:
-                    return "input mixed with user text"
-                saw_command = True
+def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str,
+                           wanted: ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
+    while time.monotonic() < deadline:
+        try:
+            current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        except (TimeoutError, HerdrFailure):
+            if time.monotonic() >= deadline:
                 break
-        else:
-            continue
-        current = current_claude_model(after.footer)
-        if current.model and current.model != wanted:
-            continue
-        if require_effort and current.effort and current.effort != target.effort:
-            continue
-        if current.model == wanted and (not require_effort or current.effort):
+            raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if current.model == wanted.model and (not require_effort or current.effort == wanted.effort):
             return ""
-        receipt = _claude_receipt(lines, previous_model)
-        if receipt.model == wanted and (not require_effort or receipt.effort == target.effort):
-            return ""
-    if not saw_command:
-        return "the screen did not confirm the command prompt"
+        time.sleep(min(interval, remaining))
     return "the screen did not confirm the model and effort" if require_effort else "the screen did not confirm the model"
+
+
+def _codex_model_labels(home: Path, model: str) -> set[str]:
+    try:
+        catalog = codex_models_cache.read_models_cache(home / "models_cache.json", retry_delays=())
+    except codex_models_cache.ModelsCacheUnreadable:
+        return {model}
+    slugs: dict[str, set[str]] = {}
+    for item in cast(list[object], catalog["models"]):
+        if isinstance(item, dict):
+            entry = cast(dict[str, object], item)
+            label, slug = entry.get("display_name"), entry.get("slug")
+            if isinstance(label, str) and isinstance(slug, str):
+                slugs.setdefault(label, set()).add(slug)
+    return {model, *(label for label, matches in slugs.items() if matches == {model})}
 
 
 def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
@@ -268,7 +239,10 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
     interval = checks.delay or herdr.PANE_POLL_SECONDS
     command = f"/model {target.model} --reasoning={target.effort}"
     transcript = CodexTranscriptCursor.before_send(client, pane, identity)
-    _ = client.idle_command(pane, terminal, command, target=identity, codex=True)
+    settings = {f"{label} {target.effort}{tier}" for label in _codex_model_labels(transcript.home, target.model)
+                for tier in ("", " fast", " standard", " flex")}
+    client.idle_command(pane, terminal, command, target=identity, codex=True, allow_working=True)
+    footer_mismatch = False
     while time.monotonic() < deadline:
         result = transcript.check_settings(command, target)
         if result in (CodexRolloutResult.MIXED_INPUT, CodexRolloutResult.UNCONFIRMED):
@@ -282,44 +256,51 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
         if time.monotonic() >= deadline:
             break
         try:
-            client.check_command_target(pane, terminal, target=identity, codex=True)
+            footer = client.command_footer(pane, terminal, target=identity, codex=True)
         except TimeoutError:
             break
+        except HerdrFailure:
+            if time.monotonic() >= deadline:
+                break
+            raise
         if time.monotonic() >= deadline:
             break
         result = transcript.check_settings(command, target)
         if result is CodexRolloutResult.MATCH:
-            return "" if time.monotonic() < deadline else CodexRolloutResult.UNCONFIRMED.value
+            if time.monotonic() >= deadline:
+                break
+            footer_mismatch = not any(field.strip() in settings for line in footer for field in line.split(" · "))
+            if not footer_mismatch:
+                return ""
+            continue
         if result is CodexRolloutResult.SETTINGS_CONFLICT:
-            break
+            return CodexRolloutResult.UNCONFIRMED.value
         if result is not CodexRolloutResult.PENDING:
             return result.value
-    return CodexRolloutResult.UNCONFIRMED.value
+    return "the footer did not confirm the model and effort" if footer_mismatch else CodexRolloutResult.UNCONFIRMED.value
 
 
 def update_pane(place: unit_lookup.Place, identity: str, target: models_registry.LaunchSettings,
                 checks: ScreenChecks) -> str:
     client = herdr.Herdr(place.session)
     pane = place.pane
-    terminal = client.command_terminal(pane)
-    if target.kind == "codex":
-        return _update_codex(client, pane, terminal, identity, target, checks)
-    screen = client.command_screen(pane, terminal, target=identity)
-    current = current_claude_model(screen.footer)
-    wanted = _claude_model_key(target.model)
-    if current == ScreenModel(wanted, target.effort):
-        return ""
-    if current.model != wanted:
-        command = f"/model {target.model}"
-        before = client.idle_command(pane, terminal, command, target=identity, codex=False)
-        problem = _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
-                                        require_effort=False)
-        if problem:
-            return problem
-    command = f"/effort {target.effort}"
-    before = client.idle_command(pane, terminal, command, target=identity, codex=False)
-    return _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
-                                 require_effort=True, previous_model=wanted)
+    with worker_lifecycle.operation_deadline(timeout=checks.pane_timeout) as deadline:
+        terminal = client.command_terminal(pane)
+        if target.kind == "codex":
+            return _update_codex(client, pane, terminal, identity, target, checks)
+        current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        wanted = ScreenModel(_claude_model_key(target.model), target.effort)
+        if current == wanted:
+            return ""
+        interval = checks.delay or herdr.PANE_POLL_SECONDS
+        if current.model != wanted.model:
+            client.idle_command(pane, terminal, f"/model {target.model}", target=identity, codex=False, allow_working=True)
+            problem = _wait_for_claude_model(client, pane, terminal, identity, wanted, interval, deadline,
+                                             require_effort=False)
+            if problem:
+                return problem
+        client.idle_command(pane, terminal, f"/effort {target.effort}", target=identity, codex=False, allow_working=True)
+        return _wait_for_claude_model(client, pane, terminal, identity, wanted, interval, deadline, require_effort=True)
 
 
 class SessionState(StrEnum):
@@ -419,8 +400,7 @@ def _apply(row: staff.StaffRow, pane: unit_lookup.LabeledSession, target: models
 
 
 def _checks(settings: conf.ConfigRead) -> ScreenChecks:
-    return ScreenChecks(settings.number("screen_wait_seconds"), settings.whole("screen_reads"),
-                        settings.number("pane_timeout_seconds"))
+    return ScreenChecks(settings.number("screen_wait_seconds"), settings.number("pane_timeout_seconds"))
 
 
 def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple[SessionState, ...], *,
