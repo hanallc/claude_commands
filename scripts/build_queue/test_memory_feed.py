@@ -56,7 +56,7 @@ from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, mac_linux, target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
+    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
 from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
@@ -1626,7 +1626,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         tips, table = self.render_assignment_table(payload)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("mac-linux: not answering", text)
-        self.assertIn("Targets  Mac or natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  mac or natedev or mac-linux or hana-aws", text)
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("run", "mac")])
 
@@ -2926,7 +2926,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">Mac</span> starting</td>', table)
+                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -5145,7 +5145,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
-            (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
+            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -5167,6 +5167,127 @@ const refresh = createPageRefresh(tick);
                     self.assertNotIn("first step in line", row["reason"])
                 self.assertTrue(page["walk"])
                 self.assertGreater(page["room"], 0)
+
+    def test_a_wait_behind_another_follower_keeps_the_complete_reason(self) -> None:
+        head = admission_records.WaitingStep(201, "head-session", "builds", "test-affected", "/fixture", 1,
+            admission_records.GIB, admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()))
+        middle = replace(head, pid=202, session_id="middle-session", session_name="queue", step="verify hana", since=2,
+            reason=admission_records.BehindHead("builds", 1, "head-session"))
+        cause = admission_records.BehindHead("queue", 2, "middle-session")
+        reading = with_wait_reason(reservation_reading(), cause)
+        follower, = reading.view.waiting
+        head_reason = "retry after a memory stop: no room"
+        middle_reason = f"behind builds: test-affected, which waits for {head_reason}"
+        follower_reason = f"behind queue: verify hana, which waits for {middle_reason}"
+        blocker = admission_records.HeldBehindHead(admission_records.Waiter(
+            pid=middle.pid, start_time="", need=middle.need, since=middle.since,
+            session_name=middle.session_name, step=middle.step))
+        for waiting in ((head, middle, follower), (middle, head, follower)):
+            with self.subTest(order=[step.pid for step in waiting]):
+                moved = replace(reading, view=replace(reading.view, waiting=waiting))
+                reply = wait_reply(cause, 3, text=f"behind #{waiting.index(middle) + 1}")
+                snapshot = replace(reply.snapshot, head_reason=cause,
+                    decision=replace(reply.snapshot.decision, order_hold=blocker),
+                    blocker_phrase=admission_records.blocking_wait_phrase(middle.reason, waiting))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(moved)),
+                      redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(replace(reply, snapshot=snapshot))
+                self.assertIn(f"reason: {follower_reason}", output.getvalue().split("; "))
+                self.assertEqual({row["pid"]: row["reason"] for row in page["waiters"]},
+                    {head.pid: head_reason, middle.pid: middle_reason, follower.pid: follower_reason})
+
+    def test_a_move_keeps_the_recorded_blocker_when_session_and_join_time_match(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 1
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, unit="builds"))
+            other = fixture.request(since=since)
+            other = replace(other, identity=replace(other.identity, session_id=head.identity.session_id, unit="queue"))
+            follower = fixture.request()
+            server = fixture.server
+            for request in (head, other, follower):
+                self.assertIsInstance(server.handle_request(request)[0], wire.Wait)
+            wait = server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            order = wait.snapshot.decision.order_hold
+            assert isinstance(order, admission_records.HeldBehindHead)
+            self.assertEqual(admission_records.waiter_owner(order.waiter),
+                             admission_records.run_owner(head.owner.pid, head.owner.start_time))
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            line = before.view.move_line
+            assert isinstance(line, admission_records.QueueMoveLine)
+            self.assertEqual([row.pid for row in before.view.waiting], [head.owner.pid, other.owner.pid, follower.owner.pid])
+            moved, = server.handle_request(wire.QueueMoveRequest(
+                "move-matching-waiter", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in after.view.waiting], [other.owner.pid, head.owner.pid, follower.owner.pid])
+            self.assertEqual(server.waiters[follower.episode].last_reply, wait)
+            expected = "behind builds: test-affected, which waits for free memory"
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput()(wait)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+            for reading in (before, after):
+                with (self.subTest(order=[row.pid for row in reading.view.waiting]),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+                    page = memory_feed.reading()
+                    row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                    self.assertEqual(row["reason"], expected)
+
+    def test_caller_and_page_use_the_recorded_owner_at_the_second_link(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 3
+            other = fixture.request(since=since)
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, session_id=other.identity.session_id, unit="builds"))
+            middle = fixture.request(since=since + 1)
+            middle = replace(middle, identity=replace(middle.identity, unit="queue"))
+            follower = fixture.request()
+            for request in (other, head, middle, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            saved = fixture.server.waiters
+            head_owner = admission_records.waiter_owner(saved[head.episode].row)
+            links = {
+                admission_records.waiter_owner(saved[middle.episode].row): saved[head.episode].row,
+                admission_records.waiter_owner(saved[follower.episode].row): saved[middle.episode].row,
+            }
+            admission_pass = gate.admission_pass
+
+            def chain_pass(inputs: admission_records.QueueInputs, now: float,
+                           policy: admission_records.AdmissionPolicy) -> gate.PassResult:
+                result = admission_pass(inputs, now, policy)
+                rows: list[gate.PassRow] = []
+                for row in result.rows:
+                    if row.owner == head_owner:
+                        row = replace(row, reason=admission_records.NeedsMemory(),
+                            decision=replace(row.decision, order_hold=admission_records.NoOrderHold()))
+                    elif (blocker := links.get(row.owner)) is not None:
+                        row = replace(row, reason=admission_records.BehindHead(
+                            blocker.get("unit", ""), blocker["since"], blocker.get("session_id", "")),
+                            decision=replace(row.decision, order_hold=admission_records.HeldBehindHead(blocker)))
+                    rows.append(row)
+                return replace(result, rows=tuple(rows))
+
+            with mock.patch.object(gate, "admission_pass", side_effect=chain_pass):
+                _ = fixture.run_pass()
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in reading.view.waiting],
+                             [request.owner.pid for request in (other, head, middle, follower)])
+            wait = saved[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for free memory"
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(wait)
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            self.assertEqual(row["reason"], expected)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
@@ -5574,7 +5695,7 @@ const refresh = createPageRefresh(tick);
                 self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
-        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or Mac"),
+        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
                               (target_availability.NotAllowed("creates a Linux install"), "natedev only"),
                               (target_availability.FitUnreadable("Mac state unreadable"), "natedev only"),
                               (target_availability.NoMacTarget(), "natedev only")):
@@ -5585,12 +5706,12 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
                                 (target_config.WRITES_TREE, "natedev only"),
-                                (target_config.MAC_ONLY, "Mac only"),
-                                (target_config.PinnedTarget("mac"), "Mac only"),
+                                (target_config.MAC_ONLY, "mac only"),
+                                (target_config.PinnedTarget("mac"), "mac only"),
                                 (target_config.PinnedTarget("natedev"), "natedev only")):
             with self.subTest(route=route), mock.patch.object(routes, "fit") as fit:
                 self.assertEqual(memory_feed.step_runs_on(route, routes, "nextest", "/fixture/hana", "hana").text(), expected)
-                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "Mac only")
+                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac only")
                 fit.assert_not_called()
         with mock.patch.object(routes, "fit", return_value=target_availability.Allowed("no block or claim recorded")):
             self.assertEqual(memory_feed.step_runs_on(target_config.ANY_ELIGIBLE_TARGET, routes, "nextest",
@@ -5600,8 +5721,8 @@ const refresh = createPageRefresh(tick);
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         reason = "it edits the merged checkout on natedev with mend and fmt, and the push goes from there"
         cases = (
-            (target_config.MAC_ONLY, "Mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("mac"), "Mac only", True, "build hold by research (hana) until released"),
+            (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
             (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
             (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
@@ -5627,7 +5748,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row.get("because"), because)
                     if mac_only:
                         self.assertEqual((row.get("runs_on"), row.get("mac_state")),
-                                         ("Mac only", "build hold by research (hana) until released"))
+                                         ("mac only", "build hold by research (hana) until released"))
                     else:
                         self.assertEqual(row.get("runs_on"), runs_on)
                         self.assertNotIn("mac_state", row)
@@ -5637,14 +5758,14 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
                               "mac_text": ""})
             self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
                              {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
     def macroute_page(self, *, local_reason: str = "") -> memory_feed.MemoryPage:
         """Build three rows from their recorded placement routes."""
@@ -5700,6 +5821,70 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row.get("mac_text"), "")
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
+    def test_wait_behind_the_head_agrees_with_the_caller(self) -> None:
+        gib = admission_records.GIB
+        for limited in (True, False):
+            with self.subTest(limited=limited), AdmissionFixture() as fixture:
+                if limited:
+                    config = fixture.root / "build_admission.conf"
+                    _ = config.write_text(config.read_text()
+                        + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
+                    _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
+                    fixture.allow_next_start()
+                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                else:
+                    _ = fixture.occupy_host()
+                    fixture.free(0)
+                    expected = "behind builds: test-affected, which waits for free memory"
+                head = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
+                head = replace(head, identity=replace(head.identity, unit="builds"))
+                follower = fixture.request(step="test-affected", need=gib)
+                head_wait, = fixture.connect(head).replies()
+                wait, = fixture.connect(follower).replies()
+                assert isinstance(head_wait, wire.Wait) and isinstance(wait, wire.Wait), (head_wait, wait)
+                view, = fixture.connect(wire.ViewRequest()).replies()
+                assert isinstance(view, wire.ViewReply)
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                      mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(wait)
+                row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                self.assertEqual(row["reason"], expected)
+                self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
+    def test_memory_blocker_after_a_granted_row_agrees_with_the_caller(self) -> None:
+        gib = admission_records.GIB
+        with AdmissionFixture() as fixture:
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            first = fixture.request(need=gib, since=now - 2)
+            head = fixture.request(need=18 * gib, since=now - 1)
+            head = replace(head, identity=replace(head.identity, unit="compiler"))
+            follower = fixture.request(need=gib)
+            for request in (first, head, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            fixture.free(15 * gib)
+            write_pressure_reading(fixture.root / "pressure")
+            with mock.patch.object(gate, "start_spacing_after", return_value=admission_records.NextStartAt(now)):
+                _ = fixture.run_pass()
+            self.assertIn(first.episode, fixture.server.reservations)
+            wait = fixture.server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            decoded = wire.parse_reply(wire.encode_reply(wait))
+            assert isinstance(decoded, wire.Wait)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(decoded)
+            expected = "behind compiler: nextest, which waits for free memory"
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            with self.subTest(display="Builds"):
+                self.assertEqual(row["reason"], expected)
+            with self.subTest(display="caller"):
+                self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
@@ -5732,7 +5917,7 @@ const refresh = createPageRefresh(tick);
                 page = memory_feed.reading()
             row, = page["waiters"]
             self.assertEqual(row["pid"], request.owner.pid)
-            self.assertEqual(row.get("runs_on"), "natedev or Mac")
+            self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
     def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
@@ -5989,7 +6174,7 @@ const refresh = createPageRefresh(tick);
             "",
             ""])
         self.assertEqual([row.get("runs_on") for row in page["waiters"]],
-                         ["natedev or Mac", "natedev only",
+                         ["natedev or mac", "natedev only",
                           "natedev only"])
 
     def test_head_room_rows_are_inside_the_queue_cap_and_add_up(self) -> None:
@@ -6207,7 +6392,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
-                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
+                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
     def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
@@ -6387,6 +6572,7 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(limits().mac.facts, "facts not sampled")
         _ = (self.root / "machine-facts.json").write_text(json.dumps(saved))
         shown = limits()
+        self.assertEqual(shown.words["mac"], "mac")
         self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
                          ("load 8.0/32", "link 3 ms · load 1.5/12", "no box running"))
         self.assertEqual(shown.mac.battery, {"percent": 85, "mains": True})
