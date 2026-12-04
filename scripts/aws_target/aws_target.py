@@ -41,7 +41,6 @@ from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
-from scripts.review_links import review_link
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
@@ -155,6 +154,8 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
     """Render the refused reads and the link to the console."""
+    # The verify offload tree imports this module without review_links.
+    from scripts.review_links import review_link
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
     host = review_link.link_host()
     port = conf.read('review_links').whole('server_port')
