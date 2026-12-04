@@ -5265,6 +5265,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("exit-after-batch-acceptance", "batch relay stopped after the recipient saved the receipt"),
             ("exit-before-batch-receipt", "batch relay stopped while the transcript write was pending"),
             ("director-dead-ready", "the group owner died before starting the frame"),
+            ("director-dead-ready-offline", "the original director process stopped before the retry"),
+            ("exit-dead-ready-offline", "the recipient went offline before the retry"),
             ("director-prefix-deadline", "deadline passed"),
             ("director-final-deadline", "deadline passed"),
         ):
@@ -5400,7 +5402,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 release = partial(send.release_director_batch, recipient)
                 with (mock.patch.object(send, "now", return_value=sent + timedelta(minutes=20)),
                       mock.patch.object(send, "run", side_effect=launch)):
-                    if fault == "director-dead-ready":
+                    if fault in ("director-dead-ready", "director-dead-ready-offline"):
                         stop_in_child(release, send, "mark_direct_relay_write", when="before")
                         reservation = review_hold.reserved_batch(key)
                         assert isinstance(reservation, review_hold.ReservedMessageBatch)
@@ -5442,6 +5444,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         else:
                             self.assertEqual(claims, {})
                     self.assertEqual(send.read_queue(queue), [])
+                    if fault == "director-dead-ready-offline":
+                        (self.root / "sessions" / f"{recipient}.json").unlink()
+                        read_start = process_start.process_start
+
+                        def process_started(pid: int) -> process_start.ProcessStart:
+                            return process_start.Gone() if pid == generation.pid else read_start(pid)
+
+                        with (mock.patch.object(process_start, "process_start", new=process_started),
+                              mock.patch.object(send, "run") as offline_relay):
+                            retried = release()
+                            self.assertEqual(retried.outcome, "queued", retried.detail)
+                            self.assertEqual(release().outcome, "skipped")
+                        offline_relay.assert_not_called()
+                        entry, = send.read_queue(queue)
+                        self.assertEqual(entry["to"], address)
+                        self.assertEqual(entry["key"], reservation.receipt)
+                        self.assertEqual(entry["text"].count(body), 1)
+                        self.assertEqual(accepted, [])
+                        return
                     if fault == "director-final-deadline":
                         self.assertEqual(release().outcome, "pending")
                     else:
@@ -5455,6 +5476,18 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 return
             if stopped:
                 with mock.patch.object(send, "run", side_effect=launch):
+                    if fault == "exit-dead-ready-offline":
+                        options = local_options(["--to", recipient, "--recipient-kind", "unit", "--key", fault,
+                            "--once-per-key", "--from", "fixture", "--text", "Continue where you stopped."])
+                        stop_in_child(lambda: send.send(options), send, "mark_direct_relay_write", when="before")
+                        pending, = send.pending_deliveries(send.read_key_states()[fault]).values()
+                        assert "postmaster" in pending
+                        self.assertEqual(pending["postmaster"]["stage"], "direct-relay-ready")
+                        (self.root / "sessions" / f"{recipient}.json").unlink()
+                        self.assertEqual(send.send(options).outcome, "pending", detail)
+                        self.assertEqual(send.read_queue(queue), [])
+                        self.assertEqual(accepted, [])
+                        return
                     if batch_fault:
                         with mock.patch.object(sessions, "transcript_locations",
                                                side_effect=transcript_locations):

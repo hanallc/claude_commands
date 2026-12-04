@@ -2253,7 +2253,8 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
 
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
-                     review_delivery: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
+                     review_delivery: bool = False,
+                     director_batch: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Advance only from the saved stage or a definite receipt."""
     state = states.get(key, {"last": {}})
     pending = pending_deliveries(state).get(recipient)
@@ -2267,7 +2268,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if _owner_released(reservation):
             if reservation["stage"] == "direct-relay" and pending.get("once_per_key"):
                 return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            if reservation["stage"] == "reserved" and pending.get("once_per_key"):
+            if pending.get("once_per_key") and (reservation["stage"] != "direct-relay-ready" or not director_batch):
                 state["once_delivery_interrupted"] = True
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()
@@ -6343,7 +6344,8 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
     return Result("pending", f"pause follow-up: {notice.detail}")
 
 
-def once_relay_status(key: str, *, require_readable: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
+def once_relay_status(key: str, *, require_readable: bool = False,
+                      director_batch: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
     with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
@@ -6355,7 +6357,7 @@ def once_relay_status(key: str, *, require_readable: bool = False) -> ClaimGrant
                 if key.startswith("producer-batch:"):
                     return BatchSubmissionUnconfirmed(CODEX_PANE_UNCONFIRMED)
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
-            prior = postmaster_claim(states, key, address)
+            prior = postmaster_claim(states, key, address, director_batch=director_batch)
             if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed)):
                 return prior
             if isinstance(prior, RepeatPending):
@@ -6950,7 +6952,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
             return RepeatAccepted(ONCE_ACCEPTED)
         if state.get("once_remote") or state.get("once_delivery_interrupted"):
             return RepeatPending("the earlier group delivery is unconfirmed")
-    return once_relay_status(batch.receipt, require_readable=True)
+    return once_relay_status(batch.receipt, require_readable=True, director_batch=True)
 
 
 def queue_director_batch(mailbox: ConversationRecipient, batch: review_hold.ReservedMessageBatch) -> Result:
