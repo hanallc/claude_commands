@@ -18451,7 +18451,33 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(b'<option value="fable" selected', changed.body)
             self.assertEqual(read.call_count, 2)
 
-    def test_accounts_refresh_keeps_model_choices_when_the_registry_is_empty_or_truncated(self) -> None:
+    def test_accounts_keeps_codex_alias_choices_and_saves_another_role(self) -> None:
+        registry, settings = self.role_model_registry_fixture()
+        settings = settings.replace("production=claude\n", "production=claude\nproduction.showrunner=codex\n")
+        settings = settings.replace("sol=high\nastra=high", "gpt-6.2-sol=high\ngpt-6.1-sol=high,ultra\nastra=high")
+        _ = registry.write_text(settings + "\n[production.codex]\nshowrunner=sol:ultra\n"
+                                + "[codex.families]\nsol=gpt-6.2-sol\n")
+        path = accounts_page.PAGE_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        base = (accounts_page.ROLE_MODEL_HEADINGS + "<!--role-model-cells:showrunners-->"
+                + "<!--role-model-cells:units-->" + accounts_page.ROLE_MODEL_CARD).encode()
+        rendered = accounts_page.AccountsRender(base, 0.5, 100)
+        run = ThreadingMock(return_value=0)
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts_page, "render_with_facts", return_value=rendered),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "builds_operator", return_value=True),
+              patch.object(set_model, "run", run)):
+            reply = self.request(path)
+            self.assertEqual(reply.status, 200)
+            self.assertIn(b'<option value="sol" selected data-efforts="high">', reply.body)
+            self.assertIn(b'<option value="ultra" selected>', reply.body)
+            status, body = self.post(path, "role=units&model=fable&effort=max", origin=origin)
+            self.assertEqual((status, json.loads(body)), (202, {"state": "started"}))
+            run.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            run.assert_called_once_with(accounts_page.ModelRole.UNITS, "fable", "max", progress=ANY)
+
+    def test_accounts_refresh_keeps_model_choices_when_the_registry_is_empty_or_lacks_assignments(self) -> None:
         registry, settings = self.role_model_registry_fixture()
         rendered = accounts_page.AccountsRender(b"<p data-page-facts>Accounts</p>", 0.5, 100)
         cache = serve.AccountsPageCache()
@@ -18462,11 +18488,11 @@ addEventListener('DOMContentLoaded', async () => {
             good_choices = cache.model_choices
             good_revision = cache.model_choices_revision
             self.assertEqual(good_choices[accounts_page.ModelRole.UNITS].model, "opus")
-            for bad_registry in ("", settings.split("[claude.agents]", 1)[0]):
+            for bad_registry in ("", settings[settings.index("[producer_defaults]"):]):
                 with self.subTest(registry_size=len(bad_registry)):
                     _ = registry.write_text(bad_registry)
                     before = read.call_count
-                    for _attempt in range(2):
+                    for _ in range(2):
                         cache.rendered_at = float("-inf")
                         _ = cache.get()
                         self.assertEqual(cache.model_choices, good_choices)

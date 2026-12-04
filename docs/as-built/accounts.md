@@ -980,8 +980,9 @@ The action checks the form origin and authenticates the operator through Tailsca
 It starts `set_model.run` in the console process.
 The console accepts one model change at a time and keeps its latest result in memory.
 It caches the model choices until the registry revision changes.
-If the registry cannot supply all role defaults and catalogs, the console keeps the last good choices.
-The console tries the registry read again on refresh.
+The launcher resolves model aliases.
+If the registry is empty or has no `[assignments]` section, the console keeps the last good choices.
+The console records the revision only after a successful read. A refresh retries a failed read.
 The model change reports each session result when it receives the result.
 The server reads one progress record after it reads the page cache.
 The server uses that record for the row bar and the Model changes card.
