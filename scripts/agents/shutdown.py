@@ -534,6 +534,13 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
         with suppress(ProcessLookupError):
             process_group.send_process_group(self.pid, signal.SIGKILL)
 
+    def _stop_and_reap(self) -> int:
+        try:
+            self._stop_group()
+        except OSError:
+            self.kill()
+        return super().wait()
+
     @override
     def kill(self) -> None:
         # Keep the leader's PID until group cleanup.
@@ -544,20 +551,22 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
     @override
     def wait(self, timeout: float | None = None) -> int:
         if self.returncode is None:
-            with process_group.watch_group_leader_exit(self) as wait_for_exit:
-                wait_for_exit(inf if timeout is None else max(0, timeout))
-            self._stop_group()
+            # Communicate has read the pipes before it waits for the leader.
+            with suppress(OSError):
+                with process_group.watch_group_leader_exit(self) as wait_for_exit:
+                    wait_for_exit(inf if timeout is None else max(0, timeout))
+            return self._stop_and_reap()
         return super().wait()
 
     def close(self) -> None:
         try:
             if self.returncode is None:
-                self._stop_group()
-                _ = super().wait()
+                _ = self._stop_and_reap()
         finally:
             for stream in (self.stdin, self.stdout, self.stderr):
                 if stream is not None:
-                    stream.close()
+                    with suppress(OSError):
+                        stream.close()
 
 
 def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
@@ -603,7 +612,8 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
         child.kill()
         raise
     finally:
-        child.close()
+        with suppress(OSError):
+            child.close()
 
 
 def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,

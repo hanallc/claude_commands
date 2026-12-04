@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -337,25 +338,30 @@ class StudioRoleOrderTests(StaffTestCase):
                    + f"os.write(1, {report!r})\n"
                    + "signal.pause()\n")
         launch = shutdown.StudioOrderSSH
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as lifeline, os.fdopen(write_fd, "wb") as helper_end:
-            def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
-                          start_new_session: bool) -> subprocess.Popen[bytes]:
-                self.assertEqual(command[0], "ssh")
-                child = launch([sys.executable, "-c", program, str(write_fd)], stdin=stdin, stdout=stdout,
-                               stderr=stderr, start_new_session=start_new_session, pass_fds=(write_fd,))
-                helper_end.close()
-                return child
+        for watch_error in (False, True):
+            read_fd, write_fd = os.pipe()
+            with (self.subTest(watch_error=watch_error),
+                  os.fdopen(read_fd, "rb") as lifeline, os.fdopen(write_fd, "wb") as helper_end):
+                def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
+                              start_new_session: bool) -> subprocess.Popen[bytes]:
+                    self.assertEqual(command[0], "ssh")
+                    child = launch([sys.executable, "-c", program, str(write_fd)], stdin=stdin, stdout=stdout,
+                                   stderr=stderr, start_new_session=start_new_session, pass_fds=(write_fd,))
+                    helper_end.close()
+                    return child
 
-            with (patch.object(staff, "is_owner", return_value=False),
-                  patch.object(shutdown, "other_machine", return_value="natedev"),
-                  patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
-                result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-            self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
-            with selectors.DefaultSelector() as selector:
-                _ = selector.register(lifeline, selectors.EVENT_READ)
-                self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
-                self.assertEqual(lifeline.read(1), b"")
+                exit_watch = (patch.object(process_group, "watch_group_leader_exit",
+                                           side_effect=OSError(errno.EMFILE, "Too many open files"))
+                              if watch_error else nullcontext())
+                with (patch.object(staff, "is_owner", return_value=False),
+                      patch.object(shutdown, "other_machine", return_value="natedev"),
+                      patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh), exit_watch):
+                    result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+                self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
+                with selectors.DefaultSelector() as selector:
+                    _ = selector.register(lifeline, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
+                    self.assertEqual(lifeline.read(1), b"")
 
     def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
         for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
