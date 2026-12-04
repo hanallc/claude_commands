@@ -335,6 +335,13 @@ class NoUnreadUpdate(StrEnum):
     ABSENT = ""
 
 
+@dataclass(frozen=True)
+class QuestionAskOrParkChange(ItemChange):
+    """An ask or park and the Question update that preceded it."""
+
+    seen_update: UnreadUpdate | NoUnreadUpdate
+
+
 class ReadCurrentUpdate(StrEnum):
     CURRENT = "current update"
 
@@ -2734,6 +2741,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
     if line.startswith("- {"):
         fields = _json_fields(cast(object, json.loads(line[2:])))
         time, source = fields.pop("time"), fields.pop("source")
+        has_seen_update = "seen_update" in fields
+        seen_update = fields.pop("seen_update", "")
         if not isinstance(time, str) or not isinstance(source, str):
             raise ListError("invalid log time or source")
         content: LogContent
@@ -2742,7 +2751,7 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_tag_note(note)
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
-            case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
+            case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2 and not has_seen_update:
                 return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
@@ -2821,7 +2830,13 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_page_activity(_json_fields(receipt), source, receipt=True)
             case _:
                 raise ListError("invalid List log entry")
-        return ItemChange(_required_time(time), content, source)
+        moment = _required_time(time)
+        if has_seen_update:
+            if not isinstance(seen_update, str) or not re.fullmatch(r"(?:[a-f0-9]{64})?", seen_update):
+                raise ListError("invalid Question update before an ask or park")
+            return QuestionAskOrParkChange(moment, content, source,
+                                            UnreadUpdate(seen_update) if seen_update else NoUnreadUpdate.ABSENT)
+        return ItemChange(moment, content, source)
     if not line.startswith("- "):
         raise ListError("invalid log line")
     dated, source = line[2:].rsplit(" — ", 1)
@@ -2976,6 +2991,13 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
         return _read_schedule(raw, lambda: schedule.run_allowance if isinstance(schedule, ScheduledSeries) else legacy_allowance())
 
     changes = tuple(_read_log_line(line.removesuffix("\r"), number, read_log_schedule) for line in log_lines)
+    for index, entry in enumerate(changes):
+        if isinstance(entry, QuestionAskOrParkChange) and not _ask_or_park_change(changes, index):
+            raise ListError("only a Question ask or park can record a previous update")
+        if isinstance(entry.what, MarkedReadKeepingUpdates):
+            first = entry.what.first_unseen
+            if not (0 <= first < index and _ask_or_park_change(changes, first)):
+                raise ListError("a kept Question update must point to an earlier ask or park")
     tags = (_read_tags(cast(object, json.loads(fields["tags"]))) if "tags" in fields
             else next((event.tags for change in reversed(changes) if isinstance(event := change.what, TagsChanged)), ()))
     closed, closing_words = time_value(fields["closed"]), fields["closing_words"]
@@ -3064,6 +3086,9 @@ def _stored_log_line(entry: ItemChange) -> str:
     fields = _log_content(entry.what)
     if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
+    if isinstance(entry, QuestionAskOrParkChange):
+        seen = entry.seen_update
+        fields["seen_update"] = seen.fingerprint if isinstance(seen, UnreadUpdate) else seen.value
     return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
                               ensure_ascii=False)
 
@@ -5274,6 +5299,14 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         with (_assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
             if not entries:
                 return UnchangedEdit(item)
+            if isinstance(item.question_kind, QuestionItemKind):
+                new_log = tuple(entries)
+                ask_or_park = [index for index in range(len(new_log)) if _ask_or_park_change(new_log, index)]
+                if ask_or_park:
+                    seen_update = unread_update(item)
+                    for index in ask_or_park:
+                        entry = entries[index]
+                        entries[index] = QuestionAskOrParkChange(entry.time, entry.what, entry.source, seen_update)
             changed = replace(changed, log=(*changed.log, *entries),
                               unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
                               else changed.unread_since)
@@ -7842,14 +7875,23 @@ def _staff_field_update(event: LogContent, source: str) -> bool:
                 and source.split(maxsplit=1)[:1] != ["nate"] and not event.fields.keys() <= {"state"}))
 
 
+def _indexed_update_log(item: ListItem, linked_changes: frozenset[str], *,
+                        include_question_field_updates: bool = False) -> Iterator[tuple[int, int, ItemChange]]:
+    ignore_field_updates = not include_question_field_updates and _is_question_type(item)
+    positions = tuple(index for index, entry in enumerate(item.log) if not isinstance(entry.what, TagsChanged)
+                      and not (ignore_field_updates and _staff_field_update(entry.what, entry.source))
+                      and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
+    log = tuple(item.log[position] for position in positions)
+    for index, entry in enumerate(log):
+        if not (_own_page_entry(entry) or _is_tell_move(log, index)):
+            yield positions[index], index, entry
+
+
 def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES, *,
                 include_question_field_updates: bool = False) -> list[tuple[int, str, str | dict[str, object], str]]:
-    ignore_field_updates = not include_question_field_updates and _is_question_type(item)
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
-                and not (ignore_field_updates and _staff_field_update(entry.what, entry.source))
-                and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
-    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
-            if not (_own_page_entry(entry) or _is_tell_move(log, index))]
+    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source)
+            for _, index, entry in _indexed_update_log(item, linked_changes,
+                                                       include_question_field_updates=include_question_field_updates)]
 
 
 def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
@@ -7863,11 +7905,7 @@ def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
     since = item.unread_at
     if not isinstance(since, datetime):
         return NoUnreadUpdate.ABSENT
-    return _unread_fingerprint(since, json.dumps(_update_log(item), ensure_ascii=False))
-
-
-def _unread_fingerprint(since: datetime, log_json: str) -> UnreadUpdate:
-    text = f'[{json.dumps(since.isoformat())}, {log_json}]'
+    text = json.dumps((since.isoformat(), _update_log(item)), ensure_ascii=False)
     return UnreadUpdate(hashlib.sha256(text.encode()).hexdigest())
 
 
@@ -7891,24 +7929,36 @@ def _ask_or_park_change(log: tuple[ItemChange, ...], index: int) -> bool:
     return False
 
 
-def question_read_update_fingerprint(item: ListItem, linked_changes: frozenset[str], all_updates: str) -> str:
-    """Identify the updates that Studio must show before Mark read."""
-    log = tuple(entry for index, entry in enumerate(item.log) if not _ask_or_park_change(item.log, index))
-    return all_updates if len(log) == len(item.log) else question_update_fingerprint(replace(item, log=log), linked_changes)
+def _question_ask_or_park_updates(item: ListItem) -> Iterator[tuple[int, UnreadUpdate | NoUnreadUpdate]]:
+    for position, _, entry in reversed(tuple(_indexed_update_log(item, _NO_LINKED_CHANGES))):
+        if not isinstance(entry, QuestionAskOrParkChange):
+            break
+        yield position, entry.seen_update
 
 
-def question_read_kept_updates(item: ListItem) -> bool:
-    """Check for updates that a Question read kept unread."""
+def question_read_updates(item: ListItem) -> tuple[UnreadUpdate | NoUnreadUpdate, ...]:
+    """Give Studio the update fingerprints the server accepts for Mark read."""
+    return tuple(dict.fromkeys((unread_update(item), *(seen for _, seen in _question_ask_or_park_updates(item)))))
+
+
+def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) -> Iterator[ItemChange]:
+    for index in range(end - 1, start - 1, -1):
+        if _ask_or_park_change(log, index):
+            yield log[index]
+
+
+def question_read_kept_changes(item: ListItem) -> tuple[ItemChange, ...]:
+    """Find the asks and parks that a Question read kept unread."""
     if item.question_kind is NoQuestionItem.ORDINARY or not isinstance(item.unread_since, datetime):
-        return False
-    for change in reversed(item.log):
-        event = change.what
+        return ()
+    for index in range(len(item.log) - 1, -1, -1):
+        event = item.log[index].what
         if isinstance(event, MarkedReadKeepingUpdates):
-            return True
+            return tuple(_kept_question_changes(item.log, event.first_unseen, index))
         if (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
                 or isinstance(event, FieldChange) and event.action == "Closed"):
             break
-    return False
+    return ()
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
@@ -7923,9 +7973,7 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
         change = item.log[index]
         content = change.what
         if question and isinstance(content, MarkedReadKeepingUpdates):
-            for kept in range(index - 1, content.first_unseen - 1, -1):
-                if _ask_or_park_change(item.log, kept):
-                    yield item.log[kept]
+            yield from _kept_question_changes(item.log, content.first_unseen, index)
             return
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, FieldChange) and content.action == "Closed"):
@@ -7978,47 +8026,13 @@ NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again.
 QUESTION_CHANGED_REFUSAL = "The question changed. Read it, then press Mark read again."
 
 
-def _matches_seen_question_update(item: ListItem, end: int, seen: UnreadUpdate) -> bool:
-    """Check a log prefix with the unread times it could have had."""
-    prefix = replace(item, log=item.log[:end], unread_since=NoTimestamp.UNSET)
-    log_json = json.dumps(_update_log(prefix), ensure_ascii=False)
-    times = dict.fromkeys((item.unread_at, *(entry.time for entry in reversed(prefix.log)), item.opened))
-    return any(isinstance(stamp, datetime) and _unread_fingerprint(stamp, log_json) == seen for stamp in times)
-
-
 def _question_read_after_update(item: ListItem, seen: UnreadUpdate | NoUnreadUpdate) -> MarkedReadKeepingUpdates:
-    """Find the changes after the form opened, in log order."""
-    first_unseen = len(item.log)
-    new_answer = False
-    other_change = False
-    matched = False
-    for index in range(len(item.log) - 1, -1, -1):
-        change = item.log[index]
-        event = change.what
-        if isinstance(event, MarkedRead) or event == "Marked read":
-            matched = seen is NoUnreadUpdate.ABSENT and not isinstance(event, MarkedReadKeepingUpdates)
-            break
-        if (seen is NoUnreadUpdate.ABSENT and isinstance(event, FieldChange)
-                and (event.action == "Added" or event.fields.get("state") == ItemState.WORKING)
-                and not any(_unread_question_replies(replace(item, log=item.log[:index + 1])))):
-            matched = True
-            break
-        if (isinstance(event, TagsChanged) or _own_page_entry(change) or _staff_field_update(event, change.source)
-                or _is_tell_move(item.log, index)):
-            continue
-        first_unseen = index
-        if isinstance(event, (QuestionAnswered, ReturnedAnswer)):
-            new_answer = True
-        elif not _ask_or_park_change(item.log, index):
-            other_change = True
-        if isinstance(seen, UnreadUpdate) and _matches_seen_question_update(item, index, seen):
-            matched = True
-            break
-    if matched and new_answer:
-        raise ListError(NEW_ANSWER_REFUSAL)
-    if matched and not other_change and first_unseen < len(item.log):
+    """Keep the asks and parks that followed the signed Question update."""
+    first_unseen = min((position for position, update in _question_ask_or_park_updates(item) if update == seen),
+                       default=len(item.log))
+    if first_unseen < len(item.log):
         return MarkedReadKeepingUpdates(first_unseen)
-    raise ListError(QUESTION_CHANGED_REFUSAL)
+    raise ListError(NEW_ANSWER_REFUSAL if unread_answer_ids(item) else QUESTION_CHANGED_REFUSAL)
 
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
@@ -8164,7 +8178,8 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
     The same write saves a notice that asks the item's producer for the next step, as Mark read does.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        _open(item)
+        if item.state is ItemState.CLOSED and ask_id not in _kept_question_ask_ids(item):
+            _open(item)
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError("This ask is no longer open.")
         ask = _item_ask(item, ask_id)
@@ -8344,14 +8359,18 @@ def has_open_followup(item: ListItem) -> bool:
                                  and entry.what.followup and entry.what.question_id in pending for entry in item.log)
 
 
-def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks that nate can answer: the item is open and the ask's target has a staff row.
+def _kept_question_ask_ids(item: ListItem) -> frozenset[str]:
+    return frozenset(change.what.ask.ask_id for change in question_read_kept_changes(item)
+                     if isinstance(change.what, AskOpened))
 
-    The page shows only these asks, so only these asks keep an item waiting for nate.
-    """
-    if item.state == ItemState.CLOSED:
-        return ()
-    return tuple(ask for ask in open_asks(item) if members.by_id(ask.target) is not None)
+
+def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
+    """Find the open asks with a staff target that nate can answer."""
+    asks = open_asks(item)
+    if asks and item.state is ItemState.CLOSED:
+        kept = _kept_question_ask_ids(item)
+        asks = tuple(ask for ask in asks if ask.ask_id in kept)
+    return tuple(ask for ask in asks if members.by_id(ask.target) is not None)
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

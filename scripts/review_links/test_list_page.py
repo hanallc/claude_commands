@@ -4009,6 +4009,37 @@ window.fetch=()=>new Promise(resolve=>{
  check(words.value==='' && posts===2,'A confirmed save clears the submitted words.');
 """)
 
+        with self.subTest(change="Go ask after the read form opens"):
+            item = self.answered_list_question()
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "#show=answered")
+                self.studio_review_check(f"await openRow(row({item.number}));")
+                ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id,
+                                       what="Run the gate.", why="The layout fits.", config=False,
+                                       requester=MORTY.id, source=MORTY.name)
+                self.studio_review_check(r"""
+ const item=()=>row(ITEM_NUMBER);
+ const detail=()=>recordDetails(item());
+ detail().querySelector('[value="read"]').click();
+ await until(()=>item()?.dataset.state==='Closed');
+ const updates=detail().querySelector('[data-kept-question-updates]');
+ check(recordIsOpen(item()) && !item().hidden && item().dataset.unread==='true',
+       'The Closed Question stays open with news.');
+ check(updates?.querySelector('summary')?.textContent.includes('New updates'),'The Closed Question offers Show.');
+ updates?.querySelector('summary').click();
+ const go=updates?.querySelector('[data-go-form] button');
+ check(updates?.open && go?.textContent==='Go' && !go.disabled,'Show reveals the open Go.');
+""".replace("ITEM_NUMBER", str(item.number)))
+            root = self.root / "reviews"
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page=studio_page.PAGE_PATH)
+            go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertIs(saved.state, the_list.ItemState.CLOSED)
+            self.assertEqual(saved.asks[0].go_id, go_id)
+            self.assertFalse(any(update.startswith(f"{MORTY.id}/{item.id}/")
+                                 for update in list_page.waiting_updates(console.NewsRequest(root))))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_need_you_total_counts_the_question_chips(self) -> None:
         _ = self.studio_team_question()
@@ -4186,17 +4217,20 @@ window.fetch=()=>new Promise(resolve=>{
                         _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
                         self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.WORKING)
 
-        with self.subTest(change="park after a read Answered form opens"):
-            _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
-            current = the_list.load(row.keeper, identity)
-            self.assertFalse(list_page.waiting_updates(news))
-            shown = self.rendered_list_read(current, status)
-            _ = the_list.park(row.keeper, identity, the_list.ParkUntilDelivered.DELIVERED, source=MORTY.name)
-            _ = list_page.submit(status.root, urlencode(shown), status)
-            read = the_list.load(row.keeper, identity)
-            self.assertIs(read.state, the_list.ItemState.WORKING)
-            self.assertIs(read.parked_until, the_list.ParkUntilDelivered.DELIVERED)
-            self.assertEqual(list_page.waiting_updates(news), {f"{row.keeper}/{identity}/{NOW.isoformat()}"})
+        for set_type in (False, True):
+            with self.subTest(change="park after a read Answered form opens", set_type=set_type):
+                _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
+                if set_type:
+                    _ = the_list.update(row.keeper, identity, {"item_type": the_list.ItemType.QUESTION}, source="nate")
+                current = the_list.load(row.keeper, identity)
+                self.assertFalse(list_page.waiting_updates(news))
+                shown = self.rendered_list_read(current, status)
+                _ = the_list.park(row.keeper, identity, the_list.ParkUntilDelivered.DELIVERED, source=MORTY.name)
+                _ = list_page.submit(status.root, urlencode(shown), status)
+                read = the_list.load(row.keeper, identity)
+                self.assertIs(read.state, the_list.ItemState.WORKING)
+                self.assertIs(read.parked_until, the_list.ParkUntilDelivered.DELIVERED)
+                self.assertEqual(list_page.waiting_updates(news), {f"{row.keeper}/{identity}/{NOW.isoformat()}"})
 
         _ = path.write_text(working)
 
@@ -4360,7 +4394,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.browser_studio_filed_reply("stale read")
 
         with self.subTest(change="updated title"):
-            item = self.answered_list_question()
+            item = self.read_answered_list_question()
             with self.studio_review_server() as origin:
                 self.open_studio_review_fixture(origin, "#show=answered")
                 self.studio_review_check(f"await openRow(row({item.number}));")
@@ -4388,6 +4422,67 @@ window.fetch=()=>new Promise(resolve=>{
  await until(()=>row(ITEM_NUMBER)?.dataset.state==='Closed');
  check(row(ITEM_NUMBER)?.dataset.unread==='true','The park stays unread.');
 """.replace("ITEM_NUMBER", str(item.number)))
+
+        with self.subTest(change="producer status and then a park"):
+            item = self.answered_list_question()
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "#show=answered")
+                self.studio_review_check(f"await openRow(row({item.number}));")
+                _ = the_list.update(MORTY.id, item.id, {"latest_status": "The narrow layout fits."}, source=MORTY.name)
+                _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source=MORTY.name)
+                self.studio_review_check(r"""
+ const item=()=>row(ITEM_NUMBER);
+ const detail=()=>recordDetails(item());
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>detail().querySelector('[data-studio-question-update]'));
+ const read=detail().querySelector('[value="read"]');
+ check(!read.disabled,'The producer status and park keep Mark read enabled.');
+ if(read.disabled) return failures;
+ read.click();
+ await until(()=>item()?.dataset.state==='Closed');
+ check(item().dataset.unread==='true','The park stays unread after Mark read.');
+""".replace("ITEM_NUMBER", str(item.number)))
+
+        with self.subTest(change="another reply on a Closed Question"):
+            key = "question/closed-form"
+            prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+                list_exchange.Direction.QUESTION_TO_NATE, "Which width fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+                list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+            members = staff.snapshot()
+            with the_list.lock_exchange_source(key) as source:
+                row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                              owner=OWNER.id, members=members)
+            identity = f"L{row.number}"
+            _ = the_list.close(row.keeper, identity, "The width fits.", source=OWNER.name,
+                               assigned_to=the_list.ListCloseCaller(OWNER, False))
+            key = "submission/question/closed-form"
+            first = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Will it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+                list_exchange.ExchangeAnswer("It fits a phone.", NOW, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(key) as source:
+                _ = the_list.file_exchanges(source, (first,), first.question, linked=row, owner=OWNER.id, members=members)
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "#show=answered")
+                self.studio_review_check(f"await openRow(row({row.number}));")
+                second = replace(first, exchange_id="followup:2", question="Will it fit a tablet?",
+                    answer=list_exchange.ExchangeAnswer("It fits a tablet.", NOW, list_exchange.AnswerRead.UNREAD))
+                with the_list.lock_exchange_source(key) as source:
+                    _ = the_list.file_exchanges(source, (first, second), first.question, linked=row, owner=OWNER.id,
+                                                members=members)
+                self.studio_review_check(r"""
+ const item=()=>row(ITEM_NUMBER);
+ const detail=()=>recordDetails(item());
+ const read=()=>detail().querySelector('[value="read"]');
+ const show=()=>detail().querySelector('[data-studio-question-update] button');
+ read().click();
+ await until(show);
+ check(item().dataset.state==='Closed','The refused read keeps the Closed state.');
+ show().click();
+ check(detail().textContent.includes('It fits a tablet.') && !read()?.disabled,'Show refreshes the Closed read form.');
+ read().click();
+ await until(()=>item()?.dataset.unreadAnswer==='false');
+""".replace("ITEM_NUMBER", str(row.number)))
+            self.assertFalse(the_list.unread_answer_ids(the_list.load(row.keeper, identity)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_the_update_before_asking_a_followup(self) -> None:
@@ -9771,30 +9866,51 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 _ = list_page.submit(root, urlencode({**shown, "words": words}), status)
             self.assertEqual(the_list.load(MORTY.id, question.id), current)
 
-            shown = self.rendered_list_read(current, status)
+            fresh = self.rendered_list_read(current, status)
             parked_at = NOW + timedelta(minutes=1)
             with patch.object(the_list, "now", return_value=parked_at):
                 _ = the_list.park(MORTY.id, question.id, NOW + timedelta(days=1), source=MORTY.name)
-            _ = list_page.submit(root, urlencode({**shown, "words": words}), status)
+            parked = the_list.load(MORTY.id, question.id)
+            with self.assertRaisesRegex(the_list.ListError,
+                                        r"^A new answer arrived\. Read it, then press Mark read again\.$"):
+                _ = list_page.submit(root, urlencode({**shown, "words": words}), status)
+            self.assertEqual(the_list.load(MORTY.id, question.id), parked)
+            _ = list_page.submit(root, urlencode({**fresh, "words": words}), status)
             read = the_list.load(MORTY.id, question.id)
             self.assertIs(read.state, the_list.ItemState.CLOSED)
             self.assertFalse(the_list.unread_answer_ids(read))
-            self.assertEqual(the_list.feedback_requests(read)[shown["request"]].words, words)
+            self.assertEqual(the_list.feedback_requests(read)[fresh["request"]].words, words)
             self.assertEqual(list_page.waiting_updates(news),
                              previous | {f"{MORTY.id}/{question.id}/{parked_at.isoformat()}"})
             self.assertEqual(list_page.saved_action_state(MORTY.id, question.id, status=status)["unread"], "true")
 
         with self.subTest(change="unattributed update"):
-            key = "submission/question/updated-title"
-            reply = replace(exchange, source_key=key)
+            question = self.read_answered_list_question()
+            shown = self.rendered_list_read(question, status)
+            current = the_list.update(MORTY.id, question.id, {"title": "Check the narrow layout"}, source="nate")
+            with self.assertRaisesRegex(the_list.ListError,
+                                        r"^The question changed\. Read it, then press Mark read again\.$"):
+                _ = list_page.submit(root, urlencode({**shown, "words": "Please check both layouts."}), status)
+            self.assertEqual(the_list.load(MORTY.id, question.id), current)
+
+        with self.subTest(change="another tab reads the first reply"):
+            key = "submission/question/read-in-another-tab"
+            first = replace(exchange, source_key=key)
             with the_list.lock_exchange_source(key) as source:
-                row = the_list.file_exchanges(source, (reply,), reply.question, linked=the_list.NextNumber.AVAILABLE,
+                row = the_list.file_exchanges(source, (first,), first.question, linked=the_list.NextNumber.AVAILABLE,
                                               owner=OWNER.id, members=staff.snapshot())
             question = the_list.load(row.keeper, f"L{row.number}")
             shown = self.rendered_list_read(question, status)
-            current = the_list.update(row.keeper, question.id, {"title": "Check the narrow layout"}, source="nate")
+            other_tab = self.rendered_list_read(question, status)
+            _ = list_page.submit(root, urlencode(other_tab), status)
+            second = replace(first, exchange_id="followup:2", question="Will it fit a tablet?",
+                answer=list_exchange.ExchangeAnswer("The labels fit on a tablet.", NOW, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(key) as source:
+                _ = the_list.file_exchanges(source, (first, second), first.question, linked=row,
+                                            owner=OWNER.id, members=staff.snapshot())
+            current = the_list.load(row.keeper, question.id)
             with self.assertRaisesRegex(the_list.ListError,
-                                        r"^The question changed\. Read it, then press Mark read again\.$"):
+                                        r"^A new answer arrived\. Read it, then press Mark read again\.$"):
                 _ = list_page.submit(root, urlencode({**shown, "words": "Please check both layouts."}), status)
             self.assertEqual(the_list.load(row.keeper, question.id), current)
 

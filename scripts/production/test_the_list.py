@@ -5401,6 +5401,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("missing review keys", {"action": "Linked reviews", "keys": []}),
             ("invalid review key", {"action": "Unlinked reviews", "keys": [""]}),
             ("unknown Evidence copy", {"action": "Removed Evidence copy", "copy": "another copy"}),
+            ("kept update past the log", {"action": "Marked read", "first_unseen": 9999}),
+            ("kept update points to Added", {"action": "Marked read", "first_unseen": 0}),
+            ("fingerprint on another change", {"note": "A note.", "seen_update": ""}),
+            ("invalid update fingerprint", {"action": "Unparked", "seen_update": "bad id"}),
         )
         for label, entry in cases:
             with self.subTest(label=label):

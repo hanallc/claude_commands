@@ -1743,6 +1743,21 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, 'action': 'read', 'words': '', 'until': ''}
 
+    def read_answered_list_question(self) -> the_list.ListItem:
+        key = "submission/question/read-answer"
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+        pending = replace(reply, exchange_id="followup:2", question="Will it fit a phone?",
+                          answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (reply, pending), reply.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+        return the_list.load(row.keeper, identity)
+
     def ask_first_linked_change_question(self) -> None:
         self.check_studio_linked_changes(r"""
  await openRow(row(1));

@@ -399,7 +399,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
                 updates.add(f"{entry.key}/{moment.isoformat()}")
         elif (isinstance(item.unread_since, datetime)
               and (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
-                   and (not parked_for_delivery(item) or replies) or the_list.question_read_kept_updates(item))):
+                   and (not parked_for_delivery(item) or replies) or the_list.question_read_kept_changes(item))):
             updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
         if changes and item.state is not the_list.ItemState.CLOSED:
             for key, answer in item_changes(entry, changes).unread_answers().items():
@@ -2653,6 +2653,17 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     links = ListLinks.loaded(entry.keeper) if links is None else links
     can_read = the_list.question_can_mark_read(item, unread_answers)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
+    kept = the_list.question_read_kept_changes(item)
+    if kept:
+        asks = {ask.ask_id for ask in the_list.answerable_asks(item, names.members)}
+        rows = ''.join(log_entry_html(change, index, today, names,
+                                      change.what.fields if isinstance(change.what, the_list.FieldChange) else {},
+                                      "", entry.keeper)
+                       for index, change in enumerate(kept)
+                       if not (isinstance(change.what, the_list.AskOpened) and change.what.ask.ask_id in asks))
+        sections += ('<details data-kept-question-updates><summary>New updates · Show</summary>'
+                     + ask_boxes(entry, secret, names) + (f'<ol class="list-log">{rows}</ol>' if rows else '')
+                     + '</details>')
     if can_read:
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
             entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
@@ -2820,9 +2831,12 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["report"] = item.report.kind.value
     if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
         attributes["question-item"] = question_kind.value
-        updates = the_list.question_update_fingerprint(item, change_keys)
-        attributes["question-update"] = updates
-        attributes["question-read-update"] = the_list.question_read_update_fingerprint(item, change_keys, updates)
+        attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
+        attributes["question-read-updates"] = json.dumps([
+            seen.fingerprint if isinstance(seen, the_list.UnreadUpdate) else seen.value
+            for seen in the_list.question_read_updates(item)])
+        if item.state is the_list.ItemState.CLOSED and the_list.question_read_kept_changes(item):
+            attributes["question-kept-updates"] = "true"
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
@@ -3025,6 +3039,7 @@ class SavedActionState(TypedDict):
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
+    question_kept_updates: NotRequired[bool]
     state_time_html: NotRequired[str]
     remove_request_saved: NotRequired[bool]
     scheduled_note: NotRequired[str]
@@ -3144,7 +3159,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     if report or include_detail:
         saved["next_step_html"] = progress.next_step_html()
         saved["next_step_sort"] = progress.next_step.casefold()
-    read_closed = read_closed_detail and saved.get("detail_closed", False)
+    kept = bool(saved.get("detail_closed") and the_list.question_read_kept_changes(item))
+    read_closed = (read_closed_detail or kept) and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
     if (has_detail and review_detail_keys(item)) or (read_closed and report):
         try:
@@ -3154,8 +3170,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = review_records
     if read_closed:
-        saved["detail_html"] = closed_detail(ListRecord(owner, item), local_today, form_secret(reading.root),
-                                             names, unread_answers, progress, reviews=reviews)
+        secret = form_secret(reading.root)
+        body = closed_detail(ListRecord(owner, item), local_today, secret, names, unread_answers, progress, reviews=reviews)
+        saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret),
+                     question_kept_updates=kept)
     if has_detail:
         secret = form_secret(reading.root)
         entry = ListRecord(owner, item)
@@ -4229,10 +4247,10 @@ def owner_displays(names: staff_names.StaffNames) -> Callable[[the_list.ItemOwne
 
 
 def closed_entries(snapshot: list[ListRecord]) -> list[ListRecord]:
-    """Find the Closed items. A closed question stays open until nate reads its answer."""
+    """Find the Closed items with no Question updates to show."""
     return [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
             and not (isinstance(entry.item.native_question, the_list.NativeQuestionItem)
-                     and the_list.unread_answer_ids(entry.item))]
+                     and (the_list.unread_answer_ids(entry.item) or the_list.question_read_kept_changes(entry.item)))]
 
 
 def closed_search_text(entry: ListRecord,
@@ -4398,7 +4416,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         asked_after_park = parked and the_list.asked_after_park(entry.item)
         chip = list_chip(entry.item.state, parked=parked and not asked_after_park,
-                         unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
+                         unread_answer=(bool(unread_answers) or change_unread is not None
+                                        or entry.item.state is the_list.ItemState.CLOSED
+                                        and bool(the_list.question_read_kept_changes(entry.item))), open_ask=open_ask,
                          question=is_question(entry.item), open_followup=the_list.has_open_followup(entry.item),
                          marks=entry.item.marks)
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
@@ -5997,7 +6017,7 @@ const chipFor=data=>{
 const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
 const isQuestion=data=>data.itemType===questionType || data.questionItem!==undefined;
 function questionChipFor(data,parked,unreadAnswer){
- if(data.state==='Closed') return unreadAnswer ? 'answered' : 'closed';
+ if(data.state==='Closed') return unreadAnswer || data.questionKeptUpdates==='true' ? 'answered' : 'closed';
  if(data.openFollowup==='true' && !parked) return 'answering';
  if(unreadAnswer || itemMarks(data).includes('New answer') ||
     data.state==='Answered' || data.state==='Delivered') return 'answered';
@@ -6770,7 +6790,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','openFollowup','questionUpdate','questionReadUpdate']){
+        'waitingForAnswer','openAsk','openFollowup','questionUpdate','questionReadUpdates','questionKeptUpdates']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
@@ -6874,7 +6894,8 @@ function restoreLinkedChanges(scope,opened){
   card.querySelector('details').open=opened.has(card.dataset.studioChange);
 }
 function isActiveStudioQuestion(item){
- return item?.hasAttribute('data-question-item') && item.dataset.state!=='Closed';
+ return item?.hasAttribute('data-question-item') &&
+  (item.dataset.state!=='Closed' || questionNeedsRead(item.dataset));
 }
 function hasStudioQuestionUpdate(item,next){
  if(!isActiveStudioQuestion(item) || !isActiveStudioQuestion(next) || next.dataset.unread!=='true') return false;
@@ -6887,8 +6908,11 @@ function studioQuestionUpdateIsPending(item){
   pending.revision===item.dataset.detailRevision;
 }
 function studioQuestionReadNeedsUpdate(item){
- return studioQuestionUpdateIsPending(item) &&
-  item.dataset.questionReadUpdate!==pendingStudioQuestionUpdate.latest.dataset.questionReadUpdate;
+ if(!studioQuestionUpdateIsPending(item)) return false;
+ const form=recordDetails(item).querySelector('[data-feedback-form]');
+ const signed=form?.elements.request.value.match(/^[a-f0-9]{32}([a-f0-9]{64})?/);
+ const accepted=JSON.parse(pendingStudioQuestionUpdate.latest.dataset.questionReadUpdates ?? '[]');
+ return !signed || !accepted.includes(signed[1] ?? '');
 }
 function clearStudioQuestionUpdate(item){
  if(pendingStudioQuestionUpdate?.item!==item) return;
@@ -7666,9 +7690,14 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
+   if(typeof result.question_kept_updates==='boolean')
+    item.dataset.questionKeptUpdates=String(result.question_kept_updates);
    if(confirmed.state==='Closed'){
-    closedKeys.add(key);
-    if(!metadataOnly) view.closeCard(key);
+    if(result.question_kept_updates) closedKeys.delete(key);
+    else{
+     closedKeys.add(key);
+     if(!metadataOnly) view.closeCard(key);
+    }
    }
    const unread=result.unread==='true';
    if(['true','false'].includes(result.parked))
@@ -8288,7 +8317,7 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    const closes=parks || scheduleWrite || action==='remove' || result.detail_closed;
+    const closes=parks || scheduleWrite || action==='remove' || result.detail_closed && !result.question_kept_updates;
     if(closes){
      hold.restore();
      view.preserveRecordRowTop(()=>{
@@ -8325,7 +8354,7 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     if(dismissInline) closeSavedCard();
+     if(dismissInline && !result.question_kept_updates) closeSavedCard();
      else if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
