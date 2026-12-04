@@ -84,7 +84,7 @@ from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder, user_zone
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -18276,6 +18276,52 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
             self.assertEqual(quota_amounts.read(folder), document["amounts"])
             publish.assert_called_once_with()
+
+    def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+        document = "build_admission"
+        config = conf.path(document)
+        key = "gpu_test_slots"
+        initial = "# whole: 1..\ngpu_test_slots=4\n# whole: 1..\ncloud_gate_slots=8\n"
+        _ = config.write_text(initial, encoding="utf-8")
+        self.addCleanup(config.unlink, missing_ok=True)
+        origin = f"http://127.0.0.1:{self.port}"
+
+        def save(args: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args[5] == "5":
+                return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="3 123.0")
+            _ = config.write_text(initial.replace("gpu_test_slots=4", "gpu_test_slots=3"), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, stdout="")
+
+        form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(user_zone, "user_zone", return_value=timezone.utc),
+              patch.object(subprocess, "run", side_effect=save) as publish):
+            reply = self.request(console_tune.PAGE_PATH)
+            self.assertEqual(reply.status, 200)
+            token = cast(dict[str, str], json.loads(reply.body))["token"]
+            for fields, expected in ((form, 403), ({**form, "token": token, "value": "0"}, 400),
+                    ({**form, "token": token, "key": "max_runs.natedev.bevy_brp"}, 400),
+                    ({**form, "token": token, "key": "gpu_test_repositories"}, 400)):
+                status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
+                self.assertEqual(status, expected)
+            publish.assert_not_called()
+            status, body = self.post(console_tune.PAGE_PATH, urlencode({**form, "token": token}), origin=origin)
+            self.assertEqual(status, 200)
+            result = cast(dict[str, object], json.loads(body))
+            self.assertEqual((result["state"], result["live_value"]), ("saved", "3"))
+            self.assertIsInstance(result["live_read_at"], float)
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[0][:7],
+                             (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
+            stale = {**form, "token": token, "value": "5"}
+            status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
+            self.assertEqual(status, 409)
+            conflict = cast(dict[str, object], json.loads(body))
+            self.assertEqual(conflict["live_value"], "3")
+            self.assertIsInstance(conflict["live_read_at"], float)
+            self.assertEqual(publish.call_count, 2)
+            self.assertIn("gpu_test_slots=3", config.read_text())
+            self.assertIn("cloud_gate_slots=8", config.read_text())
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
