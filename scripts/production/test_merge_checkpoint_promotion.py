@@ -1272,13 +1272,19 @@ with lock.open("a") as held:
         _ = config.write_text("# whole: 1..\nmac_pull_tries=3\n# range: 0..\nmac_pull_retry_seconds=0\n")
         self.env["CONF_DIR"] = str(Path(config).parent)
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        self.production_doc()
+        review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+        self.production_doc(change_review=review)
         self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
             'if name == "ssh":\n'
             + '    calls = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]\n'
             + '    rc = "128" if sum(row["command"] == "ssh" for row in calls) == 1 else "0"\n'
             + '    (state / "mac-rc").write_text(rc)\n'))
-        result = self.run_checkpoint(self.checkpoint())
+        checkpoint = self.dated_checkpoint("checkpoint(alpha): retry Mac pull\n\n"
+                                           + "Change-Review: Mac pull retries | Promote a checkpoint | "
+                                           + "The Mac checkout has the checkpoint | image 012345abcdef")
+        result = self.run_checkpoint(checkpoint)
+        self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Mac pull retries"],
+                         result.process.stdout + result.process.stderr)
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
         calls = self.events("ssh")
         self.assertEqual(len(calls), 2)
