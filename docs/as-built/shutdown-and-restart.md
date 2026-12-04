@@ -201,6 +201,7 @@ An explicit account move records a member pin before the stop.
 The next move of the group ends that pin.
 Standalone sessions retain the account selection on their normal resume path.
 Use `/set_model` to change the configured model or effort.
+The command also updates live sessions during a turn or while idle.
 A new process reads the current configuration at launch.
 The Herdr Claude helper sends its prepared environment to the Accounts exec gate.
 The Nix helper also sends the Codex shell launch through this gate.

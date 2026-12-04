@@ -19,7 +19,7 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.agents import pane_record, remote, restart, set_model, shutdown, worker_lifecycle
-from scripts.herdr import herdr
+from scripts.herdr import herdr, herdr_types
 from scripts.lib import atomic_file, main_publish, models_registry, registry_rows
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
@@ -81,14 +81,15 @@ class FakePane:
     refuses: bool = False
     status: str = ""
     model: str = ""
-    model_receipt: str = ""
+    selected_model: str = ""
     agent_status: herdr.AgentStatus = herdr.AgentStatus.IDLE
     marker: str = "›"
     codex_rollout: Path = Path()
     codex_records: tuple[str, ...] = ()
-    final_status: str = ""
+    final_status: str | None = None
     conversation: str = ""
     next_conversation: str = ""
+    scrolled_up: bool = False
 
     def screen(self) -> str:
         if self.family == "codex":
@@ -132,6 +133,9 @@ class FakeHerdr(herdr.Herdr):
     def run(self, *arguments: str, deadline: float = math.inf) -> str:
         del deadline
         match arguments:
+            case ["pane", "read", pane, "--source", "visible", "--format", "ansi"]:
+                fixture = self.fixtures[pane]
+                return "Earlier output" if fixture.scrolled_up else fixture.screen()
             case ["pane", "read", pane, *_]:
                 return self.fixtures[pane].screen()
             case ["agent", "prompt", pane, text]:
@@ -153,19 +157,16 @@ class FakeHerdr(herdr.Herdr):
                 _, model, reasoning = text.split()
                 effort = reasoning.removeprefix("--reasoning=")
                 fixture.append_codex_records(codex_settings_record(f"native-{pane}", model, effort))
+                fixture.status = f"{model} {effort}" if fixture.final_status is None else fixture.final_status
             return
         if fixture.refuses:
             return
         match text.split():
             case ["/model", model]:
-                fixture.model = fixture.model_receipt or model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
-                fixture.history += f"\n  ⎿  Set model to {fixture.model} for this session only"
-                if fixture.status:
-                    fixture.status = f"{fixture.model} medium"
+                fixture.model = fixture.selected_model or model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
+                fixture.status = f"{fixture.model} medium"
             case ["/effort", effort]:
-                fixture.history += f"\n  ⎿  Set effort level to {effort.title()}: fixture"
-                if fixture.status:
-                    fixture.status = fixture.final_status or f"{fixture.model} {effort}"
+                fixture.status = f"{fixture.model} {effort}" if fixture.final_status is None else fixture.final_status
             case _:
                 raise AssertionError(text)
 
@@ -200,7 +201,6 @@ class SetModelTests(unittest.TestCase):
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n"
             + "# range: 0..10\nscreen_wait_seconds=0\n"
-            + "# whole: 1..10\nscreen_reads=1\n"
             + "# range: 0.1..120\npane_timeout_seconds=30\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "STAFF_FILE": str(self.root / "staff.json"),
@@ -303,25 +303,27 @@ class SetModelTests(unittest.TestCase):
         err = err.removeprefix("role default: saved locally\nrole default: publication disabled\n")
         self.assertEqual(err, "")
 
-    def test_each_harness_verifies_the_selected_model(self) -> None:
+    def test_each_harness_verifies_the_selected_model_in_idle_and_working_panes(self) -> None:
         for family, model, initial, commands in (
             ("claude", "opus", "Fable 5.2 high", (OPUS_COMMAND, "/effort high")),
             ("codex", "sol", "gpt-6.1-sol medium", ("/model gpt-6.2-sol --reasoning=high",)),
             ("codex", "astra", "gpt-6-astra medium", ("/model gpt-6.2-astra --reasoning=high",)),
         ):
-            with self.subTest(model=model):
-                _ = self.registry.write_text(REGISTRY if family == "claude" else CODEX_REGISTRY)
-                FakeHerdr.calls.clear()
-                pane = self.row("brain", FakePane(family, "Fixture history", status=initial))
-                with patch.object(models_registry, "write_text_atomic", wraps=atomic_file.write_text_atomic) as writer:
-                    self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
-                    self.assertEqual(writer.call_count, 3)
-                    writer.reset_mock()
-                    self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
-                    writer.assert_not_called()
-                self.assertEqual(models_registry.producer_defaults().value(), f"{family}:{model}:high")
-                submitted = commands if family == "claude" else commands * 2
-                self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command) for command in submitted])
+            for status in (herdr.AgentStatus.IDLE, herdr.AgentStatus.WORKING):
+                with self.subTest(model=model, status=status):
+                    _ = self.registry.write_text(REGISTRY if family == "claude" else CODEX_REGISTRY)
+                    FakeHerdr.calls.clear()
+                    fixture = FakePane(family, "Fixture history", status=initial, agent_status=status)
+                    pane = self.row("brain", fixture)
+                    with patch.object(models_registry, "write_text_atomic", wraps=atomic_file.write_text_atomic) as writer:
+                        self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
+                        self.assertEqual(writer.call_count, 3)
+                        writer.reset_mock()
+                        self.assert_panes(self.invoke("producers", model, "high", panes=(pane,)), 0, "100 percent\n")
+                        writer.assert_not_called()
+                    self.assertEqual(models_registry.producer_defaults().value(), f"{family}:{model}:high")
+                    submitted = commands if family == "claude" else commands * 2
+                    self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", command) for command in submitted])
 
     def test_f001_preserves_unsent_text(self) -> None:
         _ = self.registry.write_text(CODEX_REGISTRY)
@@ -358,7 +360,7 @@ class SetModelTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 FakeHerdr.calls.clear()
-                fixture = FakePane("codex", "Fixture history", refuses=True, codex_records=after)
+                fixture = FakePane("codex", "Fixture history", refuses=True, codex_records=after, status="gpt-6.2-sol high")
                 pane = self.row("brain", fixture)
                 fixture.codex_rollout.unlink(missing_ok=True)
                 fixture.append_codex_records(*before)
@@ -438,15 +440,103 @@ class SetModelTests(unittest.TestCase):
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
-    def test_f002_current_status_can_disprove_a_new_receipt(self) -> None:
-        for status in ("Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium"):
+    def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
+        _ = self.registry.write_text(CODEX_REGISTRY)
+        command_footer = FakeHerdr.command_footer
+        mismatch = "the footer did not confirm the model and effort"
+        for footer, read_reaches_deadline, problem in (
+            ("", False, mismatch),
+            ("gpt-6.1-sol high", False, mismatch),
+            ("gpt-6.2-sol medium", False, mismatch),
+            ("gpt-6.2-sol high", True, "unconfirmed"),
+        ):
+            with self.subTest(footer=footer, read_reaches_deadline=read_reaches_deadline):
+                fixture = FakePane("codex", "Fixture history", agent_status=herdr.AgentStatus.WORKING,
+                                   status="gpt-6.1-sol medium", final_status=footer)
+                pane = self.row("brain", fixture)
+                now = time.monotonic()
+
+                def read_footer(client: FakeHerdr, pane_id: str, terminal: str, *, target: str,
+                                codex: bool) -> tuple[str, ...]:
+                    nonlocal now
+                    if read_reaches_deadline:
+                        now = worker_lifecycle.effective_deadline()
+                        raise herdr_types.HerdrFailure("fixture footer read timed out")
+                    return command_footer(client, pane_id, terminal, target=target, codex=codex)
+
+                with (patch.object(FakeHerdr, "command_footer", read_footer),
+                      patch.object(time, "monotonic", side_effect=lambda: now)):
+                    self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, f"brain: {problem}\n")
+
+    def test_f002_rejects_an_incorrect_claude_footer(self) -> None:
+        for status in ("", "Fable 5.2 high", "Fable 5.2", "Opus 5.5 medium"):
             with self.subTest(status=status):
                 FakeHerdr.calls.clear()
-                fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium", final_status=status)
+                fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium", final_status=status,
+                                   agent_status=herdr.AgentStatus.WORKING)
                 pane = self.row("brain", fixture)
                 self.assert_panes(self.invoke("producers", "opus", panes=(pane,)),
                                   1, "brain: the screen did not confirm the model and effort\n")
                 self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
+
+    def test_claude_confirms_working_pane_when_the_footer_changes(self) -> None:
+        for scenario, expected_code, expected_output in (
+            ("live viewport", 0, "100 percent\n"),
+            ("scrolled viewport", 0, "100 percent\n"),
+            ("process check timed out", 1, "brain: the screen did not confirm the model and effort\n"),
+        ):
+            with self.subTest(scenario=scenario):
+                FakeHerdr.calls.clear()
+                fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
+                                   agent_status=herdr.AgentStatus.WORKING, refuses=True)
+                pane = self.row("brain", fixture)
+                waited_for: list[str] = []
+                now = time.monotonic()
+
+                def update_footer(seconds: float) -> None:
+                    del seconds
+                    command = FakeHerdr.calls[-1][-1]
+                    waited_for.append(command)
+                    if command == "/effort high" and scenario == "scrolled viewport":
+                        fixture.scrolled_up = True
+                    if waited_for.count(command) == 2:
+                        fixture.status = "Opus 5.5 medium" if command == OPUS_COMMAND else "Opus 5.5 high"
+
+                def check_process(pane_id: str, kind: str, timeout: float, *,
+                                  pane_row: object = None) -> herdr.NativeAgentProcess:
+                    nonlocal now
+                    if scenario == "process check timed out" and fixture.status == "Opus 5.5 high":
+                        now += timeout
+                        self.assertEqual(now, worker_lifecycle.effective_deadline())
+                        raise subprocess.TimeoutExpired(["herdr", "pane", "process-info"], timeout)
+                    return self.native_pane_process(pane_id, kind, timeout, pane_row=pane_row)
+
+                with (patch.object(FakeHerdr, "native_pane_process", side_effect=check_process),
+                      patch.object(set_model, "_checks", return_value=set_model.ScreenChecks(0, 1)),
+                      patch.object(time, "monotonic", side_effect=lambda: now)):
+                    self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=update_footer),
+                                      expected_code, expected_output)
+                self.assertEqual([call[-1] for call in FakeHerdr.calls], [OPUS_COMMAND, "/effort high"])
+                self.assertEqual(waited_for, [OPUS_COMMAND, OPUS_COMMAND, "/effort high", "/effort high"])
+
+    def test_claude_waits_until_the_pane_deadline_without_a_footer_change(self) -> None:
+        fixture = FakePane("claude", "Fixture history", status="Opus 5.5 medium",
+                           agent_status=herdr.AgentStatus.WORKING, refuses=True)
+        pane = self.row("brain", fixture)
+        waits: list[float] = []
+        initial_budget = 0.0
+
+        def record_wait(seconds: float) -> None:
+            nonlocal initial_budget
+            if not waits:
+                initial_budget = worker_lifecycle.effective_deadline() - time.monotonic()
+            waits.append(seconds)
+
+        self.assert_panes(self.invoke("producers", "opus", panes=(pane,), on_wait=record_wait),
+                          1, "brain: the screen did not confirm the model and effort\n")
+        self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/effort high")])
+        self.assertGreater(initial_budget, 0)
+        self.assertAlmostEqual(sum(waits), initial_budget, delta=0.25)
 
     def test_f002_the_same_terminal_can_change_conversations(self) -> None:
         _ = self.registry.write_text(CODEX_REGISTRY)
@@ -709,7 +799,7 @@ class SetModelTests(unittest.TestCase):
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
         self.assertIn(("brain", "native-brain", "/model gpt-6.3-sol --reasoning=high"), FakeHerdr.calls)
         _ = self.registry.write_text(REGISTRY)
-        pane = self.row("brain", FakePane("claude", "Fixture history", model_receipt="Opus 5.4"))
+        pane = self.row("brain", FakePane("claude", "Fixture history", selected_model="Opus 5.4"))
         self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 1, "brain: the screen did not confirm the model\n")
         self.assertEqual(FakeHerdr.calls[-1], ("brain", "native-brain", OPUS_COMMAND))
         (self.root / "cache/model-catalog/fixture-cc.json").unlink()

@@ -377,8 +377,11 @@ The output names preserved pinned functions and marks inactive rows.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
-`agents set-model` checks the selected live sessions on both hosts.
-Give a role to change its default, or give a producer name to change one profile.
+`agents set-model ROLE MODEL [EFFORT]` saves a role default.
+Give a producer name to change one profile.
+The command checks the selected live sessions on both hosts.
+It sends model and effort commands during a turn or while idle.
+
 The producer commands select profiles from a fresh registry read and use `models_registry.store_producer` for each save.
 Each save assigns the requested model and effort to the local producer row.
 Publication applies the same assignment after each fetch.
@@ -396,28 +399,37 @@ Each producer update refuses a harness change.
 Use `agents transfer` to change a producer's harness.
 A producer restart reads the producer's row.
 The command adds a missing producer row after it confirms the change in that producer's live pane.
+
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.
 This narrows spec 6a item 3.
 Herdr cannot read and clear the composer in one step.
 A clear can erase a user keystroke.
 
-The command checks the conversation and terminal immediately before reading the composer.
-If the composer is empty, the command submits the input.
-A keystroke between the check and submission can join the input.
+The command checks the visible composer before it verifies the conversation and terminal.
+It reads the composer again before submission and refuses a draft.
+A keystroke between the final read and submission can join the input.
+The command reads the footer from the active terminal screen for both harnesses.
 For Codex, the command checks new transcript entries for mixed input.
 It reads complete rollout records after the offset it saved before submission.
 The latest settings event for the selected thread must match the requested model and effort.
 After a match, the command waits one polling interval.
-It checks the conversation and terminal again, then reads the rollout again from the saved offset.
-The final read must show a match and no new user prompt.
+It reads the footer and checks the conversation and terminal again.
+It then reads the rollout again from the saved offset.
+The footer must show the requested model and effort.
+For Codex, enable Model with Reasoning in the status line.
+The final rollout read must show a match and no new user prompt.
 It reports an unconfirmed change if the evidence conflicts or is missing at the deadline.
 Codex records no command text with a settings change.
 A keystroke in the short window that Codex does not record as a user prompt is not detected.
 An example is an appended valid option such as `--speed=standard`.
 A full check needs a change inside Codex. The showrunner accepted this limit.
-For Claude, the command requires the exact prompt in the pane history.
-The command prints `100 percent` only after the default save and all required pane updates succeed.
+For Claude, the command reads the live footer after submission.
+It waits for the requested model after `/model`.
+It waits for the requested model and effort after `/effort`.
+Both checks use the same pane deadline.
+The command reports an unconfirmed change if the footer does not match by the deadline.
+The command prints `100 percent` only after the requested registry saves and all required pane updates succeed.
 
 ### Consumers
 
