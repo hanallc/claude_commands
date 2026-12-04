@@ -89,7 +89,8 @@ def staff_record(text: str, sources: RenderSources | None = None) -> staff.Staff
         rows = value["rows"]
         if not isinstance(rows, list):
             raise ValueError("Staff rows must be a list.")
-        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows)))
+        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows)),
+                                   review_sessions=staff.read_review_sessions(value.get("review_sessions")))
     except (ValueError, KeyError, TypeError, staff.StaffUnreadable):
         if sources is not None:
             sources.complete = False
@@ -118,19 +119,16 @@ def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
         from scripts.statusline import adhoc_items
 
-        row = members.by_current_session(session_id)
         try:
-            legacy = adhoc_items.count_file(session_id)
-            path = legacy if row is None else adhoc_items.count_file(str(row.id))
-            if legacy != path:
-                sources.watch(legacy)
-                adhoc_items.migrate_count(legacy=legacy, path=path)
-        except (OSError, ValueError):
+            path, legacy_files = adhoc_items.count_paths(session_id, members)
+        except ValueError:
             sources.complete = False
             return RenderRead(value, sources)
         sources.watch(path)
+        for legacy in legacy_files:
+            sources.watch(legacy)
         try:
-            value = adhoc_items.read_row(path)
+            value = adhoc_items.read_count(path, legacy_files)
         except FileNotFoundError:
             sources.record(path, "missing")
         except (OSError, ValueError):

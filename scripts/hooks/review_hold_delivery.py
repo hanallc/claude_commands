@@ -22,12 +22,12 @@ def key_in(record: staff.StaffSnapshot, session: str) -> review_hold.BatchRecipi
 def migrate_legacy_review(record: staff.StaffSnapshot, session: str, *,
                           previous_session: str = "") -> None:
     """Import saved review messages before the hook updates the batch."""
-    row = record.by_current_session(session)
+    row = record.by_review_session(session)
     if row is None and previous_session:
-        row = record.by_current_session(previous_session)
+        row = record.by_review_session(previous_session)
     key = review_hold.BatchRecipientKey(session if row is None else str(row.id))
     producer = row is not None and row.kind == "producer"
-    if previous_session:
-        _ = review_hold.import_legacy_review(key, previous_session, release_now=not producer)
-    if review_hold.import_legacy_review(key, session, release_now=not producer):
+    history = () if row is None else record.review_session_ids(row)
+    sources = (*history, previous_session) if previous_session else history
+    if review_hold.import_legacy_review(key, session, *sources, release_now=not producer):
         review_hold.start_legacy_review_release(session)

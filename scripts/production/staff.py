@@ -999,6 +999,7 @@ class StaffSnapshot:
         default_factory=dict[PriorityRequestKey, PriorityRequestOutcome], kw_only=True, compare=False, repr=False)
     design_workers: Mapping[DesignWorkerClaim, StaffId] = field(default_factory=dict[DesignWorkerClaim, StaffId], kw_only=True)
     sealed_design_starts: frozenset[DesignWorkerClaim] = field(default=frozenset(), kw_only=True)
+    review_sessions: Mapping[StaffId, tuple[StaffId, ...]] = field(default_factory=dict[StaffId, tuple[StaffId, ...]], kw_only=True)
 
     def __post_init__(self) -> None:
         retired = tuple(row for row in self.rows if row.awaits_legacy_removal)
@@ -1018,6 +1019,8 @@ class StaffSnapshot:
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.review_sessions:
+            fields["review_sessions"] = self.review_sessions
         return json.dumps(fields, sort_keys=True)
 
     @classmethod
@@ -1076,6 +1079,21 @@ class StaffSnapshot:
         """Resolve a persisted fixed member id or its current conversation."""
         row = self.rows_by_id.get(StaffId(reference)) or self.by_current_session(reference)
         return None if row is not None and row.awaits_legacy_removal else row
+
+    @cached_property
+    def review_owners(self) -> dict[StaffId, StaffId]:
+        return {session: owner for owner, sessions in self.review_sessions.items() for session in sessions}
+
+    def by_review_session(self, session: str) -> StaffRow | None:
+        """Resolve current and previous session IDs for review state only."""
+        row = self.by_member_reference(session)
+        if row is not None:
+            return row
+        owner = self.review_owners.get(StaffId(session))
+        return None if owner is None else self.rows_by_id.get(owner)
+
+    def review_session_ids(self, row: StaffRow) -> tuple[StaffId, ...]:
+        return (row.current_session, *self.review_sessions.get(row.id, ()))
 
     def resolve_member_reference(self, reference: str) -> StaffRow | UnresolvedStaffName:
         """Resolve a staff ID, current session ID, or unique exact name."""
@@ -2052,6 +2070,18 @@ def _found_backends(rows: Sequence[StaffRow],
     return found
 
 
+def read_review_sessions(value: object) -> dict[StaffId, tuple[StaffId, ...]]:
+    """Read saved review sessions from a staff record."""
+    if not isinstance(value, dict):
+        return {}
+    history: dict[StaffId, tuple[StaffId, ...]] = {}
+    for owner, sessions in cast(dict[str, object], value).items():
+        if _valid_id(owner) and isinstance(sessions, list):
+            history[StaffId(owner)] = tuple(StaffId(session) for session in cast(list[object], sessions)
+                                            if isinstance(session, str) and _valid_id(session))
+    return history
+
+
 def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
     pending = fields.get("pending_retire", [])
     if not isinstance(pending, list) or any(not isinstance(item, str) or not _valid_id(item)
@@ -2091,7 +2121,8 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
-                         design_workers=_design_workers(fields, rows), sealed_design_starts=starts)
+                         design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
+                         review_sessions=read_review_sessions(fields.get("review_sessions")))
 
 
 def _retirement_receipt(value: object) -> RetirementCleanupReceipt:
@@ -2233,8 +2264,23 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         raise
 
 
-def _remote_row(arguments: list[str]) -> StaffRow:
-    return StaffRow.from_json(_remote(arguments))
+def _migrate_review(owner: StaffRow, previous_session: StaffId) -> None:
+    migrate = cast(Callable[[StaffRow, str], None], import_module("scripts.adhoc_review.handoff").migrate)
+    migrate(owner, previous_session)
+
+
+def _remote_row(arguments: list[str], *, review_handoff: bool = False) -> StaffRow:
+    previous = None
+    if review_handoff:
+        try:
+            previous = local_snapshot()
+        except (OSError, ValueError, StaffRefused):
+            pass
+    row = StaffRow.from_json(_remote(arguments))
+    old = None if previous is None else previous.rows_by_id.get(row.id)
+    if old is not None and old.current_session != row.current_session:
+        _migrate_review(row, old.current_session)
+    return row
 
 
 @dataclass(frozen=True)
@@ -2540,6 +2586,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
+    if previous.review_sessions:
+        document["review_sessions"] = previous.review_sessions
     content = json.dumps(document, indent=2, sort_keys=True) + "\n"
     if before_replace is None:
         atomic_file.write_text_atomic(_file(), content)
@@ -2638,6 +2686,30 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
                 raise StaffRefused(f"{identity}: copy cleanup is pending. Run agents retire {reserved[identity]} again.")
 
 
+def _review_handoffs(original: StaffSnapshot, rows: list[StaffRow]) -> tuple[tuple[StaffRow, StaffId], ...]:
+    """Find existing staff rows that change their session ID."""
+    return tuple((row, previous.current_session) for row in rows
+                 if (previous := original.rows_by_id.get(row.id)) is not None
+                 and previous.current_session != row.current_session)
+
+
+def _retain_review_sessions(original: StaffSnapshot, rows: list[StaffRow],
+                            handoffs: tuple[tuple[StaffRow, StaffId], ...]) -> dict[StaffId, tuple[StaffId, ...]]:
+    if not original.review_sessions and not handoffs:
+        return {}
+    current = {identity for row in rows for identity in (row.id, row.current_session)}
+    previous = {row.id: session for row, session in handoffs}
+    retained: dict[StaffId, tuple[StaffId, ...]] = {}
+    for row in rows:
+        sessions = original.review_sessions.get(row.id, ())
+        if (old := previous.get(row.id)) is not None:
+            sessions = (old, *sessions)
+        available = tuple(session for session in dict.fromkeys(sessions) if session not in current)
+        if available:
+            retained[row.id] = available
+    return retained
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -2648,6 +2720,7 @@ def _staff_transaction(
     from scripts.agents import worker_lifecycle
 
     path = _file()
+    handoffs: tuple[tuple[StaffRow, StaffId], ...] = ()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with _record_lock_path(path).open("a", encoding="utf-8") as lock:
@@ -2682,9 +2755,13 @@ def _staff_transaction(
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
-                _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs),
+                handoffs = _review_handoffs(original, proposed)
+                _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
+                                                  review_sessions=_retain_review_sessions(original, proposed, handoffs)),
                        before_replace=before_replace)
-            return result
+        for row, session in handoffs:
+            _migrate_review(row, session)
+        return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise
     except OSError as error:
@@ -2808,7 +2885,7 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
             arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
         if isinstance(showrunner_log, ShowrunnerLog):
             arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
-        return _remote_row(arguments)
+        return _remote_row(arguments, review_handoff=bool(runtime_id))
 
     return _transaction(lambda rows: _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc,
                                                runtime_id=runtime_id, unit_type=unit_type, showrunner_log=showrunner_log))
@@ -2973,7 +3050,8 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
     _ = native_id(new_session)
     if not is_owner():
         return _remote_row(["update-current-session", old_session, new_session,
-                            *(["--home", str(home.path)] if isinstance(home, SessionHome) else [])])
+                            *(["--home", str(home.path)] if isinstance(home, SessionHome) else [])],
+                           review_handoff=True)
     def edit(rows: list[StaffRow]) -> StaffRow:
         old = next((row for row in rows if row.current_session == old_session), None)
         destination = next((row for row in rows if row.current_session == new_session), None)
@@ -2998,7 +3076,7 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
     _ = native_id(session)
     if not is_owner():
         return _remote_row(["transfer-producer", identity, session, "--home", str(home.path),
-                            "--machine", folder.machine, "--path", str(folder.path)])
+                            "--machine", folder.machine, "--path", str(folder.path)], review_handoff=True)
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or row.awaits_legacy_removal:

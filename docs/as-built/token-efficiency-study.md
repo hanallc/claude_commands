@@ -18,7 +18,7 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `counts_line` orders production counts as questions, changes, efficiency, proposals. It omits zero counts. "efficiency" has no plural. Every kind is available through `/next`.
 - The status line `Review:` row shows only the session's adhoc count (List 1096, nate 2026-12-01). Example: `Review: 3 adhoc items`.
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
-- `scripts/statusline/adhoc_items.py` stores the count in `~/.local/state/adhoc_review/<staff-id>`. An unstaffed session uses its session ID. The first read moves a legacy count to the staff ID. If both files exist, the count under the staff ID takes precedence. The session history gives the previous session ID if the move fails. The status line uses pink text and a bold number. Zero removes the count and hides it from the status line.
+- `scripts/statusline/adhoc_items.py` stores the count in `~/.local/state/adhoc_review/<staff-id>`. An unstaffed session uses its session ID. The staff record saves the previous session ID when the current session ID changes. If migration fails, the status line can read the previous file. A late write uses the staff ID. The status line uses pink text and a bold number. Zero removes the count and hides it from the status line.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
 - Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
 

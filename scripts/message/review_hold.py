@@ -427,11 +427,11 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: bool) -> bool:
+def import_legacy_review(key: BatchRecipientKey, session: str, *previous_sessions: str, release_now: bool) -> bool:
     """Move old review messages to their recipient's fixed batch."""
     path = key.state_path
-    sources = tuple(_legacy_hold_directory() / (identity + ".json")
-                    for identity in dict.fromkeys((key.value, BatchRecipientKey(session).value)))
+    identities = (key.value, *(BatchRecipientKey(source).value for source in (session, *previous_sessions)))
+    sources = tuple(_legacy_hold_directory() / (identity + ".json") for identity in dict.fromkeys(identities))
     if not path.exists() and not any(source.exists() for source in sources):
         return False
     with _locked(path):
@@ -478,7 +478,7 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
     except staff.StaffAbsent:
         return
     for path in paths:
-        row = record.by_current_session(path.stem)
+        row = record.by_review_session(path.stem)
         if row is None:
             continue
         try:

@@ -12,11 +12,9 @@ try:
 except FileNotFoundError:
     pass
 
-import json
 import os
 import sys
 from pathlib import Path
-from typing import cast
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
@@ -32,45 +30,13 @@ def count_file(identity: str) -> Path:
     return Path.home() / ".local/state/adhoc_review" / identity
 
 
-def session_history_file() -> Path:
-    return Path.home() / ".local/state/adhoc_review_sessions.json"
-
-
-def read_session_history() -> dict[str, str]:
-    """Read the fixed staff ID for each previous session ID."""
-    try:
-        saved = cast(object, json.loads(session_history_file().read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(saved, dict):
-        raise ValueError("The review session history must be an object.")
-    entries = cast(dict[str, object], saved)
-    return {session: owner for session, owner in entries.items() if isinstance(owner, str)}
-
-
-def record_review_session(owner: staff.StaffRow) -> None:
-    """Keep the old session ID readable after the staff record changes."""
-    if owner.current_session == owner.id:
-        return
-    path = session_history_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path.with_suffix(".lock")):
-        history = read_session_history()
-        if history.get(owner.current_session) != owner.id:
-            _ = history.pop(owner.current_session, None)
-            history[owner.current_session] = owner.id
-            write_text_atomic(path, json.dumps(history), new_file_mode=0o600)
-
-
-def legacy_count_files(path: Path, session_id: str = "") -> tuple[Path, ...]:
-    """List the current and previous session paths in read order."""
-    try:
-        history = read_session_history()
-    except (OSError, ValueError):
-        history = {}
-    previous = (session for session in reversed(history) if history[session] == path.name)
-    return tuple(count_file(session) for session in dict.fromkeys((session_id, *previous))
-                 if session and session != path.name)
+def count_paths(session: str, record: staff.StaffSnapshot) -> tuple[Path, tuple[Path, ...]]:
+    """Return the count path and the legacy paths in read order."""
+    member = record.by_review_session(session)
+    if member is None:
+        return count_file(session), ()
+    return count_file(member.id), tuple(count_file(legacy) for legacy in record.review_session_ids(member)
+                                        if legacy != member.id)
 
 
 def migrate_count(*, legacy: Path, path: Path) -> None:
@@ -87,29 +53,17 @@ def migrate_count(*, legacy: Path, path: Path) -> None:
                 pass
 
 
-def _staff_count_file(session_id: str) -> Path:
-    path = count_file(session_id)
+def _local_count_paths(session: str) -> tuple[Path, tuple[Path, ...]]:
     try:
-        member = staff.local_by_current_session(session_id)
-    except staff.StaffAbsent:
-        return path
-    if member is not None:
-        return count_file(member.id)
-    try:
-        former_owner = read_session_history().get(session_id)
-    except (OSError, ValueError):
-        return path
-    if former_owner is not None:
         record = staff.local_snapshot()
-        if record.by_id(staff.StaffId(session_id)) is None and record.by_id(staff.StaffId(former_owner)) is not None:
-            return count_file(former_owner)
-    return path
+    except staff.StaffAbsent:
+        record = staff.StaffSnapshot(())
+    return count_paths(session, record)
 
 
 def row(session_id: str) -> str:
     try:
-        path = _staff_count_file(session_id)
-        return read_count(path, legacy_count_files(path, session_id))
+        return read_count(*_local_count_paths(session_id))
     except (OSError, ValueError, staff.StaffRefused):
         return ""
 
@@ -121,24 +75,17 @@ def read_count(path: Path, legacy_files: tuple[Path, ...]) -> str:
             migrate_count(legacy=legacy, path=path)
         except OSError:
             try:
-                return _read_count_file(path)
+                return read_row(path)
             except FileNotFoundError:
                 try:
-                    return _read_count_file(legacy)
+                    return read_row(legacy)
                 except FileNotFoundError:
                     continue
-    return _read_count_file(path)
+    return read_row(path)
 
 
 def read_row(path: Path) -> str:
-    """Read the count and use a prior session file when necessary."""
-    try:
-        return _read_count_file(path)
-    except FileNotFoundError:
-        return read_count(path, legacy_count_files(path))
-
-
-def _read_count_file(path: Path) -> str:
+    """Read a count from one file."""
     text = path.read_text(encoding="utf-8").strip()
     if not text.isdecimal():
         raise ValueError("The adhoc count must be a whole number.")
@@ -152,14 +99,13 @@ def format_count(remaining: int) -> str:
 
 
 def main() -> None:
-    session = os.environ["CLAUDE_CODE_SESSION_ID"]
-    path = _staff_count_file(session)
+    path, legacy_files = _local_count_paths(os.environ["CLAUDE_CODE_SESSION_ID"])
     remaining = int(sys.argv[1])
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.parent / COUNT_LOCK):
         if remaining > 0:
             write_text_atomic(path, str(remaining))
-        for legacy in legacy_count_files(path, session):
+        for legacy in legacy_files:
             legacy.unlink(missing_ok=True)
         if remaining <= 0:
             path.unlink(missing_ok=True)

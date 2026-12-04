@@ -927,7 +927,7 @@ class AdhocItemsTests(unittest.TestCase):
         member = replace(WORKER, current_session=staff.StaffId("review-session"))
         with (tempfile.TemporaryDirectory() as directory,
               patch.dict(os.environ, {"HOME": directory, "CLAUDE_CODE_SESSION_ID": member.current_session}),
-              patch.object(staff, "local_by_current_session", return_value=member),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))),
               patch.object(sys, "argv", ["adhoc_items.py", "0"])):
             legacy = adhoc_items.count_file(member.current_session)
             path = adhoc_items.count_file(member.id)
@@ -938,6 +938,20 @@ class AdhocItemsTests(unittest.TestCase):
             self.assertEqual(adhoc_items.row(member.current_session), "")
             self.assertFalse(legacy.exists())
             self.assertFalse(path.exists())
+
+    def test_the_render_watches_the_legacy_file_when_migration_fails(self) -> None:
+        previous = staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f")
+        member = replace(WORKER, current_session=staff.StaffId("3b4e6582-7c81-4dd2-bdf4-117fd34d07d0"))
+        record = staff.StaffSnapshot((member,), review_sessions={member.id: (previous,)})
+        with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}),
+              patch.object(adhoc_items, "migrate_count", side_effect=PermissionError("count move failed"))):
+            legacy = adhoc_items.count_file(previous)
+            legacy.parent.mkdir(parents=True)
+            _ = legacy.write_text("67", encoding="utf-8")
+            result = assignment.read_adhoc(member.current_session, assignment.staff_record(record.encode()))
+            self.assertEqual(result.value, "67 adhoc items")
+            _ = legacy.write_text("66", encoding="utf-8")
+            self.assertNotEqual(result.sources.stamps[legacy], assignment.file_stamp(legacy))
 
 
 def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None]) -> dict[str, object]:

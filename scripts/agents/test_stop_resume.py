@@ -68,6 +68,8 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, failed_lookup, review_hold, roster, send, session_records, sessions
 from scripts.message import sessions as runtime_sessions
+from scripts.message.test_review_hold import write_legacy_hold
+from scripts.statusline import adhoc_items
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 from scripts.notify.push_texts import RenderedPush, render
@@ -6580,6 +6582,32 @@ class StopResumeTests(unittest.TestCase):
                              doc=staff.LiveDoc(remote.local_machine(), document))
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
         return staff.set_code_mode(row.id)
+
+    def test_director_takeover_moves_the_legacy_review_count_and_hold(self) -> None:
+        row = self._code_mode_move_director()
+        previous = staff.native_id(fixture_runtime_id("before-takeover-review"))
+        row = staff.update_current_session(row.current_session, previous)
+        replacement = staff.native_id(fixture_runtime_id("after-takeover-review"))
+        legacy = adhoc_items.count_file(previous)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        _ = legacy.write_text("67", encoding="utf-8")
+        reports = write_legacy_hold(Path.home(), previous, 10.0)
+        home = self.root / ".claude3"
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
+
+        with patch.object(pane_launch, "staff_admitted"):
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+
+        self.assertEqual(staff.local_snapshot().by_current_session(replacement),
+                         replace(row, current_session=replacement))
+        self.assertEqual(adhoc_items.row(replacement), "67 adhoc items")
+        self.assertFalse(legacy.exists())
+        key = review_hold.BatchRecipientKey(row.id)
+        with review_hold.pause_lock(row.id):
+            batch = review_hold.reserve_producer_batch(key, 15.0)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
     def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
         cases = (

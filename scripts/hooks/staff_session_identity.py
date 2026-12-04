@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a proved Claude runtime handoff before ordinary launch recording.
-
-Before a clear changes the session ID, move legacy review state to the staff ID.
-Move the count file and import pending review messages into the staff batch.
-"""
+"""Publish a proved Claude runtime handoff before ordinary launch recording."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -20,9 +16,8 @@ from typing import cast
 
 from scripts.agents import pane_record
 from scripts.herdr import pane_launch
-from scripts.message import review_hold, sessions
+from scripts.message import sessions
 from scripts.production import staff
-from scripts.statusline import adhoc_items
 
 
 @dataclass(frozen=True)
@@ -118,24 +113,6 @@ class ClearIdentityResult(Enum):
     STAFFED = "staff owns the current conversation"
 
 
-def preserve_review(owner: staff.StaffRow) -> None:
-    """Save review state before a handoff changes the current session ID."""
-    try:
-        adhoc_items.record_review_session(owner)
-    except (OSError, ValueError) as error:
-        print(f"staff identity: legacy review session: {error}", file=sys.stderr)
-    try:
-        adhoc_items.migrate_count(legacy=adhoc_items.count_file(owner.current_session),
-                                  path=adhoc_items.count_file(owner.id))
-    except (OSError, ValueError) as error:
-        print(f"staff identity: legacy review count: {error}", file=sys.stderr)
-    try:
-        _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
-                                             str(owner.current_session), release_now=owner.kind != "producer")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"staff identity: legacy review import: {error}", file=sys.stderr)
-
-
 def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> ClearIdentityResult:
     if payload.get("source") != "clear" and payload.get("reason") != "clear":
         return ClearIdentityResult.NOT_CLEAR
@@ -158,9 +135,6 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
-        owner = record.by_current_session(proof.old_id)
-        if owner is not None and proof.old_id != proof.new_id:
-            preserve_review(owner)
         try:
             _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
