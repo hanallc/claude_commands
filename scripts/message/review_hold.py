@@ -1184,6 +1184,7 @@ class BatchSettlement(Enum):
     ACCEPTED = "the batch has an acceptance receipt"
     RETRY = "the batch remains reserved"
     UNCERTAIN = "the batch may have reached the recipient"
+    UNDELIVERABLE = "the batch is saved without a recipient"
 
 
 def uncertain_batch_log(path: Path) -> Path:
@@ -1211,7 +1212,7 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
             _record_uncertain_batch(path, batch, at)
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
-        elif settlement is BatchSettlement.ACCEPTED:
+        elif settlement in (BatchSettlement.ACCEPTED, BatchSettlement.UNDELIVERABLE):
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
         if schedule:

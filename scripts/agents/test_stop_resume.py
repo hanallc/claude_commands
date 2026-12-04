@@ -4388,7 +4388,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_stop_queues_the_director_group_after_exit(self) -> None:
         identity = self.entry["session_id"]
-        _ = fixture_member("showrunner", name="selected", runtime_id=identity)
+        director = fixture_member("showrunner", name="selected", runtime_id=identity)
         key = review_hold.BatchRecipientKey.director(identity)
         self.live.return_value = sessions.LiveSessionProcess(123)
         self.process.side_effect = self.alive_until_kill
@@ -4397,8 +4397,10 @@ class StopResumeTests(unittest.TestCase):
               patch.object(send, "STATE", relay_state),
               patch.object(send, "relay") as relay, redirect_stderr(io.StringIO()) as errors):
             _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
-                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
-            queue = send.queue_for(f"session:{identity}")
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                                                  director_owner=director.id)
+            address = send.staff_queue_key(director.id)
+            queue = send.queue_path(address)
 
             def signal_process(_pid: int, _number: int) -> None:
                 self.assertFalse(queue.exists())
@@ -4408,7 +4410,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertTrue(queue.exists(), errors.getvalue())
             entry, = send.read_queue(queue)
         relay.assert_not_called()
-        self.assertEqual(entry["to"], f"session:{identity}")
+        self.assertEqual(entry["to"], address)
         self.assertIn("Saved report.", entry["text"])
         self.assertFalse(review_hold.has_producer_batch(key))
 
@@ -4443,7 +4445,7 @@ class StopResumeTests(unittest.TestCase):
                 _ = review_hold.keep_producer_message(
                     key, review_hold.ReviewMessage("fixture", 1, "Report for the original process."),
                     urgent=False, wait=review_hold.BatchWait.DIRECTOR,
-                    generation=review_hold.DirectorBatchGeneration(123, "generation-1"))
+                    generation=review_hold.DirectorBatchGeneration(123, "generation-1"), director_owner=director.id)
 
                 def timer() -> None:
                     with review_hold.pause_lock(staff.StaffId(key.value)):

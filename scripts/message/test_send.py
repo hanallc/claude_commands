@@ -148,6 +148,7 @@ INIT: dict[str, object] = {"type": "system", "subtype": "init", "permissionMode"
 REAL_OPEN_CASE = rca.open_case
 REAL_RELAY = send.relay
 REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
+REAL_STAFF_AUTHORITY = staff.authority_snapshot
 
 
 def write_send_config(path: Path, values: str) -> int:
@@ -1614,7 +1615,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         row = self.pause_recipient()
         group = review_hold.BatchRecipientKey.director(row.current_session)
         _ = review_hold.keep_producer_message(group, review_hold.ReviewMessage("fixture", 1, "Saved report."),
-                                              urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+                                              urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=row.id)
         resume = self.resume_recipient(row)
         identity = send.Message("once", "", "", "", resume.key, sent_header="")
         pause_lock = review_hold.pause_lock
@@ -3203,8 +3204,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         queued = send.release_director_batch("recipient", force=True)
         self.assertEqual(queued.outcome, "queued", queued.detail)
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
-        entry, = send.read_queue(send.queue_path("session-replacement"))
-        self.assertEqual(entry["to"], "session:replacement")
+        address = send.staff_queue_key(row.id)
+        entry, = send.read_queue(send.queue_path(address))
+        self.assertEqual(entry["to"], address)
         self.assertIn("Report for the original conversation.", entry["text"])
         self.assertEqual(send.read_queue(send.queue_path("session-recipient")), [])
         self.assertEqual(self.relayed, [])
@@ -3215,7 +3217,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, body),
                                                   urgent=False, wait=review_hold.BatchWait.DIRECTOR,
                                                   director_owner=row.id)
-            path = send.queue_path("session-replacement")
+            path = send.queue_path(address)
             sync = atomic_file.sync_folder
 
             def fail_queue_sync(folder: Path) -> None:
@@ -3228,6 +3230,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             reservation = review_hold.reserved_batch(key)
             assert isinstance(reservation, review_hold.ReservedMessageBatch)
             self.assertFalse(send.once_accepted(reservation.receipt))
+            self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId("after-queue-sync-failure"))
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
             self.assertTrue(send.once_accepted(reservation.receipt))
             self.assertFalse(review_hold.has_producer_batch(key))
@@ -3277,13 +3280,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.read_queue(send.queue_for(original.address)), [])
 
         self.session("fixture", "fixture")
-        for release_path in ("timer", "stop", "reused", "handoff"):
+        for release_path in ("timer", "stop", "reused", "handoff", "mac"):
             with self.subTest(release=release_path):
                 previous = f"before-clear-{release_path}"
                 current = f"after-clear-{release_path}"
                 report = f"Report kept before clear and {release_path}."
                 self.session(previous, previous, listen=True)
-                director = replace(self.staff_rows[previous], id=staff.StaffId(f"director-{release_path}"))
+                identity = staff.StaffId(fixture_runtime_id(f"director-{release_path}"))
+                director = replace(self.staff_rows[previous], id=identity)
                 self.staff_rows[previous] = director
                 self.assertEqual(self.send_director(report, recipient=previous).outcome, "kept")
 
@@ -3315,34 +3319,44 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     send.release_director_batch_for_lifecycle(current, stopped=True)
                 elif release_path == "reused":
                     self.assertEqual(send.release_director_batch(previous, force=True).outcome, "queued")
-                else:
-                    second = f"{current}-again"
-                    row = self.staff_rows[previous]
-                    row_lock = staff.record_path().parent / "rows" / f"{row.id}.lock"
-                    row_lock.parent.mkdir(parents=True, exist_ok=True)
-                    read_receipt = send.director_batch_receipt
-                    with ExitStack() as handoff:
-                        def begin_handoff(batch: review_hold.ReservedMessageBatch, session: str
-                                          ) -> send.ClaimGranted | send.RepeatAccepted | send.RepeatPending:
-                            receipt = read_receipt(batch, session)
-                            acquired = handoff.enter_context(file_lock.exclusive(row_lock, wait=False))
-                            self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
-                            return receipt
-
-                        with mock.patch.object(send, "director_batch_receipt", side_effect=begin_handoff):
-                            blocked = send.release_director_batch(previous, force=True)
-                        self.assertEqual(blocked.outcome, "retry", blocked.detail)
-                        self.staff_rows[previous] = replace(row, current_session=staff.StaffId(second))
-                    self.assertEqual(send.read_queue(send.queue_for(f"session:{current}")), [])
+                elif release_path == "handoff":
                     self.assertEqual(send.release_director_batch(previous, force=True).outcome, "queued")
-                    current = second
+                else:
+                    callback = FakeProducerTimers(self.root).callbacks()[-1]
+                    parent = staff.StaffId(fixture_runtime_id("mac-showrunner"))
+                    showrunner = staff.StaffRow(parent, "showrunner", "mac-showrunner", staff.StaffRoot(),
+                                               current_session=parent)
+                    remote_row = replace(director, parent=staff.ReportsTo(parent),
+                                         current_session=staff.StaffId(fixture_runtime_id("after-clear-mac")))
+                    current = str(remote_row.current_session)
+                    self.staff_rows[previous] = remote_row
+                    self.staff_rows[parent] = showrunner
+                    reply = json.dumps({"rows": [showrunner.to_json(), remote_row.to_json()]})
+                    _ = write_config_fixture(self.root / "config/staff.conf")
+                    with (mock.patch.object(staff, "is_owner", return_value=False),
+                          mock.patch.object(staff, "authority_snapshot", new=REAL_STAFF_AUTHORITY),
+                          mock.patch.dict(os.environ, {"SSH_SNAPSHOT": reply}),
+                          redirect_stdout(io.StringIO()) as output,
+                          mock.patch.object(send, "now", return_value=at + timedelta(minutes=15))):
+                        self.assertEqual(send.main(callback.callback), send.EXIT["queued"], output.getvalue())
                 self.assertEqual(send.release_director_batch(previous, force=True).outcome, "skipped")
                 self.assertEqual(send.read_queue(send.queue_for(original.address)), [])
-                current_mailbox = send.ConversationRecipient(send.machine(), current)
-                entry, = send.read_queue(send.queue_for(current_mailbox.address))
-                self.assertEqual(entry["to"], current_mailbox.address)
+                address = send.staff_queue_key(director.id)
+                entry, = send.read_queue(send.queue_path(address))
+                self.assertEqual(entry["to"], address)
                 self.assertEqual(entry["text"].count(report), 1)
                 self.assertEqual(self.relayed, [delivered])
+                if release_path == "handoff":
+                    latest = f"{current}-again"
+                    self.staff_rows[previous] = replace(director, current_session=staff.StaffId(latest))
+                    self.session(current, "Replacement director", listen=True)
+                    self.assertEqual(send.pending(f"session:{current}"), "")
+                    current = latest
+                if release_path in ("handoff", "mac"):
+                    self.session(current, "Original director", listen=True)
+                    del self.staff_rows[current]
+                    self.assertEqual(send.pending(f"session:{current}").count(report), 1)
+                    self.assertEqual(send.pending(f"session:{current}"), "")
 
     def test_failed_director_group_release_still_keeps_a_worker_result_and_delivers_the_pause_notice(self) -> None:
         at = self.director_batch()
@@ -3426,6 +3440,64 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         delivered, = self.relayed
         self.assertIn("Report before retirement.", delivered.text)
         self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+
+        with self.subTest(legacy="original process"):
+            self.session("legacy-original", "Legacy director", listen=True)
+            started = sessions.process_start(os.getpid())
+            assert started is not None
+            key = review_hold.BatchRecipientKey.director("legacy-original")
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Legacy report."),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                generation=review_hold.DirectorBatchGeneration(os.getpid(), started))
+            released = send.release_director_batch("legacy-original", force=True)
+            self.assertEqual(released.outcome, "sent", released.detail)
+            self.assertIn("Legacy report.", self.relayed[-1].text)
+            self.assertEqual(send.release_director_batch("legacy-original", force=True).outcome, "skipped")
+
+        for retired in (True, False):
+            with self.subTest(retired=retired):
+                session = "before-retirement" if retired else "legacy-conversation"
+                body = f"Saved report for {session}."
+                self.session(session, session, listen=True)
+                member = self.staff_rows[session]
+                key = review_hold.BatchRecipientKey.director(session)
+                generation = review_hold.DirectorBatchGeneration(12345678, "original process")
+                saved_owner = member.id if retired else review_hold.NoDirectorBatchOwner.UNSAVED
+                _ = review_hold.keep_producer_message(key,
+                    review_hold.ReviewMessage("fixture", 1, body, "session:fixture"), urgent=False,
+                    wait=review_hold.BatchWait.DIRECTOR, generation=generation, director_owner=saved_owner)
+                if retired:
+                    self.staff_rows[session] = replace(member, current_session=staff.StaffId("after-retirement-clear"))
+                    (self.root / "sessions" / f"{session}.json").unlink()
+                    del self.staff_rows[session]
+                else:
+                    self.staff_rows[session] = replace(member, id=staff.StaffId("replacement-member"))
+                observed_start = process_start.process_start
+
+                def process_status(pid: int) -> process_start.ProcessStart:
+                    return process_start.Gone() if pid == generation.pid else observed_start(pid)
+
+                reserved = review_hold.reserve_producer_batch(key, send.now().timestamp(), force=True)
+                assert isinstance(reserved, review_hold.ReservedMessageBatch)
+                initial = len(self.relayed)
+                with mock.patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("fixture")):
+                    self.assertEqual(send.release_director_batch(session, force=True).outcome, "retry")
+                self.assertEqual(len(self.relayed), initial)
+                with mock.patch.object(process_start, "process_start", side_effect=process_status):
+                    failed = send.release_director_batch(session, force=True)
+                    self.assertEqual(failed.outcome, "failed", failed.detail)
+                    self.assertEqual(send.release_director_batch(session, force=True).outcome, "skipped")
+                archive, = key.state_path.with_suffix(".undeliverable").iterdir()
+                self.assertIn(body, archive.read_text())
+                notice, = self.relayed[initial:]
+                self.assertIn("Your grouped message is undeliverable.", notice.text)
+                self.assertEqual(notice.to, f"uds:{self.root / 'fixture.sock'}")
+                self.assertFalse(send.once_accepted(reserved.receipt))
+                self.assertFalse(review_hold.has_producer_batch(key))
+                if retired:
+                    self.session(session, "After retirement", listen=True)
+                self.assertEqual(send.pending(f"session:{session}"), "")
+                self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(member.id))), [])
 
     def test_director_group_releases_before_overflow_and_sends_a_large_message_directly(self) -> None:
         at = self.director_batch()
@@ -5561,7 +5633,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 assert started is not None
                 generation = review_hold.DirectorBatchGeneration(os.getpid(), started)
                 _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", sent.timestamp(), body),
-                    urgent=False, wait=review_hold.BatchWait.DIRECTOR, generation=generation)
+                    urgent=False, wait=review_hold.BatchWait.DIRECTOR, generation=generation, director_owner=row.id)
                 release = partial(send.release_director_batch, recipient)
                 with (mock.patch.object(send, "now", return_value=sent + timedelta(minutes=20)),
                       mock.patch.object(send, "run", side_effect=launch)):
@@ -5703,8 +5775,9 @@ with open(sys.argv[1], "a") as lock:
                             self.assertEqual(retried.outcome, "queued", retried.detail)
                             self.assertEqual(release().outcome, "skipped")
                         offline_relay.assert_not_called()
-                        entry, = send.read_queue(queue)
-                        self.assertEqual(entry["to"], address)
+                        mailbox = send.staff_queue_key(row.id)
+                        entry, = send.read_queue(send.queue_path(mailbox))
+                        self.assertEqual(entry["to"], mailbox)
                         self.assertEqual(entry["key"], reservation.receipt)
                         self.assertEqual(entry["text"].count(body), 1)
                         self.assertEqual(accepted, [])
