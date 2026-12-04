@@ -5,6 +5,7 @@ description: Run a producer role and coordinate its work.
 # Produce
 
 Load this command at startup and after compaction.
+Run `/top_priority` at startup and after compaction.
 Find `producer_folder_root` in `~/.claude/config/staff.conf`.
 Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
@@ -108,7 +109,8 @@ Use `the_list.py update --id L<n>` to update your items in morty's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+Only nate can change a Description that he saved in Studio.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
 Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
@@ -120,7 +122,7 @@ Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Ad
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Name your top priority item with `the_list.py top-priority --id L<n>`.
+Set your top priority item with `/top_priority <n>`.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
