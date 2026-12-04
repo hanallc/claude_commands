@@ -2656,11 +2656,11 @@ collect_hold_wait() {
 # cleanup requests: a new Python process for each request made the exit slow.
 restart_verify_helper() {
     if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-        local killed=0 status_fd=${VERIFY_EXIT_STDERR_FD:-2}
+        local killed=0
         kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null && killed=1
         wait "$VERIFY_HELPER_PID" 2>/dev/null || true
-        if [[ "$killed" == 1 && -t "$status_fd" ]]; then
-            printf '\n' >&"$status_fd" || true
+        if [[ "$killed" == 1 && -t "${VERIFY_EXIT_STDERR_FD:-2}" ]]; then
+            printf '\n' >&2 || true
         fi
     fi
     exec 70>&- 71<&-
