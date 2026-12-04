@@ -6173,15 +6173,16 @@ const refresh = createPageRefresh(tick);
             _ = fixture.run_pass()
             fixture.clock.advance(1)
             step = placement_request(fixture)
-            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            busy = placement.TemporaryExclusion("busy")
+            _ = publish_candidate(fixture, step, busy)
             request = replace(step,
                 identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)),
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
-            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            reason = reply.wait.reason
-            self.assertEqual(reason.cause if isinstance(reason, admission_records.HeadAdmissionStatus) else reason,
-                             admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host))
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
+            self.assertIn(placement.CandidateEligibility(step.constraints.candidates[0].destination, busy),
+                          reply.eligibility)
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())

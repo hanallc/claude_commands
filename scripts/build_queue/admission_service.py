@@ -87,7 +87,7 @@ from scripts.accounts import outage_alerts
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
-    from scripts.build_targets.mac_linux import GuestSshIdentity
+    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
@@ -254,6 +254,8 @@ class GuestSettlementProvider(Protocol):
     def settlement(self, episode: str, attempt: int, *,
                    legacy_holder_ended: bool = False) -> placement.Settled | placement.Pending: ...
 
+    def guest_cleanup_notice(self, episode: str, attempt: int) -> EndProofSaved | GuestCleanupAlert: ...
+
 
 def mac_linux_provider() -> GuestSettlementProvider:
     """Load the guest settlement provider on the evidence worker."""
@@ -261,6 +263,7 @@ def mac_linux_provider() -> GuestSettlementProvider:
 
 
 def guest_settlement(episode: str, attempt: int, *, holds_slot: Callable[[], bool],
+                     reconcile_started: Callable[[], None] = lambda: None,
                      legacy_holder_ended: bool = False) -> placement.DispatchPathState:
     try:
         provider = mac_linux_provider()
@@ -268,9 +271,9 @@ def guest_settlement(episode: str, attempt: int, *, holds_slot: Callable[[], boo
     except AttributeError:
         return placement.DispatchPathPending("Mac Linux settlement is unavailable")
     if isinstance(result, placement.Pending):
-        reconcile = cast(Callable[[str, int], None] | None, getattr(provider, "reconcile_unproven", None))
-        if reconcile is not None and holds_slot():
-            reconcile(episode, attempt)
+        reconcile = cast(Callable[[str, int], bool | None] | None, getattr(provider, "reconcile_unproven", None))
+        if reconcile is not None and holds_slot() and reconcile(episode, attempt) is True:
+            reconcile_started()
     return placement.DispatchPathSettled() if isinstance(result, placement.Settled) else placement.DispatchPathPending(result.reason)
 
 
@@ -1452,6 +1455,8 @@ class ServiceState:
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
+    pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
+    guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -2732,6 +2737,16 @@ class GuestWaitLimitUnavailable:
     """The configuration has no usable Mac Linux wait limit."""
 
 
+@dataclass
+class GuestCleanupWatch:
+    """Track how long an attempt has needed end proof."""
+
+    since: float
+    overdue: bool = False
+    next_alert_at: float = 0
+    alert: Future[bool] | None = None
+
+
 def _guest_wait_limit() -> int | GuestWaitLimitUnavailable:
     try:
         with conf.report_key_changes():
@@ -2761,6 +2776,22 @@ def _holds_consumed_guest_slot(saved: records.SavedPlacementAssignment) -> bool:
     return (isinstance(saved.state, placement.CurrentAssignment)
             and is_mac_linux_guest(saved.assignment.destination)
             and isinstance(saved.permission, placement.PermissionConsumed))
+
+
+def _guest_slot_name(assignment: placement.PlacementAssignment, request: wire.PlacementRequest | None) -> str:
+    """Name the attempt from the matching queue request."""
+    if request is None or (assignment.owner, assignment.since) != (request.owner, request.since):
+        return f"attempt {assignment.attempt}"
+    job = request.identity.job
+    step = job.step if isinstance(job, StepJob) else request.identity.step or request.profile.step
+    if request.identity.what:
+        return request.identity.what
+    try:
+        step = read_step_names().shown(step)
+    except conf.Unusable:
+        pass
+    project = gate.step_project(request.profile.repo)
+    return f"{project}: {step}" if project else step
 
 
 def _holds_scaler_slot(saved: records.SavedPlacementAssignment) -> bool:
@@ -3125,11 +3156,16 @@ class AdmissionServer:
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
         self.manual_guest_settlement: set[str] = set()
+        self.guest_cleanup_watches: dict[str, GuestCleanupWatch] = {}
+        self.guest_reconcile_starts: dict[str, float] = {}
+        self.pending_guest_cleanup_actions: set[str] = set()
+        self.guest_cleanup_action_jobs: dict[str, Future[bool]] = {}
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
+        self.placement_run_limited: set[str] = set()
         self.placement_candidate_waits: dict[str, dict[placement.PlacementDestination, PlacementCandidateWait]] = {}
         self.local_hold_holders: dict[str, placement.ResourceHolder] = {}
         self.provider_hold_holders: dict[str, dict[placement.PlacementDestination, placement.ResourceHolder]] = {}
@@ -3201,7 +3237,10 @@ class AdmissionServer:
         self.priority_history: PriorityHistoryReadable | PriorityHistoryUnreadable = PriorityHistoryReadable()
         self.last_diagnostics: tuple[records.ConfigurationDiagnostic, ...] = ()
         self._pending_replies: dict[str, list[wire.Reply]] = {}
+        self.state_write_lock: threading.Lock = threading.Lock()
         self._persisted: str = ""
+        self._persisted_state_prefix: str = ""
+        self._guest_reconcile_starts_pending: bool = False
         self.durable_encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         self.published: PublishedReplies | NoPass = NoPass()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
@@ -3337,6 +3376,9 @@ class AdmissionServer:
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
+            self.pending_guest_cleanup_actions.update(state.pending_guest_cleanup_actions)
+            self.guest_reconcile_starts = {key: started for key, started in state.guest_reconcile_starts.items()
+                if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
             self.pending_cloud_groups = state.pending_cloud_groups
             self._check_saved_remote_slots()
         self.persist()
@@ -3516,7 +3558,8 @@ class AdmissionServer:
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
-            mac_outages=self.mac_outages, remote_verify_slots=self.remote_verify_slots,
+            mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
+            remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
@@ -3533,6 +3576,8 @@ class AdmissionServer:
 
         parts: list[tuple[str, str]] = []
         for member in fields(state):
+            if member.name == "guest_reconcile_starts":
+                continue
             value = cast(object, getattr(state, member.name))
             if isinstance(value, ReplayLedger):
                 previous = self.durable_encodings.get((member.name, ""))
@@ -3549,15 +3594,39 @@ class AdmissionServer:
                 encoded_value = encoded_record(member.name, "", value).encoded
             parts.append((member.name, encoded_value))
         changed = changed or encodings.keys() != self.durable_encodings.keys()
-        if changed:
-            encoded = '{"kind":"ServiceState",' + ",".join(json.dumps(name) + ":" + value for name, value in parts) + "}"
-            if encoded != self._persisted:
-                write_text_atomic(self.state_dir / "state.json", encoded)
-                self._persisted = encoded
+        if changed or self._guest_reconcile_starts_pending:
+            prefix = '{"kind":"ServiceState",' + ",".join(json.dumps(name) + ":" + value for name, value in parts)
+            with self.state_write_lock:
+                self.guest_reconcile_starts = {
+                    key: started for key, started in self.guest_reconcile_starts.items()
+                    if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
+                wrote = self._write_service_state(prefix)
+            if wrote:
                 self.fault("after_state_write")
         self.durable_encodings = encodings
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _write_service_state(self, prefix: str) -> bool:
+        """Write the queue snapshot and reconcile times under the state write lock."""
+        encoded = prefix + ',"guest_reconcile_starts":' + wire.encode_record(self.guest_reconcile_starts) + "}"
+        wrote = encoded != self._persisted
+        if wrote:
+            write_text_atomic(self.state_dir / "state.json", encoded)
+            self._persisted = encoded
+        self._persisted_state_prefix = prefix
+        self._guest_reconcile_starts_pending = False
+        return wrote
+
+    def _record_guest_reconcile_start(self, attempt: str) -> None:
+        """Save the start with the last published queue snapshot."""
+        with self.state_write_lock:
+            saved = self.assignments.get(attempt)
+            if saved is None or not _holds_consumed_guest_slot(saved):
+                return
+            self.guest_reconcile_starts[attempt] = self.clock.now()
+            self._guest_reconcile_starts_pending = True
+            _ = self._write_service_state(self._persisted_state_prefix)
 
     def _submit_source_alert_jobs(self) -> None:
         folders: set[str] = set()
@@ -4988,6 +5057,7 @@ class AdmissionServer:
         self._prune_verify_run_slots()
         self.configuration = configuration
         self.pass_stale = False
+        self.placement_run_limited.clear()
         self.placement_candidate_waits.clear()
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
             if self._reload_for_unusable_configuration(self.configuration):
@@ -5006,6 +5076,7 @@ class AdmissionServer:
                 if self._end_if_finished(episode, record):
                     self._prune_places()
             self.persist()
+            self._retry_guest_cleanup_actions()
             (self.state_dir / "queue.json").unlink(missing_ok=True)
             (self.state_dir / queue_snapshot.VIEW_NAME).unlink(missing_ok=True)
             for episode, waiting in tuple(self.waiters.items()):
@@ -5089,6 +5160,7 @@ class AdmissionServer:
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
+        self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
         published = self._project_replies(full_order)
@@ -5445,10 +5517,25 @@ class AdmissionServer:
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
+            watch = self.guest_cleanup_watches.get(key)
+            overdue = watch is not None and watch.overdue
             if (assignment.destination.provider == "local"
-                    or isinstance(report, placement.TerminalAttemptReport) and isinstance(report.outcome, placement.AttemptLost)):
+                    or not overdue and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptLost)):
                 continue
             request = self.placement_requests.get(assignment.episode)
+            indexed = self.current_assignments.get(assignment.episode) == key
+            if (overdue and isinstance(saved.permission, placement.PermissionConsumed)
+                    and (not indexed or request is None
+                         or (request.owner, request.since) != (assignment.owner, assignment.since))):
+                remote.append(records.RunningStep("", "", "gate", "", 0,
+                    records.RemoteMemoryUnavailable("remote memory is unavailable"), pid=records.PidNotRecorded(),
+                    started_at=saved.permission.consumed_at, assignment_host=assignment.destination.host,
+                    assignment_target="mac-linux",
+                    execution=execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now),
+                    mac_placement=f"{assignment.episode}/{assignment.attempt}",
+                    what=_guest_slot_name(assignment, request)))
+                continue
             if request is None:
                 continue
             evidence = (execution_identity.ObservedExecution(saved.guest_start)
@@ -5497,8 +5584,7 @@ class AdmissionServer:
                                                   assignment_target=assignment.destination.target, what=title)
                 continue
             permission = saved.permission
-            consumed = (current and self.current_assignments.get(assignment.episode) == key
-                        and isinstance(permission, placement.PermissionConsumed))
+            consumed = current and indexed and isinstance(permission, placement.PermissionConsumed)
             consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             scaler = assignment.destination.provider == "scaler"
@@ -5527,7 +5613,7 @@ class AdmissionServer:
                 vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
                          else records.GuestCpuCountUnavailable())
                 confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
-            cleanup_unconfirmed = consumed and guest and self._guest_cleanup_unconfirmed(saved)
+            cleanup_unconfirmed = consumed and guest and (overdue or self._guest_cleanup_unconfirmed(saved))
             if cleanup_unconfirmed:
                 evidence = execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
@@ -5575,6 +5661,76 @@ class AdmissionServer:
         owner = saved.assignment.owner
         return (owner.host == self.host and self._confirmed_local_holder_ended(saved.holder)
                 and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
+
+    def _check_guest_cleanup(self, key: str, saved: records.SavedPlacementAssignment) -> None:
+        report = saved.terminal_report
+        pending_since = (report.received_at if isinstance(report, placement.TerminalAttemptReport)
+                         and isinstance(report.path, placement.DispatchPathPending) else None)
+        owner = saved.assignment.owner
+        owner_ended_without_holder = (isinstance(saved.holder, placement.ClaimHolderUnconfirmed)
+                                      and owner.host == self.host
+                                      and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time))
+        if (pending_since is None and key not in self.manual_guest_settlement
+                and not owner_ended_without_holder and not self._confirmed_local_holder_ended(saved.holder)):
+            _ = self.guest_cleanup_watches.pop(key, None)
+            return
+        now = self.clock.monotonic()
+        watch = self.guest_cleanup_watches.get(key)
+        if watch is None:
+            since = now if pending_since is None else now - max(0, self.clock.now() - pending_since)
+            watch = GuestCleanupWatch(since)
+            self.guest_cleanup_watches[key] = watch
+        limit = _guest_wait_limit()
+        if not isinstance(limit, int) or now < watch.since + limit:
+            return
+        watch.overdue = True
+        if now < watch.next_alert_at or not switch.allowed(PLACEMENT_ALERT):
+            return
+        if watch.alert is not None and (not watch.alert.done()
+                or watch.alert.exception() is None and watch.alert.result()):
+            return
+        assignment = saved.assignment
+        from scripts.build_targets.mac_linux import guest_row_id
+
+        name = _guest_slot_name(assignment, self.placement_requests.get(assignment.episode))
+        message = (f"Mac Linux cleanup unconfirmed for {name} (attempt {guest_row_id(key)}). "
+                   f"The guest slot is still held after {limit} seconds.")
+        watch.next_alert_at = now + limit
+        watch.alert = self.alerts.submit(partial(self._send_guest_cleanup_alert, assignment, key, message))
+
+    def _send_guest_cleanup_alert(self, assignment: placement.PlacementAssignment, key: str, message: str) -> bool:
+        """Check saved end proof before sending the alert."""
+        from scripts.build_targets.mac_linux import EndProofSaved, guest_cleanup_action
+
+        provider = mac_linux_provider()
+        attempt = placement.scaler_attempt_number(assignment.attempt)
+        try:
+            notice = provider.guest_cleanup_notice(assignment.episode, attempt)
+            if isinstance(notice, EndProofSaved):
+                return True
+            link = guest_cleanup_action(key, message + notice.detail)
+            # The journal can receive end proof while the action store creates the action.
+            notice = provider.guest_cleanup_notice(assignment.episode, attempt)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        if isinstance(notice, EndProofSaved):
+            return True
+        return self.settlement_alert_send.send(
+            "builds", f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
+
+    def _retry_guest_cleanup_actions(self) -> None:
+        """Complete actions only after the pass saves each slot closure."""
+        if not self.pending_guest_cleanup_actions:
+            return
+        from scripts.build_targets.mac_linux import complete_guest_cleanup_action
+
+        for key, job in tuple(self.guest_cleanup_action_jobs.items()):
+            if job.done():
+                del self.guest_cleanup_action_jobs[key]
+                if job.exception() is None and job.result():
+                    self.pending_guest_cleanup_actions.discard(key)
+        for key in self.pending_guest_cleanup_actions.difference(self.guest_cleanup_action_jobs):
+            self.guest_cleanup_action_jobs[key] = self.alerts.submit(partial(complete_guest_cleanup_action, key))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
@@ -7974,25 +8130,33 @@ done
         reading = self._with_placement_candidate_waits(request.episode, candidates)
         waiting = self.waiters.get(request.episode)
         wait = waiting.last_reply if waiting is not None else NO_WAIT_REPLY
+        available_candidates = candidates
         if isinstance(wait, wire.Wait):
             if wait.position != position:
                 wait = replace(wait, position=position)
             reason = wait.reason
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
-            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired | records.RunLimitWait):
+            if isinstance(cause, placement.CargoFolderWait | records.BuildSpaceHold | records.EstimateExpired):
                 return wire.PlacementWait(request.episode, request.since, position, reading,
                     wait, diagnostics, disk_exclusions, retry_notices)
-        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in candidates):
-            return wire.PlacementWait(request.episode, request.since, position, reading,
-                provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
-        blocked = [candidate for candidate in candidates
+            if isinstance(cause, records.RunLimitWait):
+                available_candidates = tuple(candidate for candidate in candidates
+                    if candidate.destination.host != cause.machine)
+        blocked = [candidate for candidate in available_candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
             and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
                  or waits_for_hana_gpu_region(candidate))]
+        if owner in self.placement_run_limited and any(item.destination.provider == "mac" for item in blocked):
+            available_candidates = tuple(candidate for candidate in available_candidates
+                if candidate.destination.provider != "local"
+                or not isinstance(candidate.eligibility, placement.EvidenceNeeded))
+        if any(isinstance(candidate.eligibility, placement.EvidenceNeeded) for candidate in available_candidates):
+            return wire.PlacementWait(request.episode, request.since, position, reading,
+                provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"
             and isinstance(candidate.eligibility, (placement.AllowedHost, placement.EvidenceNeeded))
-            for candidate in candidates)
+            for candidate in available_candidates)
         if blocked and (blocked[0].destination.provider == "local" or not local_possible):
             candidate = blocked[0]
             if candidate.destination.provider == "local":
@@ -8161,6 +8325,8 @@ done
             preview_with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
             preview = gate.admission_pass(preview_with_returns, inputs.now, policy)
             local_starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
+            self.placement_run_limited = {row.owner for row in preview.rows
+                                          if isinstance(row.decision.run_limit, records.RunLimitWait)}
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copies = [saved.assignment
             for episode, key in self.current_assignments.items()
@@ -8211,7 +8377,8 @@ done
             waiting_for_mac_busy: list[MacBusyHold] = []
             for index, candidate in enumerate(considered):
                 destination = candidate.destination
-                if destination.provider == "local" and request.constraints.cargo_folder in local_occupied:
+                if destination.provider == "local" and (
+                        owner in self.placement_run_limited or request.constraints.cargo_folder in local_occupied):
                     continue
                 if (initial_readiness_unchecked and destination.provider == "local"
                         and isinstance(inputs.build_space, records.NoBuildSpaceHold)
@@ -8714,7 +8881,10 @@ done
                             print(f"memory admission: cannot remove Hana GPU sample {sample}: {error}", file=sys.stderr)
             del self.current_assignments[assignment.episode]
         self.assignments[key] = replace(saved, state=placement.ClosedAssignment(reason), retry=retry)
+        if _holds_consumed_guest_slot(saved):
+            self.pending_guest_cleanup_actions.add(key)
         self.manual_guest_settlement.discard(key)
+        _ = self.guest_cleanup_watches.pop(key, None)
         _ = self.settlement_host_keys.pop(key, None)
         destination = assignment.destination
         worker = self.host_targets.get((destination.provider, destination.target))
@@ -8978,6 +9148,15 @@ done
             return (not self.closed and attempt_key not in self.manual_guest_settlement
                     and active is not None and _holds_consumed_guest_slot(active))
 
+        def may_reconcile() -> bool:
+            if probe is None:
+                return False
+            limit = _guest_wait_limit()
+            interval = limit if isinstance(limit, int) else probe[0].interval
+            started = self.guest_reconcile_starts.get(attempt_key, float("-inf"))
+            now = self.clock.now()
+            return (now < started or now >= started + interval) and holds_slot()
+
         def read_dispatch() -> placement.DispatchPathState:
             holder = saved.holder
             legacy_holder_ended = not saved.guest_proof_required and isinstance(holder, placement.ClaimHolderIdentity) and all(
@@ -8985,7 +9164,8 @@ done
                 and not owner_may_be_live(self.proc.owner_start(identity.pid), identity.start_time)
                 for identity in (holder, assignment.owner))
             result = guest_settlement(episode, placement.scaler_attempt_number(assignment.attempt),
-                holds_slot=holds_slot,
+                holds_slot=may_reconcile,
+                reconcile_started=partial(self._record_guest_reconcile_start, attempt_key),
                 legacy_holder_ended=legacy_holder_ended)
             if (settlement_requested and isinstance(result, placement.DispatchPathSettled)
                     and not _guest_start_observed(saved)
@@ -9005,8 +9185,11 @@ done
                 or (settled_at := self._guest_settlement_ready_at(saved, settlement.observed_at)) is None):
             if probe is not None and not self._awaits_mac_report(saved) and self._close_guest_outage(saved, probe[0]):
                 return
+            if settlement is None:
+                self._check_guest_cleanup(attempt_key, saved)
             self.assignments[attempt_key] = self._expire_guest_replacement(saved)
             return
+        _ = self.guest_cleanup_watches.pop(attempt_key, None)
         if self._awaits_mac_report(saved, settlement=settlement):
             return
         expired = self._expire_guest_replacement(saved, checked_at=settled_at)
@@ -10877,6 +11060,30 @@ def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
 
 
+def saved_guest_attempts(directory: Path) -> tuple[SavedGuestAttempt, ...]:
+    """Read all saved Mac Linux attempts and whether each holds the guest slot."""
+    from scripts.build_targets.mac_linux import SavedGuestAttempt
+
+    return tuple(SavedGuestAttempt(attempt=row, holds_slot=_holds_consumed_guest_slot(row))
+                 for row in read_state(directory).assignments.values()
+                 if is_mac_linux_guest(row.assignment.destination))
+
+
+def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
+    """Read the consume time and name of each slot that still holds the guest."""
+    from scripts.build_targets.mac_linux import guest_row_id
+
+    saved = read_state(directory)
+    slots: list[tuple[float, str]] = []
+    for row in saved.assignments.values():
+        if _holds_consumed_guest_slot(row) and isinstance(permission := row.permission, placement.PermissionConsumed):
+            assignment = row.assignment
+            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+            name = _guest_slot_name(assignment, saved.placement_requests.get(assignment.episode))
+            slots.append((permission.consumed_at, f"{name} [{guest_row_id(key)}]"))
+    return tuple(slots)
+
+
 def _valid_current_assignments(state: ServiceState) -> dict[str, str]:
     """Keep valid index entries and retain all assignment records."""
     valid: dict[str, str] = {}
@@ -10906,6 +11113,12 @@ def parse_service_state(text: str, *, warn_missing_folders: bool = False) -> Ser
     check_placement_shape(raw_state)
     state = wire.parse_record(text, ServiceState)
     state = replace(state, current_assignments=_valid_current_assignments(state))
+    if "pending_guest_cleanup_actions" not in raw_state:
+        pending = tuple(key for key, saved in state.assignments.items()
+                        if isinstance(saved.state, placement.ClosedAssignment)
+                        and isinstance(saved.permission, placement.PermissionConsumed)
+                        and is_mac_linux_guest(saved.assignment.destination))
+        state = replace(state, pending_guest_cleanup_actions=pending)
     saved_slots = cast(dict[str, dict[str, object]], raw_state.get("verify_run_slots", {}))
     for key, row in saved_slots.items():
         attempts = row.get("remote_attempts")

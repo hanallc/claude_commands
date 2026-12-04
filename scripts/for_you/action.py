@@ -27,6 +27,10 @@ class ActionStoreError(ValueError):
     """An action cannot be read or changed safely."""
 
 
+class ActionNotFound(ActionStoreError):
+    """The action file does not exist."""
+
+
 class _RequesterMismatch(ActionStoreError):
     """The action belongs to a requester outside the supplied keys."""
 
@@ -173,6 +177,7 @@ class ActionStore:
     def add(self, *, title: str, command: str, machine: str, cwd: str, requested_by: str,
             reason: str, waits: str, concerns: str, dedupe_key: str, key: str = "",
             completion: ActionCompletion = "manual",
+            refresh_open_command: bool = False,
             requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
         """Create one action or return an existing action for the request."""
         now = datetime.now(timezone.utc).isoformat()
@@ -187,6 +192,9 @@ class ActionStore:
                 if existing.key == record.key:
                     if existing.requested_by not in requester_keys or existing.dedupe_key != dedupe_key:
                         raise ActionStoreError("Another request uses this action key.")
+                    if (refresh_open_command and existing.status == "open"
+                            and (existing.title, existing.command) != (title, command)):
+                        return self._write(replace(existing, title=title, command=command, updated_at=now))
                     return existing
             for existing in records:
                 if (existing.status == "open" and existing.requested_by in requester_keys
@@ -201,7 +209,7 @@ class ActionStore:
         try:
             record = UserAction.decode((self.folder / f"{identity}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise ActionStoreError(f"Unknown action: {canonical}") from None
+            raise ActionNotFound(f"Unknown action: {canonical}") from None
         except (OSError, ValueError, TypeError, RecursionError) as error:
             raise ActionStoreError(f"{identity}.json: {error}") from error
         if record.key != canonical:
