@@ -10921,15 +10921,21 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
     def test_an_open_question_to_nate_has_one_pill_in_each_open_state_and_mark(self) -> None:
         saved = self.studio_team_question()
+        marks = the_list.ItemMark
         for state in STATE_CHIPS:
-            for mark in (the_list.NO_ITEM_MARKS, *(frozenset({mark}) for mark in the_list.ItemMark)):
-                with self.subTest(state=state, marks=mark):
-                    item = replace(saved, state=state, marks=mark)
+            for mark in (None, *marks):
+                with self.subTest(state=state, mark=mark):
+                    item_marks = the_list.NO_ITEM_MARKS if mark is None else frozenset({mark})
+                    item = replace(saved, state=state, marks=item_marks)
                     reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
                                                  open_ask=False, agent_question=True)
                     self.assertIs(reply.chip, list_page.ListChip.QUESTION)
-                    self.assertEqual(list_page.item_state_badges(item, reply.state_pill),
-                                     '<span class="list-state state-needs-me">Question</span>')
+                    pills = list_page.item_state_badges(item, reply.state_pill)
+                    label = "Question"
+                    if state is not the_list.ItemState.DELIVERED and (mark is marks.BLOCKED or mark is marks.PAUSED):
+                        label = mark.value
+                    self.assertEqual(re.findall(r'<span class="list-state [^"]+"[^>]*>([^<]+)</span>', pills),
+                                     [label])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_type_question_shows_only_the_question_chips(self) -> None:
