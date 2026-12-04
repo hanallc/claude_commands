@@ -1482,7 +1482,11 @@ HOLD_WAIT_DIR=$1/hold CACHE_DIR=$1/cache
 MAC_TEST_SCRIPT=mac_test.py
 verify_helper() {
     case "$2" in
-        give-back) printf 'fixture give-back failed\n' >&2; return 12 ;;
+        give-back)
+            if [[ "${GIVE_BACK_RETRY:-0}" == 1 ]]; then return 0; fi
+            printf 'fixture give-back failed\n' >&2
+            return 12 ;;
+        release-wait) : ;;
         finish-wait) printf 'Closed wait %s\n' "$6" ;;
         *) printf 'Unexpected helper %s\n' "$*" >&2; return 98 ;;
     esac
@@ -1495,9 +1499,26 @@ note_event() { printf 'Call %s status %s\n' "$1" "$6"; }
                               timeout=TEST_HANG_GUARD_SECS)
 
     def test_give_back_failure_in_a_step_writes_no_lint_verdict(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (root / "cache").mkdir()
-        result = self.run_cleanup_shell(root, r'''
+        for retry_succeeds in (False, True):
+            with self.subTest(retry_succeeds=retry_succeeds):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                (root / "cache").mkdir()
+                taplo = r'''
+cd "$1"
+git init --quiet --template=
+printf 'value = 1\n' > tracked.toml
+git add -- tracked.toml
+run() { release_wait_claim; }
+workspace_taplo --check || EXIT_STATUS=$?
+'''
+                if retry_succeeds:
+                    taplo = r'''
+ln -s "$HOLD_WAIT_DIR/missing/failed" "$HOLD_WAIT_DIR/claim-give-back-failed"
+''' + taplo + r'''
+GIVE_BACK_RETRY=1 release_wait_claim
+printf 'Exit retry succeeded\n'
+'''
+                result = self.run_cleanup_shell(root, r'''
 CMD=lint RUN_STARTED=$SECONDS EXIT_STATUS=0 BUILD_TARGETS_SCRIPT=build_targets.py
 CLIPPY_FIX_LIMIT_REACHED=0 PLACEMENT_FAILED=0 LINT_FIX_INCOMPLETE=0
 LINT_LOADED_CODE_KEY=fixture VERIFY_PACKAGE="" COMMAND_ARGS=()
@@ -1505,17 +1526,20 @@ build_seconds() { printf '0\n'; }
 lint_code_key() { printf 'fixture\n'; }
 tree_key() { printf '%s\n' "$VERDICT_KEY"; }
 user_clock() { printf 'fixture time\n'; }
-(release_wait_claim) || EXIT_STATUS=$?
+''' + taplo + r'''
 [[ "$EXIT_STATUS" == 12 ]]
 for outcome in error completed; do
     VERDICT_KEY=$outcome RUN_LOG=$CACHE_DIR/run.log
     printf 'fixture log\n' > "$RUN_LOG"
     finish_run "$outcome"
 done
-''', "finish_run", "lint_failure_is_the_tree", "cache_record")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("fixture give-back failed", result.stderr)
-        self.assertEqual(sorted(path.name for path in (root / "cache").iterdir()), [])
+''', "workspace_taplo", "finish_run", "lint_failure_is_the_tree", "cache_record")
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("fixture give-back failed", result.stderr)
+                if retry_succeeds:
+                    self.assertIn("Exit retry succeeded", result.stdout)
+                self.assertEqual(sorted(path.name for path in (root / "cache").iterdir()), [], output)
 
     def test_give_back_failure_closes_waits_and_records_the_exit_status(self) -> None:
         source = verify_mac_offload_test_support.VERIFY.read_text()

@@ -1958,42 +1958,49 @@ require_taplo() {
     fi
 }
 
-workspace_taplo() (
-    # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
-    cd "$(git rev-parse --show-toplevel)" || return
-    local listing file pattern character index
-    local -a files=()
-    listing="$(mktemp)" || return
-    if ! git ls-files -z -- '*.toml' > "$listing"; then
-        rm -f "$listing"
-        return 1
-    fi
-    while IFS= read -r -d '' file; do
-        # Taplo expands arguments as globs, even after --. Select each literal path.
-        pattern=""
-        for ((index=0; index<${#file}; index++)); do
-            character=${file:index:1}
-            case "$character" in
-                '['|']'|'*'|'?') pattern+="[$character]" ;;
-                *) pattern+="$character" ;;
-            esac
-        done
-        files+=("$pattern")
-    done < "$listing"
-    rm -f "$listing"
-    # No paths means a repository scan to Taplo, so skip the empty set.
-    (( ${#files[@]} )) || return 0
-    # Format the copy, but judge the worktree that CI will receive.
-    if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
-        cd "$LINT_COPY_TREE" || return
-    fi
+workspace_taplo() {
     local status=0
-    run taplo fmt "$@" -- "${files[@]}" || status=$?
-    if [[ "$status" != 0 && "${1:-}" == --check ]]; then
-        echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+    (
+        # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
+        cd "$(git rev-parse --show-toplevel)" || return
+        local listing file pattern character index
+        local -a files=()
+        listing="$(mktemp)" || return
+        if ! git ls-files -z -- '*.toml' > "$listing"; then
+            rm -f "$listing"
+            return 1
+        fi
+        while IFS= read -r -d '' file; do
+            # Taplo expands arguments as globs, even after --. Select each literal path.
+            pattern=""
+            for ((index=0; index<${#file}; index++)); do
+                character=${file:index:1}
+                case "$character" in
+                    '['|']'|'*'|'?') pattern+="[$character]" ;;
+                    *) pattern+="$character" ;;
+                esac
+            done
+            files+=("$pattern")
+        done < "$listing"
+        rm -f "$listing"
+        # No paths means a repository scan to Taplo, so skip the empty set.
+        (( ${#files[@]} )) || return 0
+        # Format the copy, but judge the worktree that CI will receive.
+        if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
+            cd "$LINT_COPY_TREE" || return
+        fi
+        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+        fi
+        return "$status"
+    ) || status=$?
+    # Taplo cannot run with a reservation. The subshell keeps the identity if give-back fails.
+    if (( status != 0 )) && [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+        CLAIM_GIVE_BACK_FAILED=1
     fi
     return "$status"
-)
+}
 
 example_features() {
     load_metadata
@@ -3729,9 +3736,7 @@ release_wait_claim() {
             fi
         fi
         if (( status != 0 )); then
-            PLACEMENT_FAILED=1
-            # A step subshell must report the failure to the parent before it caches a verdict.
-            : > "$HOLD_WAIT_DIR/claim-give-back-failed" || true
+            CLAIM_GIVE_BACK_FAILED=1
             return "$status"
         fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
@@ -4519,7 +4524,7 @@ user_clock() {
 
 cache_record() {
     local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
-    [[ -z "${HOLD_WAIT_DIR:-}" || ! -e "$HOLD_WAIT_DIR/claim-give-back-failed" ]] || return 1
+    (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
     (( EXIT_STATUS != 125 )) || return 1
