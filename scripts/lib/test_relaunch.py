@@ -104,6 +104,24 @@ class UnitResumeCommandTests(StaffTestCase):
         self.assertIn(notice, arguments[-1])
         self.assertNotIn("Resume your workers", arguments[-1])
 
+    def test_relaunch_of_a_paused_unit_adds_the_notice_without_reading_workers(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.production.staff_test_support import fixture_session
+
+        runner = fixture_member("showrunner", name="demo")
+        unit = fixture_member("unit", name="paused-unit", parent=runner.id)
+        fixture_session(unit.current_session, staff.ClaudeBackend())
+        _ = staff.pause(unit.id, "wait for review")
+        entry = pane_record.launch("w1:p2", unit.current_session, str(self.root), {}, ["claude"])
+        with (patch.object(pane_record, "matching_launch", return_value=entry),
+              patch.object(worker, "resume_workers") as workers):
+            arguments, _ = relaunch.restored_launch(["claude", "--resume", unit.current_session],
+                {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2"})
+        workers.assert_not_called()
+        self.assertIn("You are paused: wait for review.", arguments[-1])
+        self.assertIn("send.py pending", arguments[-1])
+        self.assertNotIn("Continue where you stopped", arguments[-1])
+
 
 class RelaunchTests(ShutdownTestCase):
     root: Path = Path()

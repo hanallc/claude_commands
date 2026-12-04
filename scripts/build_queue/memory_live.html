@@ -300,7 +300,7 @@ __PAGE_FRAME_STYLE__
 .program-times { display: flex; justify-content: space-between; padding: 0 4px; color: var(--program-muted); font-size: .68rem; }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
-/* The one machine color map. Each name matches without case, so the hover words "Mac" and "AWS" match too.
+/* The machine color map ignores case, so "AWS" matches "aws".
    mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws, hana-aws and hana-gpu are AWS boxes, so they take the aws color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
@@ -817,6 +817,12 @@ small .aws-point { cursor: help; }
   <div class="paused-badge" id="paused" role="status" hidden><span class="pb"></span>Paused · press space to resume</div>
   <div class="pressure"><button type="button" class="pill" id="pill" data-tip="pill" aria-haspopup="dialog" aria-controls="builds-swap-dialog" data-page-action="builds-pressure" data-window-place="builds-swap-dialog"><span class="pd"></span><span id="pill-t">pressure –</span></button></div>
 
+  <details class="card legend-box" id="build-limits" hidden>
+    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
+    <div id="build-limits-content"></div>
+    <output id="build-limit-status" class="build-limit-note" role="status"></output>
+  </details>
+
   <section class="card targets" id="targets" aria-label="Target availability" hidden></section>
 
   <section class="card">
@@ -912,11 +918,6 @@ small .aws-point { cursor: help; }
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
-  <details class="card legend-box" id="build-limits" hidden>
-    <summary><span class="chev" aria-hidden="true">▶</span><span class="name"></span></summary>
-    <div id="build-limits-content"></div>
-    <output id="build-limit-status" class="build-limit-note" role="status"></output>
-  </details>
 
   <section class="card" id="outside-queue" hidden aria-labelledby="outside-queue-heading">
     <div class="section-head" id="outside-queue-heading">Tests outside the queue</div>
@@ -1009,7 +1010,7 @@ function machineIcon(name, state = "", tip = "") {
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or Mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev only" give each machine name its color.
 function machineParts(text) {
   return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
@@ -2230,7 +2231,7 @@ function hasGateReasons(row) {
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on === 'natedev or Mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2272,7 +2273,7 @@ function stepTooltip(key, data, machineWaits = []) {
     && unsampledState(row) === MISSING_MEMORY_LABEL;
   const placed = placedRow(row);
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
-  const machine = macRow(row) ? 'Mac' : row.kind === 'cloud' ? 'AWS' : row.machine || 'natedev';
+  const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
   const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
@@ -2560,9 +2561,12 @@ function unitName(text) {
   return globalThis.staffNames?.unit(text) ?? esc(text);
 }
 // A row starts with its unit, or else with its owner in its staff color (plain ink when the owner has no staff entry).
-function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""}, note = "") {
+function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""},
+                  note = "", waitReason = "", candidateReasons = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
+    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
+    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -4349,7 +4353,11 @@ $("kill-form").addEventListener("submit", async event => {
   await refreshKill();
 });
 
-const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"});
+const RUN_COST_FORMAT_DIGITS = 3;
+const RUN_COST_FORMAT = new Intl.NumberFormat("en-US", {
+  style:"currency", currency:"USD",
+  minimumFractionDigits:RUN_COST_FORMAT_DIGITS, maximumFractionDigits:RUN_COST_FORMAT_DIGITS,
+});
 let runningCostTimer;
 let runningRows = {origins:new Map(), displays:new Map(), previewOnly:new Set()};
 function runningCostsAreLive() {
@@ -4546,10 +4554,11 @@ function renderWalk(d) {
       w.machine_waits?.length ? `machine:${tip}` : "");
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
-    const reason = w.candidate_reasons || w.order_note
+    const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    const candidateNote = w.candidate_reasons ? " candidate-note" : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${candidateNote}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
+    const candidateReasons = w.candidate_reasons || "";
+    const reason = (w === d.waiters[0] || w.show_reason) && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -4774,9 +4783,11 @@ function fitWalkDetails(reading) {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // Measure row labels with their reorder handle space. Candidate reasons use the free space from fitWaitNotes.
+  // Measure labels and order notes with their reorder handle space.
+  // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
   const labels = [...walk.querySelectorAll(
-    ".wrow:not(.held) .row-label :is(.name, .owner), .wrow:not(.held, .candidate-note) .row-label .wait-note")].map(label =>
+    ".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+  )].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.

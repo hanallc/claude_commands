@@ -2014,6 +2014,100 @@ class PlacementTests(unittest.TestCase):
                 with reader.lock:
                     self.assertNotIn(attempt, reader.dispatch_probes)
 
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_mac_busy_refusal_requires_a_new_free_reading(self) -> None:
+        for report_kind in ("claim failure", "execution report"):
+            with self.subTest(report=report_kind), PlacementFixture() as fixture:
+                request = placement_request(fixture)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                cached = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                peer = placement_request(fixture, session=OwningSession("peer-session"), scope=RepositoryScope("peer"))
+                _ = publish_candidate(fixture, peer)
+                if report_kind == "claim failure":
+                    fixture.clock.advance(1)
+                report = (wire.ClaimFailure("mac-busy", assignment, "busy") if report_kind == "claim failure"
+                          else wire.ExecutionReport("mac-busy", assignment, placement.assigned_claim_reference(assignment),
+                              execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("busy"),
+                              placement.DispatchPathSettled()))
+                refused, = fixture.server.handle_request(report)
+                assert isinstance(refused, wire.DispatchStatus), refused
+                self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
+                self.assertIsInstance(refused.permission, placement.PermissionAvailable)
+                reader = fixture.server.host_readers[cached.key]
+                with reader.worker.lock:
+                    self.assertEqual(reader.worker.due[cached.key], float("-inf"))
+
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+                self.assertIsInstance(fixture.server.handle_request(peer)[0], wire.PlacementWait)
+
+                _ = publish_candidate(fixture, request)
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, request)
+                replacement = assignment_for(fixture, request)
+                self.assertNotEqual(replacement.attempt, assignment.attempt)
+                self.assertEqual(replacement.since, assignment.since)
+                self.assertEqual(assignment_for(fixture, request), replacement)
+
+    def assert_mac_busy_report_requires_fresh_evidence(self, outcome: placement.PrelaunchRefused | placement.AttemptDeclined,
+                                                       path: placement.DispatchPathState) -> None:
+        with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            request = placement_request(fixture)
+            self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
+            cached = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            claim = placement.assigned_claim_reference(assignment)
+            if isinstance(outcome, placement.AttemptDeclined):
+                claim = adopt_assignment(fixture, request, assignment)
+                self.assertEqual(fixture.server.handle_request(consume_permission("launch", assignment, claim)),
+                                 [wire.FirstAuthorization(assignment, claim)])
+
+            peer = placement_request(fixture, session=OwningSession("peer-session"), scope=RepositoryScope("peer"))
+            self.assertIsInstance(fixture.server.handle_request(peer)[0], wire.PlacementWait)
+            peer_cached = publish_candidate(fixture, peer)
+            worker = fixture.server.host_readers[cached.key].worker
+            with worker.lock:
+                generation = worker.refresh_generation
+            fixture.clock.advance(1)
+            report = wire.ExecutionReport("mac-busy", assignment, claim, execution_identity.ExecutionNotStarted(),
+                                          outcome, path)
+            status, = fixture.server.handle_request(report)
+            assert isinstance(status, wire.DispatchStatus), status
+            self.assertEqual(status.state, placement.CurrentAssignment())
+            with worker.lock:
+                refresh_generation = worker.refresh_generation
+                peer_due = worker.due[peer_cached.key]
+
+            waiting, = fixture.server.handle_request(peer)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+            self.assertEqual(refresh_generation, generation + 1)
+            self.assertEqual(peer_due, float("-inf"))
+
+            _ = publish_candidate(fixture, peer)
+            self.assertIsInstance(fixture.server.handle_request(peer)[0], wire.PlacementWait)
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, peer, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(peer)[0], wire.PlacementWait)
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, peer)
+            self.assertEqual(assignment_for(fixture, peer).destination, peer_cached.key.destination)
+
+    def test_pending_mac_busy_refusal_requires_a_new_free_reading_for_other_waiters(self) -> None:
+        self.assert_mac_busy_report_requires_fresh_evidence(placement.PrelaunchRefused("busy"),
+            placement.DispatchPathPending("claim settlement is pending"))
+
+    def test_mac_busy_decline_after_authorization_requires_a_new_free_reading_for_other_waiters(self) -> None:
+        for path in (placement.DispatchPathPending("claim settlement is pending"), placement.DispatchPathSettled()):
+            with self.subTest(path=path):
+                self.assert_mac_busy_report_requires_fresh_evidence(placement.AttemptDeclined("busy"), path)
+
     def test_scaler_declines_wait_for_a_new_available_reading(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
             request = scaler_gate_request(fixture)
@@ -3615,6 +3709,10 @@ class PlacementTests(unittest.TestCase):
                     _ = publish_candidate(fixture, request)
                     self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
                     fixture.clock.advance(0.01)
+                elif reason == "busy" and fixture.clock.now() == reported_at:
+                    _ = publish_candidate(fixture, request)
+                    self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
+                    fixture.clock.advance(1)
                 _ = publish_candidate(fixture, request)
                 replacement = assignment_for(fixture, request)
                 self.assertNotEqual(replacement.attempt, original.attempt)
@@ -6231,6 +6329,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 original = assignment
                 if case == "closed":
                     _ = fixture.server.handle_request(wire.ClaimFailure("claim-refused", assignment, "busy"))
+                    fixture.clock.advance(1)
+                    _ = publish_candidate(fixture, request)
                     replacement = assignment_for(fixture, request)
                     self.assertNotEqual(replacement.attempt, assignment.attempt)
                     self.assertEqual(replacement.since, assignment.since)
@@ -7726,6 +7826,77 @@ class MacOrderTests(unittest.TestCase):
                 self.assertEqual(self.assigned(fixture, older, younger), expected)
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_kept_mac_start_closes_and_hands_cleanup_to_the_next_hana_step(self) -> None:
+        for blocker in ("none", "holder", "owner", "Mac process", "scan unavailable", "scan missing"):
+            with self.subTest(blocker=blocker), PlacementFixture() as fixture:
+                older, younger, assignment, claim = self.consumed_hana_pair(fixture)
+                server = fixture.server
+                holder = fixture.proc.spawn()
+                identity = placement.ClaimHolderIdentity(server.host, holder.pid, holder.start_time)
+                key = server.current_assignments[older.episode]
+                server.assignments[key] = replace(server.assignments[key], holder=identity)
+                self.write_mac_claim(fixture, assignment, claim, identity)
+                paths = claim_state.state_paths(claim.target)
+                path = mac_test.claim_path(paths, claim.scope)
+                record = claim_state.read_run(path)
+                assert isinstance(record, dict) and "remote_host" in record
+                record["cleanup_pending"] = True
+                mac_test.write_json(path, record)
+                pending = claim_state.claim_pending_start(paths, path, record)
+                pending.parent.mkdir(parents=True, exist_ok=True)
+                _ = pending.write_text(offload.MIRROR_OBSERVATION_ONLY)
+                if blocker != "holder":
+                    fixture.proc.kill(holder)
+                waiters = [younger.episode]
+                if blocker != "owner":
+                    fixture.proc.kill(wire.Owner(older.owner.pid, older.owner.start_time))
+                else:
+                    own_waiter = replace(placement_request(fixture, scope=claim.scope), owner=older.owner,
+                                         run=older.run)
+                    self.assertIsInstance(fixture.connect(own_waiter).replies()[-1], wire.PlacementWait)
+                    waiters.append(own_waiter.episode)
+                fixture.clock.advance(1)
+                owner = placement.CleanupOwner.LIVE if blocker == "holder" else placement.CleanupOwner.ENDED
+                execution: execution_identity.ExecutionEvidence = execution_identity.ExecutionNotStarted()
+                if blocker == "Mac process":
+                    execution = execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                        claim.target, "", 123, "start"))
+                elif blocker == "scan unavailable":
+                    execution = execution_identity.ExecutionEvidenceUnavailable("the process scan failed", fixture.clock.now())
+                for request in (older, younger):
+                    evidence = replace(publish_candidate(fixture, request),
+                        cleanup_claims=(placement.RetainedCleanupClaim(claim, "cleanup pending", owner),),
+                        executions=() if blocker == "scan missing" else ((claim, execution),))
+                    fixture.provider_evidence[evidence.key] = evidence
+                    server.publish_host_evidence(evidence)
+                _ = fixture.run_pass()
+                self.assertTrue(pending.exists())
+                if blocker != "none":
+                    self.assertIn(older.episode, server.current_assignments)
+                    self.assertTrue(server.current_assignments.keys().isdisjoint(waiters))
+                    self.assertEqual(claim_state.read_run(path), record)
+                    continue
+                self.assertEqual(self.assigned(fixture, older, younger), [younger.episode])
+                self.assertEqual(server.assignments[key].state, placement.ClosedAssignment("lost"))
+                granted = server.assignments[server.current_assignments[younger.episode]].assignment
+                take = mac_test.CliArguments()
+                take.pid = younger.owner.pid
+                take.remote = granted.destination.host
+                take.claim_id = execution_identity.assigned_claim_id(granted.episode, granted.attempt)
+                take.episode, take.attempt = granted.episode, granted.attempt
+                with claim_state.locked(paths.lock):
+                    reply = mac_test.claim_once(take, paths, claim.scope,
+                        session=granted.session, assignment=granted)
+                assert isinstance(reply, mac_test.ClaimFinished), reply
+                self.assertEqual(reply.status, 13)
+                saved = claim_state.read_run(path)
+                assert isinstance(saved, dict)
+                self.assertEqual(saved["pid"], take.pid)
+                self.assertEqual(claim_state.claim_identity(saved), claim_state.claim_identity(record))
+                self.assertEqual(saved.get("cleanup_request_id"), take.claim_id)
+                self.assertTrue(pending.exists())
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_yielding_copy_allows_a_normal_hana_grant(self) -> None:
         for gives_way in (False, True):
             with self.subTest(gives_way=gives_way), PlacementFixture() as fixture:
@@ -7846,6 +8017,7 @@ class MacOrderTests(unittest.TestCase):
                     refused, = fixture.server.handle_request(wire.ClaimFailure("whole-mac-busy", assignment, "busy"))
                     assert isinstance(refused, wire.DispatchStatus)
                     self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
+                    fixture.clock.advance(1)
                     _ = publish_candidate(fixture, older, placement.TemporaryExclusion("disk"))
                 else:
                     self.assertIsInstance(fixture.connect(older).replies()[-1], wire.PlacementWait)

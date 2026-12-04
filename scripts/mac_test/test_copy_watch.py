@@ -8,7 +8,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 import argparse
 from datetime import datetime, timezone
 from dataclasses import replace
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 import io
 import json
 import os
@@ -347,6 +347,58 @@ class StopTests(unittest.TestCase):
 
 
 class StoppedCopyReleaseTests(unittest.TestCase):
+    def test_a_copy_stopped_by_a_new_test_releases_once(self) -> None:
+        for unlink_fails in (False, True):
+            with self.subTest(unlink_fails=unlink_fails), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                request = copy_watch.WatchRequest(
+                    info=root / "info", result=root / "result", runner=root / "runner.py",
+                    settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                    call_started=1.0, filter_run=False, nextest_words=(),
+                )
+                repository = eligibility.KnownRepository("repo")
+                watch = copy_watch.Watch(request, repository, root)
+                process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(143)"])
+                _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), root / "assignment.json")
+                watch.copy = copy
+                with mock.patch.object(copy_watch, "release_stopped_copy") as release, ExitStack() as result_file:
+                    if unlink_fails:
+                        _ = result_file.enter_context(
+                            mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")))
+                        _ = result_file.enter_context(self.assertRaisesRegex(PermissionError, "result fixture"))
+                    try:
+                        self.assertIsNone(watch.finish_copy(copy))
+                    finally:
+                        watch.close()
+                release.assert_called_once_with(copy, request, repository)
+                if not unlink_fails:
+                    self.assertEqual(watch.outcome, "gave_way")
+
+    def test_watcher_stop_releases_once_when_result_removal_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            request = copy_watch.WatchRequest(
+                info=root / "info", result=root / "result", runner=root / "runner.py",
+                settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                call_started=1.0, filter_run=False, nextest_words=(),
+            )
+            repository = eligibility.KnownRepository("repo")
+            watch = copy_watch.Watch(request, repository, root)
+            process = mock.Mock(spec=subprocess.Popen)
+            copy = copy_watch.RunningCopy(cast(subprocess.Popen[bytes], process), root / "copy.result",
+                                          time.monotonic(), root / "assignment.json")
+            watch.copy = copy
+            with mock.patch.object(process, "poll", side_effect=[None, None, 143]), \
+                 mock.patch.object(copy_watch, "release_stopped_copy") as release, \
+                 mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")):
+                with self.assertRaisesRegex(PermissionError, "result fixture"):
+                    try:
+                        _ = watch.stop()
+                    finally:
+                        watch.close()
+            release.assert_called_once_with(copy, request, repository)
+
     @staticmethod
     def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
         try:

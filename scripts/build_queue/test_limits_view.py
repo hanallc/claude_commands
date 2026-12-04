@@ -55,19 +55,26 @@ class BuildLimitsTests(unittest.TestCase):
                  limits_view.VisibleWait(queue_view.WaitingBuild(2, cloud), "AWS gate"))
         saved = limits_view.Background(frozenset({"https://example.invalid/team/claude_commands"}),
                                       limits_view.Metric("money", None, None))
-        shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC)
+        mac = limits_view.MacReading(limits={"claude_commands": 1}, claims_readable=True)
+        shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC, mac=mac)
         row = next(item for item in shown.repositories if item.name == "claude_commands")
         words = limits_view.wait_words(guest.reason).one
         self.assertEqual(wait_names(shown.unplaced), {})
         self.assertEqual(wait_names(row.mac_linux.waits), {words: ["Guest gate"]})
         self.assertEqual(wait_names(row.aws.waits), {words: ["AWS gate"]})
         self.assertEqual(wait_names(row.natedev.waits), {})
-        rendered, tooltip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+        rendered, guest_tip, mac_tip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             renderBuildLimits(data.build_limits);
-            return [$('build-limits-content').innerHTML, pageTooltipHtml('limit:cell:mac_linux:claude_commands', data)];
+            return [$('build-limits-content').innerHTML,
+                pageTooltipHtml('limit:cell:mac_linux:claude_commands', data),
+                pageTooltipHtml('limit:cell:mac:claude_commands', data)];
         })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True))
-        self.assertIn('data-machine="mac-linux">mac-linux</span>', rendered)
-        self.assertIn("Guest gate", tooltip)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for name, tooltip in (("mac-linux", guest_tip), ("mac", mac_tip)):
+            with self.subTest(machine=name):
+                self.assertEqual(table.findtext(f".//thead/tr/th/span[@data-machine='{name}']"), name)
+                self.assertEqual(ElementTree.fromstring(tooltip).findtext("dd[@class='title']"), name)
+        self.assertIn("Guest gate", guest_tip)
 
     def test_a_scaler_candidate_sets_the_shared_limit_without_moving_wait_marks(self) -> None:
         base = head_reading()
@@ -413,7 +420,7 @@ class BuildLimitsTests(unittest.TestCase):
         # A kept claim in a repository row still fills its place in the limit.
         cell, rendered, tooltip = hana_row(1, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept, cell.runs), (1, 1, 1, []))
-        self.assertIn('class="build-limit-value" aria-label="Mac 1">1</span>', rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 1">1</span>', rendered)
         self.assertNotIn("lucide-loader-circle", rendered)
         self.assertEqual(rendered.count(kept_mark), 1)
         self.assertIn("<dt>Places</dt>", tooltip)
@@ -429,7 +436,7 @@ class BuildLimitsTests(unittest.TestCase):
 
         cell, rendered, tooltip = hana_row(2, limits_view.MacClaimUse.WORKING, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept), (2, 2, 1))
-        self.assertIn('class="build-limit-value" aria-label="Mac 2">2</span>', rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 2">2</span>', rendered)
         self.assertEqual((rendered.count("lucide-loader-circle"), rendered.count(kept_mark)), (1, 1))
         self.assertIn("1 in use · 1 kept (leftover of a stopped run)", tooltip)
 

@@ -1463,9 +1463,10 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((before.state, before.marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
         self.assertEqual(before.log[-1].what, the_list.FieldChange("Updated", {"marks": before.marks}))
-        command = ["close", "--id", before.id, "--words", "Used plan A.", "--source", ASKER.name]
-        with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(io.StringIO()):
-            self.assertEqual(the_list.main(command), 1)
+        errors = io.StringIO()
+        with patch.object(staff, "caller_identity", return_value=ASKER.id), redirect_stderr(errors):
+            self.assertEqual(the_list.main(["start", before.id, "--eta", "Waiting for nate"]), 1)
+        self.assertEqual(errors.getvalue(), "the_list: You cannot set a question's state directly.\n")
         _ = self.native("answered-after-filing", {**fields, "review_log": encode((
             ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))}, status="closed")
         self.assertEqual(self.migrate(apply=True)[0], 0)
@@ -1481,8 +1482,11 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(saved.answer, list_exchange.ExchangeAnswer("Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         self.assertEqual(the_list.load(KEEPER.id, after.id), after)
-        with patch.object(staff, "caller_identity", return_value=OWNER.id), redirect_stderr(io.StringIO()):
+        command = ["close", "--id", after.id, "--words", "Used plan A.", "--source", ASKER.name]
+        errors = io.StringIO()
+        with patch.object(staff, "caller_identity", return_value=OWNER.id), redirect_stderr(errors):
             self.assertEqual(the_list.main(command), 1)
+        self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
         with patch.object(staff, "caller_identity", return_value=ASKER.id):
             self.assertEqual(the_list.main(command), 0)
         closed = the_list.load(KEEPER.id, after.id)
@@ -1535,23 +1539,309 @@ class AnswerSourceTests(unittest.TestCase):
         _ = the_list.close(row.keeper, item.id, "Plan A shipped.", source="nate")
         self.assertIs(the_list.reopen(row.keeper, item.id, source="nate").state, the_list.ItemState.NEW)
 
-    def test_morty_can_close_the_working_question_morty_asked(self) -> None:
-        key = "question/staff/morty.md"
-        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
-            list_exchange.Direction.QUESTION_TO_NATE, "Which plan?", START, KEEPER.id, list_exchange.Nate.USER,
-            list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
-        with the_list.lock_exchange_source(key) as source:
-            row = the_list.file_exchanges(source, (exchange,), exchange.question,
-                linked=the_list.NextNumber.AVAILABLE, owner=KEEPER.id, members=MEMBERS)
-        item = the_list.load(row.keeper, f"L{row.number}")
-        self.assertIs(item.state, the_list.ItemState.WORKING)
-        with (patch.object(staff, "caller_identity", return_value=KEEPER.id),
-              patch.object(console_text, "require"), redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["close", "--id", item.id, "--words", "Plan A works.",
-                                            "--source", KEEPER.name]), 0)
-        closed = the_list.load(row.keeper, item.id)
-        self.assertIs(closed.state, the_list.ItemState.CLOSED)
-        self.assertEqual(closed.closing_words, "Plan A works.")
+    def test_asker_and_producer_can_close_questions_to_nate(self) -> None:
+        states = the_list.ItemState
+        kinds = the_list.QuestionItemKind
+        wrong_caller = "Only the asker or the item's producer can close this New question."
+        invalid_sources = {
+            "empty source": ("", ASKER),
+            "separator in source": ("a — b", OWNER),
+            "blank source": ("   ", OWNER),
+            "CR in source": ("a\rb", OWNER),
+            "LF in source": ("a\nb", OWNER),
+        }
+        cases = (
+            (kinds.TO_NATE, states.WORKING, KEEPER, KEEPER, KEEPER, "Plan A works.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "close it", "", "closed source"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "close it", "", "closed source"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, "closed source"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".pending"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", ".saved"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "ordinary recovery"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "source write"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "refused retry"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.",
+             "Only the asker can close this question.", "answer filing"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.",
+             "Only the asker can close this question.", "open source with answer"),
+            (kinds.TO_NATE, states.WORKING, ASKER, OWNER, OWNER, "Plan A works.",
+             "Only the asker can close this question.", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, KEEPER, "Close it.", wrong_caller, ""),
+            (kinds.FROM_NATE, states.WORKING, ASKER, OWNER, OWNER, "Close it.",
+             "A question from nate cannot be closed this way.", ""),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "receipt sync"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "Studio conversion"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "producer type edit"),
+            (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy withdrawal"),
+            *((kinds.TO_NATE, states.NEW, ASKER, OWNER, closer, "Close it.", "", case)
+              for case, (_, closer) in invalid_sources.items()),
+        )
+        for index, (kind, state, asker, producer, closer, words, refusal, failure) in enumerate(cases):
+            with self.subTest(kind=kind, state=state, asker=asker.name, closer=closer.name, failure=failure):
+                title = f"Choose plan {index}"
+                source_path = record_store.default_question_folder(OWNER.id) / f"close-{index}.md"
+                if state is states.NEW:
+                    key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
+                                      asker=asker.id)
+                    if failure == "producer type edit" or failure in invalid_sources:
+                        answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                    else:
+                        self.assertEqual(self.migrate(apply=True)[0], 0)
+                    item, = (item for item in the_list.records(KEEPER.id) if item.native_question ==
+                             the_list.NativeQuestionItem(kind, key))
+                    row = investigation.ListDestination(KEEPER.id, item.number)
+                    item = the_list.update(row.keeper, item.id, {"producer": producer.id}, source=KEEPER.name)
+                    if failure == "closed source":
+                        native_fields: update_registration.OutstandingItem = {"since": FILED, "text": title,
+                                                                              "question": "Which plan?"}
+                        if not refusal:
+                            native_fields["followups"] = [{"followup": "How long?", "reply": "Two minutes.",
+                                                           "replied_at": READ.isoformat()}]
+                        _ = self.native(f"close-{index}", native_fields, asker=asker.id, status="closed")
+                        prompt, = the_list.question_item_exchanges(item)
+                        inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
+                        followups = tuple(list_exchange.FiledExchange.from_exchange(exchange)
+                                          for exchange in inventory.exchanges
+                                          if exchange.source_key == key and exchange.exchange_id == "followup:1")
+                        store = list_draft.list_records(row.keeper, the_list.ListError)
+                        with store.locked():
+                            row_fields, body = store.read(item.id)
+                            row_fields.update(marks="[]", unread_since=FIRST_REPLY.isoformat(),
+                                              filed_exchanges=list_exchange.encode((
+                                                  replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED), *followups)))
+                            store.write(item.id, row_fields, body)
+                        item = the_list.load(row.keeper, item.id)
+                elif failure == "legacy withdrawal":
+                    key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which runner?",
+                        "followups": [{"followup": "What is the delta?", "reply": "Two minutes.", "replied_at": READ.isoformat()}]},
+                        asker=asker.id, status="closed")
+                    prompt, followup = self.partly_filed_staff_question(key)
+                    item, = (item for item in the_list.records(KEEPER.id) if item.native_question ==
+                             the_list.NativeQuestionItem(kind, key))
+                    row = investigation.ListDestination(KEEPER.id, item.number)
+                    store = list_draft.list_records(row.keeper, the_list.ListError)
+                    with store.locked():
+                        fields, body = store.read(item.id)
+                        fields["filed_exchanges"] = list_exchange.encode(tuple(
+                            list_exchange.FiledExchange.from_exchange(exchange) for exchange in (prompt, followup)))
+                        store.write(item.id, fields, body)
+                    item = the_list.update(row.keeper, item.id, {"producer": producer.id}, source=KEEPER.name)
+                else:
+                    if kind is kinds.FROM_NATE:
+                        key = f"submission/question/close-{index}"
+                        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
+                            list_exchange.Direction.ANSWER_TO_NATE, "Which plan?", START, list_exchange.Nate.USER,
+                            producer.id, list_exchange.QuestionWithoutAnswer.OPEN)
+                    else:
+                        key = f"question/staff/close-{index}.md"
+                        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+                            list_exchange.Direction.QUESTION_TO_NATE, "Which plan?", START, asker.id,
+                            list_exchange.Nate.USER, list_exchange.ExchangeAnswer(
+                                "Plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
+                    with the_list.lock_exchange_source(key) as source:
+                        row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                            linked=the_list.NextNumber.AVAILABLE, owner=producer.id, members=MEMBERS)
+                    item = the_list.load(row.keeper, f"L{row.number}")
+                self.assertIs(item.state, state)
+                self.assertEqual(item.producer, producer.id)
+                if failure == "closed source":
+                    self.assertNotIn(the_list.ItemMark.NEEDS_ME, item.marks)
+                    self.assertEqual(item.unread_since, FIRST_REPLY)
+                elif state is states.NEW:
+                    self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
+
+                answer_log = encode((ReviewLog(FIRST_REPLY, "nate", "answer: Use plan A."),))
+
+                def fail_exchange_write(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
+                    if path.suffix == failure or (path.suffix == ".pending" and failure in (
+                            "answer filing", "ordinary recovery", "refused retry", "Studio conversion", "producer type edit")):
+                        raise OSError("The exchange write failed.")
+                    atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
+
+                def fail_source_write(path: Path, content: str) -> None:
+                    if path == source_path:
+                        raise OSError("The source write failed.")
+                    atomic_file.write_text_atomic(path, content)
+
+                if failure in ("answer filing", "open source with answer"):
+                    _ = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?",
+                        "review_log": answer_log}, asker=asker.id,
+                        status="closed" if failure == "answer filing" else "open")
+                    if failure == "answer filing":
+                        record = update_registration.read_question_record(source_path)
+                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                            answer_sources.file_saved_question(record, MEMBERS)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                argv = ["close", "--id", item.id, "--words", words, "--source", "nate"]
+                errors = io.StringIO()
+                with (patch.object(staff, "caller_identity", return_value=closer.id),
+                      patch.object(console_text, "require"), redirect_stderr(errors), redirect_stdout(io.StringIO())):
+                    if failure in invalid_sources:
+                        invalid_source, _ = invalid_sources[failure]
+                        before = source_path.read_bytes()
+                        self.assertEqual(the_list.main([*argv[:-1], invalid_source]), 1)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        self.assertEqual(source_path.read_bytes(), before)
+                        continue
+                    if failure == "answer filing":
+                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                            self.assertEqual(the_list.main(argv), 1)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                    if failure == "source write":
+                        with patch.object(update_registration, "write_text_atomic", fail_source_write):
+                            self.assertEqual(the_list.main(argv), 1)
+                        before_answer = the_list.load(row.keeper, item.id)
+                        record = update_registration.read_question_record(source_path)
+                        _ = update_registration.write_selected_item(
+                            record, update_registration.ProducerQuestions(OWNER), "answer",
+                            lambda entry, _moment: entry.update(review_log=answer_log), close=True)
+                        self.assertEqual(before_answer, item)
+                        current = the_list.load(row.keeper, item.id)
+                        self.assertIs(current.state, states.WORKING)
+                        initial, = the_list.question_item_exchanges(current)
+                        self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
+                            "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
+                        continue
+                    if failure == "refused retry":
+                        with patch.object(the_list, "write_text_atomic", fail_exchange_write), redirect_stderr(io.StringIO()):
+                            update_registration.withdraw(update_registration.ProducerQuestions(OWNER), title)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        with patch.object(staff, "caller_identity", return_value=KEEPER.id):
+                            self.assertEqual(the_list.main([*argv[:-1], KEEPER.name]), 1)
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        with (redirect_stderr(io.StringIO()) as refused_words,
+                              patch.object(staff, "caller_identity", return_value=asker.id)):
+                            self.assertEqual(the_list.main(argv), 1)
+                        self.assertEqual(refused_words.getvalue(), "the_list: The source question was already withdrawn.\n")
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                        self.assertEqual(the_list.load(row.keeper, item.id).closing_words, "Question closed.")
+                        continue
+                    if refusal:
+                        self.assertEqual(the_list.main(argv), 1)
+                        self.assertEqual(errors.getvalue(), f"the_list: {refusal}\n")
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        if failure in ("answer filing", "open source with answer"):
+                            answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                            current = the_list.load(row.keeper, item.id)
+                            self.assertIs(current.state, states.WORKING)
+                            initial, = the_list.question_item_exchanges(current)
+                            self.assertEqual(initial.answer, list_exchange.ExchangeAnswer(
+                                "Use plan A.", FIRST_REPLY, list_exchange.AnswerRead.NOT_TRACKED))
+                        continue
+                    if failure == "legacy withdrawal":
+                        with patch.object(staff, "caller_identity", return_value=producer.id):
+                            self.assertEqual(the_list.main([*argv[:-1], producer.name]), 1)
+                        self.assertEqual(errors.getvalue(), "the_list: Only the asker can close this question.\n")
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                    elif failure == "receipt sync":
+                        with the_list.lock_exchange_source(key) as locked:
+                            receipt = locked.reservation.with_suffix(".saved")
+                            pending = locked.reservation.with_suffix(".pending")
+                        original_receipt = receipt.read_bytes()
+                        sync_folder = atomic_file.sync_folder
+
+                        def fail_receipt_sync(folder: Path) -> None:
+                            if folder == receipt.parent and receipt.read_bytes() != original_receipt:
+                                raise OSError("The receipt directory sync failed.")
+                            sync_folder(folder)
+
+                        with (patch.object(atomic_file, "sync_folder", fail_receipt_sync),
+                              patch.object(the_list, "sync_folder", fail_receipt_sync)):
+                            self.assertEqual(the_list.main(argv), 1)
+                            pending_close = pending.read_bytes()
+                            saved_close = the_list.load(row.keeper, item.id)
+                            self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
+                            self.assertEqual(the_list.main(argv), 1)
+                            self.assertEqual(pending.read_bytes(), pending_close)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                        self.assertEqual(errors.getvalue().count("The receipt directory sync failed."), 2)
+                    elif failure and failure != "closed source":
+                        with self.subTest(step="first close"), patch.object(the_list, "write_text_atomic", fail_exchange_write):
+                            self.assertEqual(the_list.main(argv), 1)
+                        saved_close = the_list.load(row.keeper, item.id)
+                        if failure == ".saved":
+                            self.assertEqual((saved_close.state, saved_close.closing_words), (states.CLOSED, words))
+                        else:
+                            with patch.object(staff, "caller_identity", return_value=KEEPER.id):
+                                self.assertEqual(the_list.main([*argv[:-1], KEEPER.name]), 1)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                            self.assertEqual(saved_close, item)
+                        if failure == ".pending":
+                            saved_source = source_path.read_bytes()
+                            with redirect_stderr(io.StringIO()) as refused_words:
+                                self.assertEqual(the_list.main(["close", "--id", item.id, "--words", "Use plan B.",
+                                                                "--source", "nate"]), 1)
+                            self.assertEqual(refused_words.getvalue(),
+                                             "the_list: The source question is already withdrawn with different closing words.\n")
+                            self.assertEqual(source_path.read_bytes(), saved_source)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                        if failure == "ordinary recovery":
+                            answer_sources.file_saved_question(update_registration.read_question_record(source_path), MEMBERS)
+                        if failure == "Studio conversion":
+                            with self.assertRaisesRegex(the_list.ListError, "Finish the saved question close"):
+                                _ = the_list.make_work_item(row.keeper, item.id, the_list.WorkItemKind.ENHANCEMENT,
+                                                            source=the_list.PAGE_SOURCE)
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                        if failure == "producer type edit":
+                            self.assertEqual(the_list.main(["update", "--id", item.id, "--item-type", "Enhancement"]), 1)
+                            self.assertIn("Finish the saved question close", errors.getvalue())
+                            self.assertEqual(the_list.load(row.keeper, item.id), saved_close)
+                    if failure == ".pending":
+                        before_retry = source_path.read_bytes()
+                        self.assertEqual(the_list.main([*argv[:-1], "another author"]), 0, errors.getvalue())
+                        self.assertEqual(source_path.read_bytes(), before_retry)
+                    else:
+                        self.assertEqual(the_list.main(argv), 0, errors.getvalue())
+                    closed = the_list.load(row.keeper, item.id)
+                    self.assertIs(closed.state, states.CLOSED)
+                    self.assertEqual(closed.closing_words, words)
+                    self.assertIs(closed.unread_since, the_list.NoTimestamp.UNSET)
+                    close_entries = [(entry.source, entry.what.fields.get("closing_words")) for entry in closed.log
+                                     if isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"]
+                    self.assertEqual(close_entries, [("nate", words)])
+                    if failure == "closed source":
+                        reply, = (exchange for exchange in the_list.question_item_exchanges(closed)
+                                  if exchange.exchange_id == "followup:1")
+                        self.assertEqual(reply.answer, list_exchange.ExchangeAnswer(
+                            "Two minutes.", READ, list_exchange.AnswerRead.READ))
+                    self.assertEqual(the_list.main(argv), 0)
+                    self.assertEqual(the_list.load(row.keeper, item.id), closed)
+                    if failure == "closed source" and closer.id == asker.id:
+                        with the_list.lock_exchange_source(key) as locked:
+                            receipt = locked.reservation.with_suffix(".saved")
+                            saved_receipt = receipt.read_bytes()
+                        before = source_path.read_bytes()
+                        with redirect_stderr(io.StringIO()) as refused_words:
+                            self.assertEqual(the_list.main(["close", "--id", item.id, "--words", "Use plan B.",
+                                                            "--source", "nate"]), 1)
+                        self.assertEqual(refused_words.getvalue(), "the_list: The source question was already withdrawn.\n")
+                        self.assertEqual(source_path.read_bytes(), before)
+                        self.assertEqual(the_list.load(row.keeper, item.id), closed)
+                        self.assertEqual(receipt.read_bytes(), saved_receipt)
+                    if state is states.NEW and failure != "closed source":
+                        record = update_registration.read_question_record(source_path)
+                        withdrawal = update_registration.list_question_withdrawal(record)
+                        assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                        self.assertEqual((withdrawal.caller, withdrawal.source, withdrawal.words),
+                                         (closer.id, "nate", words))
+                if state is states.NEW or failure == "legacy withdrawal":
+                    scope = update_registration.ProducerQuestions(OWNER)
+                    table = io.StringIO()
+                    with redirect_stdout(table):
+                        update_registration.questions_table(scope)
+                    self.assertNotIn(title, table.getvalue())
+                    with self.assertRaisesRegex(update_registration.RegistrationFailure, "0 open items match"):
+                        _ = update_registration.answer(scope, title, only_open=True)
+                    if state is states.NEW and failure != "closed source":
+                        prompt, = the_list.question_item_exchanges(closed)
+                    else:
+                        prompt = next(exchange for exchange in the_list.question_item_exchanges(closed)
+                                      if exchange.exchange_id == "initial")
+                    self.assertIs(prompt.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+                    self.assertEqual(the_list.confirmed_exchanges(key, row, (prompt,)), {prompt})
 
     def test_an_ordinary_item_cannot_take_the_answered_state(self) -> None:
         changes: the_list.ItemChanges = {"state": the_list.ItemState.ANSWERED}
