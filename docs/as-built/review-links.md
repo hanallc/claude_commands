@@ -3921,20 +3921,20 @@ An open Studio item shows the changes that name the item and have a saved link o
 The Changes heading counts Works verdicts as closed.
 Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
-The Verdict column shows a green thumbs-up for Works, a red thumbs-down for Does not work, or **Waiting for you**.
-A change that waits for nate shows a button row under it: **Works**, **Does not work**, **Ask showrunner to check**, **Ask question** and **Send feedback**.
-A change with a verdict shows the same row when you expand it, so you can change the verdict.
-**Works** and **Does not work** set or change a verdict without expanding the change.
-They send the text in **Your words** with the verdict.
-The other three buttons expand the change card and put the cursor in its comment box.
-The Studio loads a Review card when the user opens its change row.
+The Verdict column has three icon buttons with labels that show on hover and focus.
+Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
+An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
+The thumbs set or change a verdict without opening the change card.
+The thumbs-down button saves the words from the item box. An empty box saves a verdict without words.
+The first reply or a late receipt clears the submitted words if the item box still has them.
+The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
+**Showrunner checks** opens the change card and puts the cursor in its comment box.
+The user can also open the Review card from the change title.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
-The blue check icon stays visible until the showrunner saves a verdict.
-**Send feedback** saves and sends the words without changing the state of the change or the List item.
-**Ask question** keeps the question and answer with the change.
-The question and answer appear between the Review log and **Your words**.
-A new question keeps the previous answer unread.
+The studio icon stays blue until a verdict ends the check.
+The Review card shows the question and answer between the Review log and **Your words**.
+An unread reply shows **New answer** on the List item.
 **Mark read** on the List item clears the linked answers that the page showed.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
