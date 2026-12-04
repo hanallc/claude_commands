@@ -194,9 +194,22 @@ class CiPollTests(unittest.TestCase):
             self.check_rerun_target_change(repo, run_id + 2)
         with self.subTest(finding="F005"):
             self.check_rerun_log_after_stop(repo, run_id + 4)
+        with self.subTest(finding="F013"):
+            self.check_repeated_listing_row(repo, run_id + 11)
         for offset, case in enumerate(("empty", "two pages", "different failure", "budget ends on page two"), 7):
             with self.subTest(annotations=case):
                 self.check_annotation_evidence(repo, run_id + offset, case)
+
+    def check_repeated_listing_row(self, repo: str, run_id: int) -> None:
+        runs = f"repos/{repo}/actions/runs"
+        run = self.runner_loss_run(repo, run_id)
+        self.gh_routes[runs] = {"workflow_runs": [{**run, "status": "in_progress"}, run, run]}
+        before = list(self.reruns)
+        self.gh_paths.clear()
+        ci.check_runner_losses()
+        self.assertEqual(self.reruns, [*before, ["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]])
+        self.assertEqual([row["outcome"] for row in self.rerun_records() if row["run_id"] == run_id], ["requested"])
+        self.assertEqual(self.gh_paths.count(f"{runs}/{run_id}/attempts/1/jobs"), 1)
 
     def check_annotation_evidence(self, repo: str, run_id: int, case: str) -> None:
         runs = f"repos/{repo}/actions/runs"
@@ -455,6 +468,54 @@ class CiPollTests(unittest.TestCase):
                 self.check_minute_budget(newest, repeat_timeout)
         with self.subTest(case="slow incomplete reply"):
             self.check_first_slot_after_incomplete_reply()
+        with self.subTest(case="new arrivals"):
+            self.check_waiting_attempt_with_new_arrivals()
+
+    def saved_queue(self, repo: str) -> list[list[int]]:
+        state = cast(dict[str, dict[str, list[list[int]]]], json.loads((self.root / "ci_recovery.json").read_text()))
+        return state[repo].get("queue", [])
+
+    def check_waiting_attempt_with_new_arrivals(self) -> None:
+        repo = "hanallc/hana"
+        runs = f"repos/{repo}/actions/runs"
+        waiting, older = 8, 7
+        annotations = f"repos/{repo}/check-runs/{waiting}/annotations"
+        listed = [self.runner_loss_run(repo, waiting), self.runner_loss_run(repo, older)]
+        self.gh_routes[annotations] = []
+        self.reruns.clear()
+        start = time.time()
+        elapsed = 0.0
+        first_checks: list[str] = []
+
+        def slow_jobs(args: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal elapsed
+            if args[:4] == ["gh", "api", "-X", "GET"] and args[4].endswith("/attempts/1/jobs"):
+                if args[4] != f"{runs}/{waiting}/attempts/1/jobs":
+                    timeout = cast(float, options["timeout"])
+                    elapsed += timeout
+                    self.gh_paths.append(args[4])
+                    raise subprocess.TimeoutExpired(args, timeout)
+            return self.fake_run(args, **options)
+
+        with (mock.patch.object(time, "time", new=lambda: start + elapsed),
+              mock.patch.object(time, "monotonic", new=lambda: elapsed),
+              mock.patch.object(subprocess, "run", new=slow_jobs)):
+            for index, arrival in enumerate((None, 9, 10, 11)):
+                elapsed = 60.0 * index
+                if arrival is not None:
+                    listed.insert(0, self.runner_loss_run(repo, arrival))
+                self.gh_routes[runs] = {"workflow_runs": listed}
+                self.gh_paths.clear()
+                ci.check_runner_losses()
+                first_checks.append(self.gh_paths[1])
+                if index == 0:
+                    self.assertEqual(self.reruns, [])
+                    self.assertIsNone(self.saved_verdict(repo, waiting))
+                    self.gh_routes[annotations] = [{"annotation_level": "failure", "message": RUNNER_LOST}]
+
+        self.assertEqual(self.reruns, [["gh", "run", "rerun", str(waiting), "--failed", "--repo", repo]])
+        self.assertEqual(first_checks, [f"{runs}/{run_id}/attempts/1/jobs" for run_id in (waiting, older, waiting, 9)])
+        self.assertEqual([row["outcome"] for row in self.rerun_records() if row["run_id"] == waiting], ["requested"])
 
     def check_first_slot_after_incomplete_reply(self) -> None:
         repo = "hanallc/hana"
@@ -483,10 +544,12 @@ class CiPollTests(unittest.TestCase):
             ci.check_runner_losses()
             self.assertEqual(self.gh_paths, [runs, newest_jobs])
             self.assertEqual(self.reruns, [])
+            self.assertEqual(self.saved_queue(repo), [[older, 1], [newest, 1]])
             self.gh_paths.clear()
             ci.check_runner_losses()
         self.assertEqual(self.gh_paths[:2], [runs, older_jobs])
         self.assertEqual(self.reruns, [["gh", "run", "rerun", str(older), "--failed", "--repo", repo]])
+        self.assertEqual(self.saved_queue(repo), [[newest, 1]])
 
     def check_minute_budget(self, newest: int, repeat_timeout: bool) -> None:
         repo = "hanallc/hana"
@@ -510,6 +573,8 @@ class CiPollTests(unittest.TestCase):
                 if args[4] == runs:
                     elapsed += 1
                 elif args[4] == newest_jobs and delay:
+                    if not timeouts:
+                        self.assertEqual(self.saved_queue(repo), [[older, 1], [newest, 1]])
                     timeout = cast(float, options["timeout"])
                     timeouts.append(timeout)
                     elapsed += timeout
@@ -532,6 +597,7 @@ class CiPollTests(unittest.TestCase):
         self.assertLess(self.gh_paths.index(older_jobs), self.gh_paths.index(newest_jobs))
         self.assertEqual(self.reruns, [["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo]
                                       for run_id in (older, newest)])
+        self.assertEqual(self.saved_queue(repo), [])
 
 
 if __name__ == "__main__":

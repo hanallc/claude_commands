@@ -116,17 +116,12 @@ _AttemptVerdict = Literal["rejected", "requested"]
 _AttemptEvidence = Literal["disqualified", "incomplete", "confirmed"]
 
 
-class _FirstSlot(TypedDict):
-    attempt: int
-    at: int
-
-
 class _RepoRecovery(TypedDict):
     # Each value is the last attempt with a saved request or a logged loss.
     requested: dict[str, int]
     verdicts: NotRequired[dict[str, dict[str, _AttemptVerdict]]]
     unwritten: NotRequired[dict[str, _RerunEvidence]]
-    first_slots: NotRequired[dict[str, _FirstSlot]]
+    queue: NotRequired[list[list[int]]]
 
 
 class _JobAnnotation(TypedDict):
@@ -495,6 +490,13 @@ def _log_rerun(repo: str, run_id: int, evidence: _RerunEvidence, outcome: str) -
     })
 
 
+def _remove_queued_attempt(recovery: _RepoRecovery, run_id: int, attempt: int) -> None:
+    queue = recovery.get("queue", [])
+    pair = [run_id, attempt]
+    if pair in queue:
+        queue.remove(pair)
+
+
 def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
     for repo, recovery in state.items():
         unwritten = recovery.get("unwritten", {})
@@ -510,7 +512,7 @@ def _restore_rerun_logs(state: dict[str, _RepoRecovery], path: Path) -> None:
                     os.fsync(stream.fileno())
             else:
                 _log_rerun(repo, run_id, evidence, "unconfirmed")
-            _ = recovery.get("first_slots", {}).pop(key, None)
+            _remove_queued_attempt(recovery, run_id, evidence["attempt"])
         unwritten.clear()
         write_locked_atomic(path, json.dumps(state))
 
@@ -548,7 +550,7 @@ def _submit_rerun(repo: str, run_id: int, evidence: _RerunEvidence, budget: _Rer
             print(f"buildlog ci rerun: {repo}/{run_id}: {result.stderr.strip()}")
     _log_rerun(repo, run_id, evidence, outcome)
     del unwritten[key]
-    _ = recovery.get("first_slots", {}).pop(key, None)
+    _remove_queued_attempt(recovery, run_id, evidence["attempt"])
     if outcome == "requested":
         recovery.setdefault("verdicts", {}).setdefault(key, {})[str(evidence["attempt"])] = "requested"
     write_locked_atomic(path, json.dumps(state))
@@ -582,7 +584,7 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
         if current["run_attempt"] == attempt and current["status"] == "completed" and _jobs_in_rerun_window(jobs):
             _submit_rerun(repo, run_id, _rerun_evidence(attempt, jobs), budget, state, path)
         return
-    _ = recovery.get("first_slots", {}).pop(key, None)
+    _remove_queued_attempt(recovery, run_id, attempt)
     write_locked_atomic(path, json.dumps(state))
 
 
@@ -596,30 +598,35 @@ def _check_recovery_repo(repo: str, budget: _RerunBudget, state: dict[str, _Repo
         return
     recovery = state.setdefault(repo, {"requested": {}})
     verdicts = recovery.setdefault("verdicts", {})
-    first_slots = recovery.setdefault("first_slots", {})
     requested = recovery["requested"]
     listed = {str(run["id"]) for run in runs}
-    expired = (verdicts.keys() | first_slots.keys()) - listed
-    if expired:
-        for key in expired:
-            _ = verdicts.pop(key, None)
-            _ = first_slots.pop(key, None)
-        write_locked_atomic(path, json.dumps(state))
-    first_times = {(key, slot["attempt"]): slot["at"] for key, slot in first_slots.items()}
+    expired = verdicts.keys() - listed
+    for key in expired:
+        del verdicts[key]
     cutoff = time.time() - _RECENT_RUN_SECONDS
-    eligible = [run for run in runs if run["status"] == "completed" and run["conclusion"] == "failure"
-                and epoch(run["updated_at"]) >= cutoff and requested.get(str(run["id"]), 0) < run["run_attempt"]
-                and str(run["run_attempt"]) not in verdicts.get(str(run["id"]), {})]
-    ordered = sorted(eligible, key=lambda run: first_times.get((str(run["id"]), run["run_attempt"]), 0))
-    for index, run in enumerate(ordered):
+    eligible: dict[tuple[int, int], GhRun] = {}
+    for run in runs:
+        run_id, attempt = run["id"], run["run_attempt"]
+        key = str(run_id)
+        if (run["status"] == "completed" and run["conclusion"] == "failure" and epoch(run["updated_at"]) >= cutoff
+                and requested.get(key, 0) < attempt and str(attempt) not in verdicts.get(key, {})):
+            _ = eligible.setdefault((run_id, attempt), run)
+
+    queue = recovery.get("queue", [])
+    saved = ((run_id, attempt) for run_id, attempt in queue if (run_id, attempt) in eligible)
+    ordered = list(dict.fromkeys([*saved, *eligible]))
+    if ordered:
+        _ = budget.timeout()
+        recovery["queue"] = [list(pair) for pair in [*ordered[1:], ordered[0]]]
+        write_locked_atomic(path, json.dumps(state))
+    elif queue or expired:
+        recovery["queue"] = []
+        write_locked_atomic(path, json.dumps(state))
+
+    for pair in ordered:
         try:
             _ = budget.timeout()
-            if index == 0:
-                # Keep the times in order if the system clock moves back.
-                at = max(time.time_ns(), max(first_times.values(), default=0) + 1)
-                first_slots[str(run["id"])] = {"attempt": run["run_attempt"], "at": at}
-                write_locked_atomic(path, json.dumps(state))
-            _recover_run(repo, run, budget, state, path)
+            _recover_run(repo, eligible[pair], budget, state, path)
         except _BudgetExhausted:
             return
         except GhError as error:
