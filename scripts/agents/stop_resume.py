@@ -2826,8 +2826,9 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
     settings = conf.read("shutdown")
     stay_seconds = settings.number("stay_seconds")
     began = monotonic()
+    deadline = began + stay_seconds
     while _same_process(pid, generation):
-        remaining = stay_seconds - (monotonic() - began)
+        remaining = deadline - monotonic()
         if remaining <= 0:
             return ""
         time.sleep(operation_deadline.remaining(min(0.1, remaining)))

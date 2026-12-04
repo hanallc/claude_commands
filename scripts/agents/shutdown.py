@@ -95,7 +95,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
+from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
@@ -1949,6 +1949,7 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         return [str(error)]
     if os.path.lexists(unit.worktree):
         raise RetirementDeferred(f"{unit.worktree}: the worktree still exists")
+    finished_output.submit_unused_folder_sweep(unit.production.checkout)
     if not unit.branch:
         return []
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:
