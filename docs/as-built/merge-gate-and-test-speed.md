@@ -1276,6 +1276,7 @@ A batch can contain one item.
    Fast-forward the showrunner checkout only after a push and only when the checkout is clean and its tip is an ancestor.
 7. Complete each item's branch cleanup, receipt, review record, scratch cleanup and director result.
    Retire the batch record after completion or after a stop that leaves a stale record.
+   Stop cleanup uses the cached origin branch and keeps the record if the run confirmed publication.
    Keep a green record after a failed push so the same gate can resume it.
    If record removal fails, report a warning and continue.
 

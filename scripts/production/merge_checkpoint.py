@@ -246,6 +246,14 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False))
 
 
+def local_git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Read Git state without a lazy fetch and use stable diagnostics."""
+    command = ["git", "-C", str(checkout), *args]
+    environment = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    return cancellation.interruptible(lambda: subprocess.run(command, env=environment, capture_output=True,
+                                                               text=True, check=False))
+
+
 def good(result: subprocess.CompletedProcess[str], step: str) -> str:
     if result.returncode:
         raise checkpoint_gate.Stop(step, "failed", failure_detail(result),
@@ -2600,14 +2608,15 @@ class BatchResumeRecord:
     def retire_after_stop(self) -> None:
         """Use the saved state if SIGTERM interrupted an update."""
         self.interrupted = True
-        if self.retirement_attempted:
+        if self.retirement_attempted or CHECKPOINT_PUBLISHED.get():
             return
         try:
             saved = saved_batch_rows(self.path.read_text(encoding="utf-8"))
             if saved.text != self.checkpoint_rows() or not saved.pending_without_drop():
                 return
             production = self.checkpoints[0].production
-            published = fetch_gate_base(production, "batch")
+            upstream = f"refs/remotes/origin/{production.merge_branch}"
+            published = good(local_git(production.checkout, "rev-parse", "--verify", upstream), "batch")
             if not saved.has_published_checkpoint(production.checkout, published):
                 self.retire()
         except FileNotFoundError:
@@ -2734,8 +2743,9 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
         raise BatchRed(error, tuple(notices), rollback, main_tip, log, row_paths) from error
 
 
-def batch_ancestor(checkout: Path, commit: str, tip: str) -> bool:
-    result = git(checkout, "merge-base", "--is-ancestor", commit, tip)
+def batch_ancestor(checkout: Path, commit: str, tip: str, *, local_only: bool = False) -> bool:
+    run_git = local_git if local_only else git
+    result = run_git(checkout, "merge-base", "--is-ancestor", commit, tip)
     if result.returncode == 1:
         return False
     _ = good(result, "batch")
@@ -3181,7 +3191,15 @@ class SavedBatchRows(NamedTuple):
                 or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
 
     def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
-        return any(batch_ancestor(checkout, commit, published) for commit in self.commits)
+        for commit in self.commits:
+            revision = f"{commit}^{{commit}}"
+            exists = local_git(checkout, "cat-file", "-e", revision)
+            if exists.returncode == 128 and exists.stderr.strip() == f"fatal: Not a valid object name {revision}":
+                continue
+            _ = good(exists, "batch")
+            if batch_ancestor(checkout, commit, published, local_only=True):
+                return True
+        return False
 
 
 def saved_batch_rows(data: str) -> SavedBatchRows:
@@ -3898,12 +3916,13 @@ def main() -> int:
             parser.error("--batch is separate from positional item arguments")
         requests: tuple[MergeRequest, ...] = ()
         try:
-            requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
-            production = requests[0].production
-            owners = [f"{item.unit.name} {item.phase}" for item in requests]
-            with (checkpoint_stop_signal(), merge_lock(production.checkout, production.name),
-                  land_runs.landing([item.commit for item in requests], owners)):
-                return run_batch(requests)
+            with checkpoint_stop_signal():
+                requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
+                production = requests[0].production
+                owners = [f"{item.unit.name} {item.phase}" for item in requests]
+                with (merge_lock(production.checkout, production.name),
+                      land_runs.landing([item.commit for item in requests], owners)):
+                    return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
             return 1
