@@ -830,7 +830,8 @@ An expired estimate requires a client refresh through the service.
 
 `/build:bump` selects a waiting step by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
-A session or folder selector can also use the saved queue order.
+A session or folder selector also requires the complete published view. Without it, the command refuses the bump.
+A selector that matches a GPU floor wait refuses, because that step has no place to bump.
 Set and clear append to `admission/person_actions.jsonl` under a file lock.
 Each record contains an id, actor, time, and reason.
 A set also contains the selected step's queue key and position.
@@ -2004,6 +2005,13 @@ GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
 An absent key sets no repository run limit.
 A value of zero holds new runs on that machine.
+A run limit holds only candidates on that machine.
+A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
+The head keeps its place for natedev.
+A local run limit lets the head check its other candidates while the local token check or reading is pending.
+The wait reply shows a known Mac resource wait before the natedev run limit.
+It also shows that Mac wait when the capped local candidate needs a reading.
+If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
 `max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
 `max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.
@@ -3315,17 +3323,25 @@ Gate runs start with a ranked peak from their host's recorded peaks from the las
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
 
-The GPU trial preparation is a `build` row of its repository, such as `hana`.
-A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
-The request carries no field for this; the service finds the claim by itself on each pass.
-It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
-The assignment's holder must be the step's own process on this host.
-Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
-Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
-It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
-When it starts, its need reduces the room for rows behind it.
-The hand command and the size comparison hold no place, so their preparation waits in the line.
-The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+GPU input preparation uses a `build` row for its repository.
+Hana GPU Verify takes an AWS claim before each compiling step, including local mend and Clippy repair.
+The service checks the current assignment, consumed permission, and saved claim on each pass.
+The local step's process must match the claim holder on this host.
+The service marks the local request with `gpu_claim: "hana-gpu"` while these checks pass.
+The holder skips memory order, pressure, start spacing, and local run and GPU slot limits.
+The holder waits if its need would leave less available memory than the safety floor.
+The admission reply shows the safety floor from `safety_gib`.
+The floor wait has no place in the memory line and cannot become its head.
+A natedev hold, disk floor, or occupied Cargo folder can still delay the step.
+Local lint sends its resolved Cargo output folder with its admission request.
+The service refuses an invalid absolute Cargo folder before the admission pass.
+The folder stays with the request if the claim ends while the step waits.
+Admission saves the step's memory reserve when it grants the step.
+The step's need reduces the room for later steps, including steps in the same pass.
+Later passes also subtract the part of each claim holder's need that measured use does not cover.
+If AWS turns off while local lint waits, admission refuses the request with the AWS off reason.
+If the claim ends or the owner differs, the local request follows ordinary admission order.
+Hand runs and size comparisons use ordinary admission for input preparation.
 The feed uses the assignment's claim ID to find the GPU trial folder.
 The feed reads the GPU type from the selected attempt in `online.json` or a running booking for the trial.
 Before selection, it uses a single type in the trial's `request.json` or the runner's `--box-type` value.

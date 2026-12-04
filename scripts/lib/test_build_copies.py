@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from scripts.agents.remote import local_machine
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.copies import copies
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, finished_output,
@@ -32,6 +33,7 @@ from scripts.lib.build_copies_test_support import (
 )
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.git_test_support import commit_repository
+from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
@@ -39,6 +41,28 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import tmp_sweep
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+
+
+class PrivateCopyEnvironmentTests(unittest.TestCase):
+    def test_child_uses_the_fixture_owner_when_the_caller_has_a_staff_id(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with mock.patch.dict(os.environ, {
+            "BUILDLOG_OWNER_STAFF_ID": "outside-fixture", "CLAUDE_SESSION_NAME": "",
+        }):
+            private = private_copy_config(root)
+            environment = {**os.environ, **private.environment, "BUILDLOG_DIR": str(root / "buildlog")}
+        _ = caller_admission(self, root, environment)
+        program = """\
+import os
+
+print(os.getenv("BUILDLOG_OWNER_STAFF_ID", ""))
+print(os.getenv("CLAUDE_SESSION_NAME", ""))
+"""
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", program],
+            env=environment, capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(child.stdout.splitlines(), ["", FIXTURE_OWNER])
 
 
 class BuildCopiesTests(unittest.TestCase):
@@ -950,6 +974,7 @@ class BuildCopiesTests(unittest.TestCase):
         temporary = self.make_temporary()
         rules = build_folders.FixedFolderRemovalRules.read()
         settings = conf.read_or_repository("build_folders")
+        effective_root = build_folders.build_root()
         with (
             mock.patch.object(build_folders, "_settings", return_value=settings),
             mock.patch.object(os, "open", side_effect=PermissionError("build root unreadable")),
@@ -957,7 +982,7 @@ class BuildCopiesTests(unittest.TestCase):
             mock.patch.object(os, "stat", wraps=os.stat) as status,
         ):
             with self.assertRaisesRegex(build_folders.RemovalTreeChanged, "cannot open the build root"):
-                _ = build_folders.FixedFolderRemovalRules.read()
+                _ = build_folders.FixedFolderRemovalRules.read(effective_root=effective_root)
             status.assert_not_called()
             link_status.assert_not_called()
 

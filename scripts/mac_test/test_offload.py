@@ -60,7 +60,7 @@ from scripts.lib import build_folders, conf, conf_reads, free_space, process_gro
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
-from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lib.helper_tree_test_support import FIXTURE_OWNER, verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
@@ -2422,6 +2422,7 @@ class OffloadCommandTests(OffloadCommandFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
 
@@ -2432,6 +2433,9 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.use_build_root(self.root / "build_folders.conf", home / "build")
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
+        template = Path("config/build_folders.conf")
+        (installed / template.parent).mkdir(exist_ok=True)
+        _ = shutil.copy2(Path(__file__).resolve().parents[2] / template, installed / template)
         source = self.repository / "source.txt"
         _ = source.write_text("fixture source\n")
         fixture = self.stub_directory
