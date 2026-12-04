@@ -4352,6 +4352,7 @@ def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment:
         if state is ItemState.WORKING and not replies_unread:
             unread = NoTimestamp.UNSET
         item = replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", unread_since=unread)
+        item = _with_working_eta(item)
     event = replace(event, fields={**event.fields, **_mark_log_fields(before, item)})
     return replace(item, updated=max(moment, item.updated), log=(*item.log, ItemChange(moment, event, source)))
 
@@ -5327,6 +5328,9 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 changes['owner'] = owner
             if previous.state not in (ItemState.NEW, ItemState.QUEUED, ItemState.WORKING, ItemState.CLOSED):
                 changes['state'] = ItemState.WORKING
+                eta = working_eta(previous.eta)
+                if eta != previous.eta:
+                    changes['eta'] = eta
             item = replace(previous, report=report, reviews=reviews, **changes)
             if changes:
                 moment = now()
@@ -5340,9 +5344,10 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
             linked = any(report.evidence_key in row.item.reviews for row in rows)
             reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
-            item = replace(_new_item(chosen, title, owner, keeper, source,
-                                     {"producer": producer, "unit": unit, "state": state}, reviews=reviews),
-                           report=report)
+            new_fields: ItemChanges = {"producer": producer, "unit": unit, "state": state}
+            if state is ItemState.WORKING:
+                new_fields["eta"] = EtaStatus.NO_ETA_YET
+            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields, reviews=reviews), report=report)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
@@ -10437,6 +10442,12 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
     return int(failed)
 
 
+def _cli_item_eta(item: ListItem) -> str:
+    if ItemMark.PAUSED in item.marks:
+        return "—"
+    return eta_text(working_eta(item.eta) if item.state is ItemState.WORKING else item.eta)
+
+
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
     return _format_table(records(keeper, include_closed=include_closed), staff.snapshot(), include_parked=include_parked)
 
@@ -10470,11 +10481,9 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         elif isinstance(item.parked_until, datetime) and item.parked_until > moment:
             state += "; parked until " + parking_date(item.parked_until, user_zone())
         producer = record.by_id(item.producer)
-        shown_eta = working_eta(item.eta) if item.state is ItemState.WORKING else item.eta
-        eta = "—" if ItemMark.PAUSED in item.marks else eta_text(shown_eta)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,
-                 item.next_step, eta, "●" if isinstance(item.unread_since, datetime) else "—")
+                 item.next_step, _cli_item_eta(item), "●" if isinstance(item.unread_since, datetime) else "—")
         if show_latest_status:
             status = item.latest_status
             status_time = item.latest_status_time
@@ -11054,7 +11063,7 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
 def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
     owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
     status = " ".join(item.latest_status.splitlines()) or "—"
-    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {eta_text(item.eta)}",
+    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {_cli_item_eta(item)}",
           f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
 
 

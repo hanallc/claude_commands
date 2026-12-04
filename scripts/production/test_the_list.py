@@ -3477,15 +3477,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_top_priority_command_names_a_producers_own_item_and_morty_names_any(self) -> None:
         own = self.add("Review the page", changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
             "eta": date(2026, 11, 20), "latest_status": "The page is ready.", "next_step": "Check the page."})
+        paused = self.add("Paused work", changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+            "eta": date(2026, 11, 20), "marks": frozenset({the_list.ItemMark.PAUSED})})
+        undated = self.add("Undated work", changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+            "eta": the_list.EtaStatus.NOT_ASKED})
         first = self.add("First item", changes={"producer": OTHER.id})
         other = self.add("Bob item", changes={"producer": BOB.id})
         own_summary = f"{own.id} Review the page\nState: Working\nETA: 2026-11-20\nOwner: show\nLatest status: The page is ready.\n"
         first_summary = f"{first.id} First item\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
         other_summary = f"{other.id} Bob item\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
+        paused_summary = f"{paused.id} Paused work\nState: Working\nETA: —\nOwner: show\nLatest status: —\n"
+        undated_summary = f"{undated.id} Undated work\nState: Working\nETA: No ETA yet\nOwner: show\nLatest status: —\n"
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             cases = (
                 ("no priority", (), "dwight has no top priority item.\n"),
                 ("saved priority", (), first_summary),
+                ("paused priority", ("--id", paused.id), paused_summary),
+                ("undated priority", ("--id", undated.id), undated_summary),
                 ("set priority", ("--id", str(own.number)), own_summary),
                 ("read after set", (), own_summary),
             )
@@ -5867,6 +5875,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(output, "")
                 self.assertIn("Only a New, Queued or Working item can have a mark.", errors)
                 self.assertEqual(the_list.load(MORTY.id, finished.id), saved)
+
+    def test_filing_a_working_report_saves_no_eta_yet(self) -> None:
+        state = the_list.ItemState.WORKING
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate", state=state)
+        filed = the_list.load(destination.keeper, f"L{destination.number}")
+        self.assertEqual((filed.state, filed.eta), (state, the_list.EtaStatus.NO_ETA_YET))
+
+        report = replace(report, evidence_key="sdlc/C2")
+        linked = self.add(changes={"state": the_list.ItemState.DELIVERED, "eta": the_list.EtaStatus.DELIVERED})
+        _ = the_list.link(MORTY.id, linked.id, (report.evidence_key,), source="morty")
+        destination = the_list.file_report(MORTY.id, report, linked.title, owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        self.assertEqual(destination, investigation.ListDestination(MORTY.id, linked.number))
+        filed = the_list.load(MORTY.id, linked.id)
+        self.assertEqual((filed.state, filed.eta), (state, the_list.EtaStatus.NO_ETA_YET))
 
     def test_a_working_report_item_follows_the_item_model(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
