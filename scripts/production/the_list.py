@@ -1132,15 +1132,6 @@ class ListItem:
             entered = moment
         return entered
 
-    @property
-    def last_delivery_time(self) -> Timestamp:
-        """Read the last transition into Delivered."""
-        delivered: Timestamp = NoTimestamp.UNSET
-        for state, entered in self._state_transitions():
-            if state is ItemState.DELIVERED:
-                delivered = entered
-        return delivered
-
     def _state_transitions(self) -> Iterator[tuple[ItemState | LegacyWaitState, datetime]]:
         state: ItemState | LegacyWaitState = ItemState.NEW
         for entry in self.log:

@@ -238,6 +238,18 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
+def remove_delivered_state(root: Path) -> None:
+    """Remove the saved state of the retired Delivered page."""
+    (root / ".review-link-version.json").unlink(missing_ok=True)
+    (root / ".review-link-version.json.lock").unlink(missing_ok=True)
+    folder = root / change_page.CONSOLE_FOLDER
+    if (folder / SEEN_NAME).exists():
+        with file_lock.exclusive(folder / SEEN_LOCK):
+            seen = _read_seen(folder)
+            if seen.pop("delivered", None) is not None:
+                _write_seen(folder, seen)
+
+
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
                  item_sets: NewsItemSets) -> tuple[str, ...]:
     """Record the open page's items and report new items on other pages."""

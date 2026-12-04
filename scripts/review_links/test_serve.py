@@ -7862,7 +7862,7 @@ addEventListener('DOMContentLoaded', async () => {
         panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
         assert panel is not None
         self.assertIn('value="read">Mark read</button>', panel[1])
-        fields = {key: html.unescape(value) for key, value in re.findall(
+        fields = {field[1]: html.unescape(field[2]) for field in re.finditer(
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
@@ -7879,13 +7879,15 @@ addEventListener('DOMContentLoaded', async () => {
   return frame;
  };
  const reviewPlace='/console/review.html#type=change';
- const saved=new URLSearchParams({page:'delivered','at.review':reviewPlace,'at.studio':'/console/studio.html?show=parked'});
+ const saved=new URLSearchParams({page:'delivered','at.review':reviewPlace,'at.studio':'/console/studio.html?show=parked',
+  'at.delivered':'/console/delivered.html'});
  const shell=openFrame('/console/?'+saved);
  const studio=()=>shell.contentDocument?.querySelector('iframe[data-console-page="studio"]');
  await until(()=>delivered(studio()?.contentDocument),'The legacy console URL did not select Delivered in Studio.');
  const redirected=new URL(shell.contentWindow.location.href).searchParams;
  check(redirected.get('page')==='studio' && redirected.get('at.review')===reviewPlace,
   'The redirect did not preserve the saved Review location.');
+ check(!redirected.has('at.delivered'),'The redirect kept the old Delivered location.');
  check(!shell.contentDocument.querySelector('[data-page="delivered"]'),'The console still has a Delivered page.');
  shell.remove();
  const page=openFrame('/console/delivered.html');
@@ -7897,6 +7899,24 @@ addEventListener('DOMContentLoaded', async () => {
  const linked=openFrame('/console/delivered-item/'+encodeURIComponent(key));
  await until(()=>delivered(linked.contentDocument) && item(linked) && !item(linked).hidden &&
   linked.contentWindow.recordIsOpen?.(item(linked)), 'The old item URL did not open the fixture item in Delivered.');
+ linked.remove();
+ const oldPage=openFrame('/console/studio.html');
+ await until(()=>typeof oldPage.contentWindow?.reloadForNewScript==='function','The refresh script did not load.');
+ const old=oldPage.contentWindow;
+ old.history.replaceState(null,'','/console/delivered.html');
+ const response=await old.fetch(old.location.pathname,{cache:'no-store'});
+ const update=new old.DOMParser().parseFromString(await response.text(),'text/html');
+ const form=update.querySelector('[data-delivered]');
+ check(response.ok && form,'The old tab did not receive a refresh marker.');
+ const shown=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
+ check(shown.includes(key),'The old tab cannot check for a draft on the item.');
+ let draft=true;
+ old.reloadForNewScript(update,()=>draft && shown.includes(key));
+ check(old.location.pathname==='/console/delivered.html','The old tab reloaded while a draft was open.');
+ draft=false;
+ old.reloadWhenHoldEnds();
+ await until(()=>old.location.pathname==='/console/studio.html' && delivered(oldPage.contentDocument),
+  'The open tab did not reload into the Studio Delivered filter.');
 """), delivered_item=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
@@ -18646,6 +18666,18 @@ class SnapshotSweepTests(unittest.TestCase):
         self.assertTrue((served / "abc123").is_symlink())
         self.assertTrue((legacy / "old-snapshot").is_symlink())
         self.assertTrue(plain.is_file())
+
+    def test_server_start_removes_old_delivered_state(self) -> None:
+        version = self.root / ".review-link-version.json"
+        lock = version.with_suffix(".json.lock")
+        _ = version.write_text("{}", encoding="utf-8")
+        lock.touch()
+        seen = change_page.console_folder(self.root) / console.SEEN_NAME
+        _ = seen.write_text(json.dumps({"delivered": ["old"], "studio": ["keep"]}), encoding="utf-8")
+        with started_review_server(("127.0.0.1", 0), self.root):
+            self.assertFalse(version.exists())
+            self.assertFalse(lock.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
 
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:
         now = 1_800_000_000.0

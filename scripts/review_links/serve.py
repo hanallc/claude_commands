@@ -1776,7 +1776,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             if parse_qs(route.query).get("page") == ["delivered"]:
                 saved = [(key, value) for key, value in parse_qsl(route.query, keep_blank_values=True)
-                         if key not in ("page", "at.studio")]
+                         if key not in ("page", "at.delivered", "at.studio")]
                 query = urlencode([("page", "studio"), ("at.studio", STUDIO_DELIVERED_PLACE), *saved])
                 self.redirect(f"{route.path}?{query}")
                 return None
@@ -1795,6 +1795,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == LEGACY_DELIVERED_PATH or delivered_item:
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
+                return None
+            old_page = f"http://{self.headers['Host']}{LEGACY_DELIVERED_PATH}"
+            if (not delivered_item and self.command == "GET" and self.headers.get("Accept") == "*/*"
+                    and self.headers.get("Referer", "").partition("?")[0] == old_page):
+                # The old script needs this marker before it checks the script version.
+                # The item keys let its draft check run before it reloads into Studio.
+                with server.list_store_access(), server.staff_read_scope():
+                    keys = "".join(f'<span data-delivered-key="{html.escape(record.key, quote=True)}"></span>'
+                                   for record in list_page.records(include_closed=True))
+                self.html_response(200, (f'<div data-delivered>{keys}</div>'
+                                         '<meta data-page-status data-script-version="studio-delivered">').encode())
                 return None
             place = STUDIO_DELIVERED_PLACE
             if delivered_item:
@@ -5216,6 +5227,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
+            try:
+                console.remove_delivered_state(self.root)
+            except (OSError, ValueError) as error:
+                print(f"review-links Delivered cleanup: {error}", file=sys.stderr)
             try:
                 tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
