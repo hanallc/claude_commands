@@ -6377,6 +6377,56 @@ class StopResumeTests(unittest.TestCase):
                                           "HERDR_PANE_ID": "w1:p2" if same_pane else ""})):
                 self._check_move_with_pending_takeover(same_pane=same_pane, replacement_live=replacement_live,
                                                        restore_fails=restore_fails)
+        with self.subTest(case="paused unit with a stopped unbound replacement"), ExitStack() as scope:
+            case = set_up_fixture(scope.callback, StopResumeTests())
+            case.check_paused_move_starts_takeover()
+
+    def check_paused_move_starts_takeover(self) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        home = self.root / ".claude3"
+        row = staff.set_code_mode(self.paused_move_unit(home).id)
+        source = home / "projects/fixture" / f"{row.current_session}.jsonl"
+        _ = source.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        abandoned = staff.native_id(fixture_runtime_id("stopped-paused-move-takeover"))
+        replacement = staff.native_id(fixture_runtime_id("started-paused-move-takeover"))
+        pane = self.entry["pane_id"]
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(source))
+        with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
+              self.assertRaises(InterruptedError)):
+            _ = opening.before_prompt(herdr.SessionTranscript(home, abandoned))
+
+        def launch(session: str, destination: herdr.ExistingPane | herdr.NewTab,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   notice: herdr.OpeningPrompt, timeout: int, **options: object) -> herdr.AgentLaunched:
+            self.assertEqual((session, kind, options["agent"]), ("agents", "claude", row.current_session))
+            self.assertNotIn("--resume", arguments)
+            self.assertGreater(timeout, 0)
+            self.assertIsInstance(destination, (herdr.ExistingPane, herdr.NewTab))
+            selected_home = Path(prepared.env["CLAUDE_CONFIG_DIR"])
+            transcript = herdr.SessionTranscript(selected_home, replacement)
+            _ = notice.before_prompt(transcript)
+            self.launched.add(replacement)
+            return herdr.AgentLaunched(pane, self.client.submit_opening_prompt(
+                pane, notice, datetime.now(timezone.utc), timeout))
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(restart, "_restore_workers", return_value=()) as restore,
+              patch.object(restart_support, "send_message") as continuation):
+            result = stop_resume.move(row.id, "claude4", why="account move")
+        self.assertEqual(result, stop_resume.ClaudeUp(replacement, pane, "claude4"), repr(result))
+        started.assert_called_once()
+        [(opened, confirmed)] = self.client.prompts
+        self.assertEqual(opened, pane)
+        self.assertEqual(confirmed.text, opening.text)
+        self.assertTrue(confirmed.text.endswith("Messages held for the pause stay held."))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=replacement,
+                                                      home=staff.SessionHome(self.root / ".claude4")))
+        restore.assert_not_called()
+        continuation.assert_not_called()
 
     def _check_move_with_pending_takeover(self, *, same_pane: bool, replacement_live: bool, restore_fails: bool) -> None:
         moves.store_file().unlink(missing_ok=True)
@@ -6461,6 +6511,206 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("exec") + 1], "claude4")
         self.assertEqual(command[command.index("--resume") + 1], row.current_session)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
+
+        for backend, source, target, route in (
+                ("claude", "claude3", "claude4", "move"),
+                ("claude", "claude3", "claude4", "same pane"),
+                ("claude", "claude3", "claude4", "retry"),
+                ("claude", "claude3", "claude4", "retry after exit"),
+                ("claude", "claude3", "claude4", "retry after timeout"),
+                ("claude", "claude3", "claude4", "retry delivered prompt"),
+                ("claude", "claude3", "claude3", "move"),
+                ("codex", "codex2", "codex1", "move"),
+                ("codex", "codex2", "codex1", "retry refused prompt"),
+                ("codex", "codex2", "codex1", "retry refused prompt on busy row"),
+                ("codex", "codex2", "codex1", "retry delivered prompt"),
+                ("codex", "codex2", "codex1", "transcript")):
+            with self.subTest(backend=backend, target=target, route=route), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_paused_move_prompt(backend, source, target, route)
+
+    def paused_move_unit(self, home: Path) -> staff.StaffRow:
+        parent = fixture_member("showrunner", name="demo")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        _ = staff.set_home(row.id, staff.SessionHome(home))
+        return staff.pause(row.id, "review the change")
+
+    def check_paused_move_prompt(self, backend: str, source: str, target: str, route: str) -> None:
+        from scripts.lib.script_envelope import script_prompt
+        from scripts.production import worker
+
+        home = self.root / f".{source}"
+        destination = self.root / f".{target}"
+        if backend == "codex" and route in ("retry refused prompt", "retry refused prompt on busy row", "retry delivered prompt"):
+            runner = self._code_mode_move_director()
+            _ = staff.set_home(runner.id, staff.SessionHome(home))
+            row = staff.pause(runner.id, "review the change")
+        else:
+            row = self.paused_move_unit(home)
+        child = fixture_worker("impl", row.id)
+        hold = review_hold.director_pause(row, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("reviewer", 0.0, "Review is ready."),), 0.0)
+        held = hold.path.read_bytes()
+        pane = "w2:p1" if route == "transcript" else self.entry["pane_id"]
+        if backend == "codex":
+            write_codex_account(home, self.root / "notes", source)
+            fixture_session(row.current_session, staff.CodexBackend(home))
+            _ = write_registry(self.root / "configuration/models.conf",
+                {"production.codex": {"showrunner" if row.kind == "showrunner" else "director": "gpt-test:high"}}, update=True)
+            self.entry.update(kind="codex", environment={"CODEX_HOME": str(home)})
+            pane_record.write("agents", self.entry)
+            if route == "transcript":
+                pane_record.save("agents", {})
+                _ = (home / "sessions" / f"{row.current_session}.jsonl").rename(
+                    home / "sessions" / f"rollout-fixture-{row.current_session}.jsonl")
+
+        def open_tab(space: str, title: str, cwd: str, environment: dict[str, str]) -> str:
+            self.assertEqual((space, title, cwd), ("demo", row.name, str(self.root)))
+            self.assertEqual(environment["CODEX_HOME"], str(destination))
+            self.client.rows.append({"pane_id": pane, "workspace_id": "w2", "tab_id": "w2:t1",
+                                     "terminal_id": "recovery-terminal", "label": title})
+            return pane
+
+        codex_live = False
+
+        def launch_codex(session: str, start: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
+                         kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout: int, *,
+                         agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            nonlocal codex_live
+            self.assertEqual((session, start.pane, kind, agent, client), ("agents", pane, "codex", row.name, self.client))
+            self.assertEqual(arguments[arguments.index("resume") + 1], row.current_session)
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertGreater(timeout, 0)
+            self.assertEqual(configured.account.label, target)
+            self.assertEqual(prepared.env["CODEX_HOME"], str(destination))
+            codex_live = True
+            return herdr.AgentLaunched(pane, NO_PROMPT_SUBMISSION)
+
+        def observe_codex(identity: str, kind: str) -> herdr.StoppedConversation | herdr.LiveConversation:
+            if codex_live and identity == row.current_session and kind == "codex":
+                return herdr.LiveConversation("codex", (456,))
+            return herdr.StoppedConversation()
+
+        def exit_during_stay(result: stop_resume.ClaudeUp, _requester: str, _why: str) -> stop_resume.ResumeFailed:
+            self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
+            self.launched.remove(row.current_session)
+            return stop_resume.ResumeFailed(result.session_id, "the fixture director exited during the stay check")
+
+        def retry_busy_row(*, times_out: bool) -> int:
+            identity = row.current_session
+            with ExitStack() as holder:
+                _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), row.name, join=False))
+
+                def wait_for_row(deadline: float) -> bool:
+                    if times_out:
+                        self.clock.elapsed = deadline
+                        return False
+                    holder.close()
+                    return True
+
+                with (patch.object(stop_resume, "_await_row_operation", side_effect=wait_for_row) as wait,
+                      patch.object(stop_resume, "_hung_row_holder", return_value=None)):
+                    result = stop_resume.main(["retry"])
+                wait.assert_called_once()
+                return result
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": pane if route == "same pane" else "", "HERDR_SESSION": "agents",
+                                     "CLAUDE_CODE_SESSION_ID": ""}),
+              patch.object(herdr, "read_conversation", side_effect=observe_codex),
+              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(destination)),
+              patch.object(unit_lookup, "checked_unit", return_value=unit_lookup.ProvedAbsentUnit()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch_codex) as launch,
+              patch.object(self.client, "open_tab", side_effect=open_tab) as open_pane,
+              patch.object(self.client, "prompt") as live_prompt,
+              patch.object(worker, "resume_workers") as workers,
+              patch.object(restart_support, "send_message") as continuation):
+            if route == "retry":
+                self.start.side_effect = herdr_types.HerdrFailure("fixture start failure")
+                self.assertIsInstance(stop_resume.move(row.id, target, why="account move"), stop_resume.ResumePending)
+                self.start.reset_mock(side_effect=True)
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+            elif route == "same pane":
+                from scripts.agents.restart import SAME_PANE_CONTINUATION_REFUSAL
+
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, SAME_PANE_CONTINUATION_REFUSAL))
+                self.start.assert_not_called()
+                self.detach.assert_not_called()
+                self.assertEqual(self.client.prompts, [])
+                self.assertEqual(staff.by_id(row.id), row)
+                return
+            elif route in ("retry after exit", "retry after timeout"):
+                self.confirm.side_effect = exit_during_stay
+                self.assertIsInstance(stop_resume.move(row.id, target, why="account move"), stop_resume.ResumePending)
+                self.confirm.side_effect = confirmed_fixture_move
+                self.start.reset_mock()
+                self.client.prompts.clear()
+                if route == "retry after timeout":
+                    self.assertEqual(retry_busy_row(times_out=True), 1)
+                    self.start.assert_not_called()
+                    self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+            elif route in ("retry refused prompt", "retry refused prompt on busy row"):
+                live_prompt.side_effect = [herdr_types.HerdrFailure("fixture prompt refusal"), None]
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, "fixture prompt refusal"))
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
+                with redirect_stdout(io.StringIO()) as pending:
+                    self.assertEqual(stop_resume.main(["result"]), 0)
+                self.assertEqual(pending.getvalue(), f"{row.name}: {target}\n")
+                if route == "retry refused prompt on busy row":
+                    self.assertEqual(retry_busy_row(times_out=False), 0)
+                else:
+                    self.assertEqual(stop_resume.main(["retry"]), 0)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+            elif route == "retry delivered prompt":
+                self.confirm.side_effect = None
+                self.confirm.return_value = stop_resume.ResumeFailed(row.current_session, "fixture confirmation failure")
+                self.assertEqual(stop_resume.move(row.id, target, why="account move"),
+                    stop_resume.ResumePending(row.current_session, target, "fixture confirmation failure"))
+                if backend == "codex":
+                    self.assertEqual(live_prompt.call_count, 1)
+                else:
+                    self.assertEqual(len(self.client.prompts), 1)
+                    live_prompt.assert_not_called()
+                self.assertEqual(stop_resume.main(["retry"]), 0)
+                self.assertIsInstance(moves.read_latest_request(row.current_session), moves.NoLatestMoveRequest)
+            else:
+                result = stop_resume.move(row.id, target, why="account move")
+                self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, pane, target), repr(result))
+        why = "retry account move" if route.startswith("retry") else "account move"
+        moved = f" You were moved from {source} to {target}." if source != target else ""
+        recipient = ' "codex:$CODEX_THREAD_ID"' if backend == "codex" else ""
+        expected = script_prompt(
+            f"You were stopped and resumed because {why}.{moved} "
+            + "You are paused: review the change. Start no work until the pause ends. "
+            + f"Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py pending{recipient}` "
+            + "to check for pending messages. Messages held for the pause stay held.")
+        if backend == "codex":
+            launch.assert_called_once()
+            if route in ("retry refused prompt", "retry refused prompt on busy row", "retry delivered prompt"):
+                self.assertEqual(live_prompt.call_args_list, [
+                    call(pane, expected.replace("because retry account move.", "because account move.", 1),
+                         target=row.current_session),
+                    call(pane, expected, target=row.current_session)])
+            else:
+                live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
+        else:
+            self.start.assert_called_once()
+            if route == "retry delivered prompt":
+                self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts],
+                    [(pane, expected.replace("because retry account move.", "because account move.", 1))])
+                live_prompt.assert_called_once_with(pane, expected, target=row.current_session)
+            else:
+                self.assertEqual([(opened, opening.text) for opened, opening in self.client.prompts], [(pane, expected)])
+        self.assertEqual(staff.by_id(row.id), replace(row, home=staff.SessionHome(destination)))
+        self.assertEqual(staff.by_id(child.id), child)
+        self.assertEqual(hold.path.read_bytes(), held)
+        self.assertEqual(open_pane.call_count, int(route == "transcript"))
+        workers.assert_not_called()
+        continuation.assert_not_called()
 
     def test_a_live_process_completes_its_stay_at_the_clock_deadline(self) -> None:
         shutdown_config = self.root / "configuration" / "shutdown.conf"
