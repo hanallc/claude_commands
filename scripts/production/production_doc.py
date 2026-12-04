@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
@@ -289,16 +290,21 @@ def _same_document_host(recorded: str, local: str) -> bool:
         return False
 
 
-def local_production_documents() -> tuple[staff.StaffRow, ...]:
-    """Read local showrunner rows with live production documents."""
+def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.LiveDoc]]]:
     try:
         machine = remote.local_machine()
-        return tuple(row for row in staff.local_snapshot().find(kind="showrunner")
-                     if isinstance(row.doc, staff.LiveDoc) and _same_document_host(row.doc.machine, machine))
-    except staff.StaffAbsent:
-        return ()
+        with suppress(staff.StaffAbsent):
+            return machine, [(row, row.doc) for row in staff.local_snapshot().find(kind="showrunner")
+                             if isinstance(row.doc, staff.LiveDoc)]
+        return machine, []
     except (OSError, ValueError) as error:
         raise ProductionPathsError(f"cannot read the local staff record: {error}") from error
+
+
+def local_production_documents() -> tuple[staff.StaffRow, ...]:
+    """Read local showrunner rows with live production documents."""
+    machine, bindings = _local_document_bindings()
+    return tuple(row for row, binding in bindings if _same_document_host(binding.machine, machine))
 
 
 def _notes_path(main: Path, owner: staff.StaffRow) -> Path:
@@ -356,9 +362,15 @@ def remember_document_rename(main: Path, owner: staff.StaffId, source: Path, des
 
 
 def _bound_owner(doc: Path, *previous: Path) -> staff.StaffRow:
-    rows = [(row, row.doc.path.resolve()) for row in local_production_documents()
-            if isinstance(row.doc, staff.LiveDoc)]
-    owners = [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+    machine, bindings = _local_document_bindings()
+
+    def matching_owners(accept_host: Callable[[str], bool]) -> list[staff.StaffRow]:
+        rows = [(row, binding.path.resolve()) for row, binding in bindings if accept_host(binding.machine)]
+        return [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+
+    owners = matching_owners(lambda name: name == machine)
+    if not owners:
+        owners = matching_owners(lambda name: name != machine and _same_document_host(name, machine))
     if len(owners) != 1:
         raise ProductionPathsError(f"{doc}: expected one showrunner with this document")
     return owners[0]

@@ -422,6 +422,40 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.assertIn(str(target), self.assert_deny(result))
         self.assertEqual(result.stderr, "")
 
+    def test_exact_document_binding_wins_over_alias_in_both_row_orders(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "machines.conf"
+        owner_machine = staff.OWNER_MACHINE
+        alias_host = "staff-alternate"
+        _ = write_config_fixture(config, f"{owner_machine}.hosts={owner_machine} {alias_host}\n")
+        staff_file = Path(self.environment["STAFF_FILE"])
+        record = json_object(cast(object, json.loads(staff_file.read_text())))
+        rows = cast(list[dict[str, object]], record["rows"])
+        target = self.main / "settings.json"
+        # The staff reader sorts by ID. Swap the bindings to test both orders.
+        for exact_session, alias_session in ((self.session_id, self.other_session),
+                                             (self.other_session, self.session_id)):
+            hosts = {exact_session: owner_machine, alias_session: alias_host}
+            revised: list[dict[str, object]] = []
+            for row in rows:
+                session = cast(str, row["current_session"])
+                if session in hosts:
+                    binding = {"state": "live", "machine": hosts[session], "path": str(self.owner_doc)}
+                    row = {**row, "doc": binding}
+                revised.append(row)
+            _ = staff_file.write_text(json.dumps({**record, "rows": revised}))
+            with self.subTest(exact_session=exact_session), patch.dict(self.environment, {
+                "GUARD_PROOF_MACHINE": owner_machine,
+            }):
+                result = self.hook("Claude", "Edit", self.edit_input("Edit", target), session=exact_session)
+                self.assertIn(str(target), self.assert_deny(result))
+                self.assertEqual(result.stderr, "")
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(remote, "local_machine", return_value=owner_machine)):
+                    owner = staff.by_current_session(exact_session)
+                    paths = production_doc.resolve_production_paths(self.owner_doc)
+                assert owner is not None and isinstance(paths, production_doc.EnrolledPaths)
+                self.assertEqual(paths.notes, self.owner_notes.parent / owner.id)
+
     def test_source_registrations_guard_edits_and_compare_the_snapshot(self) -> None:
         _ = shutil.copyfile(ROOT / "settings.json", self.main / "settings.json")
         _ = write_config_fixture(self.main / "config/copies.conf")
