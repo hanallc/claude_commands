@@ -180,6 +180,12 @@ The service reads the limit through its configuration check before each pass.
 The pass uses the checked values if the file changes during that pass.
 The next check handles an unusable cloud setting like other unusable settings.
 
+When a gate waits for natedev, its wait line and Builds row also show a known AWS refusal.
+The text is `AWS: off` or a count such as `AWS claude_commands: 8 of 8`.
+The count uses the same slot use and limit as AWS admission.
+The service saves the refusal at local admission in the `aws_gate_state` field of the admitted record in `queue_times.jsonl`.
+A gate that excludes AWS by request has no AWS refusal text or field.
+
 `cloud_progress.publish(sidecar, progress)` writes `<sidecar>.cloud.json` with the shared atomic writer.
 `CloudProgress(state, size_vcpus, failed_modules, updated_at)` stores the cloud state.
 `CloudState` names `requesting`, `setup`, `running`, and `uploading`.

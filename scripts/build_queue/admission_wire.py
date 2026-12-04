@@ -765,6 +765,7 @@ class PlacementResourceWait:
     resource: str
     reason: str
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
+    aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
 
 
 MAC_ASSIGNMENT_HOLD_PREFIX = "held by "

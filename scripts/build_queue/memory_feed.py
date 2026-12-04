@@ -2583,13 +2583,14 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
+    aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
     for candidate in step.placement_candidates:
         state = candidate.eligibility
-        if isinstance(state, placement.FixedExclusion):
-            continue
         destination = candidate.destination
+        if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
+            continue
         if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
                                                                        admission_records.BuildSpaceHold)):
             reason = reason_phrase(local_cause, ())
@@ -2602,8 +2603,11 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
         _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
-    if len(reasons) > 1 or mac_assignment_wait:
-        return " · ".join(f"{target}: {reason}" for target, reason in reasons.items())
+    if len(reasons) > 1 or mac_assignment_wait or aws:
+        parts = [f"{target}: {reason}" for target, reason in reasons.items()]
+        if aws:
+            parts.append(aws)
+        return " · ".join(parts)
     return ""
 
 

@@ -1986,6 +1986,7 @@ class WaitOutput:
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
         from scripts.build_queue import placement
+        from scripts.build_queue.admission_records import aws_gate_state_text
 
         previous = self.last_resource
         changed = not isinstance(previous, wire.PlacementResourceWait) or (
@@ -2002,11 +2003,14 @@ class WaitOutput:
                       if isinstance(reply.holder, placement.ResourceHolderUnit) else {"kind": "none"})
             self.on_event("resource " + json.dumps({"resource": reply.resource, "reason": reply.reason,
                 "holder": holder}, separators=(",", ":")))
-            if self.local_reason:
-                self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif (reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+            aws = aws_gate_state_text(reply.aws_gate_refusal)
+            aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
+            if (self.local_reason or aws or aws_changed
+                  or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
-                self.status(f"waiting for {reply.resource}: {reply.reason}")
+                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
+                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
 
@@ -2074,9 +2078,11 @@ class WaitOutput:
                        {"kind": "unit", "unit": holder.unit} if isinstance(holder, records.UnitHolder) else {"kind": "none"})
             self.on_event("holder " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
             self.last_holder = reply.snapshot.holder
-        if not first and reasons == self.last_reasons and reply.position == self.last_position:
+        aws = records.aws_gate_state_text(snapshot.aws_gate_refusal)
+        reported_reasons = (*reasons, aws) if aws else reasons
+        if not first and reported_reasons == self.last_reasons and reply.position == self.last_position:
             return
-        self.last_reasons, self.last_position = reasons, reply.position
+        self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
             prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
@@ -2095,7 +2101,7 @@ class WaitOutput:
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
-                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head,
+                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
