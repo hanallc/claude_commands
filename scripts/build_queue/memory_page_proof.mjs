@@ -19,6 +19,7 @@
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
+// Use --waiting-reasons after the output folder to capture a row with two wait reasons.
 // Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
 // It also saves unsampled-dark.png: the same card when the rows have no memory sample.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
@@ -26,6 +27,7 @@
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Set WAITING_MACHINE_SHOT to save the waiting Machine tooltip and its row.
 // Use <output-folder> --running-card-shots to capture the Running card, GPU tooltip, and preparation row.
 // Use <output-folder> --running-header-shot to capture the held Running header.
 // Use --lane-limits with an output PNG path to capture the Build limits card.
@@ -85,6 +87,7 @@ const liveAwsCostSource = awsCostShots ? comparisonArgs[1] : undefined;
 const approvedAwsCostShot = awsCostShots && !liveAwsCostSource;
 const [previousPage, comparison] = tipDesignComparison || awsCostShots ? [] : comparisonArgs;
 const requestedShot = gateMode ? undefined : process.env.MEMORY_PAGE_SHOT;
+const waitingMachineShot = process.env.WAITING_MACHINE_SHOT;
 const stepCallProof = previousPage === '--step-call';
 const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
@@ -98,6 +101,7 @@ const capMotionProof = previousPage === '--cap-motion';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const waitingReasonsProof = previousPage === '--waiting-reasons';
 const runningTipProof = previousPage === '--running-tip';
 const runningCardShots = previousPage === '--running-card-shots';
 const runningHeaderShot = previousPage === '--running-header-shot';
@@ -119,7 +123,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || runningHeaderShot || laneLimitsProof || outsideQueueProof || killProof || newItemProof || swapFocusProof
-  || parentSpaceProof || capMotionProof || stepCountShot;
+  || parentSpaceProof || capMotionProof || stepCountShot || waitingReasonsProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -1541,6 +1545,10 @@ try {
           fitLabels();
           })()`);
         };
+        if (!focusedProof) {
+          await checkWaitingMachineTip(navigate, evaluate, call);
+          await call('Emulation.setDeviceMetricsOverride', {width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
+        }
         if (runningHeaderShot || !focusedProof) {
           servedReading = tallRunningReading(readings, runningHeaderShot ? [] : readings.spacing.waiters);
           const shotPath = runningHeaderShot ? join(resolve(callerFolder), 'header-held.png') : null;
@@ -1859,6 +1867,31 @@ try {
         }
         if (runningTipProof) {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
+          break browserProof;
+        }
+        if (waitingReasonsProof) {
+          servedReading = readings.mac_wait_during_local_pressure;
+          await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const row = await evaluate(`(async () => {
+            await document.fonts.ready;
+            const chart = document.querySelector('.wrow.wait');
+            chart.scrollIntoView({block:'center'});
+            fitLabels();
+            const note = chart.querySelector('[data-candidate-reasons]');
+            const cells = document.querySelector('tr.wait');
+            const box = chart.getBoundingClientRect();
+            const right = cells.getBoundingClientRect().right;
+            return {text:note.textContent, fits:note.scrollWidth <= note.clientWidth,
+              width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
+          })()`);
+          assert.equal(row.text, 'natedev: memory pressure · mac: busy');
+          assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
+          const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
+          await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
+          console.log(JSON.stringify({pass:true,...row}));
           break browserProof;
         }
         if (runningCardShots) {
@@ -3906,6 +3939,141 @@ try {
         queueFixture = null;
         servedReading = base;
         await resize(restoreSize);
+      }
+
+      async function checkWaitingMachineTip(navigate, evaluate, call) {
+        servedReading = readings.machine_waits_before;
+        const key = servedReading.waiters.find(row => row.pid === 8100).key;
+        const triggerKey = 'machine:wait:' + key;
+        const rowFor = key => `document.querySelector('tr[data-tip="wait:' + CSS.escape(${JSON.stringify(key)}) + '"]')`;
+        const row = rowFor(key);
+        async function hoverMachine(waitKey, machine) {
+          await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:2, y:2});
+          const waitRow = rowFor(waitKey);
+          const point = await evaluate(`(async () => {
+            document.querySelector('.legend-box').open = false;
+            fitLabels();
+            document.body.style.paddingBottom = '100vh';
+            scrollBy(0, ${waitRow}.getBoundingClientRect().top - 136);
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const target = ${waitRow}.querySelector('td.machine [data-machine=' + CSS.escape(${JSON.stringify(machine)}) + ']');
+            const box = target.getBoundingClientRect();
+            return {x:box.left + box.width/2, y:box.top + box.height/2};
+          })()`);
+          await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+          return point;
+        }
+        const tooltip = (waitRow = row) => evaluate(`(() => {
+          const tip = document.querySelector('#tip.on');
+          const table = tip?.querySelector('.machine-waits table');
+          if (!table) return {key:tips.key()};
+          const headers = [...table.tHead.rows[0].cells];
+          const columns = headers.map(cell => cell.getBoundingClientRect());
+          const rows = [...table.tBodies[0].rows];
+          return {key:tips.key(), width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+            headings:headers.map(cell => cell.textContent),
+            waits:rows.map(row => [row.cells[0].querySelector('[role=img]').getAttribute('aria-label'),
+              row.cells[1].textContent, row.cells[2].textContent]),
+            icons:[...${waitRow}.querySelectorAll('td.machine [role=img]')].map(icon => icon.getAttribute('aria-label')),
+            aligned:rows.every(row => [...row.cells].every((cell, i) => cell.getBoundingClientRect().left === columns[i].left)),
+            widest:columns[2].width > Math.max(columns[0].width, columns[1].width),
+            oldWait:[...tip.querySelectorAll('dt')].some(label => label.textContent === 'Waits for'),
+            because:[...tip.querySelectorAll('dt')].some(label => label.textContent === 'Because'),
+            extraReasons:/cloud slots full|the queue did not record a reason|the target does not support this repository/
+              .test(tip.textContent)};
+        })()`);
+        const rowTip = () => evaluate(`(() => {
+          const tip = document.createElement('template');
+          tip.innerHTML = pageTooltipHtml(${JSON.stringify('wait:' + key)}, displayedQueue);
+          const because = [...tip.content.querySelectorAll('dt')].find(label => label.textContent === 'Because');
+          const value = because?.nextElementSibling;
+          return value?.textContent || value?.nextElementSibling?.textContent || '';
+        })()`);
+        await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+        await navigate('memory_live.html', false);
+        const point = await hoverMachine(key, 'mac');
+        const before = await tooltip();
+        assert.deepEqual(before, {key:triggerKey, width:1440, dark:true, headings:['Runs on', 'Place', 'Waiting for'],
+          waits:[['natedev','2nd','memory'], ['mac','4th','the target is busy'], ['mac-linux','1st','—'],
+            ['aws','1st','AWS slot']],
+          icons:['natedev', 'mac', 'mac-linux', 'aws'],
+          aligned:true, widest:true, oldWait:false, because:false, extraReasons:false});
+        assert.equal(await rowTip(), 'aws: cloud slots full');
+        if (waitingMachineShot) {
+          const clip = await evaluate(`(() => {
+            const bounds = ${row}.getBoundingClientRect();
+            placeTip(${point.x}, bounds.bottom - 4);
+            const tip = document.querySelector('#tip.on').getBoundingClientRect();
+            const left = Math.floor(Math.min(bounds.left, tip.left)) - 6;
+            const top = Math.floor(Math.min(bounds.top, tip.top)) - 6;
+            const right = Math.ceil(Math.max(bounds.right, tip.right)) + 6;
+            const bottom = Math.ceil(Math.max(bounds.bottom, tip.bottom)) + 6;
+            if (tip.top < bounds.bottom || left < 0 || top < 0 || right > innerWidth || bottom > innerHeight)
+              throw new Error('The waiting row and tooltip do not fit in the crop.');
+            return {x:left + scrollX, y:top + scrollY, width:right - left, height:bottom - top, scale:1};
+          })()`);
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+          await mkdir(dirname(resolve(waitingMachineShot)), {recursive:true});
+          await writeFile(waitingMachineShot, Buffer.from(shot.data, 'base64'));
+        }
+        servedReading = readings.machine_waits_after;
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual(await tooltip(), {...before,
+          waits:[['natedev','1st','its turn'], ['mac','3rd','the target is busy'], ['aws','1st','AWS slot']],
+          icons:['natedev', 'mac', 'aws']});
+        assert.equal(await rowTip(), 'mac-linux: the target does not support this repository · aws: cloud slots full');
+        servedReading = readings.machine_waits_empty;
+        await evaluate('pageRefresh.refresh(true)');
+        assert.ok(await evaluate(`Boolean(${row})`));
+        assert.equal(await evaluate("document.querySelector('#tip').classList.contains('on')"), false);
+
+        servedReading = readings.machine_waits_after;
+        await navigate('memory_live.html', false);
+        await hoverMachine(key, 'mac');
+        assert.equal((await tooltip()).key, triggerKey);
+        servedReading = {...servedReading, waiters:servedReading.waiters.filter(wait => wait.key !== key)};
+        await evaluate('pageRefresh.refresh(true)');
+        assert.equal(await evaluate("document.querySelector('#tip').classList.contains('on')"), false);
+
+        for (const [reading, waits] of [
+          [readings.macroute_held, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','build hold by fixture owner until released — fixture hold']]]]],
+          [readings.macroute_hold_fallback, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','blocked by fixture owner until released']]]]],
+          [readings.macroute_other_repository, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','—']]]]],
+          [readings.aws_slot_wait, [[8100, 'aws', [['aws','1st','AWS slot']]], [700001, 'aws', [['aws','—','launch']]],
+            [700002, 'aws', [['aws','1st','AWS slot']]], [8101, 'aws', [['aws','2nd','AWS slot']]]]],
+        ]) {
+          servedReading = reading;
+          await navigate('memory_live.html', false);
+          for (const [pid, machine, expected] of waits) {
+            const waitKey = reading.waiters.find(wait => wait.pid === pid).key;
+            await hoverMachine(waitKey, machine);
+            const actual = await tooltip(rowFor(waitKey));
+            assert.equal(actual.key, 'machine:wait:' + waitKey);
+            assert.deepEqual(actual.waits, expected);
+          }
+        }
+
+        servedReading = readings.machine_move_before;
+        const moved = servedReading.waiters.find(wait => wait.pid === 201);
+        const movedRow = rowFor(moved.key);
+        await navigate('memory_live.html', false);
+        await hoverMachine(moved.key, 'natedev');
+        const place = () => evaluate(`(() => {
+          const cell = document.querySelector('#tip.on .machine-waits tbody tr')?.cells[1];
+          return [${movedRow}.querySelector('td.place').textContent, cell?.textContent,
+            cell?.classList.contains('queue-highlight')];
+        })()`);
+        assert.deepEqual(await place(), ['2', '2nd', false]);
+        const move = {rowId:moved.move.row_id, drop:{kind:'QueueHeadDrop'}, answeredAt:0};
+        await evaluate(`queueMoves.push(${JSON.stringify(move)}); showQueue(latest); true`);
+        assert.deepEqual(await place(), ['1', 'Pending', true]);
+        await evaluate('queueMoves[0].answeredAt = latest.read_at; true');
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual(await place(), ['1', 'Pending', true]);
+        servedReading = {...readings.machine_move_confirmed, read_at:servedReading.read_at + 1};
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual(await place(), ['1', '1st', false]);
+        servedReading = base;
       }
 
       async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
