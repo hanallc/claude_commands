@@ -659,6 +659,44 @@ class RunningLaunch(TypedDict):
     elapsed_seconds: NotRequired[float]
 
 
+class TrialWaitDetail(TypedDict):
+    kind: Literal["text", "path"]
+    text: str
+
+
+class RunningTrialWait(TypedDict):
+    text: str
+    hover_text: str
+    details: list[TrialWaitDetail]
+
+
+@dataclass(frozen=True)
+class GpuInputLockWait:
+    holder_text: str
+    region: str
+    key: str
+    waiter_path: Path
+    holder_path: Path
+
+
+@dataclass(frozen=True)
+class GpuCapacityWait:
+    round_number: int
+    outcome: str
+    receipt: Path
+
+
+@dataclass(frozen=True)
+class NoGpuTrialWait:
+    """The record does not show a current wait."""
+
+
+def gpu_lock_process_is_live(row: dict[str, object]) -> bool:
+    pid = ledger.nonnegative_integer(row, "pid")
+    start = ledger.text(row, "start")
+    return pid > 0 and process_start.process_start(pid) == process_start.Started(start)
+
+
 type AwsMachineKind = Literal["cpu", "gpu"]
 type AwsMachineKindReading = AwsMachineKind | Literal["unavailable"]
 
@@ -679,6 +717,7 @@ class RunningMachineFields(TypedDict):
     machine_kind: NotRequired[AwsMachineKind]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
+    trial_wait: NotRequired[RunningTrialWait]
 
 
 class RowQueueNotes(CallNotes):
@@ -942,7 +981,15 @@ class RunningAwsPrices:
             return fields
         return self.requested_gate(request.constraints.command)
 
-    def gpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
+    @cached_property
+    def gpu_trials(self) -> dict[str, RunningMachineFields]:
+        return {}
+
+    @cached_property
+    def gpu_input_holder_text_by_path(self) -> dict[Path, str]:
+        return {}
+
+    def gpu(self, step: admission_records.RunningStep, zone: tzinfo) -> RunningMachineFields:
         kind_fields: RunningMachineFields = {}
         match = self.assignment(step, "hana-gpu", "ssh")
         if match is not None:
@@ -950,9 +997,13 @@ class RunningAwsPrices:
             command_kind = hana_command_machine_kind(request.constraints)
             claim = placement.assigned_claim_reference(saved.assignment)
             trial = gpu_size_trial.trial_root() / claim.claim_id
-            if fields := self.gpu_box_fields(trial, claim.claim_id, command_kind):
+            fields = self.gpu_trials.get(claim.claim_id)
+            if fields is None:
+                fields = self.gpu_trial_fields(trial, claim.claim_id, command_kind, zone)
+                self.gpu_trials[claim.claim_id] = fields
+            if "machine_name" in fields:
                 return fields
-            kind_fields = self.hana_kind_fields("", command_kind)
+            kind_fields = {**fields, **self.hana_kind_fields("", command_kind)}
             try:
                 request = gpu_size_trial.read_json(trial / "request.json")
                 sizes = gpu_size_trial.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
@@ -977,21 +1028,107 @@ class RunningAwsPrices:
                     return {**kind_fields, "machine_name": size}
         return kind_fields
 
-    def gpu_box_fields(self, trial: Path, claim_id: str, command_kind: AwsMachineKindReading) -> RunningMachineFields:
-        """Read the box named by the online selection or its running booking."""
-        fallback: ledger.GateReservation | None = None
+    def gpu_holder_text(self, path: Path, region: str, key: str, zone: tzinfo) -> str:
         try:
-            try:
-                online = gpu_size_trial.read_json(trial / "online.json")
-            except FileNotFoundError:
-                fallback, = (row for row in self.bookings if isinstance(row.state, ledger.GateRunning)
-                             and isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == claim_id)
-                size, attempt = fallback.instance_type, fallback.attempt
-            else:
-                if online.get("trial") != claim_id:
-                    return {}
-                size, = gpu_size_trial.string_list(online.get("types"))
-                attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+            row = gpu_size_trial.read_json(path)
+            if row.get("region") == region and row.get("key") == key and gpu_lock_process_is_live(row):
+                since = datetime.fromtimestamp(ledger.instant(row, "since"), zone)
+                action = ledger.text(row, "action")
+                if action in ("copy", "upload", "setup"):
+                    return f'trial {ledger.text(row, "trial")} ({action} since {since:%H:%M})'
+        except (OSError, ValueError, OverflowError, RecursionError):
+            pass
+        return "an unknown holder"
+
+    def gpu_input_wait(self, trial: Path, zone: tzinfo) -> GpuInputLockWait | NoGpuTrialWait:
+        waiter = trial / "input-wait.json"
+        try:
+            row = gpu_size_trial.read_json(waiter)
+            region, key = ledger.text(row, "region"), ledger.text(row, "key")
+            if not gpu_lock_process_is_live(row):
+                return NoGpuTrialWait()
+        except (OSError, ValueError, RecursionError):
+            return NoGpuTrialWait()
+        name = hashlib.sha256(f"{region}\0{key}".encode()).hexdigest()
+        holder = self.directory / "gpu-size-trial" / "input-locks" / f"{name}.holder"
+        holder_text = self.gpu_input_holder_text_by_path.get(holder)
+        if holder_text is None:
+            holder_text = self.gpu_holder_text(holder, region, key, zone)
+            self.gpu_input_holder_text_by_path[holder] = holder_text
+        return GpuInputLockWait(holder_text, region, key, waiter, holder)
+
+    def gpu_capacity_wait(self, trial: Path, claim_id: str, online: dict[str, object]) -> GpuCapacityWait | NoGpuTrialWait:
+        try:
+            deadline = min(ledger.instant(online, "stop_at"), ledger.instant(online, "capacity_retry_at"))
+            number = ledger.nonnegative_integer(online, "capacity_round")
+            if deadline <= self.now or number == 0:
+                return NoGpuTrialWait()
+            path = trial / f"capacity-round-{number}.json"
+            receipt = gpu_size_trial.read_json(path)
+            outcome = ledger.text(receipt, "outcome")
+            if (ledger.nonnegative_integer(receipt, "round") != number
+                    or outcome in ("stop time reached", "budget stop", "launched")):
+                return NoGpuTrialWait()
+        except (OSError, ValueError, RecursionError):
+            return NoGpuTrialWait()
+        if self.running_gpu_bookings(claim_id):
+            return NoGpuTrialWait()
+        return GpuCapacityWait(number, outcome, path)
+
+    def running_gpu_bookings(self, claim_id: str) -> tuple[ledger.GateReservation, ...]:
+        return tuple(row for row in self.bookings if isinstance(row.state, ledger.GateRunning)
+                     and isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == claim_id)
+
+    def gpu_trial_fields(self, trial: Path, claim_id: str, command_kind: AwsMachineKindReading,
+                         zone: tzinfo) -> RunningMachineFields:
+        fields: RunningMachineFields = {}
+        wait = self.gpu_input_wait(trial, zone)
+        try:
+            online = gpu_size_trial.read_json(trial / "online.json")
+        except FileNotFoundError:
+            bookings = self.running_gpu_bookings(claim_id)
+            if len(bookings) == 1:
+                booking = bookings[0]
+                fields.update(self.gpu_box_fields(trial, claim_id, booking.instance_type, booking.attempt,
+                                                  command_kind, fallback=booking))
+        except (OSError, ValueError, RecursionError):
+            pass
+        else:
+            if online.get("trial") == claim_id:
+                try:
+                    size, = gpu_size_trial.string_list(online.get("types"))
+                    attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+                    fields.update(self.gpu_box_fields(trial, claim_id, size, attempt, command_kind))
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    pass
+                if isinstance(wait, NoGpuTrialWait) and "launch" not in fields and "capacity_retry_at" in online:
+                    wait = self.gpu_capacity_wait(trial, claim_id, online)
+        match wait:
+            case GpuInputLockWait():
+                fields["trial_wait"] = {
+                    "text": f"waits for {wait.holder_text}",
+                    "hover_text": wait.holder_text,
+                    "details": [
+                        {"kind": "text", "text": wait.region},
+                        {"kind": "text", "text": wait.key},
+                        {"kind": "path", "text": str(wait.waiter_path)},
+                        {"kind": "path", "text": str(wait.holder_path)},
+                    ],
+                }
+            case GpuCapacityWait():
+                text = f"GPU capacity round {wait.round_number}: {wait.outcome}"
+                fields["trial_wait"] = {
+                    "text": text, "hover_text": text,
+                    "details": [{"kind": "path", "text": str(wait.receipt)}],
+                }
+            case NoGpuTrialWait():
+                pass
+        return fields
+
+    def gpu_box_fields(self, trial: Path, claim_id: str, size: str, attempt: str, command_kind: AwsMachineKindReading,
+                       *, fallback: ledger.GateReservation | None = None) -> RunningMachineFields:
+        """Read the selected box's launch and price."""
+        try:
             if not EC2_INSTANCE_TYPE.fullmatch(size):
                 return {}
             box = gpu_size_trial.gpu_box(trial, claim_id, size, attempt)
@@ -4979,7 +5116,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     or isinstance(step.execution, execution_identity.ObservedExecution)):
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
-                    remote_row = {**remote_row, **aws_prices.gpu(step)}
+                    remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
                 elif (remote_row["machine"] in HANA_CPU_MACHINES
                       or remote_row["assignment_target"] in HANA_CPU_MACHINES):
                     remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
