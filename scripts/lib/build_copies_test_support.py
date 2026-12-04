@@ -17,6 +17,7 @@ from scripts.lib.git_test_support import write_fixture_git_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -79,16 +80,55 @@ folders.unused_days=2"""
     copies = settings.with_name("copies.conf")
     _ = write_config_fixture(copies, f"remote_registry={root / 'remote-mirrors'}\ngit_timeout_seconds=10\n")
     git_config = write_fixture_git_config(root)
+    staff_file = root / "staff.json"
+    if not staff_file.exists():
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
     environment.update({
         "SCRATCH_ROOT": str(root / "scratch"),
         "SCRATCH_COPIES_ROOT": str(root / "workspaces"), "SCRATCH_HOLDS": str(root / "holds.json"),
         "SESSION_TEMP_ROOT": str(root / "session"), "SESSION_FORMER_ROOT": str(root / "former-session"),
         "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_FOLDER": "",
+        "STAFF_FILE": str(staff_file),
         "GIT_CONFIG_GLOBAL": str(git_config), "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
     })
     return CopyTestConfiguration(settings, machine, environment)
+
+
+def interrupt_copy_after_staging(path: Path) -> Path:
+    """Stop a fixture removal just after it renames the numbered copy."""
+    old_stages = set(path.parent.glob(".removing-*"))
+    command = """
+import os
+from pathlib import Path
+import signal
+import sys
+from unittest.mock import patch
+
+from scripts.lib import build_copies, build_folders
+from scripts.lint import tmp_sweep
+
+path = Path(sys.argv[1])
+rename = build_folders._rename_without_replacing
+
+def stop_after_staging(directory, source, destination):
+    rename(directory, source, destination)
+    if source == path.name and destination.startswith(".removing-"):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+with (patch.object(build_folders, "_rename_without_replacing", stop_after_staging),
+      patch.object(tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+    build_copies.remove_numbered_copy(path)
+"""
+    checkout = Path(__file__).resolve().parents[2]
+    stopped = subprocess.run([sys.executable, "-c", command, str(path)], cwd=checkout,
+                             env={**os.environ, "PYTHONPATH": str(checkout)}, capture_output=True,
+                             text=True, timeout=TEST_HANG_GUARD_SECS)
+    if stopped.returncode != -signal.SIGKILL:
+        raise AssertionError(stopped.stderr)
+    stage, = (folder for folder in set(path.parent.glob(".removing-*")) - old_stages if folder.is_dir())
+    return stage
 
 
 def fixed_registration_snapshot(

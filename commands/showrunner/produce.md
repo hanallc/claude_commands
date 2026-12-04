@@ -13,6 +13,12 @@ Send each design question on a List item assigned to a producer other than morty
 The producer answers from the agreed design or files the question for nate.
 The showrunner keeps the order of merges.
 
+Set the latest status, next step and ETA of your own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item requires a date, a date and time, or `Waiting for nate` as its ETA.
+The rule allows other ETA statuses with a Needs me, Blocked or Paused mark.
+Send the producer no message for this update.
+
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.

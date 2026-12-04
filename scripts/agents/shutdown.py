@@ -95,10 +95,11 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
+from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
+    code_mode,
     producer_lifecycle,
     producer_transfer,
     restart,
@@ -740,10 +741,12 @@ def _lifecycle(options: CommandLine) -> int:
                     continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
-                    if not _paused_resume_needs_message(row):
+                    takeover_pending = row.kind in ("unit", "showrunner") and isinstance(
+                        stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
+                    if takeover_pending or not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
-                        if not isinstance(result, stop_resume.ClaudeUp):
+                        if row.kind in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
                             continue
                         started = result
                     status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
@@ -1947,6 +1950,7 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         return [str(error)]
     if os.path.lexists(unit.worktree):
         raise RetirementDeferred(f"{unit.worktree}: the worktree still exists")
+    finished_output.submit_unused_folder_sweep(unit.production.checkout)
     if not unit.branch:
         return []
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:

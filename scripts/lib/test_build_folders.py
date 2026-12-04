@@ -34,6 +34,8 @@ from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.production import staff
+from scripts.production.staff_test_support import isolated_staff_file
 
 
 def _release_folder(path: Path) -> None:
@@ -83,6 +85,15 @@ class FolderFormTests(unittest.TestCase):
         _ = subprocess.run(
             ["git", "init", "-q", str(self.root)], check=True, capture_output=True, timeout=10,
         )
+
+    def empty_staff_file(self) -> None:
+        from scripts.lint import tmp_sweep
+
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        _ = self.enterContext(isolated_staff_file(staff_file, {}))
+        _ = self.enterContext(mock.patch.object(
+            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
 
     def test_repo_word_reads_the_origin_and_current_alias(self) -> None:
         self.init_repository()
@@ -259,6 +270,7 @@ class FolderFormTests(unittest.TestCase):
         self.assertTrue(index_lock.exists())
 
     def test_interrupted_preparation_keeps_the_copy_eligible_for_expiry(self) -> None:
+        self.empty_staff_file()
         from scripts.lib import build_copies
 
         self.init_repository()
@@ -339,6 +351,16 @@ class FolderFormTests(unittest.TestCase):
         marker.unlink()
         self.assertTrue(folders.remove_build_folder(copy.parent))
 
+    def test_removal_keeps_the_existing_keep_file_refusal_reasons(self) -> None:
+        copy = folders.copy_path("claude", "proof", 1)
+        copy.mkdir(parents=True)
+        _ = folders.copy_keep_file(copy).write_text("checkout exit is unconfirmed")
+        with self.assertRaisesRegex(PermissionError, "the folder is protected"):
+            folders.remove_folder(copy)
+        with self.assertRaisesRegex(PermissionError, "the cleanup kept the folder"):
+            folders.remove_folder(copy.parent)
+        self.assertTrue(copy.is_dir())
+
     def test_copy_with_an_unreadable_lock_is_unknown(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.mkdir(parents=True)
@@ -348,6 +370,7 @@ class FolderFormTests(unittest.TestCase):
         self.assertEqual(lease.path, path)
 
     def test_copy_reuses_an_existing_number_before_a_gap_and_keeps_output(self) -> None:
+        self.empty_staff_file()
         from scripts.lib import build_copies
 
         self.init_repository()
@@ -838,6 +861,7 @@ class FolderFormTests(unittest.TestCase):
                         self.fail("The claim admitted a temporary folder with an object layout")
 
     def test_unused_pass_keeps_live_copies_ci_and_other_top_entries(self) -> None:
+        self.empty_staff_file()
         from scripts.lint import sweep
 
         lint = self.root / "lint.conf"

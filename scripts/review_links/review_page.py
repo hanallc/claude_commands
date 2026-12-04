@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue
-from scripts.production import record_store, staff, the_list, update_registration
+from scripts.production import delivery_state, record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
@@ -64,7 +64,7 @@ SHOW_VALUES = tuple(value for value, _ in SHOWS)
 SHOW_CHIPS = tuple(record_table.Chip(value, label) for value, label in SHOWS)
 LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes', ReviewType.INVESTIGATION: 'Investigations',
           ReviewType.PROPOSAL: 'Proposals', ReviewType.EFFICIENCY: 'Efficiencies',
-          ReviewType.RESPONSE: 'Responses', ReviewType.FOR_YOU: 'For you'}
+          ReviewType.RESPONSE: 'Answers', ReviewType.FOR_YOU: 'For you'}
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
@@ -119,6 +119,8 @@ class ReviewIndexEntry(TypedDict):
     waitingWhy: NotRequired[str]
     actionStatus: NotRequired[str]
     unreadAnswer: NotRequired[bool]
+    answering: NotRequired[bool]
+    answerFollowup: NotRequired[bool]
 
 
 def record_revision(item: ReviewItem, assets: Mapping[str, str],
@@ -191,6 +193,9 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
              entry['title'], INDEX_STATES.index(entry['state']), entry['filed'], entry['updated'],
              entry['hiddenUntil'], '' if entry['urgency']=='normal' else entry['urgency'],
              *([entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
+                entry.get('actionStatus'), entry.get('unreadAnswer', False), True,
+                *([True] if entry.get('answerFollowup') else [])] if entry.get('answering')
+               else [entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
                 entry.get('actionStatus'), True] if entry.get('unreadAnswer')
                else [None, None, False, entry['actionStatus']] if 'actionStatus' in entry
                else [entry.get('handoff'), entry.get('waitingWhy'), True] if entry['type'] == ReviewType.RESPONSE
@@ -342,12 +347,15 @@ class ReviewSnapshot:
         if view is ReviewBodyView.TABLE:
             if body == CARD_ERROR:
                 return body
-            summary = index_json([card_entry(item, self.members, self.names, self.zone)])
-            return body + f'<script type="application/json" data-review-summary>{summary}</script>'.encode()
+            return self.with_summary(item, body)
         entry = next((entry for entry in self.entries if entry['key'] == key), None)
         if entry is None:
             entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+
+    def with_summary(self, item: ReviewItem, body: bytes) -> bytes:
+        summary = index_json([card_entry(item, self.members, self.names, self.zone)])
+        return body + f'<script type="application/json" data-review-summary>{summary}</script>'.encode()
 
     def filed_item_url(self, root: Path, key: str, *, include_done: bool = False, allow_shown_id: bool = False) -> str:
         """Find the Studio item that replaced a standalone Review card."""
@@ -562,6 +570,25 @@ def submission_screenshot(key: str, title: str) -> str:
             f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure></section>')
 
 
+def has_open_review_question(item: ReviewItem) -> bool:
+    """Find Nate's open question in a Review record."""
+    source = item.source
+    if isinstance(source, review_items.ChangeSource):
+        return (item.state != ReviewState.DONE
+                and isinstance(source.slots.question, delivery_state.OpenQuestion)
+                and not isinstance(source.slots.question, review_items.OpenFeedback))
+    if item.state != ReviewState.WAITING:
+        return False
+    if isinstance(source, review_items.QuestionSource):
+        fields = source.record.item
+        origin = review_items.submission_origin(item)
+        return 'followup' in fields and (
+            not isinstance(origin, new_item_dialog.ReviewSubmission)
+            or origin.reply_wait_revision != reply_proofs.INITIAL_REPLY_WAIT
+            or bool(fields.get('followups')))
+    return any(event.who == 'nate' and event.words.startswith('question: ') for event in item.log)
+
+
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
                zone: ZoneInfo) -> ReviewIndexEntry:
     owner = owner_name(item, members)
@@ -572,8 +599,18 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
         hiddenUntil=item.times.later.timestamp()*1000 if isinstance(item.times.later, datetime) else 0,
         sourceName=source, urgency=item.urgency.level, ownerHtml=names.html(item.owner, owner),
         sourceHtml=names.html(item.source_unit, source))
-    if item.unread_answer:
+    unread_answer = item.unread_answer
+    if unread_answer:
         entry['unreadAnswer'] = True
+    open_followup = has_open_review_question(item)
+    reply = the_list.reply_chip(open_question=open_followup, open_followup=open_followup, unread_answer=unread_answer)
+    if reply is the_list.ListChip.ANSWERING:
+        entry['answering'] = True
+        source = item.source
+        if isinstance(source, review_items.QuestionSource):
+            fields = source.record.item
+            if 'review_submission' in fields and fields.get('followups'):
+                entry['answerFollowup'] = True
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
@@ -1134,6 +1171,8 @@ class ReviewSnapshotCache:
                     rendered = updated.render_body(item, assets, question_route=question_route)
                     if rendered != CARD_ERROR:
                         revision = record_revision(item, assets, updated.members, question_route=question_route)
+                        if fields['outcome'][0] == 'question':
+                            rendered = updated.with_summary(item, rendered)
                         detail = ConfirmedReviewDetail(rendered.decode(), revision)
                 if (isinstance(item, ReviewItem) and isinstance(item.source, review_items.ChangeSource)
                         and fields['outcome'][0] in ('works', 'not works')):
@@ -1626,8 +1665,63 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             +'<span role="status" data-send-status hidden></span></form>')
 
 
+def question_log_replies(item: ReviewItem, record: update_registration.QuestionRecord) -> dict[int, int]:
+    """Find each answer's Ask in the Review log."""
+    asks = change_page.native_asks(item.log)
+    tagged = {entry.feedback_request_id: index for index, entry in enumerate(item.log)
+              if index in asks and entry.feedback_request_id}
+    answer_ids = {question_path.answer_log_id(identifier): index for identifier, index in tagged.items()}
+    replies = {index: answer_ids[entry.feedback_request_id] for index, entry in enumerate(item.log)
+               if entry.feedback_request_id in answer_ids and entry.words.startswith('Answer: ')}
+    used_asks = set(replies.values())
+    fields = record.item
+    exchanges = fields.get('followups', [])
+    positions = fields.get('reply_log_positions', {})
+    if not exchanges:
+        return replies
+    saved_length = len(review_events.decode(fields.get('review_log', '')))
+    offset = len(item.log) - saved_length
+    copies = {copy.followup_index: copy.log_index for copy in item.followup_log_copies}
+    unpositioned: dict[int, int] = {}
+    for index, exchange in enumerate(exchanges):
+        position = positions.get(str(index), -1)
+        identifier = exchange.get('question_id', '')
+        has_position = 0 <= position < saved_length
+        if not has_position and not identifier:
+            continue
+        limit = offset + position if has_position else len(item.log)
+        ask = tagged.get(identifier, -1)
+        if ask < 0:
+            candidates = [index for index, words in asks.items() if offset <= index < limit
+                          and index not in used_asks and not item.log[index].feedback_request_id
+                          and words.split() == exchange['followup'].split()]
+            if len(candidates) == 1:
+                ask, = candidates
+        if not offset <= ask < limit:
+            continue
+        answer_words = 'Answer: ' + exchange['reply']
+        if has_position:
+            event = item.log[limit]
+            if (limit in replies or event.words != answer_words
+                    or event.feedback_request_id not in ('', question_path.answer_log_id(identifier))):
+                continue
+            replies[limit] = ask
+            used_asks.add(ask)
+            continue
+        answer = copies.get(index, -1)
+        if answer < 0:
+            candidates = [index for index in range(ask + 1, len(item.log))
+                          if item.log[index].words == answer_words and not item.log[index].feedback_request_id]
+            if len(candidates) == 1:
+                answer, = candidates
+        if answer >= 0 and answer not in replies and answer not in unpositioned:
+            unpositioned[answer] = ask
+            used_asks.add(ask)
+    return replies | unpositioned
+
+
 def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
-    rows: list[str] = []
+    rows: dict[int, str] = {}
     response = item.response
     handoff = item.exchange_handoff
     filed_copies = item.filed_followup_log_indices
@@ -1644,10 +1738,24 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
         if inputs.linked_change is not None:
             actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
         actor = inputs.names.html(entry.who, actor_label)
-        rows.append(f'<li data-log-index="{index}"><time datetime="{time}">'
-                    +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                    +html.escape(words)+' <small>— '+actor+'</small></span></li>')
-    return ''.join(reversed(rows))
+        rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
+                       +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
+                       +html.escape(words)+' <small>— '+actor+'</small></span></li>')
+    if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        return ''.join(reversed(rows.values()))
+    asks = change_page.native_asks(item.log)
+    display_copies = {copy.log_index for copy in item.followup_log_copies}
+    replies: dict[int, list[str]] = {}
+    for answer, ask in question_log_replies(item, item.source.record).items():
+        if ask not in rows or answer not in rows:
+            continue
+        if answer in display_copies:
+            late = any(index > ask and item.log[index].time <= item.log[answer].time for index in asks)
+        else:
+            late = any(ask < index < answer for index in asks)
+        if late:
+            replies.setdefault(ask, []).append(rows.pop(answer))
+    return ''.join(rows[index] + ''.join(replies.get(index, [])) for index in reversed(rows))
 
 
 def for_you_details(item: ReviewItem, row: for_you.ForYouRow, inputs: ReviewBodyInputs) -> str:
@@ -1828,13 +1936,16 @@ def linked_change_state(item: ReviewItem) -> ReviewState:
     return item.state
 
 
-def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
+def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.ReviewLog]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
-    unread = (answer for answer in linked_change_answers(source, log)
-              if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
-    return max(unread, key=lambda event: event.time, default=None)
+    yield from (answer for answer in linked_change_answers(source, log)
+                if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
+
+
+def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
+    return max(unread_linked_change_answers(item), key=lambda event: event.time, default=None)
 
 
 def linked_change_answers(source: review_items.ChangeSource,
@@ -1966,33 +2077,33 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             return ''
         return f'<time datetime="{stamp.isoformat()}">{stamp.astimezone(inputs.zone):%b %d %H:%M %Z}</time>'
 
-    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId, *,
-                    show_unread: bool = True) -> str:
+    unread_replies = set(unread_linked_change_answers(item))
+
+    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId, *, unread: bool = False) -> str:
         answerer = author or item.owner
         who = inputs.names.html(answerer, review_items.name(answerer, inputs.members))
-        unread = show_unread and question_path.has_unread_answer(stamp, log)
         marker = ' <span class="question-unread">Unread</span>' if unread else ''
         return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
 
     body: list[str] = []
     matched = set(answers.values())
     for entry in recorded_answers:
-        if entry not in matched and question_path.has_unread_answer(change_page.linked_reply_time(entry), log):
-            body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who)))
+        if entry not in matched and entry in unread_replies:
+            body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who), unread=True))
     for index, (text, asked) in enumerate(questions):
         body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
         if (answer := answers.get(index)) is not None:
             body.append(answer_html(answer.words.removeprefix('Answer: '), change_page.linked_reply_time(answer),
-                                    staff.StaffId(answer.who)))
+                                    staff.StaffId(answer.who), unread=answer in unread_replies))
         elif isinstance(question, change_page.AnsweredQuestion) and index == current:
             body.append(answer_html(question.answer, source.answered_at, source.answered_by))
     if feedback is not None:
         body.append('<h3>Feedback from nate</h3>' + time(source.handed_at) + change_browser.answer_html(feedback.text))
         if feedback_reply is not None:
             body.append(answer_html(feedback_reply.words.removeprefix('Answer: '), feedback_reply.time,
-                                    staff.StaffId(feedback_reply.who), show_unread=False))
+                                    staff.StaffId(feedback_reply.who)))
         else:
-            body.append(answer_html(feedback.answer, source.answered_at, source.answered_by, show_unread=False))
+            body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
@@ -2869,6 +2980,11 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     report.deliveryFailed(failure);
     delete report.deliveryFailed;
    }
+   if(report.confirmItemWords){
+    if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !failure)
+     report.confirmItemWords();
+    return;
+   }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
    if(!reviewReceiptSavedWords(result)){
@@ -2902,7 +3018,9 @@ const colored=(name,markup)=>markup || escapeText(name);
 // The Age column sorts by age, so its down arrow puts the largest age first.
 // A record with no filed time sorts as the oldest, as before.
 const ageSortValue=filed=>filed ? -filed : 0;
-const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,entry.state,ageSortValue(entry.filed)];
+const reviewShownState=entry=>entry.actionStatus==='withdrawn' ? 'Withdrawn' :
+ entry.answering ? 'Answering' : entry.state;
+const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,reviewShownState(entry),ageSortValue(entry.filed)];
 const detailId=key=>'review-detail-'+encodeURIComponent(key);
 function reviewAge(since,full=false){
  const minutes=Math.max(0,Math.floor((Date.now()-since)/60000));
@@ -2929,7 +3047,7 @@ function reviewCardSummary(entry,titleLimit,icon){
  const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const stateLabel=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state;
+ const stateLabel=reviewShownState(entry);
  const validating=entry.state==='Validating' && entry.type==='change';
  const handoff=entry.handoff?.[0];
  const age=handoff ? ' · Validating for <time data-validating-age datetime="'+escapeText(handoff)+'">'
@@ -2941,7 +3059,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   icon+typeLabel,colored(entry.ownerName,entry.ownerHtml)
   +(entry.sourceName!==entry.ownerName ? '<small>· '+colored(entry.sourceName,entry.sourceHtml)+'</small>' : ''),
   '<strong class="review-title" title="'+escapeText(entry.title)+'">'+escapeText(short===entry.title ? short : short+'…')+'</strong>'+handoffLine+reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<small>'+escapeText(urgency)+'</small>' : ''),
-  '<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
+  '<span class="list-state '+(stateLabel==='Open' ? 'warning' : 'muted')+'">'+stateLabel+'</span>',stamp];
  node.innerHTML='<tr class="list-row">'+cells.map((cell,at)=>'<td'+(at===0 ? ' class="record-id"' : '')+' data-label="'+['Id','Type','Owner','Item','State','Age'][at]+'">'+cell+'</td>').join('')
   +'</tr><tr data-detail id="'+panel+'" hidden><td colspan="6"><p data-record-loading role="status">Loading the item…</p></td></tr>';
  return node;
@@ -3227,11 +3345,11 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,sending,confirmedSave,saved,failed,
+ form,hold,receiver,button,url=location.pathname,saveOnly=false,sending,confirmItemWords,confirmedSave,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished,verdict,refreshVerdict,
  backgroundDelivery
 }){
- const key=data.get('row'),draft=reviewDrafts.get(key),edit=draft?.edit;
+ const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
  const reportDelivery=verdict?.reportDelivery ?? (backgroundDelivery ? deliveryFailed :
   message=>showBackgroundActionFailure(message,undefined,{label:key}));
@@ -3256,7 +3374,7 @@ async function saveReviewAction(data,{
    if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,deliveryFailed:outcomeUnknown ? reportDelivery : undefined});
+  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords,deliveryFailed:outcomeUnknown ? reportDelivery : undefined});
  };
  try{
   const later=action==='later';
@@ -3267,7 +3385,8 @@ async function saveReviewAction(data,{
   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},requestTimeoutSeconds:seconds};
   const displayedReceiver=saveAction ? null : shownReceiver ?? receiver;
   response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
-   verdict || backgroundDelivery ? await postBackgroundAction(hold,url,options,displayedReceiver,verdict ?? backgroundDelivery) :
+   (verdict && !confirmItemWords) || backgroundDelivery
+    ? await postBackgroundAction(hold,url,options,displayedReceiver,verdict ?? backgroundDelivery) :
     await hold.post(url,options,displayedReceiver);
   void flushReviewSaveReports();
   conflict=response.status===409;
@@ -3298,6 +3417,7 @@ async function saveReviewAction(data,{
    return;
   }
   confirmed=true;
+  confirmItemWords?.();
   confirmedSave?.(result);
    if(retrying){
     if(draft) delete draft.feedbackRetry;
@@ -3416,10 +3536,10 @@ function mountCard(page,replaceCard=false){
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
- const state=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state,urgency=reviewUrgency(entry);
+ const state=reviewShownState(entry),urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
-  +'<span class="list-state '+(entry.state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
+  +'<span class="list-state '+(state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
   +(entry.filed ? '<time datetime="'+new Date(entry.filed*1000).toISOString()+'">'+reviewAge(entry.filed*1000)+'</time>' : '')
   +reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
   +'<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0"><div data-review-detail></div></div>';
@@ -3674,7 +3794,8 @@ function indexEntry(payload,row,at){
  return {key:row[0],id:row[1] || row[0],type:row[13]?'response':kinds[row[2]],owner:owner[0],sourceOwner:source[0],
   ownerName:owner[1],sourceName:source[1],title:row[5],state:states[row[6]],filed:row[7],updated:row[8],
    hiddenUntil:row[9],ownerHtml:owner[2],sourceHtml:source[2],urgency:row[10] || 'normal',handoff:row[11],
-   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,order:at+row[6]*payload.r.length};
+   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,answering:row[16]===true,
+   answerFollowup:row[17]===true,order:at+row[6]*payload.r.length};
 }
 function readIndex(payload){
  return new Map(payload.r.flatMap((row,at)=>['done','withdrawn'].includes(row[14]) ? [] :
@@ -3753,22 +3874,29 @@ function isInvestigation(entry){return entry.type==='investigation' || entry.typ
 function rowOwners(entry){
  return isInvestigation(entry) && entry.sourceOwner!==entry.owner ? [entry.owner,entry.sourceOwner] : [entry.owner];
 }
-function rowTypes(entry){return isInvestigation(entry) ? ['',entry.type,'investigations'] : ['',entry.type];}
+function rowTypes(entry){
+ if(entry.answering && entry.type==='question') return ['','response'];
+ const types=isInvestigation(entry) ? ['',entry.type,'investigations'] : ['',entry.type];
+ if(entry.answering && entry.type!=='response') types.push('response');
+ return types;
+}
 function reviewQueue(entry,now){
  return questionQueue(reviewQueues[entry.state],entry.unreadAnswer,entry.hiddenUntil>now,false,false);
 }
 function rowShows(entry){
  if(entry.actionStatus==='withdrawn') return [];
+ if(entry.answering && entry.answerFollowup) return ['open'];
  const queue=questionQueue(reviewQueues[entry.state],entry.unreadAnswer,false,false,false);
  return [showsForQueue[queue]];
 }
 function typeChipShow(show,type){
  return type==='for-you' ? 'open' : show;
 }
+const hasWaitingAnswers=()=>[...index.values()].some(entry=>entry.answering);
 function availableForFilters(entry,{query,keys,now=Date.now()}){
  const linked=keys?.has(entry.key);
  return (!keys?.size || linked) && (linked || view.linkedItem===entry.key || reviewQueue(entry,now)!=='later') &&
-  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase()]));
+  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase(),reviewShownState(entry).toLowerCase()]));
 }
 function ownerHasType(entry,{owner,type}){
  return rowOwners(entry).includes(owner) && rowTypes(entry).includes(type);
@@ -3787,13 +3915,14 @@ function isListed(entry,filters){
  if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key) ||
     entry.actionStatus==='done' || entry.actionStatus==='withdrawn') return false;
  return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
-  departure.handed && entry.state!=='Open') &&
+  departure.handed && entry.state!=='Open' || departure.question && entry.answering) &&
   availableForFilters(entry,filters) && (!owner || rowOwners(entry).includes(owner)) &&
   rowTypes(entry).includes(type) && (!sourceOwner || entry.sourceOwner===sourceOwner) &&
   (show==='all' || rowShows(entry).includes(show));
 }
 function updateReviewChips(rows,filters,matches,shown){
  const {owner,show,type}=filters;
+ const answersWaiting=hasWaitingAnswers();
  const allOwners={...filters,owner:'',sourceOwner:''};
  const allShows={...filters,show:'all'},allTypeShows={...allShows,type:''};
  const anyOwnerShows={...allOwners,show:'all'},anyOwnerTypeShows={...anyOwnerShows,type:''};
@@ -3830,7 +3959,8 @@ function updateReviewChips(rows,filters,matches,shown){
  }
  for(const button of filterControl.buttons(typeRow)){
   const value=filterControl.value(button),kind=value==='all' ? '' : value;
-  if(['investigations','question','response'].includes(kind)) button.hidden=type!==kind;
+  if(['investigations','question','response'].includes(kind))
+   button.hidden=type!==kind && !(kind==='response' && answersWaiting);
   // A Show reset checks the current Type before the new Type applies.
   const resetsShow=typeChipShow(show,kind)!==show;
   const resetsOwner=owner && (!ownerTypes.has(kind) || resetsShow && !ownerTypes.has(type));
@@ -3844,6 +3974,8 @@ function savedEntry(key,result){
  if(result.state==='Done' && (entry.type==='for-you' || !result.retained)){index.delete(key);return;}
  entry.state=result.state;entry.hiddenUntil=result.later;
  if(result.acknowledged) entry.unreadAnswer=false;
+ if(result.answering!==undefined) entry.answering=result.answering;
+ if(result.answerFollowup!==undefined) entry.answerFollowup=result.answerFollowup;
  if(result.state==='Done') entry.actionStatus='done';
  if(result.type) entry.type=result.type;
 }
@@ -3932,7 +4064,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
     for(const item of items){
      if(!index.has(item.dataset.key) || !matches(item,filters)) continue;
      const entry=item.dataset;
-     yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,entry.state,
+     yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,reviewShownState(entry),
       new Date(entry.filed*1000).toISOString()];
     }
    })()
@@ -4020,13 +4152,21 @@ function applyReviewSummary(row,entry){
  previous.replaceWith(summary);
  return focused ? toggle : null;
 }
+function summaryEntry(summary,key){
+ return summary && readIndex(JSON.parse(summary.textContent)).get(key);
+}
+function reviewSummary(text,key){
+ const template=document.createElement('template');
+ template.innerHTML=text;
+ return summaryEntry(template.content.querySelector('[data-review-summary]'),key);
+}
 function applyReviewDetail(key,row,detail,text,bodyVersion=''){
  const template=document.createElement('template');
  template.innerHTML=text;
  const summary=template.content.querySelector('[data-review-summary]');
  let focus=null;
  if(bodyVersion && bodyVersion!==content.dataset.version){
-  const entry=summary && readIndex(JSON.parse(summary.textContent)).get(key);
+  const entry=summaryEntry(summary,key);
   if(!entry) throw new Error('The item has no summary for its snapshot.');
   focus=applyReviewSummary(row,entry);
  }
@@ -4258,11 +4398,13 @@ function bindForm(row){
      return;
     }
     const waitState=outcome==='validate' ? 'Validating' : 'Waiting';
+    const summary=outcome==='question' && typeof result.detail_html==='string'
+     ? reviewSummary(result.detail_html,key) : undefined;
     const previousUnreadAnswer=row.dataset.unreadAnswer==='true';
     const marker={updated:row.dataset.updated,previousState:row.dataset.state,
      previousUnreadAnswer,readAnswer:outcome==='read' && previousUnreadAnswer,
      handed,state:result.state ?? (handed || outcome==='question' ? waitState : outcome==='later' ? row.dataset.state : 'Done'),
-     type:result.type,
+     type:result.type,answering:summary?.answering,answerFollowup:summary?.answerFollowup,
      later:result.later ?? (outcome==='later' ? Date.parse(data.get('later')) : 0),
      question:outcome==='question',acknowledged:outcome==='read' || outcome==='later' || outcome==='question',
      retained:showOwnDetail && result.state==='Done' ? index.get(key) : null,ownSession:showOwnDetail ? session : undefined,

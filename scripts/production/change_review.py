@@ -17,7 +17,10 @@ Run backfill-items --dry-run [--list PATH] [--repo PATH] [--owner LIST=NAME] [--
 Run backfill-items --plan TSV --backup DIR with the same planning options to save the approved rows.
 Add --write to apply the approved rows. Use --restore DIR to undo their links.
 Run backfill-items --trial DIR --slices N for a historical match report.
+Run clear-item --list PATH --row C3 --item L42 to clear a wrong Item cell.
+The command checks the expected List number and changes only the Review table.
 Run producer-move --from ID --to SHOWRUNNER to preview Producer changes. Add --write to save them.
+Run move-item --row OWNER/C123 --from L456 --item L789 to move a published change.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -43,13 +46,13 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator,
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import Enum
 from functools import cached_property
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -68,7 +71,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.review_links import image_store, review_events, review_later
+from scripts.review_links import image_store, question_path, review_events, review_later
 from scripts.agents import remote
 
 if TYPE_CHECKING:
@@ -76,6 +79,7 @@ if TYPE_CHECKING:
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
+WORK_ITEM_TRAILER = f"{TRAILER}-Item"
 HELD_NEXT_STEP = (f"commit a checkpoint (a plain commit, not a merge: a merge may carry only `{TRAILER}: none` lines) "
                   + f"whose {TRAILER} lines describe the change and that names each "
                   + f"listed commit in a `{COVERS}: <hash>` line, push it, and send its hash")
@@ -97,7 +101,8 @@ BEFORE_LIST = "before the List"
 ADD_REQUEST = "Add request"
 REVIEW_KINDS = ("See in action", "Read only")
 NOT_YET = "not yet"
-FORM = "<what changed for you> | <how to try it: where and what to type> | <what you see> [| after <step>] | image <id>"
+FORM = ("<what changed for you> | <how to try it: where and what to type> | <what you see> "
+        + "[| after <step>] [| item L123] | image <id>")
 SEPARATOR = " | "
 SHORT = 8
 # Commits made before the rule landed carry no line and are not read: 2026-10-15 00:00 EDT.
@@ -110,6 +115,8 @@ READY_FROM = "2026-11-06"
 _CURRENT_REPO = Path(".")
 _NONE = re.compile(r"^none\s*[—–-]+\s*(?P<why>\S.*)$")
 _LINE = re.compile(rf"^{TRAILER}:\s*(?P<value>.*)$", re.MULTILINE)
+_WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
+_FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
 _NUMBER = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
@@ -122,6 +129,17 @@ _CHECKPOINT = re.compile(r"^checkpoint\((?P<branch>[^)]+)\):")
 _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
 _LIST_DIGITS = r"[1-9][0-9]*\b(?![-.:]\d|,0\d{2}\b)"
 _LIST_SEPARATOR = r"[ \t]*(?:,[ \t]*(?:(?i:and|or)[ \t]+)?|(?i:\b(?:and|or))[ \t]+|[/+&][ \t]*)"
+_FAST_TRACK_DIGITS = r"[1-9][0-9]*\b"
+_FAST_TRACK_RANGE_END = rf"(?:[-–—]L?{_FAST_TRACK_DIGITS})?"
+_FAST_TRACK_RANGE = rf"L?{_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END}"
+_FAST_TRACK_LABEL = r"(?i:List(?: items?)?|Items?)[ \t]+"
+_FAST_TRACK_FIRST = re.compile(rf"\b{_FAST_TRACK_LABEL}({_FAST_TRACK_RANGE})")
+_FAST_TRACK_EXPLICIT = re.compile(rf"\b(?:{_FAST_TRACK_LABEL}|(?=L))({_FAST_TRACK_RANGE})")
+_FAST_TRACK_MORE = re.compile(rf"{_LIST_SEPARATOR}({_FAST_TRACK_DIGITS}{_FAST_TRACK_RANGE_END})")
+_FAST_TRACK_SEPARATOR = re.compile(_LIST_SEPARATOR)
+_FAST_TRACK_PUNCTUATION = re.compile(r"[()]")
+_FAST_TRACK_PART = re.compile(r"[ \t]+part[ \t]+[0-9]+\b", re.IGNORECASE)
+_ITEM_DIGITS = re.compile(r"[0-9]+")
 _LIST_NUMBER = re.compile(rf"\b(?i:list)[ \t]+(?P<numbers>{_LIST_DIGITS}(?:{_LIST_SEPARATOR}{_LIST_DIGITS})*)")
 # The columns an older row keeps its merge hash in, in the order they are read.
 HASH_COLUMNS = ("Merged", "On the Mac build")
@@ -163,12 +181,34 @@ class AfterStep:
 
 
 @dataclass(frozen=True)
+class WorkListItem:
+    """The List item that requested the work."""
+
+    identity: str
+
+
+class NoWorkListItem(Enum):
+    UNNAMED = "no work item named"
+
+
+@dataclass(frozen=True)
+class InvalidFastTrackRange:
+    text: str
+
+
+type FastTrackReferences = tuple[str, ...] | InvalidFastTrackRange
+
+
+@dataclass(frozen=True)
 class Visible:
     change: str
     check: str
     see: str
     readiness: ReadyNow | AfterStep = ReadyNow()
     image: str = ""
+    work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
+    fallback_items: tuple[WorkListItem, ...] = ()
+    reason_items: FastTrackReferences = ()
 
     def how(self) -> str:
         """The row's How to check cell: how to try the change, then what the user sees."""
@@ -215,15 +255,21 @@ def parse(value: str) -> Entry:
         return Invisible(none.group("why").strip())
     parts = [part.strip() for part in text.split(SEPARATOR)]
     image = ""
-    if len(parts) in (4, 5) and parts[-1].startswith("image "):
+    if len(parts) > 3 and parts[-1].startswith("image "):
         image = parts.pop().removeprefix("image ").strip()
         if image_store.IDENTITY.fullmatch(image) is None:
             return Malformed(text)
+    work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
+    if len(parts) > 3 and parts[-1].startswith("item "):
+        identity = parts.pop().removeprefix("item ").strip()
+        if _LIST_ITEM.fullmatch(identity) is None:
+            return Malformed(text)
+        work_item = WorkListItem(identity)
     if len(parts) == 3 and all(parts):
-        return Visible(parts[0], parts[1], parts[2], image=image)
+        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item)
     if (len(parts) == 4 and all(parts) and parts[3].startswith("after ")
             and (step := parts[3].removeprefix("after ").strip())):
-        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image)
+        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item)
     return Malformed(text)
 
 
@@ -241,6 +287,97 @@ def needs_trailer(subject: str, files: tuple[str, ...]) -> bool:
     return subject.startswith("checkpoint(") and not (files and all(name.endswith(".md") for name in files))
 
 
+def _work_item(value: str, field: str) -> WorkListItem:
+    if _LIST_ITEM.fullmatch(value) is None:
+        raise ChangeReviewError(f"{field} needs one List item such as L123")
+    return WorkListItem(value)
+
+
+def fast_track_work_item(reason: str) -> WorkListItem | NoWorkListItem:
+    """Read a single item at the start of a fast-track reason."""
+    items = _fast_track_reason_items(reason)
+    if isinstance(items, tuple) and len(items) == 1 and _LIST_ITEM.fullmatch(items[0]):
+        return WorkListItem(items[0])
+    return NoWorkListItem.UNNAMED
+
+
+def _fast_track_reason_items(reason: str) -> FastTrackReferences:
+    first = _FAST_TRACK_FIRST.match(reason)
+    if first is None:
+        return ()
+    open_notes: list[int] = []
+    note_end: dict[int, int] = {}
+    for mark in _FAST_TRACK_PUNCTUATION.finditer(reason):
+        if mark[0] == "(":
+            open_notes.append(mark.start())
+        elif open_notes:
+            note_end[open_notes.pop()] = mark.end()
+    references = [first[1]]
+    offset = first.end()
+    while offset < len(reason):
+        start = len(reason) - len(reason[offset:].lstrip(" \t"))
+        divider = _FAST_TRACK_SEPARATOR.match(reason, offset)
+        if end := note_end.get(start):
+            references.extend(ref[1] for ref in _FAST_TRACK_EXPLICIT.finditer(reason, start + 1, end - 1))
+            offset = end
+        elif qualifier := _FAST_TRACK_PART.match(reason, offset):
+            offset = qualifier.end()
+        elif named := _FAST_TRACK_EXPLICIT.match(reason, divider.end() if divider else start):
+            references.append(named[1])
+            offset = named.end()
+        elif divider:
+            bare_items: list[str] = []
+            while more := _FAST_TRACK_MORE.match(reason, offset):
+                bare_items.append(more[1])
+                offset = more.end()
+            if not bare_items:
+                break
+            tail = reason[offset:].lstrip(" \t")
+            separator = _FAST_TRACK_SEPARATOR.match(reason, offset)
+            next_reference = separator is not None and _FAST_TRACK_EXPLICIT.match(reason, separator.end()) is not None
+            if (tail and not tail.startswith(("(", ":", "-", "–", "—"))
+                    and not _FAST_TRACK_PART.match(reason, offset) and not next_reference):
+                break
+            references.extend(bare_items)
+        else:
+            break
+    items: dict[str, None] = {}
+    for reference in references:
+        numbers = [number[0] for number in _ITEM_DIGITS.finditer(reference)]
+        if len(numbers) == 2 and int(numbers[0]) >= int(numbers[1]):
+            return InvalidFastTrackRange(reference)
+        items["–".join(f"L{number}" for number in numbers)] = None
+    return tuple(items)
+
+
+def _commit_fast_track_items(message: str) -> FastTrackReferences:
+    fast_track = _FAST_TRACK_SUBJECT.match(message)
+    if fast_track and f"Fast-Track: {fast_track[1]}" in message.splitlines():
+        return _fast_track_reason_items(fast_track[2])
+    return ()
+
+
+def _commit_work_item(message: str) -> WorkListItem | NoWorkListItem:
+    named = [match[1] for match in _WORK_ITEM_LINE.finditer(message)]
+    if named:
+        if len(named) != 1:
+            raise ChangeReviewError(f"Use one {WORK_ITEM_TRAILER} line per commit")
+        return _work_item(named[0].strip(), WORK_ITEM_TRAILER)
+    fast_track = _FAST_TRACK_SUBJECT.match(message)
+    if fast_track and f"Fast-Track: {fast_track[1]}" in message.splitlines():
+        return fast_track_work_item(fast_track[2])
+    return NoWorkListItem.UNNAMED
+
+
+def _with_work_defaults(item: Visible, message: str, phase: WorkListItem | NoWorkListItem) -> Visible:
+    reason_items = _commit_fast_track_items(message)
+    ambiguous = (isinstance(reason_items, InvalidFastTrackRange) or len(reason_items) > 1
+                 or any("–" in entry for entry in reason_items))
+    defaults = () if ambiguous else tuple(candidate for candidate in (_commit_work_item(message), phase)
+                                          if isinstance(candidate, WorkListItem))
+    return replace(item, fallback_items=defaults, reason_items=reason_items if ambiguous else ())
+
+
 def problem(subject: str, message: str, files: tuple[str, ...], *, timestamp: int = IMAGES_CHECKED_FROM) -> str:
     """Why a commit's message fails the rule, or the empty string."""
     found = entries(message)
@@ -248,12 +385,24 @@ def problem(subject: str, message: str, files: tuple[str, ...], *, timestamp: in
         return f"no {TRAILER} line: add `{TRAILER}: {FORM}` or `{TRAILER}: none — <why nothing visible changes>`"
     bad = [item.text for item in found if isinstance(item, Malformed)]
     if bad:
-        return (f"{TRAILER} line {bad[0]!r} needs three parts split by {SEPARATOR.strip()!r}, optional ` | after <step>`, and required ` | image <12-hex id>`: "
+        for value in bad:
+            cells = [part.removeprefix("item ").strip() for part in value.split(SEPARATOR)[3:]
+                     if part.startswith("item ")]
+            if len(cells) > 1:
+                title = value.split(SEPARATOR, 1)[0]
+                return (f"{TRAILER} {title!r} names {', '.join(cells)} on one row. "
+                        + "Use git commit --amend to keep one item cell per row.")
+        return (f"{TRAILER} line {bad[0]!r} needs three parts split by {SEPARATOR.strip()!r}, optional ` | after <step>` "
+                + "and ` | item L123`, and required ` | image <12-hex id>`: "
                 + f"`{TRAILER}: {FORM}`, or `{TRAILER}: none — <why nothing visible changes>`")
     for line, item in zip(_LINE.finditer(message), found):
         if timestamp >= IMAGES_CHECKED_FROM and isinstance(item, Visible) and not item.image:
             return (f"{TRAILER} line {line.group(0)!r} has no image: register one with change_review.py image --image <png> "
                     + "(or --output <text file> for terminal output), then end the line with | image <id>")
+    try:
+        _ = _commit_work_item(message)
+    except ChangeReviewError as error:
+        return str(error)
     return ""
 
 
@@ -471,15 +620,15 @@ def _cells(line: str) -> list[str]:
     return [cell.strip() for cell in _BOUNDARY.split(line.strip())[1:-1]]
 
 
-def _missing_item_cell(columns: Sequence[str], count: int) -> bool:
-    return bool(columns and columns[-1] == ITEM and count == len(columns) - 1)
+def _omitted_table_cells(columns: Sequence[str], count: int) -> int:
+    missing = columns[count:]
+    return len(missing) if all(column in (ITEM, "Review log") for column in missing) else 0
 
 
 def _table_cells(line: str, columns: Sequence[str]) -> list[str]:
-    """Read a row. A trailing Item cell can be empty and omitted."""
+    """Read a row. Trailing Item and Review log cells can be empty and omitted."""
     cells = _cells(line)
-    if _missing_item_cell(columns, len(cells)):
-        cells.append("")
+    cells.extend([""] * _omitted_table_cells(columns, len(cells)))
     return cells
 
 
@@ -643,6 +792,22 @@ def _write_review_table(path: Path, text: str) -> None:
     write_text_atomic(path, text)
 
 
+def _review_path_record(path: Path) -> Path:
+    name = sha256(os.fsencode(path.resolve())).hexdigest()
+    return change_routing.review_root() / ".change-review-paths" / f"{name}.path"
+
+
+def _register_review_path(path: Path) -> None:
+    path = path.resolve()
+    folder = change_routing.lists_directory_if_configured()
+    if folder is not None and path.match(PREFIX + "*.md") and path.parent == folder.resolve():
+        return
+    saved = _review_path_record(path)
+    if not record_store.saved_path_exists(saved):
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(saved, os.fsencode(path), mode=0o600)
+
+
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
           publish: Callable[[Path, str], None] | None = None,
@@ -663,6 +828,7 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
             if lines != text.splitlines(keepends=True):
                 _sort(path, lines)
                 _stamp(path, lines, production, day)
+                _register_review_path(path)
                 (publish or _write_review_table)(path, "".join(lines))
         subject = f"{_owner(path)} {what(result)}"
         if defer_commit is None:
@@ -673,27 +839,32 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
 
 
 def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str], None] = _print_warning,
-            readiness: _ReadinessCommits | None = None, verdict: bool = False) -> None:
+            readiness: _ReadinessCommits | None = None, verdict: bool = False,
+            move: _ReviewItemMove | None = None) -> None:
     """Commit only the lists through Git plumbing, without refreshing the index."""
     folder = paths[0].parent
 
-    def git(*arguments: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", str(folder), "--literal-pathspecs", *arguments],
-                              capture_output=True, text=True, check=False, env=env,
-                              pass_fds=((build_folders.build_folder_lock_fd(Path(env["GIT_INDEX_FILE"]).parent),)
-                                        if env is not None and "GIT_INDEX_FILE" in env else ()))
+    def git(*arguments: str, env: dict[str, str] | None = None,
+            data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        command = ["git", "-C", str(folder), "--literal-pathspecs", *arguments]
+        pass_fds = ((build_folders.build_folder_lock_fd(Path(env["GIT_INDEX_FILE"]).parent),)
+                    if env is not None and "GIT_INDEX_FILE" in env else ())
+        if data is not None:
+            return subprocess.run(command, capture_output=True, check=False, env=env, pass_fds=pass_fds, input=data)
+        return subprocess.run(command, capture_output=True, check=False, env=env, pass_fds=pass_fds)
 
-    def checked(*arguments: str, env: dict[str, str] | None = None) -> str:
-        result = git(*arguments, env=env)
+    def checked(*arguments: str, env: dict[str, str] | None = None, data: bytes | None = None) -> str:
+        result = git(*arguments, env=env, data=data)
         if result.returncode:
-            reason = next(iter((result.stderr or result.stdout).strip().splitlines()), f"git {arguments[0]} failed")
+            reason = next(iter(os.fsdecode(result.stderr or result.stdout).strip().splitlines()),
+                          f"git {arguments[0]} failed")
             raise ChangeReviewError(reason)
-        return result.stdout.strip()
+        return os.fsdecode(result.stdout).strip()
 
     try:
         probe = git("rev-parse", "--is-inside-work-tree")
-        if probe.stdout.strip() != "true":
-            reason = probe.stderr.strip()
+        if probe.stdout.strip() != b"true":
+            reason = os.fsdecode(probe.stderr).strip()
             if probe.returncode and "not a git repository" not in reason:
                 raise ChangeReviewError(reason or "git could not read the list directory")
             return
@@ -718,15 +889,28 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
                     time.sleep(min(retry_seconds, remaining))
                     if time.monotonic() >= deadline:
                         raise
-            blobs = [(str(path.resolve().relative_to(root)),
-                      checked("hash-object", "-w", "--path", str(path.resolve().relative_to(root)), "--", str(path.resolve())))
-                     for path in paths]
+            names = [str(path.resolve().relative_to(root)) for path in paths]
+            blobs = ([(name, checked("hash-object", "-w", "--path", name, "--", str(path.resolve())))
+                      for path, name in zip(paths, names)] if move is None else [])
             subject = f"change-review: {what}"
             with build_folders.tool_folder("change-review-index") as temporary:
                 index = temporary / "index"
                 environment = {**os.environ, "GIT_INDEX_FILE": str(index)}
                 for attempt in range(5):
-                    head = git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()
+                    head = os.fsdecode(git("rev-parse", "--verify", "-q", "HEAD").stdout).strip()
+                    if move is not None:
+                        name, = names
+                        previous = git("show", f"{head}:{name}")
+                        if previous.returncode:
+                            raise ChangeReviewError("Git does not contain the previous Review row")
+                        data = move.apply(paths[0], previous.stdout.decode()).encode()
+                        if data == previous.stdout:
+                            return
+                        blob = checked("hash-object", "-w", "--stdin", data=data)
+                        if (git("diff", "--cached", "--quiet", head, "--", name).returncode
+                                and git("rev-parse", f":{name}").stdout.strip() != blob.encode()):
+                            raise ChangeReviewError("the Review table has staged edits")
+                        blobs = [(name, blob)]
                     _ = checked("read-tree", head if head else "--empty", env=environment)
                     for name, blob in blobs:
                         _ = checked("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=environment)
@@ -739,9 +923,9 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
                     updated = git("update-ref", "-m", subject, "HEAD", commit, head or "0" * len(commit))
                     if not updated.returncode:
                         return
-                    if attempt == 4 or git("rev-parse", "--verify", "-q", "HEAD").stdout.strip() == head:
-                        raise ChangeReviewError(updated.stderr.strip() or "git update-ref failed")
-    except (ChangeReviewError, OSError, conf.Unusable) as error:
+                    if attempt == 4 or git("rev-parse", "--verify", "-q", "HEAD").stdout.strip() == head.encode():
+                        raise ChangeReviewError(os.fsdecode(updated.stderr).strip() or "git update-ref failed")
+    except (ChangeReviewError, OSError, UnicodeError, conf.Unusable) as error:
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         if readiness is None:
             report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
@@ -1172,6 +1356,10 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     return joined, updates, report
 
 
+class ReviewStateRestoreFailed(ChangeReviewError):
+    """Publication failed and the previous files could not be restored."""
+
+
 @contextmanager
 def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) -> Generator[None]:
     """Restore the original files if publication or its follow-up fails."""
@@ -1216,7 +1404,8 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
                 except OSError as failure:
                     failures.append(str(failure))
             if failures:
-                raise ChangeReviewError(f"{error}. Could not restore the review state. " + " ".join(failures)) from error
+                raise ReviewStateRestoreFailed(
+                    f"{error}. Could not restore the review state. " + " ".join(failures)) from error
             raise
 
 
@@ -1276,17 +1465,18 @@ def queue(path: Path) -> str:
     return urgency.CHANGE_QUEUE_PREFIX + _owner(path)
 
 
-def _add_column(path: Path, lines: list[str], section: str, name: str) -> None:
+def _add_column(path: Path, lines: list[str], section: str, name: str, *, pad_rows: bool = True) -> None:
     """Give the table under `section` an empty last column `name`, unless it has one."""
     columns, first, end = _table(path, lines, section)
     if name in columns:
         return
     header = first - 2
-    for index in range(header, end):
+    for index in range(header, end if pad_rows else first):
         cell = f" {name} |" if index == header else " --- |" if index == header + 1 else " |"
-        if index >= first and columns[-1] == ITEM and _missing_item_cell(columns, len(_cells(lines[index]))):
-            cell = " |" + cell
-        lines[index] = lines[index].rstrip("\r\n") + cell + "\n"
+        if index >= first:
+            cell = " |" * _omitted_table_cells(columns, len(_cells(lines[index]))) + cell
+        content = lines[index].rstrip("\r\n")
+        lines[index] = content + cell + (lines[index][len(content):] or "\n")
 
 
 def _rank(row: dict[str, str]) -> tuple[urgency.Urgency, str]:
@@ -1364,6 +1554,111 @@ def _retired_unit_parent(producer: staff.StaffId, record: staff.StaffSnapshot) -
     return None
 
 
+class _PendingItemBinding(TypedDict):
+    row: str
+    entry: int
+    merged: str
+    request: str
+    image: NotRequired[str]
+
+
+class _PublicationJournal(TypedDict):
+    bindings: list[_PendingItemBinding]
+    reported_warnings: list[str]
+
+
+@dataclass(frozen=True)
+class _PendingPublication:
+    rows: list[str]
+    items: dict[str, Visible]
+    journal: _PublicationJournal
+
+
+@dataclass(frozen=True)
+class _ItemPublicationIntent:
+    path: Path
+    request_id: str
+
+
+def _publication_intent(path: Path, production: Path, merged: str, items: Sequence[Visible], request_id: str, *,
+                        automatic_image: str) -> _ItemPublicationIntent:
+    changes = tuple(replace(item, image="") for item in items)
+    parts = (str(path.resolve()), str(production.resolve()), merged, changes)
+    digest = sha256(repr(parts).encode()).hexdigest()
+    folder = change_routing.review_root() / ".change-publication"
+    if automatic_image:
+        image_digest = sha256(automatic_image.encode()).hexdigest()
+        prefix = f"{digest}.{image_digest}"
+        matches = sorted(folder.glob(f"{prefix}.*.auto.json"))
+        if matches:
+            if len(matches) != 1:
+                raise ChangeReviewError("Several automatic add requests are pending. Repeat with --request-id.")
+            saved, = matches
+            return _ItemPublicationIntent(saved, saved.name.split(".")[-3])
+        return _ItemPublicationIntent(folder / f"{prefix}.{request_id}.auto.json", request_id)
+    if request_id:
+        matches = sorted(folder.glob(f"{digest}.*.{request_id}.auto.json"))
+        if len(matches) > 1:
+            raise ChangeReviewError(f"Several automatic adds use request ID {request_id}.")
+        old_automatic = folder / f"{digest}.{request_id}.auto.json"
+        saved = matches[0] if matches else (
+            old_automatic if record_store.saved_path_exists(old_automatic) else folder / f"{digest}.{request_id}.json")
+        return _ItemPublicationIntent(saved, request_id)
+    return _ItemPublicationIntent(folder / f"{digest}.json", request_id)
+
+
+def _pending_publication(intent: Path, path: Path, items: Sequence[Visible]) -> _PendingPublication:
+    empty = _PendingPublication([], {}, {"bindings": [], "reported_warnings": []})
+    if not record_store.saved_path_exists(intent):
+        return empty
+    stored = cast(list[_PendingItemBinding] | _PublicationJournal, json.loads(intent.read_text(encoding="utf-8")))
+    journal: _PublicationJournal = {"bindings": stored, "reported_warnings": []} if isinstance(stored, list) else stored
+    saved = journal["bindings"]
+    text = read(path)
+    lines = text.splitlines(keepends=True)
+    current = {row["#"]: row for row in _changes(text)}
+    planned: dict[str, _PendingItemBinding] = {}
+    for entry in saved:
+        number = entry["row"]
+        row = current.get(number, {})
+        if request := entry["request"]:
+            if request in row.get(ADD_REQUEST, "").split(", "):
+                planned[number] = entry
+            elif len(saved) == 1:
+                matches = [identity for identity, fields in current.items()
+                           if request in fields.get(ADD_REQUEST, "").split(", ")]
+                if len(matches) == 1:
+                    planned[matches[0]] = entry
+        elif (row.get("Change") == items[entry["entry"]].change and row.get("Merged", "") == entry["merged"]
+              and not row.get(ADD_REQUEST)
+              and ("image" not in entry or row.get(IMAGE, "") == entry["image"])):
+            planned[number] = entry
+    if not planned:
+        intent.unlink()
+        sync_folder(intent.parent)
+        return empty
+    if len(planned) != len(saved):
+        raise ChangeReviewError(f"{intent}: some pending Review rows are missing")
+    rows = [line.rstrip("\r\n") for line in lines
+            if _NUMBER.match(line) and row_id(line) in planned]
+    return _PendingPublication(rows, {number: items[entry["entry"]] for number, entry in planned.items()}, journal)
+
+
+def _clear_publication_intent(intent: Path, path: Path, rows: Sequence[str]) -> None:
+    numbers = {row_id(row) for row in rows}
+    text = read(path)
+    bound = {row["#"]: row[ITEM] for row in _changes(text) if row.get(ITEM) and row["#"] in numbers}
+    if len(bound) != len(numbers) or not bound:
+        return
+    with record_store.list_destination_lock():
+        destinations = _ChangeItems({path: text}, include_aliases=False)
+        if all(destinations.direct_links.get(f"{_owner(path)}/{number}") == {identity}
+               for number, identity in bound.items()):
+            sync_folder(path.parent)
+            intent.unlink()
+            sync_folder(intent.parent)
+
+
 def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day: date, merged: str, production: Path,
                 rank: str = "", owners: Sequence[Path] = (),
                 producers: Sequence[staff.StaffId | UnknownProducer] = (), *,
@@ -1371,7 +1666,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 on_hold: Callable[[PublicationChange], None] | None = None,
                 merge_changes: Sequence[PublicationChange] = (), added_at: datetime | None = None,
                 on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem,
-                readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "") -> list[str]:
+                readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "",
+                automatic_image: str = "") -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -1402,6 +1698,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         producer_cells.append(identity if retired_parent is not None else str(producer) if isinstance(producer, str) else "")
     unregistered: set[str] = set()
     pending_rows: list[str] = []
+    work_items: dict[str, Visible] = {}
+    publication: _ItemPublicationIntent | None = None
+    journal: _PublicationJournal = {"bindings": [], "reported_warnings": []}
 
     def write(lines: list[str]) -> list[str]:
         if request_id:
@@ -1471,6 +1770,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 for offset, index in enumerate(selected)]
         _insert(lines, end, rows)
         pending_rows.extend(rows)
+        for index, row in zip(selected, rows):
+            number = row_id(row)
+            work_items[number] = items[index]
+            journal["bindings"].append({"row": number, "entry": index, "merged": _plain(when), "request": request_id,
+                                        "image": _plain(row_images[index])})
         unregistered.update(change.unit_name for index in selected
                             if isinstance(change := changes[index], PublicationChange)
                             and isinstance(change.producer, UnknownProducer) and change.unit_name)
@@ -1485,18 +1789,67 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             return f"add {named}"
         return f"{'row' if len(ids) == 1 else 'rows'} {named} from {merged}"
 
+    def bind(text: str, rows: list[str], bindings: Mapping[str, Visible],
+             saved: _PublicationJournal, intent: Path) -> _PublishedItemBindings:
+        result = _bind_written_items(path, text, rows, production, record, bindings)
+        if readiness is None:
+            for warning in result.warnings:
+                _print_warning(warning)
+            return result
+        reported = saved["reported_warnings"]
+        count = len(reported)
+        for warning in result.warnings:
+            if warning not in reported:
+                _print_warning(warning)
+                reported.append(warning)
+        if len(reported) != count:
+            try:
+                write_bytes_atomic(intent, json.dumps(saved).encode(), mode=0o600)
+            except OSError as error:
+                _print_warning(f"change review: {path}: could not record the reported binding warnings. {error}")
+        return result
+
     def publish(path: Path, text: str) -> None:
+        nonlocal links_saved
+        if publication is not None and journal["bindings"]:
+            publication.path.parent.mkdir(parents=True, exist_ok=True)
+            write_bytes_atomic(publication.path, json.dumps(journal).encode(), mode=0o600)
         try:
             write_text_atomic(path, text)
         except AtomicDurabilityUnconfirmed as error:
             visible = [WrittenReviewRow(path, row) for row in pending_rows]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
-        if bind_items and pending_rows:
-            pending_rows[:] = _bind_written_items(path, text, pending_rows, production, record)
+        if publication is not None and pending_rows:
+            binding = bind(text, pending_rows, work_items, journal, publication.path)
+            pending_rows[:] = binding.rows
+            links_saved = binding.links_saved
 
+    links_saved = False
     try:
-        _ = _edit(path, production, day, write, what, publish=publish,
-                  defer_commit=readiness.add if readiness is not None else None)
+        if bind_items:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with _list_lock(path) if bind_items else nullcontext():
+            if bind_items:
+                with _image_reference_lock():
+                    publication = _publication_intent(path, production, merged, items, request_id,
+                                                      automatic_image=automatic_image)
+                    intent, request_id = publication.path, publication.request_id
+                    pending = _pending_publication(intent, path, items)
+                    if pending.rows:
+                        binding = bind(read(path), pending.rows, pending.items, pending.journal, intent)
+                        resumed = binding.rows
+                        subject = f"{_owner(path)} {what(resumed)}"
+                        if readiness is None:
+                            _commit([path], subject)
+                        else:
+                            readiness.add(path, subject, [])
+                        if binding.links_saved:
+                            _clear_publication_intent(intent, path, resumed)
+                        return resumed if readiness is None else []
+            _ = _edit(path, production, day, write, what, publish=publish,
+                      defer_commit=readiness.add if readiness is not None else None)
+            if publication is not None and links_saved:
+                _clear_publication_intent(publication.path, path, pending_rows)
     except OSError as error:
         if request_id:
             raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {request_id}.") from error
@@ -1506,27 +1859,69 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     return pending_rows
 
 
+@dataclass(frozen=True)
+class _PublishedItemBindings:
+    rows: list[str]
+    links_saved: bool
+    warnings: list[str]
+
+
 def _bind_written_items(path: Path, text: str, rows: list[str], production: Path,
-                        record: staff.StaffSnapshot) -> list[str]:
-    """Save the Item cells after publication. Report failures by row."""
+                        record: staff.StaffSnapshot, work_items: Mapping[str, Visible]) -> _PublishedItemBindings:
+    """Save the Item cells after publication. Collect warnings by row."""
     numbers = {row_id(row) for row in rows}
     linked: dict[str, str] = {}
     errors: dict[str, str] = {}
+    filled: set[str] = set()
+    warnings: list[str] = []
     lines = text.splitlines(keepends=True)
     try:
-        with record_store.list_destination_lock():
-            links = _ChangeItems({path: text}, include_aliases=False).links
+        items_api = _list_items_api()
+        with record_store.list_destination_lock(), items_api.rollback_published_changes():
+            items = items_api.change_item_records()
+            destinations = _ChangeItems({path: text}, include_aliases=False,
+                                        item_links=lambda: {identity: row.item.reviews for identity, row in items.items()})
             router = change_routing.StaffRouting(record, {}, sources=[])
-            columns, first, end = _table(path, lines, SECTION)
-            for index in range(first, end):
+            tables = (_table(path, lines, section) for section in (SECTION, REVIEWED)
+                      if any(line.strip() == section for line in lines))
+            cells_at = ((columns, index) for columns, first, end in tables for index in range(first, end))
+            for columns, index in cells_at:
                 cells = dict(zip(columns, _table_cells(lines[index], columns)))
                 if (number := cells.get("#", "")) not in numbers:
                     continue
                 key = f"{_owner(path)}/{number}"
                 try:
-                    choices = links.get(key, set())
-                    if len(choices) == 1:
+                    binding = work_items[number]
+                    saved = cells.get(ITEM, "")
+                    if saved:
+                        filled.add(number)
+                    if saved and saved in items:
+                        if destinations.links.get(key) == {saved}:
+                            continue
+                        explicit = _work_item(saved, f"{key} Item")
+                    else:
+                        explicit = binding.work_item
+                    if isinstance(explicit, WorkListItem) and explicit.identity not in items:
+                        warnings.append(f"change review: {key}: item cell {explicit.identity} names no List item.")
+                        explicit = NoWorkListItem.UNNAMED
+                    work_item = (explicit if isinstance(explicit, WorkListItem) else next(
+                        (fallback for fallback in binding.fallback_items if fallback.identity in items),
+                        NoWorkListItem.UNNAMED))
+                    holders = destinations.direct_links.get(key, set())
+                    if isinstance(work_item, WorkListItem) and holders - {work_item.identity}:
+                        raise ChangeReviewError(f"{work_item.identity}: another List item already holds {key}")
+                    if key in destinations.unverified_join_keys:
+                        raise ChangeReviewError(f"Cannot verify the existing List link for {key}")
+                    if isinstance(work_item, WorkListItem):
+                        identity = work_item.identity
+                        if identity not in holders:
+                            with items_api.rollback_published_changes():
+                                items_api.link_published_change(items[identity].destination, key)
+                        cells[ITEM] = identity
+                    elif len(choices := destinations.links.get(key, set())) == 1:
                         cells[ITEM], = choices
+                    elif holders:
+                        raise ChangeReviewError(f"Cannot verify the existing List link for {key}")
                     else:
                         row = {column: _plain(value) for column, value in cells.items()}
                         routed = router.owner(row, path)
@@ -1536,10 +1931,18 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                             owner = routed.showrunner_id
                         else:
                             owner = unit_lookup.doc_owner(production, record).id
-                        cells[ITEM] = _list_items_api().add_change_item(
-                            _change_item_title(row), owner=owner, review_key=key, source="change review")
-                    linked[number] = _row(path, columns, cells)
-                    lines[index] = linked[number] + "\n"
+                        with items_api.rollback_published_changes():
+                            cells[ITEM] = items_api.add_change_item(
+                                _change_item_title(row), owner=owner, review_key=key, source="change review")
+                        if binding.reason_items:
+                            reason = binding.reason_items
+                            detail = (f"has invalid range {reason.text}" if isinstance(reason, InvalidFastTrackRange)
+                                      else "names " + ", ".join(reason))
+                            warnings.append(f"change review: {key}: the fast-track reason {detail}. "
+                                            + f"Use change_review.py move-item --row {key} --from {cells[ITEM]} --item L<number>.")
+                    if cells[ITEM] != saved:
+                        linked[number] = _row(path, columns, cells)
+                        lines[index] = linked[number] + "\n"
                 except (ChangeReviewError, OSError, ValueError, staff.StaffRefused) as error:
                     errors[number] = str(error)
             if linked:
@@ -1553,8 +1956,9 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
         number = row_id(row)
         if number in errors:
             detail = " ".join(errors[number].split())
-            _print_warning(f"change review: {_owner(path)}/{number}: Item stays empty. {detail}")
-    return [linked.get(row_id(row), row) for row in rows]
+            field = "Item link could not be confirmed." if number in filled else "Item stays empty."
+            warnings.append(f"change review: {_owner(path)}/{number}: {field} {detail}")
+    return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], not errors, warnings)
 
 
 def image_path(identity: str) -> str:
@@ -2041,11 +2445,18 @@ def load_events(event_types: Collection[str], *, record: staff.StaffSnapshot) ->
     return progress_history.load_events(event_types, record=record)
 
 
-def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.StaffId | UnknownProducer, str]]:
-    """Read each checkpoint's recorded owner once for a publication scan."""
+@dataclass(frozen=True)
+class RecordedCheckpoint:
+    producer: staff.StaffId | UnknownProducer
+    unit: str
+    work_item: WorkListItem | NoWorkListItem
+
+
+def _recorded_checkpoints(record: staff.StaffSnapshot) -> dict[str, RecordedCheckpoint]:
+    """Read each checkpoint's owner and phase."""
     from scripts.worktree.worktree_records import resolve_saved_path
 
-    recorded: dict[str, tuple[staff.StaffId | UnknownProducer, str]] = {}
+    recorded: dict[str, RecordedCheckpoint] = {}
     events, _ = load_events({"checkpoint"}, record=record)
     for event in events:
         checkpoint = event.get("checkpoint_commit")
@@ -2060,8 +2471,17 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
                     else record.unit_by_worktree(remote.local_machine(),
                                                  resolve_saved_path(Path(str(event.get("working_dir", ""))))))
             producer = unit.id if unit is not None else UNKNOWN_PRODUCER
-        recorded[checkpoint] = producer, str(event.get("unit", ""))
+        phase_id = str(event.get("phase_id", ""))
+        phase = re.match(r"l([1-9][0-9]*)", phase_id, re.IGNORECASE)
+        work_item = (WorkListItem(f"L{phase[1]}") if phase
+                     else NoWorkListItem.UNNAMED)
+        recorded[checkpoint] = RecordedCheckpoint(producer, str(event.get("unit", "")), work_item)
     return recorded
+
+
+def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.StaffId | UnknownProducer, str]]:
+    """Read each checkpoint's recorded owner once for a publication scan."""
+    return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
 def publication_changes(commits: list[Commit], production: Path, *,
@@ -2088,6 +2508,7 @@ def publication_changes(commits: list[Commit], production: Path, *,
             identity = known_producer
         source = sources.get(identity) if isinstance(identity, str) else None
         name = source.name if source is not None else name
+        item = _with_work_defaults(item, commit.message, NoWorkListItem.UNNAMED)
         changes.append(PublicationChange(item, source if source is not None else UnresolvedSource(), identity, commit.sha, name))
     return changes
 
@@ -2305,7 +2726,13 @@ def _named_list_items(text: str) -> Iterable[str]:
 
 
 class _ListItemsAPI(Protocol):
+    def rollback_published_changes(self) -> AbstractContextManager[None]: ...
+
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
+
+    def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+
+    def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> the_list.PublishedChangeMove: ...
 
     def closed_item_ids(self) -> frozenset[str]: ...
 
@@ -2383,24 +2810,45 @@ class _ChangeItems:
         return self.item_links()
 
     @cached_property
-    def links(self) -> dict[str, set[str]]:
-        """Index direct links and exact aliases from join records."""
+    def direct_links(self) -> dict[str, set[str]]:
+        """Index the keys that the List items hold."""
         direct: dict[str, set[str]] = {}
         for identity, reviews in self.items.items():
             for key in reviews:
                 direct.setdefault(key, set()).add(identity)
-        if not direct:
-            return direct
+        return direct
 
+    @cached_property
+    def _review_texts(self) -> dict[Path, str]:
         live = self.texts.copy()
         for folder in {path.parent for path in self.texts}:
             for path in folder.glob(f"{PREFIX}*.md"):
                 if path not in live:
-                    live[path] = read(path)
-        owners = {_owner(path) for path in live}
+                    try:
+                        live[path] = read(path)
+                    except (OSError, UnicodeError):
+                        if self.direct_links:
+                            raise
+        return live
+
+    @cached_property
+    def unverified_join_keys(self) -> frozenset[str]:
+        """Identify reused keys without a recorded List move."""
+        return frozenset(old for path, text in self._review_texts.items()
+                         for old, number, moved in _joined_row_history(text.splitlines())
+                         if not moved and old != f"{_owner(path)}/{number}")
+
+    @cached_property
+    def links(self) -> dict[str, set[str]]:
+        """Index direct links and exact aliases from join records."""
+        direct = self.direct_links
+        if not direct:
+            return direct
+
+        owners = {_owner(path) for path in self._review_texts}
         moved: dict[str, set[str]] = {}
         remapped: set[str] = set()
-        for path, text in live.items():
+        for path, text in self._review_texts.items():
             for old, number, list_keys_moved in _joined_row_history(text.splitlines()):
                 if old in direct:
                     moved.setdefault(old, set()).add(f"{_owner(path)}/{number}")
@@ -2676,8 +3124,8 @@ def _backfill_review_text(path: Path, original: str, cells: Mapping[str, str]) -
         column = columns.index(ITEM) + 1
         for index, value in selected:
             fragments = _BOUNDARY.split(lines[index])
-            if _missing_item_cell(columns, len(fragments) - 2):
-                fragments.insert(-1, "")
+            omitted = _omitted_table_cells(columns, len(fragments) - 2)
+            fragments[-1:-1] = [""] * omitted
             fragments[column] = f" {_cell(value)} "
             lines[index] = "|".join(fragments)
     return "".join(lines)
@@ -3565,7 +4013,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     target = REVIEWED if lands(verdict) else SECTION
     if target == REVIEWED:
         if not any(line.strip() == REVIEWED for line in lines):
-            _insert(lines, len(lines), list(("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True)))
+            _insert(lines, len(lines), list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines()))
         cells.update(Verdict=_cell(verdict), Date=day.isoformat())
     else:
         _ = cells.pop('Verdict', None)
@@ -3598,7 +4046,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
             parent = identity.by_id(member.parent.id) if member.kind == "unit" and isinstance(member.parent, staff.ReportsTo) else member
             cells[PRODUCTION] = _cell(parent.name if parent is not None else member.name)
     if not any(line.strip() == REVIEWED for line in lines):
-        reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True))
+        reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines())
         _insert(lines, len(lines), reviewed_rows)
     _add_column(path, lines, REVIEWED, "Merged")
     for column in ("Review log", IMAGE, ITEM, ADD_REQUEST):
@@ -3858,7 +4306,7 @@ def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool)
                 for index in range(first, end):
                     cells = _BOUNDARY.split(lines[index])
                     count = len(cells) - 2
-                    if count != len(columns) and not _missing_item_cell(columns, count):
+                    if count + _omitted_table_cells(columns, count) != len(columns):
                         raise ChangeReviewError(f"{path}: {cells[1].strip()} has the wrong number of cells")
                     if cells[producer].strip() != previous:
                         continue
@@ -4023,6 +4471,279 @@ def save_item_link(path: Path, row: str, identity: str, production: Path) -> Non
         lines[index] = _row(path, columns, cells) + "\n"
 
     _edit(path, production, today(), write, lambda _: f"link {row} to {identity}")
+
+
+def _tracked_item_candidates(folder: Path, item: WorkListItem) -> set[Path]:
+    """Find tracked files that contain the source item number."""
+    directory = next(parent for parent in (folder, *folder.parents) if parent.is_dir())
+    probe = subprocess.run(["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+                           capture_output=True, check=False)
+    if probe.returncode:
+        if b"not a git repository" in probe.stderr:
+            return set()
+        raise ChangeReviewError(f"{folder}: {os.fsdecode(probe.stderr).strip()}")
+    root = Path(os.fsdecode(probe.stdout.removesuffix(b"\n")))
+    found = subprocess.run(["git", "-C", str(root), "grep", "-l", "-z", "-I", "-F", "-e", item.identity, "--"],
+                           capture_output=True, check=False)
+    if found.returncode == 1:
+        return set()
+    if found.returncode:
+        raise ChangeReviewError(f"{root}: git grep failed. {os.fsdecode(found.stderr).strip()}")
+    return {root / os.fsdecode(name) for name in found.stdout.split(b"\0") if name}
+
+
+def _other_review_item_references(target: ReviewRowTarget, item: WorkListItem) -> list[ReviewRowTarget]:
+    """Find other Review rows with the source item in their Item cell."""
+    sources: list[Path] = []
+    configured = lists_directory(sources=sources).resolve()
+    folders = {target.path.parent.resolve(), configured}
+    candidates = {target.path, *(source for folder in folders
+                          for source in issues.source_paths(folder, PREFIX + "*.md", sources=sources))}
+    documents = {member.doc.path for member in staff.snapshot().find(kind="showrunner")
+                 if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc))}
+    for doc in sorted(documents):
+        if record_store.saved_path_exists(doc) and (named := _line_value(doc)):
+            candidates.add(Path(named).expanduser())
+    registry = change_routing.review_root() / ".change-review-paths"
+    for saved in issues.source_paths(registry, "*.path", sources=sources):
+        candidate = Path(os.fsdecode(saved.read_bytes()))
+        if not candidate.is_absolute() or saved.name != _review_path_record(candidate).name:
+            raise ChangeReviewError(f"{saved}: invalid Review path record")
+        candidates.add(candidate)
+    known = {review_list_source(source) for source in candidates if record_store.saved_path_exists(source)}
+    tracked = {review_list_source(source) for source in _tracked_item_candidates(configured, item)}
+    selected = target.path.resolve()
+    references: list[ReviewRowTarget] = []
+    for source in sorted(known | tracked):
+        strict = source in known
+        lines = source.read_text(encoding="utf-8", errors="strict" if strict else "surrogateescape").splitlines(keepends=True)
+        for section in (SECTION, REVIEWED):
+            if (section == REVIEWED or not strict) and not any(line.strip() == section for line in lines):
+                continue
+            try:
+                columns, _, _ = _table(source, lines, section)
+            except ChangeReviewError:
+                if strict:
+                    raise
+                continue
+            if not strict and ("Change" not in columns or ITEM not in columns):
+                continue
+            if columns.count(ITEM) > 1:
+                raise ChangeReviewError(f"{source}: multiple Item columns in {section}")
+            references.extend(ReviewRowTarget(source, entry["#"]) for entry in _review_table(source, lines, section)
+                              if entry.get(ITEM) == item.identity and (source, entry["#"]) != (selected, target.row))
+    return references
+
+
+@dataclass(frozen=True)
+class _ReviewItemMove:
+    row: str
+    source: str
+    destination: str
+    reads: tuple[review_events.ReviewLog, ...]
+
+    def apply(self, path: Path, text: str) -> str:
+        lines = text.splitlines(keepends=True)
+        for section in (SECTION, REVIEWED):
+            if not any(line.strip() == section for line in lines):
+                continue
+            columns, first, end = _table(path, lines, section)
+            for index in range(first, end):
+                line = lines[index]
+                if _cells(line)[:1] != [self.row]:
+                    continue
+                cells = dict(zip(columns, _table_cells(line, columns)))
+                if columns.count(ITEM) != 1 or cells.get(ITEM) not in (self.source, self.destination):
+                    raise ChangeReviewError(f"{self.row}: Git does not contain the source or destination Item")
+                events = review_events.decode(_plain(cells.get("Review log", "")))
+                reads = tuple(event for event in self.reads if event not in events)
+                if cells[ITEM] == self.destination and not reads:
+                    return text
+                if reads and "Review log" not in columns:
+                    _add_column(path, lines, section, "Review log", pad_rows=False)
+                    columns, _, _ = _table(path, lines, section)
+                if reads:
+                    cells["Review log"] = _cell(review_events.encode((*events, *reads)))
+                ending = line[len(line.rstrip("\r\n")):]
+                lines[index] = _row(path, columns, {**cells, ITEM: self.destination}) + ending
+                return "".join(lines)
+        raise ChangeReviewError(f"{self.row}: the Review row is missing")
+
+
+class _LinkedChangeAnswerSource(Protocol):
+    @property
+    def row(self) -> Mapping[str, str]: ...
+
+
+class _LinkedChangeForRead(Protocol):
+    @property
+    def source(self) -> _LinkedChangeAnswerSource: ...
+
+
+class _ChangeAnswerReader(Protocol):
+    ExactReviewRecord: Callable[[Path, str, staff.StaffId], object]
+
+    def aware(self, value: datetime, zone: ZoneInfo) -> datetime: ...
+
+    def dated_review_log(self, text: str, zone: ZoneInfo) -> tuple[review_events.ReviewLog, ...]: ...
+
+    def change_items(self, root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo,
+                     selection: object, sources: list[Path]) -> Iterable[_LinkedChangeForRead]: ...
+
+
+def _moved_review_reads(path: Path, row: str, times: tuple[datetime, ...]
+                        ) -> tuple[review_events.ReviewLog, ...]:
+    if not times:
+        return ()
+    review_items = cast(_ChangeAnswerReader, cast(object, import_module("scripts.review_links.review_items")))
+    review_page = import_module("scripts.review_links.review_page")
+    linked_answers = cast(Callable[[_LinkedChangeAnswerSource, tuple[review_events.ReviewLog, ...]],
+                                   list[review_events.ReviewLog]], review_page.linked_change_answers)
+    change_page = import_module("scripts.review_links.change_page")
+    answer_time = cast(Callable[[review_events.ReviewLog], question_path.AnswerTime], change_page.linked_reply_time)
+    zone = user_zone()
+    mark = max(review_items.aware(stamp, zone).astimezone(UTC) for stamp in times)
+    key = f"{_owner(path)}/{row}"
+    selection = review_items.ExactReviewRecord(path, key, staff.StaffId(""))
+    for item in review_items.change_items(change_routing.review_root(), staff.snapshot(),
+                                          zone=zone, selection=selection, sources=[]):
+        source = item.source
+        log = review_items.dated_review_log(source.row.get("Review log", ""), zone)
+        for answer in linked_answers(source, log):
+            stamp = answer_time(answer)
+            if isinstance(stamp, datetime) and stamp <= mark and question_path.has_unread_answer(stamp, log):
+                return (review_events.ReviewLog(mark, "nate", "Marked read"),)
+    return ()
+
+
+def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListItem) -> None:
+    if separate == work:
+        raise ChangeReviewError("--from and --item must name different items")
+    path, row = target.path, target.row
+    key = f"{_owner(path)}/{row}"
+    items_api = _list_items_api()
+    with review_delivery_lock(change_routing.review_root()), _list_lock(path), _image_reference_lock():
+        lines = path.read_bytes().decode().splitlines(keepends=True)
+        matches: list[tuple[list[str], int]] = []
+        for section in (SECTION, REVIEWED):
+            if any(line.strip() == section for line in lines):
+                columns, first, end = _table(path, lines, section)
+                matches.extend((columns, index) for index in range(first, end)
+                               if _cells(lines[index])[:1] == [row])
+        if len(matches) != 1:
+            raise ChangeReviewError(f"{key}: expected one Review row")
+        columns, index = matches[0]
+        values = _table_cells(lines[index], columns)
+        if columns.count(ITEM) != 1 or len(values) != len(columns):
+            items = ", ".join(value for column, value in zip(columns, values) if column == ITEM and value)
+            folder = change_routing.lists_directory_if_configured()
+            default = folder / f"{PREFIX}{_owner(path)}.md" if folder is not None else None
+            selection = ["--row", key] if default and path.resolve() == default.resolve() else [
+                "--list", str(path.resolve()), "--row", row]
+            command = shlex.join(["change_review.py", "move-item", *selection,
+                                  "--from", separate.identity, "--item", work.identity])
+            raise ChangeReviewError(f"{key}: expected one Item cell for {separate.identity} to {work.identity}. "
+                                    + f"Found {items or 'no item'}. Keep the source Item cell, then run {command}.")
+        cells = dict(zip(columns, values))
+        if cells[ITEM] not in (separate.identity, work.identity):
+            raise ChangeReviewError(f"{key}: the Review Item must be {separate.identity} or {work.identity}")
+        with items_api.lock_change_backfill():
+            if cells[ITEM] == separate.identity and _review_move_has_answer(cells):
+                raise ChangeReviewError(f"{separate.identity}: the item keeps nate's answer and stays.")
+            try:
+                references = _other_review_item_references(target, separate)
+            except (ChangeReviewError, OSError, ValueError) as error:
+                raise ChangeReviewError(f"{separate.identity}: cannot check Review references. {error}") from error
+            if references:
+                repairs = [
+                    f"Row {ref.row} in {ref.path}. Run " + shlex.join([
+                        "change_review.py", "clear-item", "--list", str(ref.path), "--row", ref.row,
+                        "--item", separate.identity]) + " if the Item cell is wrong."
+                    for ref in references
+                ]
+                raise ChangeReviewError(f"{separate.identity}: another record refers to the separate item. "
+                                        + " ".join(repairs))
+            prepared = items_api.prepare_published_change_move(key, separate.identity, work.identity)
+            fingerprint = sha256(os.fsencode(path.resolve()) + b"\0"
+                                 + f"{row}/{separate.identity}/{work.identity}".encode()).hexdigest()
+            intent = change_routing.review_root() / ".change-move" / f"{fingerprint}.json"
+            pending = record_store.saved_path_exists(intent)
+            reads = (review_events.decode(intent.read_text(encoding="utf-8")) if pending else
+                     _moved_review_reads(path, row, prepared.read_times))
+            move = _ReviewItemMove(row, separate.identity, work.identity, reads)
+            before = "".join(lines)
+            after = move.apply(path, before)
+            writes = dict(prepared.destination_writes)
+            if after != before:
+                if not pending:
+                    intent.parent.mkdir(parents=True, exist_ok=True)
+                    write_text_atomic(intent, review_events.encode(reads), new_file_mode=0o600)
+                    pending = True
+                writes[path] = after.encode()
+            removals = dict.fromkeys(prepared.source_removals)
+            deletion_failure: ReviewStateRestoreFailed | None = None
+            with _publish_review_files(writes, path):
+                try:
+                    with _publish_review_files(removals, path):
+                        pass
+                except ReviewStateRestoreFailed as error:
+                    deletion_failure = error
+            if deletion_failure is not None:
+                raise deletion_failure
+        if pending:
+            warnings: list[str] = []
+            _commit([path], f"{_owner(path)} move {row} to {work.identity}", move=move,
+                    report_warning=warnings.append)
+            if warnings:
+                for warning in warnings:
+                    _print_warning(warning)
+            else:
+                intent.unlink()
+                sync_folder(intent.parent)
+
+
+def _review_move_has_answer(cells: Mapping[str, str]) -> bool:
+    verdict = _plain(cells.get("Verdict", ""))
+    if verdict and verdict != WITHDRAWN:
+        return True
+    for event in review_events.decode(_plain(cells.get("Review log", ""))):
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            return True
+        if event.who.casefold() == "nate" and (
+                event.words.casefold().startswith(("answer:", "feedback:", "not works", "not fixed"))
+                or lands(event.words)):
+            return True
+    return False
+
+
+def _clear_item_link(path: Path, row: str, expected: str) -> str:
+    """Clear the Item cell if it still contains the expected List number."""
+    key = f"{_owner(path)}/{row}"
+    with _list_lock(path):
+        if path.is_symlink() or not path.is_file():
+            raise ChangeReviewError(f"{path}: expected a regular review table")
+        original = path.read_bytes().decode()
+        lines = original.splitlines(keepends=True)
+        matches: list[dict[str, str]] = []
+        for section in (SECTION, REVIEWED):
+            if not any(line.strip() == section for line in lines):
+                continue
+            columns, _, _ = _table(path, lines, section)
+            if columns.count(ITEM) > 1:
+                raise ChangeReviewError(f"{path}: `{section}` has more than one Item column")
+            matches.extend(fields for fields in _review_table(path, lines, section) if fields["#"] == row)
+        if not matches:
+            raise RowNotListed(f"{key}: the review row is missing")
+        if len(matches) != 1:
+            raise ChangeReviewError(f"{key}: repeated review row ID")
+        fields, = matches
+        current = fields.get(ITEM, "")
+        if not current:
+            return f"{key}: the Item cell is already empty"
+        if current != expected:
+            raise ChangeReviewError(f"{key}: the Review Item cell contains {current}, expected {expected}")
+        _write_review_table(path, _backfill_review_text(path, original, {row: ""}))
+    return f"{key}: cleared {expected}"
 
 
 def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
@@ -4315,7 +5036,7 @@ def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots,
         lines = read(path).splitlines(keepends=True)
     for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
         saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
-        if cells.get(ITEM) and lands(saved):
+        if lands(saved):
             if saved == verdict:
                 return VerdictAlreadyRecorded(saved, day, row_merge(cells))
             return VerdictConflict(saved, day)
@@ -4657,7 +5378,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     foreign = _foreign_merges(repo, outside, production, merge_branch, record)
     rows: list[WrittenReviewRow] = []
     matched_step = False
-    recorded = checkpoint_producers(record)
+    checkpoints = _recorded_checkpoints(record)
+    recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     for entry in merges:
         merge, subject = entry.split("\t", 1)
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs):
@@ -4719,6 +5441,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 checkpoint = parents[0] if parents else ""
         for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
                                           recorded_producers=producers):
+            saved_checkpoint = checkpoints.get(change.checkpoint)
+            if (saved_checkpoint is not None and isinstance(saved_checkpoint.work_item, WorkListItem)
+                    and not change.item.reason_items):
+                change = replace(change, item=replace(
+                    change.item, fallback_items=(*change.item.fallback_items, saved_checkpoint.work_item)))
             readiness = change.item.readiness
             if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
                 matched_step = True
@@ -4803,6 +5530,7 @@ class CommandLine(argparse.Namespace):
     hold: list[str] | None = None
     image: str = ""
     output: str = ""
+    item: str = ""
     request_id: str = ""
     file: str = ""
     from_name: str = ""
@@ -4846,6 +5574,22 @@ def _register_image(image: str, output: str) -> str:
                 else image_store.register_output(Path(output).expanduser()))
     except (ValueError, subprocess.SubprocessError) as error:
         raise ChangeReviewError(str(error)) from error
+
+
+def _register_automatic_image(image: str, output: str) -> tuple[str, str]:
+    """Return the registered image ID and the retry key for its input."""
+    if output:
+        source = Path(output).expanduser()
+        try:
+            capture = image_store.capture_output(source)
+        except (ValueError, subprocess.SubprocessError) as error:
+            raise ChangeReviewError(str(error)) from error
+        return capture.identity, repr((source.resolve(), True, capture.input_digest))
+    identity = _register_image(image, output)
+    if image_store.IDENTITY.fullmatch(image):
+        return identity, image
+    digest = image_store.registered_change_digest(identity)
+    return identity, repr((Path(image).expanduser().resolve(), False, digest))
 
 
 @dataclass(frozen=True)
@@ -5188,10 +5932,12 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "batch": ("file",),
     "join-lists": ("from_name", "to_name", "dry_run"),
     "producer-move": ("from_name", "to_name", "write"),
+    "move-item": ("list", "production", "row", "from_name", "item"),
     "edit": ("list", "production", "row", "change", "check", "see", "image", "output"),
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
     "set-kind": ("list", "production", "row", "kind"),
+    "clear-item": ("list", "row", "item"),
     "verdict": ("list", "production", "row", "verdict", "validation"),
     "withdraw": ("list", "production", "row", "reason"),
     "reopen": ("list", "production", "row", "reason"),
@@ -5228,13 +5974,31 @@ def _run(options: CommandLine) -> int:
                 _require_main(repo, merged)
             path = _list(options)
             item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
+            work_item = NoWorkListItem.UNNAMED
+            message = _git(repo, "show", "-s", "--format=%B", merged, "--") if merged else ""
+            if options.item:
+                work_item = _work_item(options.item.strip(), "--item")
+            elif merged:
+                named = {entry.work_item for entry in entries(message) if isinstance(entry, Visible)
+                         and entry.change == item.change and isinstance(entry.work_item, WorkListItem)}
+                if len(named) > 1:
+                    raise ChangeReviewError("Matching Change-Review lines name different items. Pass --item.")
+                work_item = next(iter(named)) if named else NoWorkListItem.UNNAMED
+            phase = _recorded_checkpoints(staff.snapshot()).get(_git(repo, "rev-parse", "--verify", f"{merged}^{{commit}}")) if merged else None
+            item = _with_work_defaults(replace(item, work_item=work_item), message,
+                                       phase.work_item if phase is not None else NoWorkListItem.UNNAMED)
+            automatic_image = ""
             if options.image or options.output:
-                item = replace(item, image=_register_image(options.image, options.output))
+                if options.request_id:
+                    identity = _register_image(options.image, options.output)
+                else:
+                    identity, automatic_image = _register_automatic_image(options.image, options.output)
+                item = replace(item, image=identity)
             record = staff.snapshot()
             stamp = now()
             rows = append_rows(path, [item], stamp.date(), merged, production_doc(options.production), rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
-                               bind_items=True, request_id=request_id)
+                               bind_items=True, request_id=request_id, automatic_image=automatic_image)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):
@@ -5245,6 +6009,17 @@ def _run(options: CommandLine) -> int:
         case "join-lists":
             for line in join_lists(options.from_name, options.to_name, dry_run=options.dry_run):
                 print(line)
+        case "move-item":
+            caller = staff.snapshot().by_current_session(staff.caller_identity())
+            if caller is None:
+                raise ChangeReviewError("the current session has no staff row")
+            if caller.kind != "producer":
+                raise ChangeReviewError("the current session must be a producer")
+            target = _row_option(options)
+            separate = _work_item(options.from_name, "--from")
+            work = _work_item(options.item, "--item")
+            _move_item(target, separate, work)
+            print(f"{_owner(target.path)}/{target.row} -> {work.identity}")
         case "producer-move":
             try:
                 previous = staff.native_id(_words("from", options.from_name))
@@ -5291,6 +6066,12 @@ def _run(options: CommandLine) -> int:
         case "set-kind":
             target = _row_option(options)
             print(set_row_kind(target.path, target.row, options.kind, production_doc(options.production)))
+        case "clear-item":
+            if not options.list:
+                raise ChangeReviewError("clear-item needs --list PATH")
+            if not re.fullmatch(r"L[1-9][0-9]*", options.item):
+                raise ChangeReviewError("clear-item needs --item with a List number such as L42")
+            print(_clear_item_link(Path(options.list).expanduser(), _row_id("row", options.row), options.item))
         case "verdict":
             target = _row_option(options)
             result = save_verdict(target.path, target.row, options.verdict, production_doc(options.production),
@@ -5362,10 +6143,11 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
                                                    "backfill-production", "backfill-items", "image", "batch", "join-lists",
-                                                   "producer-move"))
+                                                   "producer-move", "move-item", "clear-item"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
-                 "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
+                 "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output",
+                 "item", "file"):
         _ = parser.add_argument(f"--{name}", default="")
     _ = parser.add_argument("--write", action="store_true")
     _ = parser.add_argument("--request-id", default="")

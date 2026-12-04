@@ -64,7 +64,7 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "delivered", "disks", "images", "list", "aws_machines", "placement_disk",
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
                          "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
@@ -381,7 +381,7 @@ ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efb
 
 
 def icon_svg(name: str) -> str:
-    """Read a vendored Lucide icon without a path outside the icon folder."""
+    """Read a Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
         raise ValueError(f"unsupported console icon: {name}")
     source = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
@@ -941,7 +941,7 @@ CONSOLE_DIALOG_STYLE = '''
  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 20px 16px;
 }
 .console-dialog-frame > header h2 { margin: 0; font-size: 22px; line-height: 1.2; }
-.console-dialog-frame > header [data-close] {
+.console-dialog-frame > header [data-close], .console-close {
  flex: none; min-height: 30px; margin: 0; padding: 0; cursor: pointer;
  border: 0; border-radius: 6px; background: transparent; width: 30px; height: 30px;
  color: var(--ink-2, #c3c2b7); font-size: 22px; line-height: 1;
@@ -1443,7 +1443,7 @@ const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function trackHeldRequest(key,id){
+function trackHeldRequest(key,id,releaseOnPageHide){
  const view=sendUndoHost().defaultView || window;
  const started=Date.now(),elapsed=performance.now();
  const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
@@ -1457,7 +1457,7 @@ function trackHeldRequest(key,id){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
-  fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
+  if(releaseOnPageHide) fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
    {method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true}).catch(()=>{});
  }
  view.addEventListener('pagehide',close);
@@ -1538,7 +1538,7 @@ async function showImmediateReceipt(request,response,filedReceipt){
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
 function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,
-                                              backgroundSave=false,label}={}){
+                                              backgroundSave=false,undoLabel,onEnd}={}){
  const {hold}=request,{view,toast,text}=createSendToast();
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
@@ -1551,16 +1551,17 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   const host=toast.ownerDocument;
   button=host.createElement('button');bar=host.createElement('span');
   button.type='button';button.textContent='Undo';
-  if(label) button.setAttribute('aria-label','Undo '+label);
-  if(label){
+  if(undoLabel) button.setAttribute('aria-label',backgroundSave ? 'Undo '+undoLabel : undoLabel);
+  if(undoLabel && backgroundSave){
    const item=host.createElement('span');
-   item.textContent=label;toast.append(item);
+   item.textContent=undoLabel;toast.append(item);
   }
   bar.dataset.sendUndoBar='';toast.append(button,bar);
   shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
  }
  const removeUndo=()=>{
   button?.remove();bar?.remove();
+  const ended=onEnd;onEnd=undefined;ended?.();
  };
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
@@ -1659,17 +1660,18 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   button?.addEventListener('click',undo);
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',
-                          undoLabel,backgroundSave=false,onSaved,retryPost,renewExpiredHold=false,...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
+                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,backgroundSave=false,
+                          onSaved,retryPost,renewExpiredHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
- if(allowUndo) headers.set('X-Undo-Hold','1');
+ if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  if(backgroundSave) headers.set(BACKGROUND_SAVE_HEADER,'1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
  if(renewExpiredHold && heldRequests.get(key)?.expired()) heldRequests.get(key).finish();
- const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
@@ -1690,21 +1692,33 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  const {hold,seconds}=await first.json();
  const resumable=Boolean(holdId);
- if(resumable && hold!==holdId) throw new Error('The send hold does not match this request.');
+ if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
  let undoExpired=false;
  request.hold=hold;
  let undo=false;
+ if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
-  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,backgroundSave,
-   label:undoLabel,onExpiry:()=>{
+  const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,backgroundSave,onEnd:()=>{
+   const ended=onUndoEnd;onUndoEnd=undefined;ended?.();
+  },onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
-  onHold?.();
+  onHold?.(hold);
+  if(joinHold){
+   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
+   try{
+    return await Promise.race([result,shown.then(undone=>{
+     if(undone===true) throw new SendUndone();
+     return result;
+    })]);
+   }finally{request.closeToast?.();request.finish();}
+  }
   undo=await shown;
   if(undo!==true) onUndoEnd?.();
  }
@@ -1751,6 +1765,11 @@ async function readHeldResult(hold,request,undo,resumable,
      }else if(nextRead) signal=nextRead();
      continue;
     }
+    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
+     request?.closeToast?.();
+     request?.finish();
+     throw new SendUndone();
+    }
     if(backgroundSave && response.ok){
      const receipt=await response.clone().json().catch(()=>null);
      if(receipt?.delivery_pending===true){
@@ -1767,8 +1786,6 @@ async function readHeldResult(hold,request,undo,resumable,
     if(savedReceipt && !response.ok) throw new Error('The delivery receipt is unavailable.');
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
-    if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
-     throw new SendUndone();
     return response;
    }catch(error){
     if(error instanceof SendUndone || ++failures>=30) throw error;
@@ -1802,9 +1819,9 @@ heldFetch.followDelivery=async({hold,...limits},label)=>{
  }
  if(message) showBackgroundActionFailure(message,undefined,{label});
 };
-heldFetch.showSaved=({hold,seconds,reason})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
@@ -1847,18 +1864,18 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function showPendingVerdict(button,form,{status,controls=[],notice=form.querySelector('[data-send-status]'),deliveryLabel}={}){
+function showPendingVerdict(button,form,{status,anchor,controls=[],notice=form.querySelector('[data-send-status]'),deliveryLabel}={}){
  const label=button?.dataset.verdictLabel;
  if(!label) return;
  const actions=form.querySelector('.review-actions');
  const hidden=[actions,...controls].filter(control=>control && !control.hidden);
  const verdict=document.createElement('span');
  verdict.dataset.pendingVerdict=button.value || button.dataset.changeVerdict;
- verdict.setAttribute('role','status');verdict.textContent=status ? label : 'Verdict: '+label;
+ verdict.setAttribute('role','status');verdict.textContent=status || anchor ? label : 'Verdict: '+label;
  if(status){
   verdict.className=status.className;
   status.replaceWith(verdict);
- }else if(actions) actions.before(verdict);
+ }else if(anchor || actions) (anchor ?? actions).before(verdict);
  else form.append(verdict);
  hidden.forEach(control=>control.setAttribute('data-verdict-controls-hidden',''));
  const undoLabel=button.closest('[data-studio-change]')?.dataset.studioChange || form.elements.row?.value;
@@ -1891,6 +1908,13 @@ function postBackgroundAction(hold,url,options,receiver,{undoLabel,deliveryFinis
  });
 }
 function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,companions=[]}={}){
+ if(companions.length){
+  const notify=changed;
+  changed=(held,undoEnded)=>{
+   for(const companion of companions) companion.toggleAttribute('data-send-held',held);
+   notify?.(held,undoEnded);
+  };
+ }
  let held=false,motion;
  function setHeld(value,undoEnded=false){
   if(held===value){
@@ -1904,7 +1928,6 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,compa
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
   card.toggleAttribute('data-send-held',held);
-  for(const companion of companions) companion.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
   changed?.(held,undoEnded);
   return true;

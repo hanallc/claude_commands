@@ -22,7 +22,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Buffer, Callable, Generator, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -47,7 +48,7 @@ from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_st
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
-from scripts.lib.fixture_test_support import FixtureConfiguration
+from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.herdr import worker_panes
 from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_state_root
 
@@ -56,7 +57,7 @@ from scripts.agents.launch_names import LaunchNames
 from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id,
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
@@ -65,7 +66,7 @@ from scripts.herdr import herdr, pane_launch
 from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
-from scripts.message import codex_daemon, failed_lookup, roster, send, session_records, sessions
+from scripts.message import codex_daemon, failed_lookup, review_hold, roster, send, session_records, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
@@ -1978,23 +1979,39 @@ class StopResumeTests(unittest.TestCase):
                     start_row.assert_called_once_with(row, record, self.client, target_account="",
                         worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
 
-    def test_stopped_paused_director_starts_without_a_second_prompt(self) -> None:
+    def test_stopped_paused_director_receives_the_notice_with_or_without_a_saved_pane(self) -> None:
         identity = staff.StaffId(self.entry["session_id"])
         pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
         row = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity,
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root),
                              unit_type=staff.UnitDetails("direct"), paused=pause)
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
-        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
-              patch.object(stop_resume, "running_on_account", side_effect=[sessions.SessionNotLive(), up]),
-              patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start,
-              patch.object(stop_resume, "_watch_resume"),
-              patch.object(shutdown_record, "remove_started") as remove,
-              patch.object(worker_panes, "observe", return_value=())):
-            result = stop_resume.resume(str(row.id))
-        self.assertEqual(result, up, str(result))
-        self.assertEqual(start.call_args.args[3], "")
-        remove.assert_not_called()
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                if not saved:
+                    pane_record.save("agents", {})
+                with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                      patch.object(stop_resume, "running_on_account", side_effect=[sessions.SessionNotLive(), up]),
+                      patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start,
+                      patch.object(restart, "start_row", return_value="w1:p2") as restore,
+                      patch.object(stop_resume, "_watch_resume"),
+                      patch.object(shutdown_record, "remove_started") as remove,
+                      patch.object(worker_panes, "observe", return_value=())):
+                    result = stop_resume.resume(str(row.id), why="a terminal restart")
+                self.assertIsInstance(result, stop_resume.ClaudeUp, str(result))
+                if saved:
+                    self.assertEqual(result, up)
+                    start.assert_called_once()
+                    restore.assert_not_called()
+                    message = cast(str, start.call_args.args[3])
+                else:
+                    start.assert_not_called()
+                    restore.assert_called_once()
+                    message = cast(herdr.OpeningPrompt, restore.call_args.kwargs["opening"]).text
+                self.assertIn("You were stopped and resumed because a terminal restart.", message)
+                self.assertIn("You are paused: maintenance.", message)
+                self.assertNotIn("Continue where you stopped", message)
+                remove.assert_not_called()
 
     def test_admitted_pane_run_with_no_start_fails_after_one_attempt(self) -> None:
         with patch.object(self.client, "run", self.start), patch.object(limit_stops, "record") as stop:
@@ -2346,6 +2363,36 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(environment["CODEX_HOME"], str(workers))
         self.assertNotIn("Continue this conversation.", arguments)
         self.assertNotIn(str(stop_resume.SCRIPTS / "accounts/accounts.py"), arguments)
+
+    def test_a_paused_codex_director_in_its_own_pane_receives_the_pause_notice(self) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        identity = self.entry["session_id"]
+        home = self.root / ".codex1"
+        write_codex_account(home, self.root / "notes", "codex1")
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name="alpha", runtime_id=identity,
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        fixture_session(identity, staff.CodexBackend(home))
+        paused = staff.pause(row.id, "wait for review")
+        self.entry.update(kind="codex", environment={"CODEX_HOME": str(home)})
+        pane_record.write("agents", self.entry)
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(os, "chdir"),
+              patch.object(accounts, "exec_prepared_agent", return_value=0) as execute):
+            try:
+                result = stop_resume.resume(row.id, why="maintenance")
+            except SystemExit as exited:
+                self.assertEqual(exited.code, 0)
+            else:
+                self.fail(f"Resume returned {result} without exec")
+        execute.assert_called_once()
+        arguments = cast(list[str], execute.call_args.args[2])
+        self.assertEqual(arguments[arguments.index("resume") + 1], identity)
+        self.assertIn("You are paused: wait for review.", arguments[-1])
+        self.assertNotIn("Continue where you stopped", arguments[-1])
+        self.assertEqual(staff.by_id(row.id), paused)
 
     def test_saved_codex_resume_uses_the_configured_workers_account(self) -> None:
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
@@ -3852,6 +3899,152 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(pane_record.record_path("agents").read_bytes(), before)
 
 
+    def test_resume_starts_a_stopped_paused_unit_and_only_a_live_resume_releases_it(self) -> None:
+        parent = fixture_member("showrunner", name="demo")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+        paused = staff.pause(str(row.id), "review")
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("reviewer", 0.0, "The review is ready."),), 0.0)
+        held = hold.path.read_bytes()
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w9:p9"}),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send_message,
+              patch.object(staff, "begin_resume", wraps=staff.begin_resume) as begin_resume,
+              patch.object(quota_state, "no_worker_mode", return_value=False), redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            self.start.assert_called_once()
+            self.assertEqual(self.launched, {row.current_session})
+            [(pane, notice)] = self.client.prompts
+            self.assertEqual(pane, self.entry["pane_id"])
+            self.assertIn("You are paused: review.", notice.text)
+            self.assertIn("send.py pending", notice.text)
+            self.assertEqual(staff.by_id(row.id), paused)
+            self.assertEqual(hold.path.read_bytes(), held)
+            begin_resume.assert_not_called()
+            send_message.assert_not_called()
+
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            self.start.assert_called_once()
+            self.assertEqual(self.client.prompts, [(pane, notice)])
+            begin_resume.assert_called_once_with(row.id, paused.paused)
+            send_message.assert_called_once_with(
+                f"session:{row.current_session}", "agents lifecycle",
+                "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                key=hold.continuation_key, recipient_kind=None, once_per_key=True)
+        self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
+
+    def test_resume_starts_a_stopped_paused_showrunner_in_its_own_pane(self) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name="alpha", runtime_id=self.entry["session_id"],
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+        _ = staff.set_code_mode(row.id)
+        transcript = self.root / ".claude3/projects/fixture" / f"{row.current_session}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
+        paused = staff.pause(str(row.id), "review", keep_workers=True)
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("reviewer", 0.0, "The review is ready."),), 0.0)
+        held = hold.path.read_bytes()
+
+        errors = io.StringIO()
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": self.entry["pane_id"]}), redirect_stderr(errors),
+              patch.object(os, "chdir"), patch.object(accounts, "exec_prepared_agent", return_value=0) as execute,
+              patch.object(restart_support, "send_message") as send_message,
+              patch.object(staff, "begin_resume", wraps=staff.begin_resume) as begin_resume):
+            try:
+                status = shutdown.main(["resume", str(row.id)])
+            except SystemExit as exited:
+                self.assertEqual(exited.code, 0)
+            else:
+                self.fail(f"Resume returned {status} without exec: {errors.getvalue()}")
+        execute.assert_called_once()
+        arguments = cast(list[str], execute.call_args.args[2])
+        self.assertEqual(arguments[:-1], stop_resume.resume_arguments(self.entry))
+        self.assertIn("You are paused: review.", arguments[-1])
+        self.assertNotIn("Continue where you stopped", arguments[-1])
+        self.assertEqual(self.client.prompts, [])
+        self.assertEqual(staff.by_id(row.id), paused)
+        self.assertEqual(hold.path.read_bytes(), held)
+        begin_resume.assert_not_called()
+        send_message.assert_not_called()
+
+    def test_paused_saved_pane_resume_uses_the_live_unbound_replacement(self) -> None:
+        replacement = staff.native_id(fixture_runtime_id("paused-resume-replacement"))
+
+        def conversation(identity: str, *_args: object) -> herdr.StoppedConversation | herdr.LiveConversation:
+            return herdr.LiveConversation("claude", (456,)) if identity == replacement else herdr.StoppedConversation()
+
+        for bound in (False, True):
+            with self.subTest(bound=bound), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                _ = subprocess.run(["git", "init", "-q", str(case.root)], check=True, capture_output=True)
+                document = case.root / "showrunner.md"
+                _ = document.write_text("# Showrunner\n")
+                row = fixture_member("showrunner", name="alpha", runtime_id=case.entry["session_id"],
+                                     doc=staff.LiveDoc(remote.local_machine(), document))
+                home = case.root / ".claude3"
+                _ = staff.set_home(row.id, staff.SessionHome(home))
+                _ = staff.set_code_mode(row.id)
+                row = staff.pause(row.id, "review")
+                projects = home / "projects/fixture"
+                source = projects / f"{row.current_session}.jsonl"
+                (projects / f"{replacement}.jsonl").touch()
+                opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), case.root, home,
+                    code_mode.CodeModeSwitch(source))
+                transcript = herdr.SessionTranscript(home, replacement)
+                replacement_row = replace(row, current_session=replacement)
+                if bound:
+                    _ = opening.before_prompt(transcript)
+                    self.assertEqual(staff.by_id(row.id), replacement_row)
+                else:
+                    with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before binding")),
+                          self.assertRaises(InterruptedError)):
+                        _ = opening.before_prompt(transcript)
+                pending = stop_resume.pending_director_opening(row)
+                assert isinstance(pending, code_mode.PendingDirectorOpening)
+
+                case.launched.add(replacement)
+                with (patch.object(herdr, "read_conversation", side_effect=conversation),
+                      patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p9")),
+                      patch.object(case.client, "composer", return_value=herdr.ComposerInput("")),
+                      patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("another conversation would start")) as launch,
+                      patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send_message,
+                      patch.object(quota_state, "no_worker_mode", return_value=False), redirect_stdout(io.StringIO())):
+                    if bound:
+                        self.assertEqual(shutdown.main(["resume", str(row.id)]), 0)
+                    else:
+                        result = stop_resume.resume(row.id, why="maintenance")
+                        self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+                        assert isinstance(result, stop_resume.ClaudeUp)
+                        self.assertEqual((result.session_id, result.pane_id), (replacement, "w1:p9"))
+                    send_message.assert_not_called()
+                    [(pane, confirmed)] = case.client.prompts
+                    self.assertEqual(pane, "w1:p9")
+                    self.assertEqual(confirmed.text, pending.text)
+                    self.assertIn("You are paused: review.", confirmed.text)
+                    self.assertEqual(staff.by_id(row.id), replacement_row)
+                    self.assertFalse(pending.path.exists())
+
+                    if bound:
+                        pause = row.paused
+                        assert isinstance(pause, staff.Paused)
+                        self.assertEqual(shutdown.main(["resume", str(row.id)]), 0)
+                        self.assertEqual(staff.by_id(row.id), replace(replacement_row, paused=staff.Active()))
+                        self.assertEqual(case.client.prompts, [(pane, confirmed)])
+                        send_message.assert_called_once_with(
+                            f"session:{replacement}", "agents lifecycle",
+                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                            key=pause.resume_key(row.id), recipient_kind=None, once_per_key=True)
+                case.start.assert_not_called()
+                launch.assert_not_called()
+
     def test_shutdown_resume_with_an_explicit_target_finishes_a_pending_move_and_reruns_with_one_line(self) -> None:
         for state in ("pending move", "paused account change"):
             with self.subTest(state=state), ExitStack() as scope:
@@ -3889,7 +4082,12 @@ class StopResumeTests(unittest.TestCase):
                         status = shutdown.main(["resume", "alpha", "--why", "finish move", "--to", "claude4"])
                     self.assertEqual(status, 0, errors.getvalue() + output.getvalue())
                     self.assertEqual(len(output.getvalue().splitlines()), 1)
-                    self.assertIn("Claude is up on claude4" if iteration == 0 else "unchanged; Claude runs on claude4", output.getvalue())
+                    if iteration == 0:
+                        self.assertIn("Claude is up on claude4", output.getvalue())
+                    elif state == "paused account change":
+                        self.assertEqual(output.getvalue(), "alpha: active\n")
+                    else:
+                        self.assertIn("unchanged; Claude runs on claude4", output.getvalue())
                     self.assertNotIn("unchanged", errors.getvalue())
                     if iteration == 0:
                         self.assertNotIn("unchanged", output.getvalue())
@@ -3904,13 +4102,17 @@ class StopResumeTests(unittest.TestCase):
                         current = staff.by_current_session(case.entry["session_id"])
                         assert current is not None
                         self.assertEqual(current.home, staff.SessionHome(case.root / ".claude4"))
-                        self.assertIsInstance(current.paused, staff.Active)
                         self.assertEqual(current.resume_pending, staff.NoPendingResume())
-                        assert isinstance(pause, staff.Paused)
-                        continuation.assert_called_once_with(
-                            f"session:{current.current_session}", "agents lifecycle",
-                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
-                            key=pause.resume_key(current.id), recipient_kind=None, once_per_key=True)
+                        if iteration == 0:
+                            self.assertEqual(current.paused, pause)
+                            continuation.assert_not_called()
+                        else:
+                            self.assertIsInstance(current.paused, staff.Active)
+                            assert isinstance(pause, staff.Paused)
+                            continuation.assert_called_once_with(
+                                f"session:{current.current_session}", "agents lifecycle",
+                                "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                                key=pause.resume_key(current.id), recipient_kind=None, once_per_key=True)
                     else:
                         continuation.assert_not_called()
 
@@ -6153,8 +6355,137 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_not_called()
         self.kill.assert_not_called()
 
+    def _code_mode_move_director(self) -> staff.StaffRow:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n", encoding="utf-8")
+        row = fixture_member("showrunner", name="alpha", runtime_id=self.entry["session_id"],
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+        return staff.set_code_mode(row.id)
+
+    def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
+        cases = (
+            ("active director", False, True, False),
+            ("paused director in the source pane", True, True, False),
+            ("worker restore fails", False, True, True),
+            ("paused director with a stopped replacement", True, False, False),
+        )
+        for index, (case, same_pane, replacement_live, restore_fails) in enumerate(cases):
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {"STAFF_FILE": str(self.root / f"staff-{index}.json"),
+                                          "HERDR_PANE_ID": "w1:p2" if same_pane else ""})):
+                self._check_move_with_pending_takeover(same_pane=same_pane, replacement_live=replacement_live,
+                                                       restore_fails=restore_fails)
+
+    def _check_move_with_pending_takeover(self, *, same_pane: bool, replacement_live: bool, restore_fails: bool) -> None:
+        moves.store_file().unlink(missing_ok=True)
+        self.client.prompts.clear()
+        self.launched.clear()
+        self.start.reset_mock()
+        row = self._code_mode_move_director()
+        if same_pane:
+            pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+            row = staff.set_hold(row.id, pause)
+            self.assertIsInstance(row.paused, staff.Paused)
+        else:
+            self.assertIsInstance(row.paused, staff.Active)
+
+        replacement = staff.native_id(fixture_runtime_id("move-code-mode-takeover"))
+        home = self.root / ".claude3"
+        pane = "w1:p9"
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
+        with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
+              self.assertRaises(InterruptedError)):
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+
+        def live(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            if replacement_live and identity == replacement:
+                return sessions.LiveSessionProcess(456)
+            return sessions.SessionNotLive()
+
+        self.live.side_effect = live
+
+        def conversation(identity: str, _kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+            if isinstance(process := live(identity), sessions.LiveSessionProcess):
+                return herdr.LiveConversation("claude", (process.pid,))
+            return herdr.StoppedConversation()
+
+        restore = (patch.object(restart, "_restore_workers",
+                                side_effect=restart.WorkerRestoreIncomplete("worker did not restore"))
+                   if restore_fails else nullcontext())
+        with (patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(herdr, "launch_prepared_agent") as launch,
+              restore, redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.move(row.name, "claude4", why="maintenance")
+
+        self.start.assert_not_called()
+        launch.assert_not_called()
+        self.kill.assert_not_called()
+        current = staff.by_id(row.id)
+        assert current is not None
+        if not replacement_live:
+            assert isinstance(result, stop_resume.ResumePending), result
+            self.assertIn("Resume the director from another pane", result.reason)
+            self.assertEqual(current.current_session, row.current_session)
+            self.assertEqual(self.client.prompts, [])
+            return
+        assert isinstance(result, stop_resume.StopFailed), result
+        self.assertIn("runs on claude3", result.reason)
+        self.assertIn("claude4", result.reason)
+        self.assertEqual((current.current_session, current.home), (replacement, staff.SessionHome(home)), repr(result))
+        self.assertEqual(stop_resume.pending_director_opening(current), code_mode.DirectorOpeningDelivery.COMPLETE)
+        self.assertEqual([target for target, _opening in self.client.prompts], [pane])
+        request, outcome = moves.read_moves()
+        self.assertEqual(request["kind"], "requested")
+        assert outcome["kind"] == "failed"
+        self.assertEqual(outcome["reason"], result.reason)
+        self.assertEqual(moves.pending_move_requests(), ())
+        member, = moves.read_move_progress()[0].members
+        assert isinstance(member.state, moves.MemberRetainedOnAccount), member.state
+        self.assertEqual((member.state.account, member.state.target, member.state.stopped), ("claude3", "claude4", False))
+        if restore_fails:
+            self.assertIn("worker restore failed: worker did not restore", errors.getvalue())
+
+    def test_move_resumes_the_director_in_its_saved_pane_when_no_takeover_is_pending(self) -> None:
+        row = self._code_mode_move_director()
+        result = stop_resume.move(row.name, "claude4", why="maintenance")
+
+        self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4"), repr(result))
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertEqual(command[command.index("exec") + 1], "claude4")
+        self.assertEqual(command[command.index("--resume") + 1], row.current_session)
+        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_a_live_process_completes_its_stay_at_the_clock_deadline(self) -> None:
+        shutdown_config = self.root / "configuration" / "shutdown.conf"
+        _ = write_config_fixture(shutdown_config, "stay_seconds=10\n")
+        stay_seconds = conf.read(shutdown_config).number("stay_seconds")
+        # The clock has less precision at 128 seconds than just below it.
+        began = math.nextafter(128.0 - stay_seconds, math.inf)
+        self.clock.elapsed = began
+
+        def advance(seconds: float) -> None:
+            before = self.clock.elapsed
+            self.advance(seconds)
+            self.assertGreater(self.clock.elapsed, before, "the stay requested a sleep below clock precision")
+
+        with patch.object(time, "sleep", new=advance):
+            result = _REAL_CHECK_STAY(self.entry["session_id"], "w1:p2", "claude4", 123, "generation-1")
+
+        self.assertEqual(result, "")
+        self.assertEqual(self.clock.elapsed, began + stay_seconds)
+
     def test_a_live_move_keeps_its_result_after_the_start_window(self) -> None:
+        from scripts.message import review_hold
+        from scripts.message.test_send import STAND_IN, approve_relay_call, expected_relay_text, relay_wire
         from scripts.production import session_staff
+        from scripts.whoami import mac_fallback_token
 
         identity = self.entry["session_id"]
         registry = sessions.sessions_dir() / "456.json"
@@ -6176,22 +6507,129 @@ class StopResumeTests(unittest.TestCase):
         sent = send.Result("sent", "the relay confirmed delivery")
         failed = send.Result("failed", "the socket closed before delivery")
         queued = send.ConfirmedSocketMiss("queued", "the socket closed before delivery")
-        for slow_pane, readable_confirmation, transport in (
-                (False, True, sent), (True, True, sent), (True, True, failed),
-                (False, False, sent), (True, True, queued), (True, False, sent)):
-            with self.subTest(slow_pane=slow_pane, readable_confirmation=readable_confirmation, transport=transport.outcome):
+        uncertain = send.UncertainRelayDelivery("failed", "the Claude registry is unreadable")
+        pane_failure = unit_lookup.UnknownUnit("cannot read panes for herdr session fixture")
+        proxy_start_failure = RuntimeError("fixture proxy thread did not start")
+        staff_lookup_failure = staff.StaffUnreadable("fixture staff snapshot is unreadable")
+        batch_setup_failure = conf.Unusable("fixture producer batch minutes are unavailable")
+        sender_lookup_failure = staff.StaffRefused("fixture sender ID is not canonical")
+        write_error = "fixture recipient write error"
+        caller = "019b3a40-4250-7000-8000-000000000103"
+        producer = staff.StaffRow(staff.native_id(identity), "producer", "alpha", staff.StaffRoot(),
+                                  current_session=staff.native_id(identity), unit_type=staff.NotUnit())
+        real_relay = send.relay
+        read_staff = staff.snapshot
+
+        def reject_move_write(message: send.Message, timeout: float, *, partial_write: bool) -> send.Result:
+            relay_socket, recipient_socket = socket.socketpair()
+            send_chunk, send_all = socket.socket.send, socket.socket.sendall
+            wrote_byte = False
+
+            def reject_chunk(connection: socket.socket, data: Buffer, flags: int = 0) -> int:
+                nonlocal wrote_byte
+                if connection is not relay_socket:
+                    return send_chunk(connection, data, flags)
+                if partial_write and not wrote_byte:
+                    wrote_byte = True
+                    return send_chunk(connection, bytes(data)[:1], flags)
+                raise BrokenPipeError(write_error)
+
+            def reject_full_write(connection: socket.socket, data: Buffer, flags: int = 0) -> None:
+                if connection is relay_socket:
+                    _ = reject_chunk(connection, data, flags)
+                    raise BrokenPipeError(write_error)
+                send_all(connection, data, flags)
+
+            def launch(command: list[str], prompt: str, _timeout: float, _env: dict[str, str],
+                       _cwd: Path) -> tuple[int, str, str]:
+                target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+                summary = cast(str, json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith("- summary: "))))
+                self.assertEqual(approve_relay_call(command, target, STAND_IN, summary), 0)
+                wire = relay_wire(expected_relay_text(command))
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(2)
+                    client.connect(target[4:])
+                    client.sendall(wire)
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+                recipient_socket.setblocking(False)
+                if partial_write:
+                    self.assertEqual(recipient_socket.recv(2), wire[:1])
+                with self.assertRaises(BlockingIOError):
+                    _ = recipient_socket.recv(1)
+                return 1, "", ""
+
+            with (relay_socket, recipient_socket,
+                  patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  patch.object(models_registry, "claude_model", return_value="fixture"),
+                  patch.object(mac_fallback_token, "prepare_child", return_value=mac_fallback_token.TokenUnavailable.ABSENT),
+                  patch.object(unit_lookup, "connect_claude_socket", return_value=relay_socket),
+                  patch.object(unit_lookup, "validate_claude_connection", return_value=unit_lookup.CheckedSocketOwner()),
+                  patch.object(socket.socket, "send", new=reject_chunk),
+                  patch.object(socket.socket, "sendall", new=reject_full_write),
+                  patch.object(send, "run", side_effect=launch)):
+                relay_socket.settimeout(2)
+                return real_relay(message, timeout)
+
+        class MovePromptFault(Enum):
+            DELIVERY_TIMEOUT_UNAVAILABLE = "delivery timeout unavailable"
+            RELAY_STAFF_UNREADABLE = "staff unreadable during relay setup"
+            BATCH_SETUP_UNAVAILABLE = "producer batch setup unavailable"
+            SENDER_ID_REFUSED = "sender ID refused during queue save"
+            ZERO_BYTE_WRITE = "recipient write failed before the first byte"
+            PARTIAL_WRITE = "recipient write failed after the first byte"
+
+        for case, (slow_pane, readable_confirmation, transport, route, deadline) in enumerate((
+                (False, True, sent, owner, math.inf), (True, True, sent, owner, math.inf),
+                (True, True, failed, owner, math.inf), (False, False, sent, owner, math.inf),
+                (True, True, queued, owner, math.inf), (True, False, sent, unit_lookup.ProvedAbsentUnit(), math.inf),
+                (True, True, sent, pane_failure, math.inf), (True, True, uncertain, owner, math.inf),
+                (True, True, proxy_start_failure, owner, math.inf), (True, True, staff_lookup_failure, owner, math.inf),
+                (True, True, sent, owner, opening_seconds / 2),
+                (True, True, MovePromptFault.DELIVERY_TIMEOUT_UNAVAILABLE, owner, opening_seconds / 2),
+                (True, True, MovePromptFault.RELAY_STAFF_UNREADABLE, owner, math.inf),
+                (True, True, MovePromptFault.BATCH_SETUP_UNAVAILABLE, owner, math.inf),
+                (True, True, MovePromptFault.SENDER_ID_REFUSED, pane_failure, math.inf),
+                (True, True, MovePromptFault.ZERO_BYTE_WRITE, owner, math.inf),
+                (True, True, MovePromptFault.PARTIAL_WRITE, owner, math.inf))):
+            with self.subTest(slow_pane=slow_pane, readable_confirmation=readable_confirmation,
+                              transport=transport.value if isinstance(transport, MovePromptFault) else type(transport).__name__,
+                              route=type(route).__name__, deadline=deadline):
                 unreadable_route = slow_pane and not readable_confirmation
+                deadline_expires = deadline != math.inf
                 registry.unlink(missing_ok=True)
                 moves.store_file().unlink(missing_ok=True)
                 self.client.prompts.clear()
                 self.start.side_effect = start
                 deliveries: list[tuple[float, send.Message]] = []
+                unreadable_staff = isinstance(transport, staff.StaffUnreadable)
+                relay_staff_unreadable = transport is MovePromptFault.RELAY_STAFF_UNREADABLE
+                delivery_timeout_unavailable = transport is MovePromptFault.DELIVERY_TIMEOUT_UNAVAILABLE
+                batch_setup_unavailable = transport is MovePromptFault.BATCH_SETUP_UNAVAILABLE
+                sender_id_refused = transport is MovePromptFault.SENDER_ID_REFUSED
+                opening_attempts: list[str] = []
+
+                def snapshot() -> staff.StaffSnapshot:
+                    if relay_staff_unreadable and deliveries:
+                        raise staff_lookup_failure
+                    if opening_attempts:
+                        if deadline_expires:
+                            raise TimeoutError("fixture staff lookup requires time")
+                        if unreadable_staff:
+                            raise staff_lookup_failure
+                        if batch_setup_unavailable:
+                            return staff.StaffSnapshot((producer,))
+                    return read_staff()
 
                 def submit(pane: str, opening: herdr.OpeningPrompt, launched_at: datetime,
                            timeout_ms: int) -> herdr.PromptSubmitted | herdr.PromptNotSubmitted:
+                    opening_attempts.append(opening.text)
                     allowed = timeout_ms / 1000
                     if slow_pane or allowed < ready_at:
                         self.advance(allowed)
+                        if deadline_expires:
+                            self.assertEqual(self.clock.elapsed, deadline)
                         if unreadable_route:
                             _ = registry.write_text("{")
                         return herdr.PromptNotSubmitted("destination never became ready for input", state="not_sent")
@@ -6200,26 +6638,75 @@ class StopResumeTests(unittest.TestCase):
                         _ = registry.write_text("{")
                     return FakeClient.submit_opening_prompt(self.client, pane, opening, launched_at, timeout_ms)
 
-                def relay(message: send.Message, _timeout: float) -> send.Result:
+                def relay(message: send.Message, timeout: float) -> send.Result:
                     deliveries.append((self.clock.elapsed, message))
+                    if transport is MovePromptFault.RELAY_STAFF_UNREADABLE:
+                        with (patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                              patch.object(send, "run") as launch):
+                            delivered = real_relay(message, timeout)
+                        launch.assert_not_called()
+                        return delivered
+                    if transport is MovePromptFault.DELIVERY_TIMEOUT_UNAVAILABLE:
+                        self.fail("an expired deadline must stop the relay")
+                    if transport is MovePromptFault.ZERO_BYTE_WRITE or transport is MovePromptFault.PARTIAL_WRITE:
+                        self.assertIsNone(message.key)
+                        return reject_move_write(message, timeout, partial_write=transport is MovePromptFault.PARTIAL_WRITE)
+                    if isinstance(transport, MovePromptFault):
+                        self.fail("a setup failure must stop the relay")
+                    if isinstance(transport, staff.StaffUnreadable):
+                        self.fail("an unreadable staff snapshot must stop the relay")
+                    if isinstance(transport, RuntimeError):
+                        relay_socket, recipient_socket = socket.socketpair()
+                        with (relay_socket, recipient_socket,
+                              ThreadPoolExecutor(max_workers=1) as executor,
+                              patch.object(send, "ThreadPoolExecutor", return_value=executor),
+                              patch.object(executor, "submit", side_effect=transport),
+                              patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                              patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                              patch.object(models_registry, "claude_model", return_value="fixture"),
+                              patch.object(mac_fallback_token, "prepare_child", return_value=mac_fallback_token.TokenUnavailable.ABSENT),
+                              patch.object(unit_lookup, "connect_claude_socket", return_value=relay_socket),
+                              patch.object(send, "run") as launch):
+                            recipient_socket.settimeout(2)
+                            delivered = real_relay(message, timeout)
+                            launch.assert_not_called()
+                            self.assertEqual(recipient_socket.recv(1), b"")
+                            return delivered
                     return transport
 
                 with (patch.object(sessions, "session_liveness", session_records.session_liveness),
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
                       patch.object(self.client, "submit_opening_prompt", submit),
                       patch.object(time, "monotonic", lambda: self.clock.elapsed),
-                      patch.object(unit_lookup, "checked_conversation",
-                                   return_value=unit_lookup.ProvedAbsentUnit() if unreadable_route else owner),
+                      operation_deadline.within(deadline),
+                      patch.object(unit_lookup, "checked_conversation", return_value=route),
                       patch.object(roster, "roster", return_value=roster.Roster([], [])),
                       patch.object(failed_lookup, "report"),
                       patch.dict(os.environ, {"USER_ZONE": "UTC"}),
-                      patch.object(send, "STATE", self.root / transport.outcome),
-                      patch.object(send, "relay", relay), redirect_stderr(io.StringIO()) as errors):
+                      patch.object(staff, "snapshot", snapshot),
+                      ExitStack() as faults,
+                      (patch.object(send, "sender_stamp", return_value=send.ClaudeSender(caller))
+                       if unreadable_staff or deadline_expires or relay_staff_unreadable else nullcontext()),
+                      (patch.object(send, "delivery_timeout",
+                                    side_effect=conf.Unusable("fixture delivery timeout is unavailable"))
+                       if delivery_timeout_unavailable else nullcontext()),
+                      patch.object(send, "STATE", self.root / f"relay-{case}"),
+                      patch.object(send, "relay", relay), patch.object(send, "send", wraps=send.send) as send_message,
+                      patch.object(send, "parse", wraps=send.parse) as parse_message,
+                      redirect_stderr(io.StringIO()) as errors):
+                    if sender_id_refused:
+                        _ = faults.enter_context(patch.object(
+                            send, "sender_stamp", side_effect=[send.ClaudeSender(caller), sender_lookup_failure]))
+                    if batch_setup_unavailable:
+                        _ = faults.enter_context(patch.object(
+                            review_hold, "producer_batch_minutes", side_effect=batch_setup_failure))
+                    run_timer = faults.enter_context(patch.object(review_hold, "_run_timer", return_value=False))
                     result = stop_resume.move_sessions([identity], "claude4", why="maintenance")
                     queued_messages = send.read_queue(send.queue_for(f"session:{identity}"))
                 self.assertEqual(result, [stop_resume.ClaudeUp(identity, "w1:p2", "claude4")], result)
                 self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "confirmed"])
-                if unreadable_route:
+                if (unreadable_route or isinstance(route, unit_lookup.UnknownUnit) or unreadable_staff
+                        or deadline_expires or batch_setup_unavailable):
                     self.assertEqual(self.client.prompts, [])
                     self.assertEqual(deliveries, [])
                 elif slow_pane:
@@ -6239,12 +6726,78 @@ class StopResumeTests(unittest.TestCase):
                     self.assertIn("maintenance", self.client.prompts[0][1].text)
                     self.assertEqual(deliveries, [])
                 relay_errors = [line for line in errors.getvalue().splitlines() if "prompt anomaly" in line]
-                if unreadable_route:
+                if deadline_expires or transport is MovePromptFault.DELIVERY_TIMEOUT_UNAVAILABLE:
+                    send_message.assert_not_called()
+                    opening_text, = opening_attempts
+                    self.assertIn("maintenance", opening_text)
+                    self.assertEqual(len(queued_messages), 1, errors.getvalue())
+                    entry, = queued_messages
+                    self.assertEqual(entry["to"], f"session:{identity}")
+                    self.assertEqual(entry["text"], opening_text)
+                    self.assertEqual(entry.get("sender_native_id"), f"session:{caller}")
+                    self.assertEqual(entry["reason"], "deadline passed")
+                    self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: deadline passed"])
+                    if delivery_timeout_unavailable:
+                        parse_message.assert_not_called()
+                elif transport is MovePromptFault.BATCH_SETUP_UNAVAILABLE or transport is MovePromptFault.SENDER_ID_REFUSED:
+                    self.assertEqual(len(queued_messages), 1, errors.getvalue())
+                    entry, = queued_messages
+                    opening_text, = opening_attempts
+                    self.assertEqual(entry["to"], f"session:{identity}")
+                    self.assertEqual(entry["text"], opening_text)
+                    if batch_setup_unavailable:
+                        reason = f"producer batch for {producer.name}: {batch_setup_failure}"
+                        run_timer.assert_not_called()
+                        self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey(str(producer.id))))
+                    else:
+                        reason = pane_failure.reason
+                        self.assertEqual(entry.get("sender_native_id"), "unavailable")
+                    self.assertEqual(entry["reason"], reason)
+                    self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
+                elif unreadable_route or isinstance(route, unit_lookup.UnknownUnit):
                     self.assertEqual(len(queued_messages), 1)
                     self.assertEqual(queued_messages[0]["to"], f"session:{identity}")
                     self.assertIn("maintenance", queued_messages[0]["text"])
+                    reason = route.reason if isinstance(route, unit_lookup.UnknownUnit) else "the Claude registry is unreadable"
+                    self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
+                elif isinstance(transport, staff.StaffUnreadable):
+                    entry, = queued_messages
+                    reason = f"staff lookup for 'session:{identity}': {transport}"
+                    self.assertEqual(entry["to"], f"session:{identity}")
+                    self.assertEqual(entry.get("sender_native_id"), f"session:{caller}")
+                    self.assertIn("maintenance", entry["text"])
+                    self.assertEqual(entry["reason"], reason)
+                    self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
+                elif isinstance(transport, RuntimeError):
+                    self.assertEqual(len(queued_messages), 1)
+                    entry, = queued_messages
+                    self.assertEqual(entry["to"], f"session:{identity}")
+                    self.assertEqual(entry["text"], deliveries[0][1].text)
+                    reason = f"cannot start the relay proxy thread: {transport}"
+                    self.assertEqual(entry["reason"], reason)
+                    self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
+                elif transport is MovePromptFault.RELAY_STAFF_UNREADABLE:
+                    self.assertEqual(len(queued_messages), 1, errors.getvalue())
+                    entry, = queued_messages
+                    self.assertEqual(entry["to"], f"session:{identity}")
+                    self.assertEqual(entry["text"], deliveries[0][1].text)
+                    self.assertEqual(entry.get("sender_native_id"), f"session:{caller}")
+                    self.assertEqual(entry["reason"], str(staff_lookup_failure))
                     self.assertEqual(relay_errors, [
-                        f"{identity}: prompt anomaly: resume message queued: the Claude registry is unreadable"])
+                        f"{identity}: prompt anomaly: resume message queued: {staff_lookup_failure}"])
+                elif transport is MovePromptFault.ZERO_BYTE_WRITE or transport is MovePromptFault.PARTIAL_WRITE:
+                    reason = f"cannot forward through the checked socket: {write_error}"
+                    if transport is MovePromptFault.ZERO_BYTE_WRITE:
+                        self.assertEqual(len(queued_messages), 1)
+                        entry, = queued_messages
+                        self.assertEqual(entry["to"], f"session:{identity}")
+                        self.assertEqual(entry["text"], deliveries[0][1].text)
+                        self.assertEqual(entry["reason"], reason)
+                        self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
+                    else:
+                        self.assertEqual(queued_messages, [])
+                        self.assertEqual(relay_errors, [
+                            f"{identity}: prompt anomaly: resume message relay failed: {reason}; delivery unconfirmed"])
                 elif transport.outcome == "queued":
                     self.assertEqual(len(queued_messages), 1)
                     self.assertEqual(queued_messages[0]["to"], f"session:{identity}")
@@ -6254,9 +6807,11 @@ class StopResumeTests(unittest.TestCase):
                 else:
                     self.assertEqual(queued_messages, [])
                     self.assertEqual(relay_errors, [
-                        f"{identity}: prompt anomaly: resume message relay failed: the socket closed before delivery"
+                        f"{identity}: prompt anomaly: resume message relay failed: {transport.detail}"
                     ] if transport.outcome == "failed" else [])
-                if readable_confirmation:
+                if deadline_expires:
+                    self.assertIn("move confirmation anomaly: deadline passed", errors.getvalue())
+                elif readable_confirmation:
                     self.assertNotIn("move confirmation anomaly", errors.getvalue())
                 else:
                     self.assertIn(f"move confirmation anomaly: session registry unreadable: {registry}", errors.getvalue())
@@ -6429,9 +6984,12 @@ class StopResumeTests(unittest.TestCase):
     def test_move_records_and_reports_an_immediate_resume_exit(self) -> None:
         from scripts.accounts import unit_watchdog
 
-        for family, target, unit in (("claude", "claude4", ""), ("codex", "codex1", ""),
-                                     ("claude", "claude4", "typesafe")):
-            with self.subTest(family=family, unit=unit):
+        for family, target, unit, missing_start in (
+                ("claude", "claude4", "", False),
+                ("codex", "codex1", "", False),
+                ("codex", "codex1", "", True),
+                ("claude", "claude4", "typesafe", False)):
+            with self.subTest(family=family, unit=unit, missing_start=missing_start):
                 identity = fixture_runtime_id(unit) if unit else self.entry["session_id"]
                 moves.store_file().unlink(missing_ok=True)
                 if family == "codex":
@@ -6467,12 +7025,18 @@ class StopResumeTests(unittest.TestCase):
                 def codex_liveness(_identity: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
                     return herdr.LiveConversation("codex", (456,)) if resumed.called else herdr.StoppedConversation()
 
+                def check_pid(pid: int, signal: int) -> None:
+                    if missing_start and resumed.called and pid == 456 and signal == 0:
+                        raise ProcessLookupError()
+
                 with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
                       patch.object(stop_resume, "resume", return_value=up) as resumed,
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
                       patch.object(sessions, "session_liveness", side_effect=claude_liveness),
                       patch.object(herdr, "read_conversation", side_effect=codex_liveness),
                       patch.object(account, "process_codex_home", side_effect=process_home),
+                      patch.object(session_records, "process_start", return_value=None if missing_start else "generation-1"),
+                      patch.object(os, "kill", side_effect=check_pid) as probe,
                       patch.object(stop_resume, "_same_process", return_value=False) as observed,
                       patch.object(unit_watchdog, "run", return_value=[]) as watchdog,
                       patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction(
@@ -6490,7 +7054,11 @@ class StopResumeTests(unittest.TestCase):
                     watchdog.assert_called_once()
                 else:
                     self.assertIn(f"stopped 0.0 s after its move or resume to {target}", failed["reason"])
-                observed.assert_called_once_with(456, "generation-1")
+                if missing_start:
+                    probe.assert_any_call(456, 0)
+                    observed.assert_not_called()
+                else:
+                    observed.assert_called_once_with(456, "generation-1")
                 tell.assert_called_once()
                 self.assertEqual(tell.call_args.args[0], "linus" if unit else "director")
                 self.assertIn(target, str(cast(object, tell.call_args.args[2])))
