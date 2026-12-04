@@ -1271,8 +1271,10 @@ def read_console_verdicts(path: Path) -> dict[str, object]:
 
 
 def console_rewrite_digest(context: QuestionReview, draft: ConsoleDraft) -> str:
-    return question_part_digest(("exact Console rewrite", context.console_kind, context.caption_layout,
-                                 draft.title, draft.text))
+    # Trim outer blank lines and keep indentation, including on the first line.
+    text = "\n".join(line.rstrip() for line in draft.text.split("\n")).strip("\n")
+    return question_part_digest(("Console rewrite with filing whitespace", context.console_kind,
+                                 context.caption_layout, draft.title, text))
 
 
 def accept_approved_console_rewrite(context: QuestionReview, draft: ConsoleDraft) -> bool:
@@ -1336,7 +1338,10 @@ def saved_console_failures(saved: Mapping[str, object]) -> tuple[RuleFailure, ..
 def clear_console_filing_failures(path: Path, saved: dict[str, object]) -> None:
     if saved_console_failures(saved):
         saved["filing_failures_reset_at"] = time.time()
-        write_text_atomic(path, json.dumps(saved) + "\n", new_file_mode=0o600)
+        try:
+            write_text_atomic(path, json.dumps(saved) + "\n", new_file_mode=0o600)
+        except OSError as error:
+            print(f"review: could not clear saved Console findings: {error}", file=sys.stderr)
 
 
 def review_console(draft: Draft, context: QuestionReview, system_prompt: str, part_system_prompt: str,
@@ -1465,7 +1470,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                 return result
             response = _object(answer.value)
             if fresh:
-                if response.get("preserves_original") is not True:
+                preserves_original = response.get("preserves_original")
+                if response.keys() != _object(schema["properties"]).keys() or not isinstance(preserves_original, bool):
+                    return Failed(draft, ["The reviewer returned an invalid fact check."], metadata())
+                if not preserves_original:
                     return Failed(draft, ["The rewrite does not preserve the original draft."], metadata())
                 if facts_only:
                     return Approved(draft, metadata())

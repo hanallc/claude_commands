@@ -27,7 +27,7 @@ from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
 from scripts.production.staff_test_support import fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
-from scripts.console_text.test_support import real_review_question
+from scripts.console_text.test_support import ConsoleEditingReviewer, real_review_question
 
 from scripts.production import footer_counts
 from scripts.production import next_item
@@ -1051,6 +1051,31 @@ class QuestionIdentityTests(RegistrationFixture):
             "slug": key.name, "text": title, "question": title + "\n\n" + context,
             "details": ["omit-file-path: ~/nixos"],
         })
+
+        revised = f"{title}\n\nRun this command: `git -C ~/nixos pull`\n\nThen type rebuild on the Mac."
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": revised},
+            {"verdict": "send", "title": "", "action": None, "body": revised, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question") as reviewer,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            result = self.run_command("ask", "--ask", title, "--context", context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(len(runner.prompts), 2, result.stdout + result.stderr)
+        finding = result.stdout.index(f"{reason} {hint}")
+        rewrite = result.stdout.index("The Console check rewrote the draft.")
+        checked_command = result.stdout.index("Run this command: `git -C ~/nixos pull`")
+        resend = result.stdout.index("Send this text again as written")
+        self.assertLess(finding, rewrite)
+        self.assertLess(rewrite, checked_command)
+        self.assertLess(checked_command, resend)
+        self.assertEqual(result.stdout.count("omit-file-path: ~/nixos"), 1)
 
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))

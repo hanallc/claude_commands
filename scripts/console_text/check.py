@@ -131,11 +131,7 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
     result = _check_draft(draft, kind, context, key)
     if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        result = _check_rewrite(draft, kind, context, result)
-        if isinstance(result, review.QuestionRewriteSuggested):
-            # Registration callers display details and quoted findings separately.
-            message = format_console_refusal((result,), include_quotes=False)
-            return replace(result, details=(f"{message}\n\n",))
+        return _check_rewrite(draft, kind, context, result)
     return result
 
 
@@ -214,16 +210,17 @@ def _prepare_change_rewrite(rewritten: review.ConsoleDraft) -> review.ConsoleDra
     return review.ConsoleDraft(f"## {title}\n\n{steps.strip()}{result_label}{result.strip()}", title)
 
 
-def format_console_refusal(held_drafts: Sequence[HeldDraft], *, include_quotes: bool = True) -> str:
+def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> str:
     findings: list[str] = []
     rewrite = ""
     for held in held_drafts:
         findings.extend(held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details)
-        if include_quotes:
-            findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures)
+        findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures)
         if isinstance(held, review.QuestionRewriteSuggested):
             rewrite = held.checked_rewrite.full_text
     message = "; ".join(findings)
+    if finding_hint:
+        message += f". {finding_hint}"
     if rewrite:
         message += ("\n\nThe Console check rewrote the draft.\n\n"
                     f"{rewrite}\n\n"
