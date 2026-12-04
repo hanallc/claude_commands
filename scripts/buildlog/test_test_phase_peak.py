@@ -120,7 +120,7 @@ class TestPhasePeakTests(unittest.TestCase):
             BUILDLOG_SYNC="1", BUILDLOG_OFF="0", LINT_INVOKE_SOURCED="",
             TEST_PHASE_RECORDER=str(Path(record.__file__).resolve()),
             **self.recovery.runner_sessions, BUILDLOG_CALLER=caller,
-            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC",
+            BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC", OSTYPE="linux-gnu",
         )
 
     def sample(self, *, marked: bool = True, filtered: bool = True) -> SampledTestPhase:
