@@ -5965,7 +5965,7 @@ function updateListTags(item,tags){
 }
 function placeUndoNotices(){
  for(const [notice,{key,fixed,row}] of undoItems){
-  const place=row?.isConnected ? row : fixed && activeListCard?.item?.dataset.key===key
+  const place=row?.isConnected ? row : fixed && activeListCard()?.item?.dataset.key===key
    ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
   if(notice.parentNode!==place) place.append(notice);
  }
