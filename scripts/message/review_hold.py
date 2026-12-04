@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 
 URGENT_PREFIX = "URGENT:"
-DIRECTOR_BATCH_BYTES = 32 * 1024
 DIRECTOR_BATCH_PREFIX = "director:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
@@ -255,6 +254,10 @@ class DirectorTimerUnavailable(RuntimeError):
 
 def producer_batch_minutes() -> float:
     return conf.read("send").number("producer_batch_minutes")
+
+
+def director_batch_bytes() -> int:
+    return conf.read("send").whole("director_batch_bytes")
 
 
 def _review_root() -> Path:
@@ -741,7 +744,7 @@ def director_batch_text(messages: tuple[ReviewMessage, ...]) -> str:
 def director_batch_fits(key: BatchRecipientKey, message: ReviewMessage) -> bool:
     with _locked(key.state_path):
         state = _read_state(key.state_path)
-    return len(director_batch_text((*state.messages, message)).encode("utf-8")) <= DIRECTOR_BATCH_BYTES
+    return len(director_batch_text((*state.messages, message)).encode("utf-8")) <= director_batch_bytes()
 
 
 def held_notice(count: int, path: Path, header: str) -> str:

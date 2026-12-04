@@ -123,6 +123,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -147,6 +148,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, Te
 from scripts.alerts import registry, switch
 from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
+from scripts.agents import worker_lifecycle
 from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
@@ -2265,7 +2267,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if _owner_released(reservation):
             if reservation["stage"] == "direct-relay" and pending.get("once_per_key"):
                 return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            if pending.get("once_per_key"):
+            if reservation["stage"] == "reserved" and pending.get("once_per_key"):
                 state["once_delivery_interrupted"] = True
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()
@@ -2433,13 +2435,14 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
                             receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt =
                             NoRelayTranscriptReceipt.UNAVAILABLE,
                             start_write: Callable[[], unit_lookup.SocketUnavailable | None] = lambda: None,
+                            *, finish_write: Callable[[], unit_lookup.SocketUnavailable | None] | None = None,
                             ) -> unit_lookup.SocketUnavailable | None:
-    """Save the uncertain state before the final socket write.
+    """Save the uncertain state before the final write.
 
-    start_write runs under the state lock before the save: a staff move that waited on the lock is seen
-    before any byte goes out, and a stop before the save leaves only an incomplete frame.
+    A bounded write keeps the lock so it can clear the claim if the deadline prevents the final write.
     """
-    with key_states() as states:
+    with locked():
+        states = read_key_states(require_readable=True)
         state = states.get(claim.key, {"last": {}})
         marker = pending_deliveries(state).get(claim.recipient)
         if marker is None or "postmaster" not in marker:
@@ -2448,7 +2451,18 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         if (reservation["stage"] != "direct-relay-ready" or reservation["entry_id"] != claim.entry_id
                 or not _owns_attempt(reservation)):
             raise ValueError("the relay no longer owns the key")
-        refused = start_write()
+
+        def clear_incomplete_frame() -> None:
+            release_postmaster_claim(state, claim.recipient, marker)
+            _ = state.pop("batch_submission", None)
+            write_key_states(states)
+
+        try:
+            refused = start_write()
+        except TimeoutError:
+            if finish_write is not None:
+                clear_incomplete_frame()
+            raise
         if refused is not None:
             return refused
         unconfirmed = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=claim.entry_id,
@@ -2458,6 +2472,12 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         marker["postmaster"] = unconfirmed
         if "batch_submission" in state:
             start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
+        write_key_states(states)
+        if finish_write is not None:
+            refused = finish_write()
+            if refused is not None:
+                clear_incomplete_frame()
+                return refused
     return None
 
 
@@ -4800,6 +4820,12 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                           review_batch: bool = False) -> RelayForward | unit_lookup.SocketUnavailable:
     """Forward the approved request on the connection that passed the owner check."""
     request_bytes = bytearray()
+
+    def cap_recipient_write() -> None:
+        timeout = peer.gettimeout()
+        remaining = operation_deadline.remaining(math.inf if timeout is None else timeout)
+        peer.settimeout(None if remaining == math.inf else remaining)
+
     with selectors.DefaultSelector() as reader:
         _ = reader.register(listener, selectors.EVENT_READ)
         _ = reader.register(stop, selectors.EVENT_READ)
@@ -4835,9 +4861,10 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                     if incoming is connection:
                         if not request_bytes.endswith(b"\n"):
                             return write.state
-                        payload = _matched_relay_payload(request_bytes, expected)
-                        if isinstance(payload, RefusedRelayRequest):
-                            return payload
+                        matched = _matched_relay_payload(request_bytes, expected)
+                        if isinstance(matched, RefusedRelayRequest):
+                            return matched
+                        payload = matched
                         tool_id = approved.read_text(encoding="utf-8").strip()
                         if not tool_id:
                             return RefusedRelayRequest("failed", "the relay tool call has no approval")
@@ -4851,6 +4878,17 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                         owner = _validate_attempt_recipient(attempt)
                         if isinstance(owner, unit_lookup.SocketUnavailable):
                             return owner
+
+                        def finish_frame() -> unit_lookup.SocketUnavailable | None:
+                            try:
+                                cap_recipient_write()
+                            except TimeoutError as error:
+                                return unit_lookup.SocketUnavailable(str(error))
+                            write.state = RelayRequestInterrupted("the proxy did not complete the request")
+                            peer.sendall(request_bytes)
+                            write.state = RelayRequestForwarded(tool_id, payload)
+                            return None
+
                         if isinstance(claim, DirectRelayClaim):
                             # Leave the JSON frame incomplete until the claim records the final write.
                             frame_end = len(request_bytes.rstrip()) - 1
@@ -4860,6 +4898,7 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                                 moved = _validate_attempt_recipient(attempt)
                                 if isinstance(moved, unit_lookup.SocketUnavailable):
                                     return moved
+                                cap_recipient_write()
                                 peer.sendall(prefix)
                                 return None
 
@@ -4868,13 +4907,16 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                             if review_batch and not isinstance(destination, RelayProcessRecipient):
                                 receipt = RelayTranscriptReceipt(session=conversation_recipient(destination).conversation,
                                                                  text=relay_batch_receipt_text(claim))
-                            refused = mark_direct_relay_write(claim, receipt, start_frame)
+                            request_bytes = bytearray(request_bytes[frame_end:])
+                            bounded = worker_lifecycle.effective_deadline() != math.inf
+                            refused = mark_direct_relay_write(claim, receipt, start_frame,
+                                                              finish_write=finish_frame if bounded else None)
                             if refused is not None:
                                 return refused
-                            request_bytes = bytearray(request_bytes[frame_end:])
-                        write.state = RelayRequestInterrupted("the proxy did not complete the request")
-                        peer.sendall(request_bytes)
-                        write.state = RelayRequestForwarded(tool_id, payload)
+                        if not isinstance(write.state, RelayRequestForwarded):
+                            refused = finish_frame()
+                            if refused is not None:
+                                return refused
                     outgoing.shutdown(socket.SHUT_WR)
                     _ = reader.unregister(incoming)
                     del readers[incoming]
@@ -4965,10 +5007,15 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                 listener.listen(1)
                 cancel, stop = socket.socketpair()
                 with cancel, stop, ThreadPoolExecutor(max_workers=1) as executor:
+                    deadline = worker_lifecycle.effective_deadline()
+
+                    def forward() -> RelayForward | unit_lookup.SocketUnavailable:
+                        with operation_deadline.within(deadline):
+                            return _forward_relay_socket(listener, peer, stop, attempt, approved, payload, write,
+                                                         message.direct_relay_claim, review_batch=message.review_batch)
+
                     try:
-                        forwarding = executor.submit(copy_context().run, _forward_relay_socket, listener, peer, stop, attempt,
-                                                     approved, payload, write, message.direct_relay_claim,
-                                                     review_batch=message.review_batch)
+                        forwarding = executor.submit(copy_context().run, forward)
                     except RuntimeError as error:
                         return _unaccepted_relay(write.state, f"cannot start the relay proxy thread: {error}")
                     try:
@@ -7104,7 +7151,7 @@ def bypass_director_batch(message: Message, options: Options, membership: staff.
     source = membership.by_current_session(identity)
     return (source is None or source.kind not in ("showrunner", "unit", "producer")
             or options.sender is not None and options.sender.casefold() != source.name.casefold()
-            or len(review_hold.director_batch_text((saved,)).encode("utf-8")) > review_hold.DIRECTOR_BATCH_BYTES)
+            or len(review_hold.director_batch_text((saved,)).encode("utf-8")) > review_hold.director_batch_bytes())
 
 
 def confirmed_director_socket(plan: RelayPlan, timeout: float) -> bool:
@@ -7387,10 +7434,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         message = replace(message, producer_repeat_aliases=(staff_queue_key(director.id),))
     pause_delivery = PauseDelivery.ORDINARY if options.urgent or announcement_to_open_session else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
-    waits_for_input = (
-        wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None and not options.director_release
-        and not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
-        and (review_hold.typing_recent(batch_key, started.timestamp()) or review_hold.has_producer_batch(batch_key)))
+    waits_for_input = False
     if (not announcement and not batch_delivery and not options.director_release
             and pause_delivery is PauseDelivery.ORDINARY
             and not isinstance(route, (RemoteDelivery, UserDelivery, RecipientAbsent, RecipientClosed))
@@ -7411,6 +7455,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         try:
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
             current = staff.authority_snapshot().by_id(director.id)
+            waits_for_input = (
+                wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
+                and not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+                and (review_hold.typing_recent(batch_key, now().timestamp()) or review_hold.has_producer_batch(batch_key)))
             if director_group:
                 session = str(director.current_session)
                 if (current is None or not isinstance(current.paused, staff.Active)

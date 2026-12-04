@@ -59,7 +59,7 @@ from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
-from scripts.lib import conf, names, process_start, models_registry
+from scripts.lib import conf, names, operation_deadline, process_start, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, the_list, unit_lookup
 from scripts.message import send_result
@@ -792,7 +792,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             config = Path(directory)
             with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
                 for seconds in (11, 17):
-                    _ = (config / "send.conf").write_text(f"# range: 0.001..\ndelivery_timeout={seconds}\nsession_batch_minutes=15\n")
+                    _ = (config / "send.conf").write_text(f"# range: 0.001..\ndelivery_timeout={seconds}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
                     self.assertEqual(send.parse(["--to", "user", "--summary", "Title", "--text", "Body", "--no-action"]).timeout,
                                      seconds)
 
@@ -2906,7 +2906,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             unit_type=staff.NotUnit() if showrunner else staff.UnitDetails("direct"))
         self.session("fixture", "fixture")
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value="fixture"))
-        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=1\nsession_batch_minutes=15")
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=1\nsession_batch_minutes=15\ndirector_batch_bytes=32768")
         return at
 
     def send_director(self, body: str, *flags: str, recipient: str = "recipient") -> send.Result:
@@ -2968,6 +2968,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         urgent = self.batch_text(self.relayed[3])
         self.assertIn("Urgent report.", urgent)
         self.assertIn("Report kept before the urgent one.", urgent)
+
+        pause_lock = review_hold.pause_lock
+        for index, flags in enumerate(((), ("--key", "typed-during-lock", "--repeat-minutes", "15"))):
+            sent = at + timedelta(minutes=5 + 2 * index)
+            typed = sent + timedelta(seconds=1)
+            body = f"Report after input during the pause lock wait {index}."
+
+            @contextmanager
+            def type_during_lock(identity: staff.StaffId, **options: float) -> Generator[None]:
+                self.assertEqual(identity, row.id)
+                review_hold.record_user_prompt(key, typed.timestamp())
+                clock.return_value = typed
+                with pause_lock(identity, **options):
+                    yield
+
+            with (self.subTest(flags=flags), mock.patch.object(send, "now", return_value=sent) as clock,
+                  mock.patch.object(review_hold, "pause_lock", new=type_during_lock)):
+                previous = list(self.relayed)
+                self.assertEqual(self.send_producer(body, *flags).outcome, "kept")
+                self.assertEqual(self.relayed, previous)
+            self.release_producer_batch(typed + timedelta(minutes=1))
+            self.assertIn(body, self.batch_text(self.relayed[-1]))
 
     def test_urgent_and_script_messages_bypass_the_showrunner_group(self) -> None:
         _ = self.director_batch(showrunner=True)
@@ -5242,6 +5264,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("exit-before-batch-write", "batch relay stopped before the final socket write"),
             ("exit-after-batch-acceptance", "batch relay stopped after the recipient saved the receipt"),
             ("exit-before-batch-receipt", "batch relay stopped while the transcript write was pending"),
+            ("director-dead-ready", "the group owner died before starting the frame"),
+            ("director-prefix-deadline", "deadline passed"),
+            ("director-final-deadline", "deadline passed"),
         ):
             with self.subTest(fault=fault), socket.socket(socket.AF_UNIX) as listener:
                 self.check_keyed_relay_retry(fault, detail, listener)
@@ -5258,6 +5283,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         review_rejection = fault == "review-rejection-timeout"
         stopped = fault.startswith("exit-")
         delayed_receipt = fault == "exit-before-batch-receipt"
+        director_fault = fault.startswith("director-")
         batch_fault = delayed_receipt or fault in ("exit-before-batch-write", "exit-after-batch-acceptance")
         options = local_options(["--to", address, "--key", fault, "--timeout", "3",
                                  "--from", "fixture", "--summary", "Notice", "--text", f"Notice for {fault}"]
@@ -5311,6 +5337,18 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(approve_relay_call(command, target, STAND_IN, summary), 0)
                     client.sendall(wire[:-3] if fault in ("buffered-timeout", "exit", "command") else wire)
                     client.shutdown(socket.SHUT_WR)
+                if fault in ("director-prefix-deadline", "director-final-deadline"):
+                    self.assertEqual(client.recv(1), b"")
+                    peer.settimeout(3)
+                    prefix_only = fault == "director-prefix-deadline"
+                    expected = wire[:-2] if prefix_only else wire
+                    with peer.makefile("rb") as request:
+                        self.assertEqual(request.read(len(expected)), expected)
+                        peer.setblocking(False)
+                        self.assertIn(request.read(1), (None, b""))
+                    if not prefix_only:
+                        accepted.append(expected)
+                    return None, "", ""
                 if fault in ("", "confirmed-timeout", "forwarded-timeout", "review-rejection-timeout"):
                     peer.settimeout(3)
                     with peer.makefile("rb") as request:
@@ -5348,6 +5386,73 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
               mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture")):
+            if director_fault:
+                row = self.staff_rows[recipient]
+                self.staff_rows[recipient] = replace(row, kind="unit", unit_type=staff.UnitDetails("direct"))
+                sent = send.now()
+                body = f"Report for {fault}."
+                key = review_hold.BatchRecipientKey.director(recipient)
+                started = sessions.process_start(os.getpid())
+                assert started is not None
+                generation = review_hold.DirectorBatchGeneration(os.getpid(), started)
+                _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", sent.timestamp(), body),
+                    urgent=False, wait=review_hold.BatchWait.DIRECTOR, generation=generation)
+                release = partial(send.release_director_batch, recipient)
+                with (mock.patch.object(send, "now", return_value=sent + timedelta(minutes=20)),
+                      mock.patch.object(send, "run", side_effect=launch)):
+                    if fault == "director-dead-ready":
+                        stop_in_child(release, send, "mark_direct_relay_write", when="before")
+                        reservation = review_hold.reserved_batch(key)
+                        assert isinstance(reservation, review_hold.ReservedMessageBatch)
+                        pending, = send.pending_deliveries(send.read_key_states()[reservation.receipt]).values()
+                        assert "postmaster" in pending
+                        self.assertEqual(pending["postmaster"]["stage"], "direct-relay-ready")
+                    else:
+                        real_monotonic = time.monotonic
+                        elapsed = 0.0
+                        deadline = real_monotonic() + 3.0
+
+                        def monotonic() -> float:
+                            return real_monotonic() + elapsed
+
+                        def expire_during_frame(connection: socket.socket, data: bytes | bytearray, flags: int = 0) -> None:
+                            nonlocal elapsed
+                            sendall(connection, data, flags)
+                            if fault == "director-prefix-deadline" and data.startswith(b"{") and not data.endswith(b"\n"):
+                                elapsed = 4.0
+                            if fault == "director-final-deadline" and data == b"}\n":
+                                elapsed = 4.0
+                                raise TimeoutError("fixture timeout in the final write")
+
+                        with (mock.patch.object(time, "monotonic", new=monotonic),
+                              mock.patch.object(socket.socket, "sendall", new=expire_during_frame),
+                              mock.patch.object(send, "run", side_effect=partial(launch, fault=fault)),
+                              operation_deadline.within(deadline)):
+                            first = release()
+                        self.assertEqual(first.outcome, "failed", first.detail)
+                        self.assertIn(detail, first.detail)
+                        self.assertTrue(review_hold.has_producer_batch(key))
+                        reservation = review_hold.reserved_batch(key)
+                        assert isinstance(reservation, review_hold.ReservedMessageBatch)
+                        claims = send.pending_deliveries(send.read_key_states()[reservation.receipt])
+                        if fault == "director-final-deadline":
+                            pending, = claims.values()
+                            assert "postmaster" in pending
+                            self.assertEqual(pending["postmaster"]["stage"], "relay-unconfirmed")
+                        else:
+                            self.assertEqual(claims, {})
+                    self.assertEqual(send.read_queue(queue), [])
+                    if fault == "director-final-deadline":
+                        self.assertEqual(release().outcome, "pending")
+                    else:
+                        self.assertEqual(accepted, [])
+                        retried = release()
+                        self.assertEqual(retried.outcome, "sent", retried.detail)
+                        self.assertEqual(release().outcome, "skipped")
+                delivered, = accepted
+                self.assertEqual(delivered.count(body.encode()), 1)
+                self.assertEqual(send.read_queue(queue), [])
+                return
             if stopped:
                 with mock.patch.object(send, "run", side_effect=launch):
                     if batch_fault:

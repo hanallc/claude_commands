@@ -910,14 +910,7 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
                     place=herdr.HerdrPlace(client.session, str(panes[0]["pane_id"])),
                     terminal=str(panes[0].get("terminal_id", "")), client=client):
                 return False
-            end_after_stop = row.kind in ("unit", "showrunner")
-            if panes and end_after_stop:
-                # Check that the active restore record can be saved before signaling.
-                with pane_record.locked(client.session):
-                    entries = pane_record.read_strict(client.session)
-                    if str(panes[0]["pane_id"]) in entries:
-                        pane_record.save(client.session, entries)
-            elif panes:
+            if panes:
                 # End the restore entry before the signal, so no restore revives the stopped session.
                 pane_record.end(client.session, str(panes[0]["pane_id"]), str(row.current_session),
                                 record=staff.StaffSnapshot((row,)))
@@ -927,13 +920,6 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
         shared: StopReadArguments = {"codex": codex} if codex is not None else {}
         result = stop_resume.stop(str(row.current_session), deadline=deadline, **shared)
         if isinstance(result, (Stopped, NotRunning)):
-            if panes and end_after_stop:
-                try:
-                    pane_record.end(client.session, str(panes[0]["pane_id"]), str(row.current_session),
-                                    record=staff.StaffSnapshot((row,)))
-                except (OSError, ValueError) as error:
-                    _anomaly(row, error)
-                    return False
             return True
         _anomaly(row, result.reason if isinstance(result, StopFailed) else "session not found")
         return False

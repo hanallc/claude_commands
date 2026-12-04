@@ -49,7 +49,7 @@ class MainSyncTests(unittest.TestCase):
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "send.conf").write_text("# range: 0.001..\nmain_sync_repeat_minutes=17\nsession_batch_minutes=15\n")
+        _ = (config / "send.conf").write_text("# range: 0.001..\nmain_sync_repeat_minutes=17\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
         _ = write_config_fixture(config / "user_zone.conf")
         binaries = self.root / "bin"
         binaries.mkdir()
@@ -392,7 +392,7 @@ class MainSyncTests(unittest.TestCase):
               unittest.mock.patch.object(socket, "gethostname", return_value="fixture-host"),
               unittest.mock.patch.object(subprocess, "run") as send):
             for minutes in (17, 23):
-                _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\nsession_batch_minutes=15\n")
+                _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
                 self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
                 send.assert_called_with(
                     [sys.executable, str(session_send.SEND_SCRIPT), "--to", "natedev", "--from", "main-sync",

@@ -5580,18 +5580,19 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("terminal is unknown", errors.getvalue())
 
-    def test_director_stop_ends_the_restore_record_after_exit(self) -> None:
+    def test_director_stop_ends_the_restore_record_before_signaling(self) -> None:
         row = self.rows[0]
         identity = str(row.current_session)
         pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": identity}
-        pane_record.write("agents", self.retained_director().entry)
+        retained = self.retained_director().entry
+        pane_record.write("agents", retained)
         with (patch.object(pane_launch, "reference_panes", return_value=[pane]),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(pane_record, "end") as ended, redirect_stderr(io.StringIO())):
+              redirect_stderr(io.StringIO())):
             def stop(session: str, *, deadline: float) -> StopResult:
                 self.assertEqual(session, identity)
                 self.assertEqual(deadline, math.inf)
-                ended.assert_not_called()
+                self.assertTrue(pane_record.read("agents")["w1:p0"].get("ended"))
                 return result
 
             with patch.object(stop_resume, "stop", side_effect=stop) as stopped:
@@ -5600,14 +5601,16 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
                 stopped.assert_not_called()
-                ended.assert_not_called()
+                self.assertFalse(pane_record.read("agents")["w1:p0"].get("ended", False))
+                self.assertIn(identity, self.running)
                 self.assertIn("fixture restore write failure", errors.getvalue())
-                result = stop_resume.StopFailed(identity, "fixture signal refusal")
-                self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
-                ended.assert_not_called()
-                result = stop_resume.Stopped(identity, 123)
-                self.assertTrue(restart.stop_row(row, herdr.Herdr("agents")))
-        ended.assert_called_once()
+                for result, expected in ((stop_resume.StopFailed(identity, "fixture signal refusal"), False),
+                                         (stop_resume.Stopped(identity, 123), True)):
+                    with self.subTest(expected=expected):
+                        pane_record.write("agents", retained)
+                        stopped.reset_mock()
+                        self.assertEqual(restart.stop_row(row, herdr.Herdr("agents")), expected)
+                        stopped.assert_called_once()
 
     def test_restart_all_skips_a_stop_when_the_pane_runs_another_conversation(self) -> None:
         with (patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
