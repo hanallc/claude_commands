@@ -3645,6 +3645,10 @@ The handoff hides each filed reply in the card body and log.
 Review keeps separate decisions and unread replies that remain in Review.
 Old links to a filed Review answer open its Studio item.
 Use **Answer question** on a Studio item to answer an open staff question.
+If **Your words** is blank, **Answer** sends the selected choice.
+The Undo toast shows **Saving.** while the Question card waits for the save.
+If the server refuses the save, the card shows **Not saved: <reason>**.
+The card keeps the notice, the words, and the selected choice when it reloads in the same Studio view.
 
 ### Mockups page
 
