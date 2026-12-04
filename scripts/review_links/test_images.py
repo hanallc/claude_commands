@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -180,11 +181,13 @@ class ChangeImageTests(ImagesFixture):
 
     def test_output_registers_a_dark_terminal_image_with_a_private_profile(self) -> None:
         output = self.temporary / "output.txt"
-        _ = output.write_text("$ verify\nAll <checks> passed & ready\n")
+        content = b"$ verify\r\nAll <checks> passed & ready\r"
+        _ = output.write_bytes(content)
 
         def chrome(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             page = Path(arguments[-1].removeprefix("file://"))
             self.assertIn("All &lt;checks&gt; passed &amp; ready", page.read_text())
+            self.assertIn(b"$ verify\nAll &lt;checks&gt; passed &amp; ready\n", page.read_bytes())
             self.assertIn("background:#161b22", page.read_text())
             profile = next(value.split("=", 1)[1] for value in arguments if value.startswith("--user-data-dir="))
             self.assertTrue(Path(profile).is_relative_to(page.parent))
@@ -202,6 +205,21 @@ class ChangeImageTests(ImagesFixture):
         self.assertTrue(image_store.change_image(self.root, identity))
         arguments = cast(list[str], run.call_args.args[0])
         self.assertFalse(Path(arguments[-1].removeprefix("file://")).parent.exists())
+
+        pipe = self.temporary / "output.pipe"
+        os.mkfifo(pipe)
+        writer = [sys.executable, "-c", "from pathlib import Path; import sys; "
+                  + "Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))", str(pipe), content.hex()]
+        with subprocess.Popen(writer) as process:
+            try:
+                with patch("scripts.review_links.image_store.run_process_group", side_effect=chrome):
+                    captured = image_store.register_output(pipe)
+                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, 0)
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+        self.assertTrue(image_store.change_image(self.root, captured))
 
     def test_output_sizes_wrapped_lines_with_a_minimum_height_and_a_cap(self) -> None:
         output = self.temporary / "wrapped.txt"
@@ -1089,15 +1107,16 @@ class ImagesTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), record["id"])
         return urlencode({"image": record["id"], "token": token, "feedback": feedback, "action": action})
 
-    def test_only_feedback_requests_a_new_picture(self) -> None:
-        for action, first, feedback, lines in (
-                ("approved", "your image is approved.", "", ()),
-                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",)),
+    def test_feedback_requests_a_new_picture_and_approved_words_bring_the_change_line(self) -> None:
+        for action, first, feedback, lines, request in (
+                ("approved", "your image is approved.", "", (), ()),
+                ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",),
+                 (change_page.PICTURE_CHANGE_LINE,)),
                 ("feedback", "your image is not approved. The feedback follows.", "  The counts are wrong. ",
-                 ("Feedback: The counts are wrong.",))):
+                 ("Feedback: The counts are wrong.",),
+                 ("Show the user a new picture unless the feedback asks you to skip it.",))):
             with self.subTest(action=action, feedback=feedback):
                 self.sent.clear()
-                request = ("Show the user a new picture unless the feedback asks you to skip it.",) if action == "feedback" else ()
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
@@ -1785,8 +1804,13 @@ class ImageQuestionTests(ImagesFixture):
         assert self.owner is not None
         self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
-        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n", self.sent[0][2])
+        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n"
+                      + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
         self.assertIn(f"--id {record['id']} --question Q1 --text", self.sent[0][2])
+        saved = change_page.image_question_target(folder / image_store.RECORD, stored).saved(questions[0])
+        self.assertTrue(saved.matches_message(self.sent[0][2]))
+        # A question saved before the change line still matches its delivery.
+        self.assertTrue(saved.matches_message(self.sent[0][2].replace(f"\n{change_page.PICTURE_CHANGE_LINE}", "")))
         # An unrelated feedback mark must not prevent the answer from returning.
         stored['feedback_at'] = datetime.now(UTC).isoformat()
         image_store.write_record(folder, stored)
