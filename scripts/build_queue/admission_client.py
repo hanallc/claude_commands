@@ -854,11 +854,18 @@ def replaced_line(reason: str, unit: str) -> str | None:
     return None
 
 
+_PLACEMENT_REFUSAL_NOTICES: ContextVar[list[str]] = ContextVar("placement_refusal_notices")
+
+
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
     # The client of a replaced or withdrawn run knows its unit, so it shows that line itself.
     if reason not in (REPLACED_REASON, WITHDRAWN_REASON):
         text = f"memory admission check failed ({reason}); step refused" if checker else reason
-        print(text, file=sys.stderr)
+        notices = _PLACEMENT_REFUSAL_NOTICES.get(None)
+        if notices is None:
+            print(text, file=sys.stderr)
+        else:
+            notices.append(text)
     return wire.Refused(reason)
 
 
@@ -1877,6 +1884,19 @@ class WaitOutput:
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
 
+    @contextmanager
+    def placement_wait(self) -> Generator[None]:
+        """Close the status line before a placement wait reports its result."""
+        notices: list[str] = []
+        token = _PLACEMENT_REFUSAL_NOTICES.set(notices)
+        try:
+            yield
+        finally:
+            _PLACEMENT_REFUSAL_NOTICES.reset(token)
+            self.end_status()
+            for notice in notices:
+                print(notice, file=sys.stderr)
+
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
             if retry.target not in self.announced_retries:
@@ -2444,64 +2464,66 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
         report_refusal = not args.pinned_refusals
-        if already_queued:
-            _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                    unit=identity.unit, report_refusal=report_refusal)
-        while True:
-            answer = request_placement(request, report_refusal=report_refusal)
-            output.placement_notices(answer, placement_events=args.wait_events)
-            if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+        with output.placement_wait():
+            if already_queued:
                 _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
                                         unit=identity.unit, report_refusal=report_refusal)
+            while True:
                 answer = request_placement(request, report_refusal=report_refusal)
+                if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+                    output.placement_notices(answer, placement_events=args.wait_events)
+                    _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
+                                            unit=identity.unit, report_refusal=report_refusal)
+                    answer = request_placement(request, report_refusal=report_refusal)
+                if not isinstance(answer, wire.PlacementWait):
+                    break
                 output.placement_notices(answer, placement_events=args.wait_events)
-            if not isinstance(answer, wire.PlacementWait):
-                break
-            if _leave_queue():
-                _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
-                    "the caller left before placement"), unit=identity.unit)
-                finished_elapsed = output.elapsed_seconds()
-                raise _QueueLeft()
-            # The first pass only lets a free remote target take the step; it is no memory wait.
-            token_check = (isinstance(prerequisite, placement.TokenRequired)
-                           and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
-            if isinstance(answer.wait, wire.Wait) and not token_check:
-                output(answer.wait, since=answer.since)
-                last_wait = answer.wait
-            elif isinstance(answer.wait, wire.PlacementResourceWait):
-                output.resource_wait(answer.wait)
-                last_wait = answer.wait
-            sampled_at = CLOCK.monotonic()
-            if last_wait is not None:
-                notice = PlacementWaitNotice(output.started, output.last_reasons,
-                    output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                    sampled_at=sampled_at, episode=episode)
-                write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
-            if isinstance(answer.wait, wire.Wait):
-                cause = answer.wait.reason
-                if isinstance(cause, records.HeadAdmissionStatus):
-                    cause = cause.cause
-                if isinstance(cause, records.EstimateExpired):
-                    local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
-                    request = replace(request, profile=local.profile,
-                        local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at,
-                            memory_kill_retry=args.memory_kill_retry))
-                    continue
-            if args.once:
-                output.end_status()
-                if answer.eligibility:
-                    write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
-                                      new_file_mode=0o600)
-                keep_wait = True
-                if not args.wait_events:
-                    print(wire.encode_reply(answer), end="")
-                finished_elapsed = output.elapsed_seconds(at=sampled_at)
-                return 78
-            CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+                if _leave_queue():
+                    _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
+                        "the caller left before placement"), unit=identity.unit)
+                    finished_elapsed = output.elapsed_seconds()
+                    raise _QueueLeft()
+                # The first pass only lets a free remote target take the step; it is no memory wait.
+                token_check = (isinstance(prerequisite, placement.TokenRequired)
+                               and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
+                if isinstance(answer.wait, wire.Wait) and not token_check:
+                    output(answer.wait, since=answer.since)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                    last_wait = answer.wait
+                sampled_at = CLOCK.monotonic()
+                if last_wait is not None:
+                    notice = PlacementWaitNotice(output.started, output.last_reasons,
+                        output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
+                        sampled_at=sampled_at, episode=episode)
+                    write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
+                if isinstance(answer.wait, wire.Wait):
+                    cause = answer.wait.reason
+                    if isinstance(cause, records.HeadAdmissionStatus):
+                        cause = cause.cause
+                    if isinstance(cause, records.EstimateExpired):
+                        local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
+                        request = replace(request, profile=local.profile,
+                            local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
+                                local.test_width, local.fresh_test, local.token_back_at,
+                                memory_kill_retry=args.memory_kill_retry))
+                        continue
+                if args.once:
+                    if answer.eligibility:
+                        write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
+                                          new_file_mode=0o600)
+                    keep_wait = True
+                    finished_elapsed = output.elapsed_seconds(at=sampled_at)
+                    break
+                CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, wire.PlacementWait):
+            if not args.wait_events:
+                print(wire.encode_reply(answer), end="")
+            return 78
+        output.placement_notices(answer, placement_events=args.wait_events)
         finished_elapsed = output.elapsed_seconds()
         if isinstance(answer, wire.DispatchStatus):
-            output.end_status()
             reason = answer.state.reason if isinstance(answer.state, placement.ClosedAssignment) else answer.reason
             if args.pinned_refusals:
                 pinned_refusal_reported = True
@@ -2525,7 +2547,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
     finally:
-        output.end_status()
         if not keep_wait:
             if output.held:
                 output.on_event("done")

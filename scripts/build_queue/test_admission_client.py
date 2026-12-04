@@ -105,6 +105,33 @@ class ClientTests(unittest.TestCase):
                 output.finished(left=left)
                 self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy\n")
 
+    def test_placement_refusal_starts_on_a_new_terminal_line(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            refusal = wire.Refused("placement refused by the fixture")
+            transport = self.use_transport(fixture, Exchange(reply_bytes(busy)), Exchange(reply_bytes(refusal)))
+            arguments = ["place-step", "--pid", str(request.owner.pid), "--episode", request.episode,
+                "--since", str(request.since), "--repo-root", str(fixture.root),
+                "--assignment-file", str(fixture.root / "assignment.json"), "--", "cargo", "nextest", "run"]
+            with (mock.patch.object(client, "placement_constraint_builder",
+                                    return_value=mock.Mock(return_value=request.constraints)),
+                  mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                      request.profile, step_estimator.ReusableEstimate())),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertEqual(client.main(arguments), 2)
+            self.assertEqual(len(transport.requests), 2)
+            self.assertEqual(terminal.getvalue().split("\n"), [
+                "\r\x1b[Kwaiting for mac: busy",
+                refusal.reason,
+                f"admission service unavailable: {refusal.reason}; step refused",
+                "",
+            ])
+
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
         for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):
