@@ -296,6 +296,35 @@ class MoveRegistryTests(unittest.TestCase):
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
+    def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
+        request_id = "a" * 32
+        retry = moves.SavedMoveRequestKey("b" * 32, "group:showrunners", False)
+        owner = moves.ClaimOwner(123, "parent")
+        child = moves.ClaimOwner(456, "child")
+        saved = moves.latest_request_path(self.identity)
+        queue = saved.parent.with_name("hand-move-queues") / saved.name
+
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, owner, retry=retry), retry)
+        self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [owner.pid, owner.start]})
+        self.assertTrue(moves.set_claim_owner(self.identity, request_id, child))
+        self.assertEqual(cast(object, json.loads(queue.read_text())), {request_id: [child.pid, child.start]})
+        self.assertEqual(moves.queue_hand_move(self.identity, request_id, child), retry)
+
+        moves.end_hand_move(self.identity, request_id)
+        self.assertIsInstance(moves.queue_hand_move(self.identity, request_id, owner), moves.NoSavedMoveRetry)
+
+    def test_invalid_retry_metadata_does_not_block_a_new_hand_move(self) -> None:
+        request_id = "a" * 32
+        saved = moves.latest_request_path(self.identity)
+        retries = saved.parent.with_name("hand-move-retries") / saved.name
+        retries.parent.mkdir(parents=True)
+        _ = retries.write_text("null")
+
+        _ = moves.queue_hand_move(self.identity, request_id, moves.ClaimOwner(123, "parent"))
+
+        self.assertTrue(moves.hand_move_is_queued(self.identity, request_id))
+        self.assertFalse(retries.exists())
+
     def test_an_unreadable_other_record_cannot_hide_a_live_session(self) -> None:
         other = self.directory / "123.json"
         target = self.register(456, self.identity)
