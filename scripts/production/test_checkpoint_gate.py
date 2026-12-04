@@ -135,15 +135,14 @@ class CheckpointGateTests(unittest.TestCase):
             ]) as run:
                 result = checkpoint_gate.run_test_steps(production, [step], frozenset(), frozenset({"known_flake"}),
                                                         log, merge_head="merged-tip")
-            options = {"cwd": folder, "capture_output": True, "text": True, "check": False, "pass_fds": (),
-                       "env": {**os.environ, gate.CHECKPOINT_GATE_ENV: "1"}}
+            options = {"cwd": folder, "capture_output": True, "text": True, "check": False, "pass_fds": ()}
             self.assertEqual(run.call_args_list, [mock.call(expected, **options), mock.call(retry, **options)])
             self.assertEqual(result, "merge test 1")
             self.assertIn("merge_test_1_EXIT=1", log.read_text())
             self.assertIn("merge_test_1_RERUN_EXIT=0", log.read_text())
             self.assertIn("known flaky tests known_flake", production.log.read_text())
 
-    def test_checkpoint_steps_pass_the_main_run_marker_to_the_gate(self) -> None:
+    def test_checkpoint_steps_inherit_the_main_run_marker(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         production = ProductionDocument(folder / "production.md", "fixture", "main", folder,
                                         folder / "production.log", ZoneInfo("UTC"))
@@ -155,13 +154,16 @@ class CheckpointGateTests(unittest.TestCase):
             with (self.subTest(targets=targets), mock.patch.dict(os.environ), redirect_stdout(io.StringIO()),
                   mock.patch.object(checkpoint_gate, "checkpoint_gate_targets", return_value=targets),
                   mock.patch.object(checkpoint_gate, "gate_step_command", return_value=list(command))):
-                _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
                 log = folder / "gate.log"
+                _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
+                _ = log.write_text("")
+                _ = checkpoint_gate.run_checkpoint_test_steps(production, (), (command,), frozenset(), frozenset(), log)
+                self.assertEqual(log.read_text(), "absent\nmerge_test_1_EXIT=0\n")
+
+                os.environ[gate.CHECKPOINT_GATE_ENV] = "1"
                 _ = log.write_text("")
                 _ = checkpoint_gate.run_checkpoint_test_steps(production, (), (command,), frozenset(), frozenset(), log)
                 self.assertEqual(log.read_text(), "1\nmerge_test_1_EXIT=0\n")
-                other = checkpoint_gate.run_test_command(list(command), folder)
-                self.assertEqual(other.stdout, "absent\n")
 
     def test_named_gate_uses_a_supervisor_with_the_gate_command(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as lease:
@@ -538,9 +540,16 @@ class BatchProbeTests(GateSuitesFixture):
         batch = self.make_probe_batch(checkpoint_gate.RedStep(step, frozenset({module})), pinned_main)
 
         with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
+            _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
             result, = merge_checkpoint.run_batch_probes(batch, ("",))
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            records = list((gate.gate_state_dir() / "main-red").glob("*.json"))
+            directory = gate.gate_state_dir() / "main-red"
+            self.assertFalse(directory.exists(), result.stdout + result.stderr)
+
+            os.environ[gate.CHECKPOINT_GATE_ENV] = "1"
+            result, = merge_checkpoint.run_batch_probes(batch, ("",))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            records = list(directory.glob("*.json"))
             self.assertEqual(len(records), 1, result.stdout + result.stderr)
             red = gate.read_main_red(records[0])
             self.assertEqual((red.commit, red.module), (pinned_main, module))

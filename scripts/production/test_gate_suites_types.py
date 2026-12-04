@@ -1175,9 +1175,10 @@ class MainRedTests(unittest.TestCase):
 
     def test_tests_only_on_main_counts_only_when_the_checkpoint_marks_it(self) -> None:
         commit = self.commit("fast-track(fixes): add the send test", main=True)
-        args = gate.GateArguments(repo=str(self.repo), tests_only=True)
+        argv = ["--tests-only", "--repo", str(self.repo)]
         caller = admission_records.QueueCaller("", "fixture", "")
         with (mock.patch.dict(os.environ), redirect_stdout(io.StringIO()),
+              mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
               mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
               mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
@@ -1185,12 +1186,12 @@ class MainRedTests(unittest.TestCase):
               mock.patch.object(gate, "run_gate_suites", return_value=self.module_run(1)),
               mock.patch.object(showrunners, "tell", return_value="told builds") as notice):
             _ = os.environ.pop(gate.CHECKPOINT_GATE_ENV, None)
-            self.assertEqual(gate.run_gate_command(args, "natedev"), 1)
+            self.assertEqual(gate.main(argv), 1)
             notice.assert_not_called()
             self.assertFalse((self.root / "state/main-red").exists())
 
             os.environ[gate.CHECKPOINT_GATE_ENV] = "1"
-            self.assertEqual(gate.run_gate_command(args, "natedev"), 1)
+            self.assertEqual(gate.main(argv), 1)
             notice.assert_called_once()
             self.assertEqual(gate.read_main_red(self.saved()).commit, commit)
 

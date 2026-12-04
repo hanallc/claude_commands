@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from scripts.copies import copies
 
 from scripts.production.checkpoint_gate import (
-    Stop, checkpoint_gate_targets, complete_gate, read_record, record_lock,
+    CHECKPOINT_GATE_ENV, Stop, checkpoint_gate_targets, complete_gate, read_record, record_lock,
     run_checkpoint_test_steps, save_record, test_steps,
 )
 from scripts.production.production_doc import ProductionDocument
@@ -71,6 +71,7 @@ def run_gate(path: Path) -> int:
 
 
 def main() -> int:
+    os.environ[CHECKPOINT_GATE_ENV] = "1"
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--record", required=True, type=Path)
     args = parser.parse_args()

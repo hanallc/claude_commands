@@ -180,6 +180,11 @@ os.execvp(sys.argv[1], sys.argv[1:])
 """
 
 
+class MainRedRunKind(Enum):
+    MAIN = auto()
+    OTHER = auto()
+
+
 @dataclass
 class GateArguments(argparse.Namespace):
     """Typed command-line boundary; merge fields are validated before use."""
@@ -217,6 +222,7 @@ class GateArguments(argparse.Namespace):
     # The box type and region that one AWS run takes (List 931); empty keeps the normal ranking.
     box_type_pin: str = ""
     region_pin: str = ""
+    main_red_run_kind: MainRedRunKind = MainRedRunKind.OTHER
 
 
 class NightlyRunState(Enum):
@@ -4004,15 +4010,6 @@ def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
     print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
 
 
-class MainRedRunKind(Enum):
-    MAIN = auto()
-    OTHER = auto()
-
-
-def _take_main_red_run_kind() -> MainRedRunKind:
-    return MainRedRunKind.MAIN if os.environ.pop(CHECKPOINT_GATE_ENV, "") == "1" else MainRedRunKind.OTHER
-
-
 def record_main_red(repo: Path, run: GateRun, *, kind: MainRedRunKind, owner_told: bool = False) -> None:
     """Record a finished nightly or checkpoint gate result for main.
 
@@ -5211,8 +5208,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
                       time_limit=gate_record.NoGateTimeLimit("named modules"))
 
 
-def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget, *,
-                   kind: MainRedRunKind = MainRedRunKind.OTHER) -> int:
+def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
     try:
         repo = Path(args.repo).expanduser().resolve()
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
@@ -5230,7 +5226,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget, *,
                                      pin=gate_pin(args.box_type_pin, args.region_pin))
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
-            record_main_red(repo, result, kind=kind)
+            record_main_red(repo, result, kind=args.main_red_run_kind)
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise
@@ -5395,7 +5391,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    kind = _take_main_red_run_kind()
+    kind = MainRedRunKind.MAIN if os.environ.pop(CHECKPOINT_GATE_ENV, "") == "1" else MainRedRunKind.OTHER
     from scripts.build_queue import first_step
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = copies.take_prepared_gate_handoff()
@@ -5410,6 +5406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
     parser = argparse.ArgumentParser(allow_abbrev=False)
     args = parse_gate_arguments(arguments, parser, repo_default=str(Path.cwd()))
+    args.main_red_run_kind = kind
     args.command = ("gate.py", *arguments)
     args.gate_job = gate_job_for_command(args.command)
     args.prepared_copy = bool(handed_off and prepared and Path(prepared) == Path(args.repo).expanduser().resolve())
@@ -5450,7 +5447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     target = "natedev"
             checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
             with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
-                return run_gate_command(args, target, kind=kind)
+                return run_gate_command(args, target)
     except GatePlacementIncomplete as error:
         print(error, file=sys.stderr, flush=True)
         return error.status
@@ -5489,9 +5486,7 @@ def _affected_gate_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
             _gate_stop_records.reset(token)
 
 
-def run_gate_command(args: GateArguments, target: GateTarget, *, kind: MainRedRunKind | None = None) -> int:
-    if kind is None:
-        kind = _take_main_red_run_kind()
+def run_gate_command(args: GateArguments, target: GateTarget) -> int:
     if args.affected or args.tests_only:
         source = Path(args.repo).expanduser().resolve()
         check_named_modules(source, args.modules)
@@ -5499,7 +5494,7 @@ def run_gate_command(args: GateArguments, target: GateTarget, *, kind: MainRedRu
         outer_run = _affected_gate_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
         with gate_cleanup_scope(outer_run) as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
-            return run_tests_only(args, mode, assigned, kind=kind)
+            return run_tests_only(args, mode, assigned)
     try:
         if args.nightly:
             if args.nightly_copy_commit is None:

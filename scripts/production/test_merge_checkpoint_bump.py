@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
 
-from scripts.production import merge_checkpoint
+from scripts.production import bump_gate, checkpoint_gate, merge_checkpoint
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
@@ -26,6 +28,23 @@ def setUpModule() -> None:
 
 class InterruptedBeforePush(BaseException):
     """Keep the real unpushed merge on disk, as a stopped command would."""
+
+
+class BumpEntryTests(unittest.TestCase):
+    def test_bump_entry_sets_the_marker_for_its_child(self) -> None:
+        marker = checkpoint_gate.CHECKPOINT_GATE_ENV
+        command = [sys.executable, "-c", f"import os; print(os.getenv({marker!r}, 'absent'))"]
+
+        def run(_record: Path) -> int:
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "1\n")
+            return 0
+
+        with (mock.patch.dict(os.environ), mock.patch.object(sys, "argv", ["bump_gate.py", "--record", "fixture.json"]),
+              mock.patch.object(bump_gate, "run_gate", side_effect=run) as gate):
+            _ = os.environ.pop(marker, None)
+            self.assertEqual(bump_gate.main(), 0)
+            gate.assert_called_once_with(Path("fixture.json"))
 
 
 @final

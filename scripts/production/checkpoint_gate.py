@@ -271,32 +271,10 @@ def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subproce
                  for launch, child, (stdout, stderr) in zip(launches, children, outputs, strict=True))
 
 
-class _GateLaunchOptions(TypedDict, total=False):
-    env: dict[str, str]
-
-
-_checkpoint_test_run: ContextVar[bool] = ContextVar("checkpoint_test_run", default=False)
-
-
-@contextmanager
-def _checkpoint_tests() -> Generator[None]:
-    token = _checkpoint_test_run.set(True)
-    try:
-        yield
-    finally:
-        _checkpoint_test_run.reset(token)
-
-
-def checkpoint_gate_environment() -> dict[str, str]:
-    """Mark a checkpoint gate that can record a result for main."""
-    return {**os.environ, CHECKPOINT_GATE_ENV: "1"}
-
-
-def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...], *,
-                          env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
     """Interrupt the supervisor so it can stop and reap its gate."""
     with subprocess.Popen(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, pass_fds=locks, env=env) as child:
+                          text=True, pass_fds=locks) as child:
         try:
             stdout, stderr = child.communicate()
         except BaseException:
@@ -334,8 +312,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
-    gate_command = is_gate_command(command)
-    use_copy = bool(merge_head) and gate_command
+    use_copy = bool(merge_head) and is_gate_command(command)
     targets = () if use_copy else checkpoint_gate_targets(command, folder)
     if use_copy:
         submitted = [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
@@ -343,13 +320,10 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      *gate_copy_command(command[start:])]
     elif targets:
         submitted = gate_step_command(command, folder, locks)
-    options: _GateLaunchOptions = {}
-    if gate_command and _checkpoint_test_run.get():
-        options["env"] = checkpoint_gate_environment()
     try:
         if targets:
-            return run_gate_step_command(submitted, folder, locks, **options)
-        return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks, **options)
+            return run_gate_step_command(submitted, folder, locks)
+        return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:
             raise
@@ -596,7 +570,6 @@ def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merg
         yield step, run_logged_step(step, log, merge_head=merge_head)
 
 
-@_checkpoint_tests()
 def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTestStep], flakes: frozenset[str],
                    flaky_tests: frozenset[str], log: Path, *, retry_failed_steps: bool = True,
                    merge_head: str = "") -> str:

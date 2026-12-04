@@ -39,6 +39,15 @@ class GateEntryTests(unittest.TestCase):
             self.assertEqual(gate.main(["--nightly", "--merge-branch", "main", "--production", "fixture"]), 0)
             start.assert_called_once()
 
+    def test_gate_dispatcher_leaves_the_checkpoint_marker_for_main(self) -> None:
+        args = gate.GateArguments(tests_only=True)
+        with (mock.patch.dict(os.environ, {gate.CHECKPOINT_GATE_ENV: "1"}),
+              mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
+              mock.patch.object(gate, "run_tests_only", return_value=0) as run):
+            self.assertEqual(gate.run_gate_command(args, "natedev"), 0)
+            self.assertEqual(os.environ.get(gate.CHECKPOINT_GATE_ENV), "1")
+            run.assert_called_once_with(args, gate.SuiteMode.GATE, "natedev")
+
 
 @final
 class NightlyHerdrNoticeTests(unittest.TestCase):
