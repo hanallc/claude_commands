@@ -936,7 +936,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.assertEqual(linked_rows(parsed), [
             ('#210 Close this check', 'Closed', '—'), ('#406 not found', '', '—'),
             ('#413 Check <this> & that', 'Working', FIXTURE_DATE),
-            ('#414 Check the dependency', 'WorkingBlocked', FIXTURE_DATE),
+            ('#414 Check the dependency', 'Blocked', FIXTURE_DATE),
             ('#464 Ask for a decision', 'WorkingNeeds me', FIXTURE_DATE),
             ('#467 Publish the result', 'Delivered✓ on main', '—'),
         ])
@@ -1601,7 +1601,9 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
  check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
  choose('after');
- await wait(()=>detail().querySelector('[data-sequence]') && state()==='Working' && mark()==='Blocked' && !order().disabled);
+ await wait(()=>detail().querySelector('[data-sequence]') && state()==='Blocked' && !order().disabled);
+ check(row().dataset.state==='Working' && !row().querySelector('.list-state.state-working'),
+  'The Blocked row keeps Working as its saved state and omits its state pill.');
  check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
        order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
  check(row().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
@@ -5575,7 +5577,8 @@ document.body.append(result);
     def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
         working = self.add("Working with a time", number=1)
         _ = self.add("Waits for one item", the_list.ItemState.NEW, number=2)
-        blocked = self.add("Waits for two items", marks=frozenset({the_list.ItemMark.BLOCKED}), number=3)
+        blocked = self.add("Waits for two items", marks=frozenset({the_list.ItemMark.BLOCKED}), number=3,
+                           next_check=NOW - timedelta(hours=1))
         _ = the_list.update(MORTY.id, blocked.id, {"blocked_by": (
             the_list.ItemDependency(1, "Item 1 is delivered."),
             the_list.ItemDependency(2, "Item 2 is delivered."))}, source="morty")
@@ -5596,7 +5599,11 @@ document.body.append(result);
         self.assertNotIn('>—</span>', cell(row(page, working.number), "ETA"))
         self.assertIn('<span class="list-eta-text">—</span>', cell(row(page, 2), "ETA"))
         note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
-        self.assertIn(note, cell(row(page, 3), "State"))
+        blocked_state = cell(row(page, 3), "State")
+        self.assertIn('data-item-mark>Blocked</span>', blocked_state)
+        self.assertNotIn('state-working', blocked_state)
+        self.assertIn(note, blocked_state)
+        self.assertIn('<small data-list-check><span class="warning">Check overdue ', blocked_state)
         self.assertNotIn('data-state-note', cell(row(page, 2), "State"))
         self.assertIn('<small class="list-state-note state-needs-me" data-state-note="Needs me">'
                       + 'You: Name the tags &lt;you&gt; want</small>', cell(row(page, 5), "State"))
@@ -6339,20 +6346,21 @@ entries.forEach(([name,shown,counted],index)=>{
   name+' counts and shows its items.');
 });
 const row=number=>document.querySelector('[data-number="'+number+'"]');
+const pills=number=>[...row(number).querySelectorAll('.list-row [data-label="State"] .list-state')]
+ .map(pill=>pill.textContent).join();
 chip('all').click();
-for(const [number,mark] of [[3,'Blocked'],[4,'Needs me'],[20,'New answer']]){
- const state=row(number).querySelector('.list-state');
- check(state?.textContent==='Working' && state.nextElementSibling?.textContent===mark,
-       mark+' shows beside the Working state.');
-}
+check(row(3).dataset.state==='Working' && pills(3)==='Blocked',
+ 'The row shows Blocked and keeps Working as its saved state.');
+check(pills(4)==='Working,Needs me','Needs me shows beside the Working state.');
+check(row(20).dataset.state==='Working' && pills(20)==='New answer,Blocked',
+ 'The answered row keeps Working as its saved state and shows New answer and Blocked.');
 const expand=number=>row(number).querySelector('.list-toggle').click();
 const detail=number=>(recordIsOpen(row(number)) ? recordDetails(row(number)) : null);
 const paused=row(7);
-const pills=()=>[...paused.querySelectorAll('.list-row [data-label="State"] .list-state')].map(pill=>pill.textContent).join();
-check(pills()==='Paused','The paused row shows one Paused pill.');
+check(paused.dataset.state==='Working' && pills(7)==='Paused','The paused row shows one Paused pill.');
 chip('paused').click();
 expand(7);
-check(!paused.hidden && detail(7) && pills()==='Paused','The open item shows one Paused pill.');
+check(!paused.hidden && detail(7) && pills(7)==='Paused','The open item shows one Paused pill.');
 chip('delivered').click();
 expand(17);
 check(!row(17).hidden && detail(17)?.querySelector('[data-waiting-note]')?.textContent==='dwight will answer.',
@@ -8413,6 +8421,33 @@ window.fetch=async(_path,options={})=>{
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_unpark_places_the_overdue_check_after_the_wait(self) -> None:
+        item = self.add("Wait for the guard", number=1, next_check=NOW - timedelta(hours=1))
+        guard = self.add("Run the guard", number=2)
+        _ = the_list.update(MORTY.id, item.id, {
+            "marks": frozenset({the_list.ItemMark.BLOCKED}),
+            "blocked_by": (the_list.ItemDependency(guard.number, "The guard passes."),),
+        }, source="morty")
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        _ = the_list.unpark(MORTY.id, item.id, source="nate")
+        saved = json.dumps({**list_page.saved_action_state(MORTY.id, item.id), "unpark_outcome": "cleared"})
+        steps = r'''
+ show('parked');
+ const box=row.querySelector('.list-row [data-label="State"]');
+ check(!box.querySelector('[data-list-check]'),'The parked row omits the check.');
+ submit('unpark');
+ finishPost(SAVED_UNPARK);
+ await flush();
+ show('all');
+ const wait=box.querySelector('[data-state-note="Blocked"]'),checkLine=box.querySelector('[data-list-check]');
+ check(wait?.textContent==='Waits for item 2' && checkLine?.textContent.startsWith('Check overdue ') &&
+       wait.nextElementSibling===checkLine,'Unpark places the overdue check after the wait line.');
+'''
+        self.browser_action_sequence(steps.replace("SAVED_UNPARK", saved), reduced_motion=True,
+                                     add_item=False, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unpark_controls_layout_and_focus(self) -> None:
         parked = self.add("Parked item", number=1, next_check=NOW + timedelta(hours=1))
         unparked = self.add("Unparked item", number=2)
@@ -9068,8 +9103,7 @@ window.fetch=async(_path,options={})=>{
  const current=document.querySelector('[data-number="1"]'),words=recordDetails(current).querySelector('[name="words"]');
  check(current===row && recordIsOpen(row) && pageReads===1,'The refresh keeps the open row node and keeps it open.');
  check(row.querySelector('.list-row')!==summary && row.querySelector('strong').textContent==='Updated title' &&
-  row.querySelector('.list-state').textContent==='Working' &&
-  row.querySelector('.list-state').nextElementSibling?.textContent==='Blocked',
+  [...row.querySelectorAll('.list-row .list-state')].map(pill=>pill.textContent).join()==='Blocked',
   'The open row shows the new summary and mark.');
  check(row.dataset.state==='Working' && row.dataset.detailRevision!==revision,'The open row takes the new data attributes.');
  check(recordDetails(row).textContent.includes('The refreshed status.'),'The open row shows the new detail.');

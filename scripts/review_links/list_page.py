@@ -179,6 +179,7 @@ CHIP_BY_MARK = {
     the_list.ItemMark.PAUSED: ListChip.PAUSED,
 }
 PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
+STATE_PILL_HIDING_MARKS = (the_list.ItemMark.BLOCKED, the_list.ItemMark.PAUSED)
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -801,15 +802,15 @@ def state_badge(state: the_list.ItemState) -> str:
 
 
 def item_state_badges(item: the_list.ListItem, chip: ListChip | None = None) -> str:
-    """Show the primary state and the other marks of the item."""
+    """Show the marks and omit the state pill for a Blocked or Paused item."""
     primary = primary_mark(item.state, item.marks)
+    pills: list[str] = []
     if primary is not None:
-        badge = f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>'
+        pills.append(f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>')
     elif not item.marks and chip is not None and chip in QUESTION_PILLS:
-        badge = f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
-    else:
-        badge = state_badge(item.state)
-    pills = [badge]
+        pills.append(f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>')
+    elif item.marks.isdisjoint(STATE_PILL_HIDING_MARKS):
+        pills.append(state_badge(item.state))
     for mark in the_list.ordered_marks(item.marks):
         if mark is primary:
             continue
@@ -5970,6 +5971,7 @@ const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
 const markTones=''' + json.dumps(MARK_TONES) + r''';
 const primaryMarkByState=''' + json.dumps(PRIMARY_MARK_BY_STATE) + r''';
+const statePillHidingMarks=''' + json.dumps(STATE_PILL_HIDING_MARKS) + r''';
 function primaryMark(state,marks){
  const mark=primaryMarkByState[state];
  return marks.includes(mark) ? mark : undefined;
@@ -6832,14 +6834,16 @@ function showListState(item,value,marks=item.dataset.marks){
  item.dataset.state=value;
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
- const badge=item.querySelector('.list-row .list-state');
+ const cell=item.querySelector('.list-row [data-label="State"]');
  const savedMarks=itemMarks(item.dataset);
  const primary=primaryMark(value,savedMarks);
- badge.textContent=primary ?? value;
- badge.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
- const cell=badge.closest('[data-label="State"]');
- cell?.querySelectorAll('[data-item-mark]').forEach(pill=>pill.remove());
- let previous=badge;
+ const pills=document.createDocumentFragment();
+ if(primary || !statePillHidingMarks.some(mark=>savedMarks.includes(mark))){
+  const pill=document.createElement('span');
+  pill.className='list-state '+(markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
+  pill.textContent=primary ?? value;
+  pills.append(pill);
+ }
  for(const mark of savedMarks){
   if(mark===primary) continue;
   const pill=document.createElement('span');
@@ -6847,18 +6851,20 @@ function showListState(item,value,marks=item.dataset.marks){
   pill.textContent=mark;
   pill.dataset.itemMark='';
   if(mark==='New answer') pill.dataset.newAnswer='';
-  previous.after(pill);
-  previous=pill;
+  pills.append(pill);
  }
+ cell.querySelectorAll(':scope > .list-state').forEach(pill=>pill.remove());
+ const first=pills.firstElementChild;
+ cell.prepend(pills);
  showQuestionPill(item);
- const note=item.querySelector('.list-row [data-state-note]');
+ const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=!savedMarks.includes(note.dataset.stateNote);
- const waits=cell?.querySelector('[data-list-waits]');
+ const waits=cell.querySelector('[data-list-waits]');
  if(waits) waits.hidden=!savedMarks.includes('Blocked');
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[4]=(primary ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
- return badge;
+ return first;
 }
 
 function openLinkedChanges(scope){
@@ -7721,8 +7727,11 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
     if(check) check.outerHTML=result.check_html;
-    else if(result.check_html)
-     (item.querySelector('[data-open-question-note]') ?? state).insertAdjacentHTML('afterend',result.check_html);
+    else if(result.check_html){
+     const notes=state.parentElement.querySelectorAll(
+      '[data-open-question-note],[data-list-waits]:not([hidden]),[data-state-note="Blocked"]:not([hidden])');
+     (Array.from(notes).at(-1) ?? state).insertAdjacentHTML('afterend',result.check_html);
+    }
    }
    const waiting=result.waiting_for_answer==='true';
    if(typeof result.waiting_for_answer==='string') item.dataset.waitingForAnswer=result.waiting_for_answer;
