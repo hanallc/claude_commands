@@ -2893,6 +2893,38 @@ sys.exit(1)
         self.assertEqual(result.count("Cleanup error:"), 1)
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_watcher_queues_a_saved_exit_once_after_a_transient_slice_read_error(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        _ = events.write_text("populated 0\n")
+        self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
+        read_end = process_stop.slice_has_ended
+        first_read = True
+
+        def fail_once(scope: process_stop.RunSliceIdentity) -> bool:
+            nonlocal first_read
+            if first_read:
+                first_read = False
+                raise process_stop.SliceStopFailed("fixture cgroup.events read failed")
+            return read_end(scope)
+
+        with (patch.object(os, "setsid"),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=MagicMock(
+                  return_value=subprocess.CompletedProcess[str]([], 0, "", "")))),
+              patch.object(process_stop, "slice_has_ended", side_effect=fail_once),
+              patch.object(send, "send") as send_notice,
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+            saved = detached_run_record.read_detached_record(path)
+            self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 7))
+            self.assertNotIn("stop_pass_requested", saved)
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+            send_notice.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Result: FAIL (exit 7)", self.sent[0])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_missing_controller_receipt_appears_in_the_finished_result(self) -> None:
         path, events, link = self.record_slice_with_broken_controller()
         unit = "cloud-gate-" + "a" * 32

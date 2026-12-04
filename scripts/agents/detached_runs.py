@@ -791,9 +791,11 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
         record = _read_record(path)
         if record.get("command_slice") != run_slice or record["status"] != "running":
             return
-        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
+        cleanup_pending = allow_cleanup and bool(record.get("slice_cleanup_pending"))
+        cleanup = cleanup_pending and not record.get("stop_pass_requested")
+        retry_seconds = _scope_stop_graces()[0] if cleanup_pending else 0.0
         try:
-            ended = process_stop.slice_has_ended(run_slice)
+            ended = _read_slice_end(run_slice, retry_seconds=retry_seconds)
         except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
             if not cleanup or _is_builds_stop(record):
                 raise
@@ -817,6 +819,8 @@ def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: 
     while True:
         try:
             return process_stop.slice_has_ended(run_slice)
+        except process_stop.ControllerCleanupFailedAfterSliceEnd:
+            raise
         except process_stop.SliceStopFailed:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -834,6 +838,7 @@ def _stop_slice_command(
         if record is None or record.get("command_slice") != run_slice or record["status"] != "running":
             return False
         if supervisor_lost and record.get("slice_cleanup_pending") and not record.get("stop_pass_requested"):
+            # The reaper retries the read and keeps the saved command result.
             return False
         ended = _read_slice_end(run_slice, retry_seconds=grace if supervisor_lost else 0.0)
         with record_lock(path):
