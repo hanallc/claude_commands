@@ -1634,7 +1634,7 @@ raise SystemExit(99)
     owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
     # A module can run gate code, so it gets none of the caller's gate targets or placement.
     inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
-    return {**inherited, **owner, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+    return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,

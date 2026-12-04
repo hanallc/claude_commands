@@ -16,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, session_folder, showrunner_state, testing_folders, unit_runs
+from scripts.lib import build_folders, limit_stops, session_folder, showrunner_state, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -312,6 +312,14 @@ class Child(unittest.TestCase):
     def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
         live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
         self.assertNotEqual(showrunner_state.state_root().absolute(), live)
+
+    def test_a_run_uses_a_private_stop_record_and_restores_the_callers_state(self) -> None:
+        caller = str(self.root / "caller-state")
+        with mock.patch.dict(os.environ, {**self.environment(), "XDG_STATE_HOME": caller}):
+            with testing_folders.test_run_folder() as run:
+                self.assertEqual(limit_stops.record_path(), run / "state" / limit_stops.RECORD_NAME)
+                self.assertFalse((run / "state").exists())
+            self.assertEqual(os.environ["XDG_STATE_HOME"], caller)
 
     def test_the_context_resets_tempfile_and_restores_the_callers_environment(self) -> None:
         with mock.patch.dict(os.environ, self.environment()), mock.patch.object(tempfile, "tempdir", str(self.root)):

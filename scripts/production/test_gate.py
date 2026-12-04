@@ -361,6 +361,20 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
 
+    def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            for index, outer in enumerate(({}, {testing_folders.RUN_FOLDER_ENV: str(parent / "outer")})):
+                with self.subTest(outer=outer):
+                    module = parent / f"module-{index}"
+                    module.mkdir()
+                    environment = gate.test_module_environment(
+                        module, {"XDG_STATE_HOME": str(parent / "caller-state"), **outer})
+                    # The runner consumes the module lease before loading tests.
+                    del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                    self.assertEqual(environment.get(testing_folders.RUN_FOLDER_ENV), str(module))
+                    self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
+
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
