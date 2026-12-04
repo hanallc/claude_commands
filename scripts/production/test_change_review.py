@@ -2038,6 +2038,21 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(len(warning.splitlines()), 1)
         self.assertIn("top/C2: Item stays empty.", warning)
 
+        unreadable = the_list.folder(KEEPER_ID) / "L900.md"
+        _ = unreadable.write_text("This List item has no frontmatter.\n")
+        before = self.listing.read_bytes()
+        code, output, warning = self.ready()
+        self.assertEqual((code, output), (0, ""))
+        self.assertIn("L900", warning)
+        self.assertEqual(self.listing.read_bytes(), before)
+        self.assertEqual(self.ready(), (0, "", ""))
+
+        unreadable.unlink()
+        self.assertEqual(self.ready(), (0, "", ""))
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Change"], row["Item"]) for row in rows], [("First", "L1"), ("Second", "L2")])
+        self.assertEqual(the_list.load(KEEPER_ID, "L2").reviews, ("top/C2",))
+
     def test_list_ready_recovers_a_review_write_failure(self) -> None:
         replace_path = os.replace
         work = the_list.add(KEEPER_ID, "Work on the panel", owner=self.unit.id, source="test", changes={})

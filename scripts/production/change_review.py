@@ -1543,6 +1543,18 @@ class _PendingItemBinding(TypedDict):
     image: NotRequired[str]
 
 
+class _PublicationJournal(TypedDict):
+    bindings: list[_PendingItemBinding]
+    reported_warnings: list[str]
+
+
+@dataclass(frozen=True)
+class _PendingPublication:
+    rows: list[str]
+    items: dict[str, Visible]
+    journal: _PublicationJournal
+
+
 @dataclass(frozen=True)
 class _ItemPublicationIntent:
     path: Path
@@ -1576,11 +1588,13 @@ def _publication_intent(path: Path, production: Path, merged: str, items: Sequen
     return _ItemPublicationIntent(folder / f"{digest}.json", request_id)
 
 
-def _pending_publication(intent: Path, path: Path, items: Sequence[Visible]
-                         ) -> tuple[list[str], dict[str, Visible]]:
+def _pending_publication(intent: Path, path: Path, items: Sequence[Visible]) -> _PendingPublication:
+    empty = _PendingPublication([], {}, {"bindings": [], "reported_warnings": []})
     if not record_store.saved_path_exists(intent):
-        return [], {}
-    saved = cast(list[_PendingItemBinding], json.loads(intent.read_text(encoding="utf-8")))
+        return empty
+    stored = cast(list[_PendingItemBinding] | _PublicationJournal, json.loads(intent.read_text(encoding="utf-8")))
+    journal: _PublicationJournal = {"bindings": stored, "reported_warnings": []} if isinstance(stored, list) else stored
+    saved = journal["bindings"]
     text = read(path)
     lines = text.splitlines(keepends=True)
     current = {row["#"]: row for row in _changes(text)}
@@ -1603,12 +1617,12 @@ def _pending_publication(intent: Path, path: Path, items: Sequence[Visible]
     if not planned:
         intent.unlink()
         sync_folder(intent.parent)
-        return [], {}
+        return empty
     if len(planned) != len(saved):
         raise ChangeReviewError(f"{intent}: some pending Review rows are missing")
     rows = [line.rstrip("\r\n") for line in lines
             if _NUMBER.match(line) and row_id(line) in planned]
-    return rows, {number: items[entry["entry"]] for number, entry in planned.items()}
+    return _PendingPublication(rows, {number: items[entry["entry"]] for number, entry in planned.items()}, journal)
 
 
 def _clear_publication_intent(intent: Path, path: Path, rows: Sequence[str]) -> None:
@@ -1667,7 +1681,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     pending_rows: list[str] = []
     work_items: dict[str, Visible] = {}
     publication: _ItemPublicationIntent | None = None
-    pending_bindings: list[_PendingItemBinding] = []
+    journal: _PublicationJournal = {"bindings": [], "reported_warnings": []}
 
     def write(lines: list[str]) -> list[str]:
         if request_id:
@@ -1740,8 +1754,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         for index, row in zip(selected, rows):
             number = row_id(row)
             work_items[number] = items[index]
-            pending_bindings.append({"row": number, "entry": index, "merged": _plain(when), "request": request_id,
-                                     "image": _plain(row_images[index])})
+            journal["bindings"].append({"row": number, "entry": index, "merged": _plain(when), "request": request_id,
+                                        "image": _plain(row_images[index])})
         unregistered.update(change.unit_name for index in selected
                             if isinstance(change := changes[index], PublicationChange)
                             and isinstance(change.producer, UnknownProducer) and change.unit_name)
@@ -1756,18 +1770,38 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             return f"add {named}"
         return f"{'row' if len(ids) == 1 else 'rows'} {named} from {merged}"
 
+    def bind(text: str, rows: list[str], bindings: Mapping[str, Visible],
+             saved: _PublicationJournal, intent: Path) -> _PublishedItemBindings:
+        result = _bind_written_items(path, text, rows, production, record, bindings)
+        if readiness is None:
+            for warning in result.warnings:
+                _print_warning(warning)
+            return result
+        reported = saved["reported_warnings"]
+        count = len(reported)
+        for warning in result.warnings:
+            if warning not in reported:
+                _print_warning(warning)
+                reported.append(warning)
+        if len(reported) != count:
+            try:
+                write_bytes_atomic(intent, json.dumps(saved).encode(), mode=0o600)
+            except OSError as error:
+                _print_warning(f"change review: {path}: could not record the reported binding warnings. {error}")
+        return result
+
     def publish(path: Path, text: str) -> None:
         nonlocal links_saved
-        if publication is not None and pending_bindings:
+        if publication is not None and journal["bindings"]:
             publication.path.parent.mkdir(parents=True, exist_ok=True)
-            write_bytes_atomic(publication.path, json.dumps(pending_bindings).encode(), mode=0o600)
+            write_bytes_atomic(publication.path, json.dumps(journal).encode(), mode=0o600)
         try:
             write_text_atomic(path, text)
         except AtomicDurabilityUnconfirmed as error:
             visible = [WrittenReviewRow(path, row) for row in pending_rows]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
-        if bind_items and pending_rows:
-            binding = _bind_written_items(path, text, pending_rows, production, record, work_items)
+        if publication is not None and pending_rows:
+            binding = bind(text, pending_rows, work_items, journal, publication.path)
             pending_rows[:] = binding.rows
             links_saved = binding.links_saved
 
@@ -1781,18 +1815,18 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                     publication = _publication_intent(path, production, merged, items, request_id,
                                                       automatic_image=automatic_image)
                     intent, request_id = publication.path, publication.request_id
-                    pending, bindings = _pending_publication(intent, path, items)
-                    if pending:
-                        binding = _bind_written_items(path, read(path), pending, production, record, bindings)
+                    pending = _pending_publication(intent, path, items)
+                    if pending.rows:
+                        binding = bind(read(path), pending.rows, pending.items, pending.journal, intent)
                         resumed = binding.rows
                         subject = f"{_owner(path)} {what(resumed)}"
                         if readiness is None:
                             _commit([path], subject)
                         else:
-                            readiness.add(path, subject, resumed)
+                            readiness.add(path, subject, [])
                         if binding.links_saved:
                             _clear_publication_intent(intent, path, resumed)
-                        return resumed
+                        return resumed if readiness is None else []
             _ = _edit(path, production, day, write, what, publish=publish,
                       defer_commit=readiness.add if readiness is not None else None)
             if publication is not None and links_saved:
@@ -1810,15 +1844,17 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 class _PublishedItemBindings:
     rows: list[str]
     links_saved: bool
+    warnings: list[str]
 
 
 def _bind_written_items(path: Path, text: str, rows: list[str], production: Path,
                         record: staff.StaffSnapshot, work_items: Mapping[str, Visible]) -> _PublishedItemBindings:
-    """Save the Item cells after publication. Report failures by row."""
+    """Save the Item cells after publication. Collect warnings by row."""
     numbers = {row_id(row) for row in rows}
     linked: dict[str, str] = {}
     errors: dict[str, str] = {}
     filled: set[str] = set()
+    warnings: list[str] = []
     lines = text.splitlines(keepends=True)
     try:
         items_api = _list_items_api()
@@ -1847,7 +1883,7 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                     else:
                         explicit = binding.work_item
                     if isinstance(explicit, WorkListItem) and explicit.identity not in items:
-                        _print_warning(f"change review: {key}: item cell {explicit.identity} names no List item.")
+                        warnings.append(f"change review: {key}: item cell {explicit.identity} names no List item.")
                         explicit = NoWorkListItem.UNNAMED
                     work_item = (explicit if isinstance(explicit, WorkListItem) else next(
                         (fallback for fallback in binding.fallback_items if fallback.identity in items),
@@ -1883,8 +1919,8 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                             reason = binding.reason_items
                             detail = (f"has invalid range {reason.text}" if isinstance(reason, InvalidFastTrackRange)
                                       else "names " + ", ".join(reason))
-                            _print_warning(f"change review: {key}: the fast-track reason {detail}. "
-                                           + f"Use change_review.py move-item --row {key} --from {cells[ITEM]} --item L<number>.")
+                            warnings.append(f"change review: {key}: the fast-track reason {detail}. "
+                                            + f"Use change_review.py move-item --row {key} --from {cells[ITEM]} --item L<number>.")
                     if cells[ITEM] != saved:
                         linked[number] = _row(path, columns, cells)
                         lines[index] = linked[number] + "\n"
@@ -1902,8 +1938,8 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
         if number in errors:
             detail = " ".join(errors[number].split())
             field = "Item link could not be confirmed." if number in filled else "Item stays empty."
-            _print_warning(f"change review: {_owner(path)}/{number}: {field} {detail}")
-    return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], links_saved=not errors)
+            warnings.append(f"change review: {_owner(path)}/{number}: {field} {detail}")
+    return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], not errors, warnings)
 
 
 def image_path(identity: str) -> str:
@@ -3958,7 +3994,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     target = REVIEWED if lands(verdict) else SECTION
     if target == REVIEWED:
         if not any(line.strip() == REVIEWED for line in lines):
-            _insert(lines, len(lines), list(("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True)))
+            _insert(lines, len(lines), list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines()))
         cells.update(Verdict=_cell(verdict), Date=day.isoformat())
     else:
         _ = cells.pop('Verdict', None)
@@ -3991,7 +4027,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
             parent = identity.by_id(member.parent.id) if member.kind == "unit" and isinstance(member.parent, staff.ReportsTo) else member
             cells[PRODUCTION] = _cell(parent.name if parent is not None else member.name)
     if not any(line.strip() == REVIEWED for line in lines):
-        reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True))
+        reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines())
         _insert(lines, len(lines), reviewed_rows)
     _add_column(path, lines, REVIEWED, "Merged")
     for column in ("Review log", IMAGE, ITEM, ADD_REQUEST):
