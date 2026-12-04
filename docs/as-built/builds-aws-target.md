@@ -1520,8 +1520,10 @@ The user approved the combined table on 2026-11-18.
    A page refresh keeps the horizontal scroll position.
 
 The region filter shows all configured regions by default.
-The publisher reads `spot_candidate_regions` from `cloud_gate.conf` for the filters and regional tables.
+The publisher reads `cloud_gate.conf` once for each publication.
+The filters, regional tables and gate pricing use `spot_candidate_regions` from that read.
 The Geography row uses the groups in that list.
+On refresh, the page removes quota amount drafts for regions that left the list.
 The publisher leaves historical costs and account totals in the cost records.
 When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.

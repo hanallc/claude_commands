@@ -1076,6 +1076,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();

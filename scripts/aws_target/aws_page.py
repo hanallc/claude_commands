@@ -651,20 +651,20 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
-              configured_regions: Set[str] | None = None,
+              configured_regions: Set[str],
               launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
-    regions = configured_regions if configured_regions is not None else {read.region for read in tables.regions}
-    region_order = sorted(regions, key=region_filter_key)
+    region_order = sorted(configured_regions, key=region_filter_key)
     placement = placement_score_table(region_order, placement_readings, now)
     hours: HoursComparisonData | HoursComparisonUnavailableData
     if isinstance(tables.hours, spot_table.HoursComparison):
         percent = format(tables.hours.max_gap_ratio, '%').removesuffix('%')
         if '.' in percent:
             percent = percent.rstrip('0').rstrip('.')
-        hours = {'kind': 'comparison', 'rows': [hours_row_data(row) for row in tables.hours.rows if row.region in regions],
+        hours = {'kind': 'comparison',
+                 'rows': [hours_row_data(row) for row in tables.hours.rows if row.region in configured_regions],
                  'limit_percent': f'{percent}%'}
     else:
         hours = {'kind': 'unavailable', 'reason': tables.hours.reason}
@@ -679,22 +679,22 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'region_names': {region: AWS_REGION_NAMES[region] for region in region_order if region in AWS_REGION_NAMES},
         'quota_amounts': saved_amounts or quota_amounts.empty(),
         'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows
-                     if not region or region in regions],
-        'prices': [table_rows_data(_table_in_regions(table, regions)) for table in tables.prices],
-        'placement_scores': table_data(_table_in_regions(placement, regions)),
-        'quotas': [table_rows_data(_table_in_regions(table, regions)) for table in tables.quotas],
-        'quota_history': quota_history_data(tables, now, regions),
+                     if not region or region in configured_regions],
+        'prices': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.prices],
+        'placement_scores': table_data(_table_in_regions(placement, configured_regions)),
+        'quotas': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.quotas],
+        'quota_history': quota_history_data(tables, now, configured_regions),
         'cached_spot_status': {read.region: 'read failed' if read.failure else 'old'
-                               for read in tables.regions if read.region in regions and (read.failure or read.stale)},
+                               for read in tables.regions if read.region in configured_regions and (read.failure or read.stale)},
         'runs': [{'scope': costs.scope.name, 'label': costs.scope.label, 'noun': costs.scope.noun,
                   'explanation': costs.explanation,
-                  'tables': [table_data(_table_in_regions(without_prices(table), regions)) for table in costs.tables],
-                  'prices': [table_rows_data(_table_in_regions(costs.gate_prices, regions))],
+                  'tables': [table_data(_table_in_regions(without_prices(table), configured_regions)) for table in costs.tables],
+                  'prices': [table_rows_data(_table_in_regions(costs.gate_prices, configured_regions))],
                   'estimates': [{'region': entry.region, 'summary': costs.summary_of(entry)}
-                                for entry in costs.estimates if entry.region in regions],
+                                for entry in costs.estimates if entry.region in configured_regions],
                   'no_estimate': costs.summary_of(None),
-                  'refused': table_data(_table_in_regions(costs.refused, regions)),
-                  'launched': table_data(_table_in_regions(costs.launched, regions))}
+                  'refused': table_data(_table_in_regions(costs.refused, configured_regions)),
+                  'launched': table_data(_table_in_regions(costs.launched, configured_regions))}
                  for costs in tables.runs],
         'hours': hours,
     }
@@ -741,12 +741,12 @@ def late_limit_notes(watched: Sequence[ledger.WatchedChargeDay], limit: Decimal)
             for day, change in changed_days(watched) if change.settled_usd <= limit < change.newest_usd]
 
 
-def waiting_quota_requests(directory: Path, *, configured_regions: Set[str] | None = None) -> str:
+def waiting_quota_requests(directory: Path, *, configured_regions: Set[str]) -> str:
     """Render the saved requests without calling AWS."""
     try:
         snapshot = quota_requests.read(directory)
         requests = [request for request in snapshot.requests
-                    if configured_regions is None or request.region in configured_regions]
+                    if request.region in configured_regions]
         if not requests:
             return ''
         as_of = quota_requests.shown_time(snapshot.read_at)
@@ -796,10 +796,11 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     except (OSError, ValueError, KeyError) as error:
         print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
         placement = ()
-    values = cloud_gate.settings()
-    configured_regions = frozenset(values.words('spot_candidate_regions'))
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
-    tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
+    gate_configuration = cloud_gate.settings()
+    configured_regions = frozenset(gate_configuration.words('spot_candidate_regions'))
+    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
+    tables = spot_table.spot_tables(directory, now, gate_configuration,
+                                   settings_path=settings_path, gate_pricing=gate_pricing)
     try:
         saved_amounts = quota_amounts.read(directory)
     except (OSError, ValueError) as error:
@@ -810,7 +811,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
-    comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
+    comparisons = run_cost.gate_comparisons(directory, now, gate_configuration, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(_table_in_regions(gate_time_price_table(comparisons), configured_regions))
     gate_time_data = {'table': gate_time_price, 'regions': data['regions']}
     source = console_theme.with_theme(Path(__file__).with_name(PAGE_NAME).read_text(encoding='utf-8'))
