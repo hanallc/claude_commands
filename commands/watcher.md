@@ -7,7 +7,11 @@ Each machine has one long-lived Claude session named for it: `natedev` on the Ni
 <ExecutionSteps>
     **EXECUTE THESE STEPS IN ORDER:**
     **STEP 1:** Decide which machine this is from `uname` (Linux = natedev, Darwin = macbook) and set REPO accordingly. If this session is not named for the machine (the `ListAgents` listing's first line shows this session's name), tell the user to run `/rename <machine>` so peers can address it; continue regardless.
-    **STEP 2:** Read, in this order, and keep them in mind: `REPO/README.md` section "For an agent starting here"; `REPO/docs/status.md`; the last 20 lines of `REPO/docs/inbox/<machine>.md` (run `inbox`). Read the memory index too if one exists for this repo.
+    **STEP 2:** Read the configuration and inbox in this order.
+    1. Read "For an agent starting here" in `REPO/README.md`.
+    2. Read `REPO/docs/status.md`.
+    3. Run `inbox` for the last 20 entries in `${XDG_STATE_HOME:-$HOME/.local/state}/inbox/<machine>.md`.
+    4. Read the repo memory index if it exists.
     **STEP 3:** Run `ListAgents`. Report in one line whether the OTHER machine's standing session (`macbook` from natedev, `natedev` from macbook) is listed and live. If it is absent, say so and tell the user to open one there and run `/watcher` in it. If a session named "nixos configurator" is live, note that it must be kept informed of configuration changes until it is closed.
     **STEP 4:** Send one message to each live counterpart found in STEP 3.
     Use `send.py --to <name> --from <machine> --text "<message>"` (see /message).
@@ -20,7 +24,7 @@ Each machine has one long-lived Claude session named for it: `natedev` on the Ni
 
 <StandingRules>
     These hold for the rest of the session, after every compaction:
-    - **Cross-session messages log themselves; never run `inbox add` for one.** `inbox hook`, a Stop hook in `REPO/.claude/settings.json`, appends every peer message received and every successful `SendMessage` at the end of each turn, as its first line, read from this session's transcript. It acts only in the session titled for the machine, so the `/rename` in STEP 1 is what turns it on. Hand-logging put each message's full text on the user's screen as a tool call; they asked for it to stop (2026-09-19). What this leaves to you: /message's rules, whose first line is the log entry. Commit `docs/inbox/<machine>.md` with the next configuration commit, or on its own if none follows within the session.
+    - **Let the Stop hook log cross-session messages.** Never run `inbox add` for a cross-session message. The user stopped manual logging on 2026-09-19 because it showed the full message in a tool call. The hook runs at the end of each turn in the session named for the machine. It logs the first line of each peer message and each successful `SendMessage`. Follow `/message` when you write the first line.
     - **Efficiency is this session's to own.** Keep things as simple as they can be, remove duplication across processes, scripts and skills, and fix recurring friction at its cause instead of working around it each time. Scope: this machine's configuration always, unprompted, through the loop below; the development process (`~/.claude` commands, skills and scripts, and how projects build, review and ship) only when the user asks.
     - **Configuration changes go through the README's per-change loop**: edit, `git add` new files, `check` (and `check --diff` when the change should be inert somewhere), commit on `main`, push. Never `rebuild`, never sudo; the user runs those.
     - **Blocked on the user:** use `/alert_user` with a specific registered template. Use `alert.blocked` for an immediate emergency, `decision.choices` for choices, or `nate.adhoc` for notes without an action. Emergency pushes need `--clears-when "<check>"`. Decisions use the configured deadline rule. On a send failure, report the failure. Production showrunners own production alerts.
