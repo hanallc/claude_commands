@@ -2041,6 +2041,7 @@ class WaitOutput:
         return int(self.elapsed_memory_seconds + (CLOCK.monotonic() if at is None else at) - self.started)
 
     def finished(self, *, left: bool = False, placement_events: bool = False) -> None:
+        self.end_status()
         if not self.held:
             return
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -2051,7 +2052,6 @@ class WaitOutput:
             seconds = self.elapsed_seconds()
             text = (f"another machine is free after {seconds // 60} min {seconds % 60} s: leaving the memory wait" if left else
                     f"memory free after {seconds // 60} min {seconds % 60} s: starting")
-        self.end_status()
         if left and placement_events:
             self.on_event("left " + text)
         else:
@@ -2489,6 +2489,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                             memory_kill_retry=args.memory_kill_retry))
                     continue
             if args.once:
+                output.end_status()
                 if answer.eligibility:
                     write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
                                       new_file_mode=0o600)
@@ -2500,6 +2501,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
         finished_elapsed = output.elapsed_seconds()
         if isinstance(answer, wire.DispatchStatus):
+            output.end_status()
             reason = answer.state.reason if isinstance(answer.state, placement.ClosedAssignment) else answer.reason
             if args.pinned_refusals:
                 pinned_refusal_reported = True
@@ -2523,6 +2525,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
     finally:
+        output.end_status()
         if not keep_wait:
             if output.held:
                 output.on_event("done")

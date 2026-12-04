@@ -94,6 +94,17 @@ def setUpModule() -> None:
 
 
 class ClientTests(unittest.TestCase):
+    def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
+        for left in (False, True):
+            with self.subTest(left=left), redirect_stderr(io.StringIO()) as terminal, \
+                    mock.patch.object(terminal, "isatty", return_value=True):
+                output = client.WaitOutput(local_reason="")
+                output.resource_wait(wire.PlacementResourceWait("mac", "busy"))
+                self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy")
+                output.finished(left=left)
+                output.finished(left=left)
+                self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy\n")
+
     def test_disk_event_follows_each_change_of_the_mac_disk_exclusions(self) -> None:
         for replies, expected in (((("mac",), ("mac",), (), ()), ["disk mac", "disk "]), (((),), [])):
             with self.subTest(replies=replies):
