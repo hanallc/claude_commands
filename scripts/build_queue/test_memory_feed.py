@@ -1605,7 +1605,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         tips, table = self.render_assignment_table(payload)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("mac-linux: not answering", text)
-        self.assertIn("Targets  Mac or natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  mac or natedev or mac-linux or hana-aws", text)
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("run", "mac")])
 
@@ -2911,7 +2911,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">Mac</span> starting</td>', table)
+                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -5738,7 +5738,7 @@ const refresh = createPageRefresh(tick);
                 self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
-        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or Mac"),
+        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
                               (target_availability.NotAllowed("creates a Linux install"), "natedev only"),
                               (target_availability.FitUnreadable("Mac state unreadable"), "natedev only"),
                               (target_availability.NoMacTarget(), "natedev only")):
@@ -5749,12 +5749,12 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
                                 (target_config.WRITES_TREE, "natedev only"),
-                                (target_config.MAC_ONLY, "Mac only"),
-                                (target_config.PinnedTarget("mac"), "Mac only"),
+                                (target_config.MAC_ONLY, "mac only"),
+                                (target_config.PinnedTarget("mac"), "mac only"),
                                 (target_config.PinnedTarget("natedev"), "natedev only")):
             with self.subTest(route=route), mock.patch.object(routes, "fit") as fit:
                 self.assertEqual(memory_feed.step_runs_on(route, routes, "nextest", "/fixture/hana", "hana").text(), expected)
-                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "Mac only")
+                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac only")
                 fit.assert_not_called()
         with mock.patch.object(routes, "fit", return_value=target_availability.Allowed("no block or claim recorded")):
             self.assertEqual(memory_feed.step_runs_on(target_config.ANY_ELIGIBLE_TARGET, routes, "nextest",
@@ -5764,8 +5764,8 @@ const refresh = createPageRefresh(tick);
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         reason = "it edits the merged checkout on natedev with mend and fmt, and the push goes from there"
         cases = (
-            (target_config.MAC_ONLY, "Mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("mac"), "Mac only", True, "build hold by research (hana) until released"),
+            (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
             (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
             (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
@@ -5791,7 +5791,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row.get("because"), because)
                     if mac_only:
                         self.assertEqual((row.get("runs_on"), row.get("mac_state")),
-                                         ("Mac only", "build hold by research (hana) until released"))
+                                         ("mac only", "build hold by research (hana) until released"))
                     else:
                         self.assertEqual(row.get("runs_on"), runs_on)
                         self.assertNotIn("mac_state", row)
@@ -5801,14 +5801,14 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
                               "mac_text": ""})
             self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
                              {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
     def macroute_page(self, *, local_reason: str = "") -> memory_feed.MemoryPage:
         """Build three rows from their recorded placement routes."""
@@ -5959,7 +5959,7 @@ const refresh = createPageRefresh(tick);
                 page = memory_feed.reading()
             row, = page["waiters"]
             self.assertEqual(row["pid"], request.owner.pid)
-            self.assertEqual(row.get("runs_on"), "natedev or Mac")
+            self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
     def verify_call_page(self) -> memory_feed.MemoryPage:
@@ -6184,7 +6184,7 @@ const refresh = createPageRefresh(tick);
             "",
             ""])
         self.assertEqual([row.get("runs_on") for row in page["waiters"]],
-                         ["natedev or Mac", "natedev only",
+                         ["natedev or mac", "natedev only",
                           "natedev only"])
 
     def test_head_room_rows_are_inside_the_queue_cap_and_add_up(self) -> None:
@@ -6397,12 +6397,12 @@ const refresh = createPageRefresh(tick);
                 limits = page.get("build_limits")
                 assert limits is not None
                 self.assertEqual(limits.mac.state, "Held")
-                self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
-                                 [("hana", 0, 1)])
+                hana = next(row.mac for row in limits.repositories if row.name == "hana")
+                self.assertEqual((hana.used, hana.limit), (0, 1))
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
-                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
+                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
     def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
@@ -6470,6 +6470,98 @@ const refresh = createPageRefresh(tick);
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
+    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False) -> memory_feed.MemoryPage:
+        names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
+        settings = conf.path("build_admission")
+        original = settings.read_text()
+        _ = write_config_fixture(settings, "".join(f"# whole: 1..\nmax_runs.natedev.{name}=1\n" for name in names[:3])
+            + f"# whole: 1..\ngpu_test_slots={gpu_slots}\n# whole: 1..\ncloud_gate_slots=8\n"
+            + "# whole: 1..\nmax_runs.natedev.nateroids.mac=5\n")
+        try:
+            base = captured_reading()
+            policy = replace(base.explanation.policy,
+                gpu_tests=admission_records.GpuTestSlots(4, frozenset({"hana"})),
+                repository_runs=admission_records.RepositoryRunLimits({f"natedev.{name}": 1 for name in names[:3]}))
+            inputs = replace(base.explanation.decided_from, verify_run_owners={"hana": frozenset({"verified-hana"}),
+                "claude_commands": frozenset({"verified-commands"})})
+            local = gate.queue_read_from(inputs, policy)
+            waits = tuple(admission_records.WaitingStep(200 + index, f"hana-{index}", "builds", "nextest",
+                "/fixture/hana", 100 - index, admission_records.GIB, admission_records.RunLimitWait(1, 1, "hana", machine),
+                project="hana") for index, machine in enumerate(("natedev", "natedev", "mac")))
+            gpu_wait = replace(waits[0], pid=203, reason=admission_records.GpuSlotWait(4, 4))
+            local = replace(local, explanation=replace(local.explanation,
+                local_occupancy=admission_records.LocalAdmissionOccupancy((), inputs.verify_run_owners)),
+                view=replace(local.view, waiting=(*waits, gpu_wait)))
+            cloud = cloud_reading(local)
+            template = cloud.cloud[0]
+            origins = {name: f"https://example.invalid/team/{name}" for name in names}
+            cloud_runs = tuple(replace(template, owner=replace(template.owner, pid=template.owner.pid + index),
+                identity=replace(template.identity, folder=f"/fixture/{name}", session_id=f"cloud-{index}"))
+                for index, name in enumerate(("claude_commands", "cargo-liner")))
+            reading = replace(cloud, cloud=cloud_runs, cloud_slots=8, cloud_slots_used=4)
+            background = limits_view.Background(frozenset(origins.values()),
+                limits_view.Metric("money", 2.0, 50.0, "USD"),
+                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),), aws_targets=frozenset({"hana-gpu"}),
+                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}))
+            mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
+            mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
+                                         claims_readable=True)
+            snapshots = (snapshot(NATEDEV, targets.Running(())), snapshot(MAC, targets.Free()))
+            facts: machine_facts.SavedFacts = {"version": machine_facts.VERSION, "written": inputs.now, "machines": {
+                "natedev": machine_facts.facts("read", load=13.8, cpus=32, battery={"percent": 100, "mains": True}),
+                "mac": machine_facts.facts("read", link_ms=9, load=2.8, cpus=12, battery={"percent": 81, "mains": False}),
+                "aws": machine_facts.facts("box_running")}}
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(machine_facts, "read_facts", return_value=facts),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots)):
+                return memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
+        finally:
+            _ = settings.write_text(original)
+
+    def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
+        page = self.lane_limits_page()
+        limits = page.get("build_limits")
+        assert limits is not None
+        self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
+                                    for name, setting in rows.items()}
+                          for machine, rows in limits.lane_settings.items()}, {
+            "natedev": {"claude_commands": ("max_runs.natedev.claude_commands", "1", "1", None),
+                        "hana": ("max_runs.natedev.hana", "1", "1", None),
+                        "cargo-liner": ("max_runs.natedev.cargo-liner", "1", "1", None),
+                        "hana GPU tests": ("gpu_test_slots", "4", "1", None)},
+            "aws": {"claude_commands": ("cloud_gate_slots", "8", "1", None)},
+        })
+        self.assertIsNotNone(limits.aws_hana_gpu)
+        self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
+        self.assertEqual([row.name for row in limits.repositories],
+                         ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
+
+    def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
+        path = conf.path(limits_view.ADMISSION_SETTINGS)
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=4\n")
+        with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
+              mock.patch.object(conf, "read", wraps=conf.read) as read):
+            first = memory_feed.read_lane_settings()
+            self.assertIs(memory_feed.read_lane_settings(), first)
+            make_map.assert_called_once()
+            read.assert_called_once()
+            _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=3\n")
+            second = memory_feed.read_lane_settings()
+            self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
+            self.assertEqual(make_map.call_count, 2)
+            path.unlink()
+            self.assertEqual(memory_feed.read_lane_settings(), {})
+
+    def test_build_limits_disables_an_invalid_live_value(self) -> None:
+        limits = self.lane_limits_page(gpu_slots=0).get("build_limits")
+        assert limits is not None
+        self.assertNotIn(limits_view.HANA_GPU_TESTS, limits.lane_settings["natedev"])
+        hana = next(row for row in limits.repositories if row.name == "hana")
+        assert hana.natedev.gpu is not None
+        self.assertEqual(hana.natedev.gpu.limit, 4)
+
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
         reading = queued_reading(captured_reading(), ())
         now = reading.explanation.now
@@ -6490,8 +6582,10 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(limits().mac.facts, "facts not sampled")
         _ = (self.root / "machine-facts.json").write_text(json.dumps(saved))
         shown = limits()
+        self.assertEqual(shown.words["mac"], "mac")
         self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
-                         ("load 8.0/32", "link 3 ms · load 1.5/12 · battery 85% · not in use", "no box running"))
+                         ("load 8.0/32", "link 3 ms · load 1.5/12", "no box running"))
+        self.assertEqual(shown.mac.battery, {"percent": 85, "mains": True})
 
     def test_cloud_rows_show_stage_and_location(self) -> None:
         reading = cloud_reading(reservation_reading())
@@ -8600,6 +8694,10 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_builds_saves_one_lane_limit_and_disables_cells_without_settings(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--lane-limits")
+        self.assertEqual(verdict.get("proof"), "Build limits")
+
     def test_builds_updates_keep_the_new_item_draft(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
         self.assertEqual(verdict.get("proof"), "New item focus")
@@ -8834,6 +8932,9 @@ def write_browser_fixture(folder: Path) -> None:
         readings["missing_cap"] = readings["missing_use"] = replace(
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
+        pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
+            fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))
         pages["handler_tip_unknown"] = json.loads(memory_feed.page_json(
             fixture.owner_machine_page(unit_labels.UnitLabels("director", unit="handler"))))
@@ -9020,6 +9121,8 @@ def write_browser_fixture(folder: Path) -> None:
         for name, page in pages.items():
             report = reports.get(name, default_report)
             cast(dict[str, object], page).update(report_version=report.version, report=cast(object, json.loads(report.text)))
+        _, running_header_remote = fixture.unitless_gpu_and_scaler_pages()
+        pages["running_header_remote"] = json.loads(memory_feed.page_json(running_header_remote))
         _ = (folder / "fixtures.json").write_text(json.dumps(pages))
     finally:
         _ = fixture.doCleanups()
