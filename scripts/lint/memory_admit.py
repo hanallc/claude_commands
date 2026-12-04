@@ -2238,6 +2238,16 @@ def can_use_natedev(row: Waiter) -> bool:
     return not isinstance(route, MacOnly) and (not isinstance(route, PinnedTarget) or route.target == "natedev")
 
 
+def gpu_claim_reserve(inputs: QueueInputs) -> int:
+    """Count the part of each claim holder's grant that does not appear in measured use."""
+    if not any("gpu_claim" in row.get("queue_waiter", {}) for row in inputs.reservations):
+        return 0
+    return sum(max(0, reservation_need(row, step.measured)
+                   - (attributed.use.bytes if isinstance(attributed.use, AnonymousRunUse) else 0))
+               for row, step, attributed in attributed_step_uses(inputs)
+               if "gpu_claim" in row.get("queue_waiter", {}))
+
+
 def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
                    room: MemoryRoom | ReadingUnavailable,
                    now: float, policy: AdmissionPolicy, kept: int, used: int, safety: int,
@@ -2248,6 +2258,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     else:
         remaining, readable = 0, False
     available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
+    if any("gpu_claim" in row for _, row in ordered):
+        available_for_floor -= gpu_claim_reserve(inputs)
     claims = {slot.owner: slot for slot in inputs.slots if isinstance(slot, ContinuationSlot)}
     decisions: list[WaiterAdmission] = []
     clear = isinstance(inputs.pressure, NoPressureHold)
@@ -2296,7 +2308,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
         if "gpu_claim" in row:
             folder_busy = folder_busy or folder in started_folders
-            # Count starts in this pass against available memory. Ignore room held by the line.
+            # Use available memory after the reserve of claim holders and starts in this pass.
             floor_room = available_for_floor - safety
             fits = isinstance(inputs.host, HostMemory) and need <= floor_room
             can_start = (local and not remote_start_pending and disk_allows_start and wait is None

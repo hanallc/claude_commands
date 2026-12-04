@@ -16,7 +16,7 @@ from scripts.direct.verify_dev_features_test_support import add_dev_features
 from scripts.direct import verify_ssh_targets_test_support as support
 from scripts.direct.verify_mac_offload_test_support import CargoMetadata
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
-from scripts.build_queue.admission_records import GIB
+from scripts.build_queue.admission_records import GIB, HeadAdmissionStatus
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.mac_test import claim_state, mac_test
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -649,7 +649,7 @@ raise SystemExit(build_targets_status())
             {"name": "sample", "kind": ["bin"], "test": True, "src_path": str(self.root / "src/main.rs")})
         self.environment["TEST_METADATA"] = json.dumps({**metadata, "target_directory": str(self.root / "target")})
 
-    def test_hana_gpu_lint_repair_and_judgment_skip_the_memory_line(self) -> None:
+    def gpu_lint_fixture(self) -> tuple[Path, Path]:
         self.configure_hana_gpu()
         self.add_hana_binary()
         # The fixture service and Verify use different home directories.
@@ -658,9 +658,6 @@ raise SystemExit(build_targets_status())
         self.environment["BUILD_TARGETS_STATE_DIR"] = state
         self.admission.configure(**{"waiting_pass_seconds": 1, "running_pass_seconds": 0.25,
                                     "program_first_peak_gib.test-affected": 4})
-        _ = self.admission.occupy_host()
-        self.admission.free(32 * GIB)
-        self.admission.hold_starts()
         _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
         git_stub = self.bin_directory / "git"
         self.write_executable(git_stub, git_stub.read_text().replace("    wanted='HEAD^{tree}'",
@@ -695,7 +692,7 @@ from unittest import mock
 source = Path(os.environ["TEST_SOURCE_REPO"])
 with open(source / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.aws_target import gpu_size_trial, hana_placement_adapter
+from scripts.aws_target import gpu_size_trial
 from scripts.copies import copies
 from scripts.production.gate import BuildHoldWait
 ''' + support.BUILD_TARGETS_STATUS + r'''
@@ -715,9 +712,6 @@ def judge(repo, commit, request, *, launch):
     return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree", code, "", "")
 
 with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object(gpu_size_trial, "run_nextest", new=judge):
-    if os.environ.get("TEST_GPU_CLAIM_LIMIT") == "1":
-        with mock.patch.object(hana_placement_adapter, "gpu_claim_limit", return_value=0):
-            raise SystemExit(build_targets_status())
     raise SystemExit(build_targets_status())
 ''')
         from scripts.aws_target.hana_placement_adapter import gpu_command_generation
@@ -732,6 +726,14 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
             evidence = private_provider_evidence(self.admission, key, providers.claim_paths("hana-gpu"))
             return replace(evidence, generation=gpu_command_generation(key.command), eligibility=placement.AllowedHost())
 
+        _ = self.enterContext(mock.patch.object(self.admission.server, "host_probe", side_effect=read_host))
+        return helper, proof
+
+    def test_hana_gpu_lint_repair_and_judgment_skip_the_memory_line(self) -> None:
+        helper, proof = self.gpu_lint_fixture()
+        _ = self.admission.occupy_host()
+        self.admission.free(32 * GIB)
+        self.admission.hold_starts()
         previous = self.admission.server.handle_request
         local_admissions: list[tuple[wire.AdmitRequest, bool, list[wire.Reply]]] = []
 
@@ -755,9 +757,7 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
             (("build", "sample"), ["box build "]),
             (("final",), ["box check ", "box nextest "]),
         ):
-            with (self.subTest(args=args),
-                  mock.patch.object(self.admission.server, "host_probe", side_effect=read_host),
-                  mock.patch.object(self.admission.server, "handle_request", side_effect=observe)):
+            with self.subTest(args=args), mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
                 proof.unlink(missing_ok=True)
                 for tool in ("mend", "clippy"):
                     (self.root / (tool + "-repair")).unlink(missing_ok=True)
@@ -773,22 +773,54 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
                 self.assertNotIn("waiting for memory", output)
 
         settings = self.root / "cloud_gate.conf"
-        original = settings.read_text()
-        for reason in ("cloud gates are off", "All Hana GPU claims are in use"):
-            with (self.subTest(reason=reason),
-                  mock.patch.object(self.admission.server, "host_probe", side_effect=read_host),
-                  mock.patch.object(self.admission.server, "handle_request", side_effect=observe)):
-                _ = settings.write_text(original.replace("enabled=on", "enabled=off", 1)
-                                        if reason == "cloud gates are off" else original)
-                proof.unlink(missing_ok=True)
-                local_admissions.clear()
-                result = self.verify("lint", "--target", "hana-gpu", "--no-cache",
-                                     extra={"BUILD_TARGETS_SCRIPT": str(helper), "TEST_GPU_CLAIM_LIMIT": "1"})
-                output = result.stdout + result.stderr
-                self.assertEqual(result.returncode, 2, output)
-                self.assertIn(reason, output)
-                self.assertFalse(proof.exists())
-                self.assertEqual(local_admissions, [])
+        _ = write_config_fixture(settings, "enabled=off\n")
+        proof.unlink(missing_ok=True)
+        local_admissions.clear()
+        with mock.patch.object(self.admission.server, "handle_request", side_effect=observe):
+            result = self.verify("lint", "--target", "hana-gpu", "--no-cache",
+                                 extra={"BUILD_TARGETS_SCRIPT": str(helper)})
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("cloud gates are off", output)
+        self.assertFalse(proof.exists())
+        self.assertEqual(local_admissions, [])
+
+    def test_hana_gpu_local_lint_waits_for_its_cargo_folder(self) -> None:
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        helper, proof = self.gpu_lint_fixture()
+        directory = self.root / "shared-target"
+        folder = placement.CargoFolder(directory)
+        initial = placement_request(self.admission)
+        local = replace(initial, constraints=replace(initial.constraints,
+            candidates=(local_candidate(self.admission),), cargo_folder=folder),
+            prerequisite=placement.TokenNotRequired())
+        with self.admission.loop_turn():
+            holder, = self.admission.connect(local).replies()
+        assert isinstance(holder, wire.LocalPlacementGranted), holder
+        process = self.start_verify("lint", "--check", "--target", "hana-gpu", "--no-cache",
+            extra={"BUILD_TARGETS_SCRIPT": str(helper), "CARGO_TARGET_DIR": str(directory)})
+
+        def waits_for_folder() -> bool:
+            with self.admission.loop_turn():
+                for waiting in self.admission.server.waiters.values():
+                    reply = waiting.last_reply
+                    if isinstance(reply, wire.Wait):
+                        cause = reply.reason.cause if isinstance(reply.reason, HeadAdmissionStatus) else reply.reason
+                        if isinstance(cause, placement.CargoFolderWait):
+                            return True
+                return False
+
+        try:
+            self.wait_until(lambda: waits_for_folder() or proof.exists() or process.poll() is not None,
+                            "local lint admission", directory=self.admission.state_dir)
+            self.assertTrue(waits_for_folder(), "Local lint did not wait for its occupied Cargo folder")
+            self.assertFalse(proof.exists())
+        finally:
+            self.admission.release(holder.grant)
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(proof.read_text().splitlines(), ["local mend False", "box clippy "])
 
     def test_pinned_gpu_sends_the_joined_filter_to_the_box(self) -> None:
         self.configure_hana_gpu()

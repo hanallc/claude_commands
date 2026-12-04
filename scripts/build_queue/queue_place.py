@@ -645,7 +645,8 @@ class PlaceSetup:
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: Path | None = None,
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -696,6 +697,10 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
                 if isinstance(row, RepositoryProgramRow):
                     request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
+                if cargo_folder is not None:
+                    # The request carries Cargo's resolved output path, including a path set by the environment.
+                    argv = (*request.argv[:2], "--target-dir", str(cargo_folder), *request.argv[2:])
+                    request = replace(request, argv=argv)
                 return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
@@ -706,10 +711,12 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: Path | None = None) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row,
+                      cargo_folder=cargo_folder) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:

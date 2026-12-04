@@ -1947,7 +1947,7 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             if self.local_reason:
                 self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT:
+            elif reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT):
                 self.status(f"waiting for {reply.resource}: {reply.reason}")
         self.held = True
         self.last_resource = reply
@@ -2001,7 +2001,7 @@ class WaitOutput:
         floor = ""
         if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
             floor = f"memory safety floor ({cause.reserve / records.GIB:.1f} GiB)"
-            reasons = (*reasons, floor)
+            reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True

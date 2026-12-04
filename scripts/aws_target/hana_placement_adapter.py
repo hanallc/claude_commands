@@ -879,7 +879,7 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     import shlex
     import signal
     from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
-    from scripts.lib import build_folders, cancellation
+    from scripts.lib import build_folders, cancellation, cargo_target_config
     from scripts.production.gate import BuildHoldWait
     from scripts.production.gate_modules import GateRefused
 
@@ -894,6 +894,19 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     else:
         for name in ('CARGO_MAKEFLAGS', 'MAKEFLAGS', 'MFLAGS'):
             _ = environment.pop(name, None)
+    words = list(lint.argv)
+    boundary = words.index('--') if '--' in words else len(words)
+    options = words[:boundary]
+    cwd = str(worktree)
+    target = cargo_target_config.cargo_folder_settings(options, cwd, environment,
+        policy=cargo_target_config.CargoConfigPolicy.CURRENT_STRICT).get('target-dir')
+    if target is None:
+        manifest = cargo_target_config.cargo_workspace_manifest(options, cwd,
+            cargo_target_config.cargo_home_folder(cwd, environment))
+        folder = (manifest.parent / 'target').resolve()
+    else:
+        folder = (target.base / target.value).resolve()
+    environment['CARGO_TARGET_DIR'] = str(folder)
     hold = BuildHoldWait()
     handlers = {sig: signal.getsignal(sig) for sig in cancellation.CANCELLATION_SIGNALS}
 
@@ -907,7 +920,7 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     try:
         for sig in handlers:
             _ = signal.signal(sig, stop)
-        with queue_place(lint.argv, worktree, before_check=before_admission) as place:
+        with queue_place(lint.argv, worktree, before_check=before_admission, cargo_folder=folder) as place:
             before_admission()
             print(f'+ {shlex.join(lint.argv)}', flush=True)
             status = place.popen(lint.argv, cwd=worktree, env=environment).wait()
@@ -1008,7 +1021,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
                 raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
             if len(claims) >= gpu_claim_limit():
-                raise ValueError('All Hana GPU claims are in use')
+                raise ValueError(placement.HANA_GPU_RUN_LIMIT_WAIT)
             if any('gpu_region' not in held.record for held in claims):
                 raise ValueError('An earlier Hana GPU claim has no saved region')
             if any(held.path == path for held in claims):

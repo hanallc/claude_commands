@@ -44,7 +44,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.lib import conf, inotify
+from scripts.lib import cargo_target_config, conf, inotify
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
@@ -2313,7 +2313,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
     if len(claims) >= slots:
-        return placement.TemporaryExclusion("busy")
+        return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
     if not isinstance(region, Pinned):
         return placement.AllowedHost()
 
@@ -3342,6 +3342,15 @@ class AdmissionServer:
                    if (owner := records.waiter_owner(waiting.row)) in local_owners
                    and (request := self.placement_requests.get(episode)) is not None
                    and isinstance(request.constraints.cargo_folder, placement.CargoFolder)}
+        for waiting in self.waiters.values():
+            owner = records.waiter_owner(waiting.row)
+            request = waiting.request
+            if (owner in local_owners and owner not in folders and "gpu_claim" in waiting.row
+                    and isinstance(request, wire.AdmitRequest)):
+                boundary = request.argv.index("--") if "--" in request.argv else len(request.argv)
+                output = Path(cargo_target_config.cargo_path_argument(list(request.argv[:boundary]), "--target-dir"))
+                if output.is_absolute():
+                    folders[owner] = placement.CargoFolder(output)
         if occupied:
             for key, slot in list(self.slots.items()):
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
@@ -3959,11 +3968,11 @@ class AdmissionServer:
             waiting.continuation_claim = claim
             claimed.add(owner)
 
-    def _gpu_claim_holders(self, owners: set[wire.Owner]) -> dict[wire.Owner, str]:
-        """Map each process on this host that holds a current, consumed Hana GPU claim to the claim's target."""
+    def _gpu_claim_holders(self, owners: set[wire.Owner]) -> dict[wire.Owner, HanaGpuNextestTransport]:
+        """Find the AWS settings for each local process that holds a live Hana GPU claim."""
         from scripts.aws_target.hana_placement_adapter import gpu_claim_is_held
 
-        holders: dict[wire.Owner, str] = {}
+        holders: dict[wire.Owner, HanaGpuNextestTransport] = {}
         for attempt in self.current_assignments.values():
             saved = self.assignments.get(attempt)
             if saved is None or not is_hana_gpu_destination(saved.assignment.destination):
@@ -3975,24 +3984,33 @@ class AdmissionServer:
             if (owner in owners and isinstance(saved.state, placement.CurrentAssignment)
                     and isinstance(saved.permission, placement.PermissionConsumed)
                     and isinstance(saved.terminal_report, placement.NoTerminalReport)
-                    and self._live(owner) and isinstance(self._ssh_transport(saved), HanaGpuNextestTransport)
+                    and self._live(owner) and isinstance(transport := self._ssh_transport(saved), HanaGpuNextestTransport)
                     and gpu_claim_is_held(saved.assignment, holder)):
-                holders[owner] = saved.assignment.destination.target
+                holders[owner] = transport
         return holders
 
     def _mark_gpu_claims(self) -> None:
         """Mark each step whose own process holds a live Hana GPU claim; the mark ends with the claim (List 1142)."""
+        from scripts.aws_target.config import AwsOn, aws_switch, cloud_gate_off_reason
+
         owners = {waiting.request.owner for waiting in self.waiters.values()
                   if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.LocalPlace)}
         holders = self._gpu_claim_holders(owners) if owners else {}
-        for waiting in self.waiters.values():
+        for waiting in tuple(self.waiters.values()):
             request = waiting.request
-            target = (holders.get(request.owner)
+            transport = (holders.get(request.owner)
                       if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.LocalPlace) else None)
-            if target is not None:
-                waiting.row["gpu_claim"] = target
-            else:
+            if transport is None:
                 _ = waiting.row.pop("gpu_claim", None)
+                continue
+            switch = aws_switch(_provider_configuration().read(transport.settings))
+            if isinstance(switch, AwsOn):
+                waiting.row["gpu_claim"] = "hana-gpu"
+                continue
+            refusal = wire.Refused(cloud_gate_off_reason(switch))
+            self.ledger[request.episode] = ReplayEntry(refusal, self.clock.now())
+            self._end_move(waiting)
+            self._remove_waiter(waiting, refusal, claim_disposition=WaiterClaimDisposition.RETURN)
 
     def _held_owners(self) -> set[str]:
         return {records.waiter_owner(self.waiters[episode].row) for episode in self.local_holds if episode in self.waiters}
@@ -4909,9 +4927,9 @@ class AdmissionServer:
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
+        self._mark_gpu_claims()
         self.local_holds = local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
-        self._mark_gpu_claims()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
                                 self.configuration.progress_profile_sweep_seconds)
         inputs = replace(captured.local, verify_run_owners=self._verify_run_owners())
@@ -4995,12 +5013,16 @@ class AdmissionServer:
             else:
                 continue
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
+            floor_wait = "gpu_claim" in waiting.row and isinstance(cause, records.NeedsMemory)
             order = decision.order_hold
             blocker = (positions.get(records.waiter_owner(order.waiter), 0)
                        if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead) else 0)
             text = f"behind #{blocker}" if blocker else reason_phrase(reason, waiting_steps)
+            if floor_wait:
+                position, label, reason = 0, "", cause
             reply = wire.Wait(reason, position, label, text,
-                self._wait_snapshot(waiting, decision, inputs, config, reason, holder, head_label, head_need))
+                self._wait_snapshot(waiting, decision, inputs, config, reason, holder,
+                                    "" if floor_wait else head_label, 0 if floor_wait else head_need))
             if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
                 self._deliver(waiting, reply)
                 waiting.last_reply, waiting.last_sent = reply, inputs.now
@@ -7745,7 +7767,8 @@ done
             return wire.PlacementWait(request.episode, request.since, position, candidates, provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         blocked = [candidate for candidate in candidates
             if isinstance(candidate.eligibility, placement.TemporaryExclusion)
-            and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT)
+            and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT,
+                                                  placement.HANA_GPU_RUN_LIMIT_WAIT)
                  or waits_for_hana_gpu_region(candidate))]
         blocked.sort(key=lambda candidate: candidate.destination.provider != "local")
         local_possible = any(candidate.destination.provider == "local"

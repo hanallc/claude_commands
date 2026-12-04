@@ -8748,6 +8748,8 @@ class RoomAndSlotTests(unittest.TestCase):
         assert isinstance(scope, claim_state.RepositoryScope)
         paths = claim_state.state_paths(destination.target)
         path = mac_test.claim_path(paths, scope)
+        if path.exists():
+            path = path.with_name(f"{path.stem}.{claim.claim_id}.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         mac_test.write_json(path, {
             "claim_id": claim.claim_id, "episode": assignment.episode, "attempt": assignment.attempt,
@@ -8810,12 +8812,54 @@ class RoomAndSlotTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()) as output:
                 client.WaitOutput()(waiting)
             self.assertIn("memory safety floor (3.0 GiB)", output.getvalue())
+            self.assertEqual(waiting.position, 0)
+            self.assertNotIn(" in line", output.getvalue())
+            self.assertNotIn("queue head", output.getvalue())
+            self.assertNotIn("head ", output.getvalue())
             self.assertNotIn(prep.episode, fixture.server.reservations)
 
             fixture.free(12 * GIB)
             _ = fixture.run_pass()
             self.assertIn(prep.episode, fixture.server.reservations)
             self.assertIn(head.episode, fixture.server.waiters)
+
+    def test_gpu_claim_reserves_count_against_the_floor_on_the_next_pass(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            first = fixture.request(need=30 * GIB, step="build", owner=fixture.proc.spawn(used=0))
+            _ = self.held_gpu_claim(fixture, first, placement.CurrentAssignment())
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            second = fixture.request(need=30 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, second, placement.CurrentAssignment())
+
+            waiting, = fixture.server.handle_request(second)
+            assert isinstance(waiting, wire.Wait), waiting
+            cause = waiting.reason.cause if isinstance(waiting.reason, records.HeadAdmissionStatus) else waiting.reason
+            self.assertIsInstance(cause, records.NeedsMemory)
+            self.assertEqual(set(fixture.server.reservations), {first.episode})
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertIn(second.episode, fixture.server.reservations)
+
+    def test_aws_off_refuses_local_lint_already_waiting_for_the_floor(self) -> None:
+        with AdmissionFixture() as fixture:
+            settings = fixture.root / "cloud_gate.conf"
+            _ = write_config_fixture(settings, "enabled=on\nexecution_transport=hana-gpu\n")
+            fixture.free(3 * GIB)
+            lint = fixture.request(need=8 * GIB, step="mend")
+            _ = self.held_gpu_claim(fixture, lint, placement.CurrentAssignment())
+            peer = fixture.connect(lint)
+            waiting, = peer.replies()
+            assert isinstance(waiting, wire.Wait), waiting
+            cause = waiting.reason.cause if isinstance(waiting.reason, records.HeadAdmissionStatus) else waiting.reason
+            self.assertIsInstance(cause, records.NeedsMemory)
+
+            _ = write_config_fixture(settings, "enabled=off\nexecution_transport=hana-gpu\n")
+            _ = fixture.run_pass()
+            self.assertNotIn(lint.episode, fixture.server.waiters)
+            self.assertIn(wire.Refused(placement.CLOUD_GATE_OFF_REASON), peer.replies())
+            self.assertNotIn(lint.episode, fixture.server.reservations)
 
     def test_only_the_live_gpu_claim_holder_can_start_local_lint_before_the_head(self) -> None:
         from scripts.mac_test import claim_state
