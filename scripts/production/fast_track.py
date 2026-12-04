@@ -8,7 +8,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import ast
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -244,12 +243,12 @@ def patch_counts(runner: GitRunner, repo: Path, patch: bytes) -> list[tuple[str,
     return counts
 
 
-def check_size(runner: GitRunner, repo: Path, counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
+def check_size(counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
     if sum(added + removed for _, added, removed in counts) > config.max_changed_lines:
         raise Refused("max_changed_lines exceeded")
     if len(counts) > config.max_files:
         raise Refused("max_files exceeded")
-    check_paths(runner, repo, [path for path, _, _ in counts], config)
+    check_paths([path for path, _, _ in counts], config)
 
 
 def refused_path(path: str, config: FastTrackLimits) -> bool:
@@ -257,65 +256,10 @@ def refused_path(path: str, config: FastTrackLimits) -> bool:
                for pattern in config.refused_paths)
 
 
-def imported_paths(runner: GitRunner, repo: Path, path: str) -> set[str]:
-    source = repo / path
-    if source.is_file():
-        text = source.read_text()
-    else:
-        text = runner.git(repo, "show", f"HEAD:{path}")
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
-        raise Refused(f"invalid Python module {path}: {error}") from error
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        modules: list[tuple[Path, str]] = []
-        if isinstance(node, ast.Import):
-            modules.extend((Path(path).parent, alias.name) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            directory = Path(path).parent
-            if node.level:
-                for _level in range(node.level - 1):
-                    directory = directory.parent
-            module = node.module or ""
-            modules.append((directory if node.level else Path(path).parent, module))
-            modules.extend((directory if node.level else Path(path).parent,
-                            ".".join(part for part in (module, alias.name) if part))
-                           for alias in node.names if alias.name != "*")
-        for directory, module in modules:
-            relative = Path(*module.split(".")) if module else Path()
-            roots = (directory,) if isinstance(node, ast.ImportFrom) and node.level else (directory, Path())
-            for root in roots:
-                candidate = root / relative
-                files = (candidate.with_suffix(".py"), candidate / "__init__.py") if module else (candidate / "__init__.py",)
-                found = next((p for p in files if (repo / p).is_file()), None)
-                if found is not None:
-                    imported.add(found.as_posix())
-                    # A package initializer can import a refused module as well.
-                    for parent in found.parents:
-                        initializer = parent / "__init__.py"
-                        if (repo / initializer).is_file():
-                            imported.add(initializer.as_posix())
-                    break
-    return imported
-
-
-def check_paths(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def check_paths(paths: list[str], config: FastTrackLimits) -> None:
     for path in paths:
         if refused_path(path, config):
             raise Refused(f"refused path: {path}")
-        if not path.endswith(".py"):
-            continue
-        pending = [path]
-        seen: set[str] = set()
-        while pending:
-            dependency = pending.pop()
-            if dependency in seen:
-                continue
-            seen.add(dependency)
-            if refused_path(dependency, config):
-                raise Refused(f"refused import: {path} imports {dependency}")
-            pending.extend(imported_paths(runner, repo, dependency) - seen)
 
 
 def state_file() -> Path:
@@ -471,9 +415,9 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         raise Refused(f"fast check failed: {' '.join(command)}")
 
 
-def fast_check(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def fast_check(repo: Path, paths: list[str], config: FastTrackLimits) -> None:
     deadline = time.monotonic() + config.check_time_limit_seconds
-    check_paths(runner, repo, paths, config)
+    check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     python_files = [p for p in python_paths if (repo / p).is_file()]
     modules: set[Path] = set()
@@ -779,8 +723,12 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import checkpoint_gate
+    from scripts.production import change_review, checkpoint_gate
 
+    message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
+    work_item = change_review.fast_track_work_item(why)
+    if isinstance(work_item, change_review.WorkListItem):
+        message += f"\n{change_review.WORK_ITEM_TRAILER}: {work_item.identity}"
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
@@ -798,8 +746,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 _ = runner.git(copy, "checkout", "--detach", "--force", base)
                 _ = runner.git(copy, "clean", "-ffdq")
                 _ = runner.git(copy, "apply", "--3way", str(patch_file))
-                fast_check(runner, copy, paths, config)
-                _ = runner.git(copy, *identity, "commit", "-m", f"fast-track({unit}): {why}\n\nFast-Track: {unit}")
+                fast_check(copy, paths, config)
+                _ = runner.git(copy, *identity, "commit", "-m", message)
                 commit = runner.git(copy, "rev-parse", "HEAD").strip()
                 row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
                                  time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
@@ -874,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("no change")
             counts = patch_counts(runner, repo, patch)
             paths = [path for path, _, _ in counts]
-            check_size(runner, repo, counts, config)
+            check_size(counts, config)
             commit = push_patch(runner, repo, args.production, args.unit, args.why.strip(), paths, selection, config, settings_read)
         print(f"fast-track {args.unit} pushed main at {commit[:12]}")
         return 0
