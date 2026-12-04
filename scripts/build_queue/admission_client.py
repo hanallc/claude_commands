@@ -1998,6 +1998,10 @@ class WaitOutput:
             reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB),)
         else:
             reasons = wait_reasons(snapshot)
+        floor = ""
+        if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
+            floor = f"memory safety floor ({cause.reserve / records.GIB:.1f} GiB)"
+            reasons = (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True
@@ -2025,6 +2029,8 @@ class WaitOutput:
             if isinstance(snapshot.head_reason, records.HeadAdmissionStatus) else
             records.pressure_text(snapshot.decision.pressure)
             if isinstance(snapshot.decision.pressure, records.MemoryPressure) else "reason: " + "; ".join(reasons))
+        if floor and isinstance(snapshot.head_reason, records.HeadAdmissionStatus):
+            reason += " · " + floor
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",

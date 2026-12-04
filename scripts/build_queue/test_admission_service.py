@@ -8786,6 +8786,37 @@ class RoomAndSlotTests(unittest.TestCase):
             running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
             self.assertEqual(running.step, "build")
 
+            fixture.free(16 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(head.episode, fixture.server.waiters)
+            self.assertEqual(service.read_state(fixture.state_dir).reservations[prep.episode].need, 9 * GIB)
+
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertIn(head.episode, fixture.server.reservations)
+
+    def test_a_gpu_claim_holder_waits_for_the_memory_safety_floor(self) -> None:
+        with AdmissionFixture() as fixture:
+            head = self.head_waiting_for_room(fixture)
+            fixture.free(11 * GIB)
+            prep = fixture.request(need=9 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+
+            waiting, = fixture.server.handle_request(prep)
+            self.assertIsInstance(waiting, wire.Wait)
+            assert isinstance(waiting, wire.Wait)
+            self.assertIsInstance(waiting.reason, records.NeedsMemory)
+            with redirect_stderr(io.StringIO()) as output:
+                client.WaitOutput()(waiting)
+            self.assertIn("memory safety floor (3.0 GiB)", output.getvalue())
+            self.assertNotIn(prep.episode, fixture.server.reservations)
+
+            fixture.free(12 * GIB)
+            _ = fixture.run_pass()
+            self.assertIn(prep.episode, fixture.server.reservations)
+            self.assertIn(head.episode, fixture.server.waiters)
+
     def test_only_the_live_gpu_claim_holder_can_start_local_lint_before_the_head(self) -> None:
         from scripts.mac_test import claim_state
 

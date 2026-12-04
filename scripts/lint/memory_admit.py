@@ -2247,6 +2247,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         remaining, readable = room.signed_room, True
     else:
         remaining, readable = 0, False
+    available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
     claims = {slot.owner: slot for slot in inputs.slots if isinstance(slot, ContinuationSlot)}
     decisions: list[WaiterAdmission] = []
     clear = isinstance(inputs.pressure, NoPressureHold)
@@ -2295,11 +2296,14 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
         if "gpu_claim" in row:
             folder_busy = folder_busy or folder in started_folders
-            can_start = local and not remote_start_pending and disk_allows_start and wait is None and not folder_busy
-            fits = readable and extra <= remaining
+            # Count starts in this pass against available memory. Ignore room held by the line.
+            floor_room = available_for_floor - safety
+            fits = isinstance(inputs.host, HostMemory) and need <= floor_room
+            can_start = (local and not remote_start_pending and disk_allows_start and wait is None
+                         and not folder_busy and fits)
             decision = AdmissionDecision("admit" if can_start else "hold",
-                extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
-                room=RoomCheck(extra, remaining, fits, basis=Fits() if fits else DoesNotFit()))
+                need + safety, 0, safety, used, charged=used + kept, free_passes=fits, reused_slot=reused,
+                room=RoomCheck(need, floor_room, fits, basis=Fits() if fits else DoesNotFit()))
             cargo_folder = placement.CargoFolderWait() if folder_busy else placement.CargoFolderFree()
             decisions.append(WaiterAdmission(row, decision, state, cargo_folder))
             if can_start:
@@ -2307,6 +2311,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                     gpu_folders.add(folder)
                 memory_head_seen = True
                 remaining += held - need
+                available_for_floor -= need
                 new_started |= not reused
             continue
         fresh = not estimate_expired(row, now, policy)
@@ -2385,6 +2390,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 started_folders.add(folder)
             memory_head_seen = True
             remaining += held + released - need
+            available_for_floor -= need
             gpu_used += gpu_step
             if runs is not None:
                 runs.add(run_owner)
@@ -2496,10 +2502,10 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         within = isinstance(decision.room.basis, WithinSlot)
         remote_start_pending = owner in inputs.pending_remote_starts
         local_wait = inputs.local_waits.get(owner)
+        holds_place = "gpu_claim" in row
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
             reason: WaitReason = entry.state
         else:
-            holds_place = "gpu_claim" in row
             expired = not holds_place and estimate_expired(row, now, policy)
             if holds_place:
                 if remote_start_pending:
@@ -2510,6 +2516,11 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
                     cause = entry.cargo_folder
                 elif isinstance(local_wait, placement.EvidenceNeeded):
                     cause = ReadingUnavailable(local_wait.reason)
+                elif isinstance(inputs.host, ReadingUnavailable):
+                    cause = inputs.host
+                elif not decision.free_passes:
+                    cause = NeedsMemory(row["need"], decision.room.room + decision.reserve, decision.threshold,
+                                        reserve=decision.reserve)
                 else:
                     cause = ReadyForAdmission()
             elif (not remote_start_pending and can_use_natedev(row)
@@ -2558,8 +2569,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
                 endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy), now, policy)
                                 for ended in range(len(inputs.running)))
             blocker = blocking_index(owner, endings)
-        rows.append(PassRow(owner, decision, reason, blocker, proposal,
-                            admission_wait_holder(decision, reason, inputs, resolved.room)))
+        holder = records.NoHolder() if holds_place else admission_wait_holder(decision, reason, inputs, resolved.room)
+        rows.append(PassRow(owner, decision, reason, blocker, proposal, holder))
     return PassResult(tuple(rows), resolved)
 
 def released_resident_bytes(running: tuple[RunningStep, ...], ended: frozenset[int]) -> int:

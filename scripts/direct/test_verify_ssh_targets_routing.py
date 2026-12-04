@@ -16,6 +16,7 @@ from scripts.direct.verify_dev_features_test_support import add_dev_features
 from scripts.direct import verify_ssh_targets_test_support as support
 from scripts.direct.verify_mac_offload_test_support import CargoMetadata
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue.admission_records import GIB
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.mac_test import claim_state, mac_test
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -657,7 +658,9 @@ raise SystemExit(build_targets_status())
         self.environment["BUILD_TARGETS_STATE_DIR"] = state
         self.admission.configure(**{"waiting_pass_seconds": 1, "running_pass_seconds": 0.25,
                                     "program_first_peak_gib.test-affected": 4})
-        _ = self.hold_memory()
+        _ = self.admission.occupy_host()
+        self.admission.free(32 * GIB)
+        self.admission.hold_starts()
         _ = copy_helpers(self.home, "scripts/for_you", "scripts/style")
         git_stub = self.bin_directory / "git"
         self.write_executable(git_stub, git_stub.read_text().replace("    wanted='HEAD^{tree}'",
