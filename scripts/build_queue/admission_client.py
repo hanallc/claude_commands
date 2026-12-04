@@ -1857,10 +1857,14 @@ class TeamRunsHint:
     run: wire.RunIdentity
 
     def __call__(self) -> list[str]:
+        from scripts.lint.memory_admit import gpu_floor_waits
+
         try:
-            waiting = view().view.waiting
+            reading = view()
         except (wire.AdmissionUnavailable, OSError, ValueError):
             return []
+        outside_line = gpu_floor_waits(reading)
+        waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
         return team_runs_lines(waiting, self.run)
 
 

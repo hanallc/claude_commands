@@ -8842,6 +8842,80 @@ class RoomAndSlotTests(unittest.TestCase):
             _ = fixture.run_pass()
             self.assertIn(second.episode, fixture.server.reservations)
 
+    def test_lint_keeps_its_cargo_folder_after_the_gpu_claim_ends(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            argv = ("cargo", "mend", "--target-dir", str(fixture.root / "target"))
+            first = replace(fixture.request(need=GIB, step="mend"), argv=argv)
+            _ = self.held_gpu_claim(fixture, first, placement.CurrentAssignment())
+            grant = only_admitted(fixture.server.handle_request(first))
+            second = replace(fixture.request(need=GIB, step="mend"), argv=argv)
+            key = self.held_gpu_claim(fixture, second, placement.CurrentAssignment())
+            waiting, = fixture.server.handle_request(second)
+            assert isinstance(waiting, wire.Wait), waiting
+            self.assertIn("same Cargo folder", waiting.text)
+
+            saved = fixture.server.assignments[key]
+            fixture.server.assignments[key] = replace(saved, state=placement.ClosedAssignment("fixture ended"))
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertNotIn(second.episode, fixture.server.reservations)
+            waiting = fixture.server.waiters[second.episode].last_reply
+            assert isinstance(waiting, wire.Wait), waiting
+            self.assertIn("same Cargo folder", waiting.text)
+
+            fixture.release(grant)
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.server.reservations[second.episode].cargo_folder,
+                             placement.CargoFolder(fixture.root / "target"))
+
+    def test_invalid_cargo_folder_refuses_the_request_before_the_pass(self) -> None:
+        with AdmissionFixture() as fixture:
+            step = fixture.request(need=GIB, step="mend")
+            bad = replace(step, argv=("cargo", "mend", "--target-dir", str(fixture.root / ".." / "target")))
+            _ = self.held_gpu_claim(fixture, bad, placement.CurrentAssignment())
+
+            refused, = fixture.server.handle_request(bad)
+            self.assertEqual(refused, wire.Refused("the Cargo folder must be an absolute, resolved path"))
+            self.assertNotIn(bad.episode, fixture.server.waiters)
+            self.assertNotIn(bad.episode, fixture.server.reservations)
+            fixture.free(60 * GIB)
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+
+    def test_gpu_floor_wait_never_takes_the_head_or_a_line_place(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(60 * GIB)
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.free(3 * GIB)
+            fixture.allow_next_start()
+            prep = fixture.request(need=9 * GIB, step="build")
+            _ = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+            waiting, = fixture.server.handle_request(prep)
+            assert isinstance(waiting, wire.Wait), waiting
+            explain, = fixture.server.handle_request(wire.ExplainRequest())
+            assert isinstance(explain, wire.ExplainReply), explain
+            self.assertIsInstance(explain.explanation.head, records.NoWaiter)
+
+            ordinary = fixture.request(need=9 * GIB)
+            follower, = fixture.server.handle_request(ordinary)
+            assert isinstance(follower, wire.Wait), follower
+            self.assertEqual(follower.position, 1)
+            explain, = fixture.server.handle_request(wire.ExplainRequest())
+            assert isinstance(explain, wire.ExplainReply), explain
+            head = explain.explanation.head
+            assert isinstance(head, records.HeadExplanation), head
+            self.assertEqual(head.waiter.pid, ordinary.owner.pid)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply), view
+            move_line = view.reading.view.move_line
+            assert isinstance(move_line, records.QueueMoveLine), move_line
+            move_id = fixture.server.waiters[ordinary.episode].row.get("move_id")
+            self.assertTrue(move_id)
+            self.assertEqual([member.row_id for member in move_line.members], [move_id])
+            captured = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(captured, queue_snapshot.QueueSnapshot), captured
+            self.assertEqual([row["pid"] for _, row in captured.inputs.ordered], [ordinary.owner.pid])
+
     def test_aws_off_refuses_local_lint_already_waiting_for_the_floor(self) -> None:
         with AdmissionFixture() as fixture:
             settings = fixture.root / "cloud_gate.conf"

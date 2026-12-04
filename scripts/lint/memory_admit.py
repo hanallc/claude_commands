@@ -2167,9 +2167,6 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
 
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
-    candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
-                                    inputs.pending_remote_starts)
-    queued_head: QueuedHead | NoQueuedHead = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     safety = policy.safety_bytes
     returned_claims: set[str] = set()
     while True:
@@ -2187,6 +2184,11 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
                                if isinstance(slot, ContinuationSlot) and slot.owner in held_owners)
         inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
             if not isinstance(slot, ContinuationSlot) or slot.owner not in held_owners))
+    candidate = first_queued_waiter((entry.waiter for entry in admissions
+        if records.waiter_owner(entry.waiter) not in inputs.stopped_clients
+        and not ("gpu_claim" in entry.waiter and isinstance(entry.state, QueuedWaiter)
+                 and isinstance(gpu_claim_wait_cause(inputs, entry), NeedsMemory))), inputs.pending_remote_starts)
+    queued_head = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     clear = (isinstance(room, MemoryRoom) and isinstance(inputs.pressure, NoPressureHold)
              and isinstance(inputs.build_space, records.NoBuildSpaceHold))
     totals = AdmissionDecision("admit" if clear else "hold",
@@ -2497,6 +2499,36 @@ def admission_wait_holder(decision: AdmissionDecision, reason: WaitReason,
     return wait_holder_identity(session_id, session_name, unit)
 
 
+def gpu_claim_wait_cause(inputs: QueueInputs, entry: WaiterAdmission) -> HeadCause:
+    row, decision = entry.waiter, entry.decision
+    owner = records.waiter_owner(row)
+    if owner in inputs.pending_remote_starts:
+        return BehindHead("remote startup", row["since"], "")
+    if can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
+        return inputs.build_space
+    if isinstance(entry.cargo_folder, placement.CargoFolderWait):
+        return entry.cargo_folder
+    if isinstance(local_wait := inputs.local_waits.get(owner), placement.EvidenceNeeded):
+        return ReadingUnavailable(local_wait.reason)
+    if isinstance(inputs.host, ReadingUnavailable):
+        return inputs.host
+    if not decision.free_passes:
+        return NeedsMemory(row["need"], decision.room.room + decision.reserve, decision.threshold,
+                           reserve=decision.reserve)
+    return ReadyForAdmission()
+
+
+def gpu_floor_wait(row: Waiter, reason: records.WaitingStepReason) -> bool:
+    cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
+    return "gpu_claim" in row and isinstance(cause, NeedsMemory)
+
+
+def gpu_floor_waits(reading: QueueRead) -> set[tuple[int, float]]:
+    reasons = {(step.pid, step.since): step.reason for step in reading.view.waiting}
+    return {key for _, row in reading.ordered if (key := (row["pid"], row["since"])) in reasons
+            and gpu_floor_wait(row, reasons[key])}
+
+
 def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> PassResult:
     next_start = start_spacing_after(now, policy)
     resolved = head_policy(inputs, now, policy, next_start)
@@ -2520,21 +2552,7 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         else:
             expired = not holds_place and estimate_expired(row, now, policy)
             if holds_place:
-                if remote_start_pending:
-                    cause: HeadCause = BehindHead("remote startup", row["since"], "")
-                elif can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
-                    cause = inputs.build_space
-                elif isinstance(entry.cargo_folder, placement.CargoFolderWait):
-                    cause = entry.cargo_folder
-                elif isinstance(local_wait, placement.EvidenceNeeded):
-                    cause = ReadingUnavailable(local_wait.reason)
-                elif isinstance(inputs.host, ReadingUnavailable):
-                    cause = inputs.host
-                elif not decision.free_passes:
-                    cause = NeedsMemory(row["need"], decision.room.room + decision.reserve, decision.threshold,
-                                        reserve=decision.reserve)
-                else:
-                    cause = ReadyForAdmission()
+                cause: HeadCause = gpu_claim_wait_cause(inputs, entry)
             elif (not remote_start_pending and can_use_natedev(row)
                     and isinstance(inputs.build_space, records.BuildSpaceHold)):
                 if expired:
@@ -2738,7 +2756,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                                     cause=cast(HeadAdmissionStatus, admission.reason).cause)
         else:
             line.append(LineWaiter(step, own.state == "admit", own, *decision_checks(own, step.need, available)))
-    if waiting and isinstance(first, NoWaiter):
+    if isinstance(first, NoWaiter) and any(not gpu_floor_wait(row, step.reason)
+                                         for (_, row), step in zip(ordered, waiting, strict=True)):
         first = TokenWaitersOnly()
     # The compiler source records scan evidence for the alert. The queue view uses sources for swap ownership.
     running = tuple(replace(step, measured=replace(step.measured, anonymous_source=records.NoSource()))

@@ -2716,6 +2716,28 @@ class WaitingAdmission:
     last_reply: wire.Wait | NoWaitReply = NoWaitReply()
     last_sent: float = float("-inf")
     continuation_claim: records.ContinuationSlot | NoContinuationClaim = NoContinuationClaim()
+    cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
+
+
+def requested_cargo_folder(request: wire.AdmitRequest | wire.LaunchRequest
+                           ) -> placement.CargoFolder | placement.NoCargoFolder:
+    if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.LocalPlace):
+        boundary = request.argv.index("--") if "--" in request.argv else len(request.argv)
+        output = Path(cargo_target_config.cargo_path_argument(list(request.argv[:boundary]), "--target-dir"))
+        if output.is_absolute():
+            return placement.CargoFolder(output)
+    return placement.NoCargoFolder()
+
+
+def wait_positions(reading: records.QueueRead) -> dict[str, int]:
+    floor_waits = gate.gpu_floor_waits(reading)
+    positions: dict[str, int] = {}
+    position = 0
+    for _, row in reading.ordered:
+        in_line = (row["pid"], row["since"]) not in floor_waits
+        position += int(in_line)
+        positions[records.waiter_owner(row)] = position if in_line else 0
+    return positions
 
 
 def without_owners(inputs: records.QueueInputs, owners: set[str]) -> records.QueueInputs:
@@ -3344,13 +3366,8 @@ class AdmissionServer:
                    and isinstance(request.constraints.cargo_folder, placement.CargoFolder)}
         for waiting in self.waiters.values():
             owner = records.waiter_owner(waiting.row)
-            request = waiting.request
-            if (owner in local_owners and owner not in folders and "gpu_claim" in waiting.row
-                    and isinstance(request, wire.AdmitRequest)):
-                boundary = request.argv.index("--") if "--" in request.argv else len(request.argv)
-                output = Path(cargo_target_config.cargo_path_argument(list(request.argv[:boundary]), "--target-dir"))
-                if output.is_absolute():
-                    folders[owner] = placement.CargoFolder(output)
+            if owner in local_owners and isinstance(waiting.cargo_folder, placement.CargoFolder):
+                _ = folders.setdefault(owner, waiting.cargo_folder)
         if occupied:
             for key, slot in list(self.slots.items()):
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
@@ -3703,8 +3720,8 @@ class AdmissionServer:
             row, gate.unit_order(self._priority_name(row), row.get("session_id", ""), context))) for path, row in rows]
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
-                           movable: set[str]) -> records.QueueMoveLine:
-        shown = {row.get("move_id", ""): row for _, row in rows}
+                           movable: set[str], positions: Mapping[str, int]) -> records.QueueMoveLine:
+        shown = {row.get("move_id", "") for _, row in rows if positions.get(records.waiter_owner(row), 1)}
         held = {records.kept_id(place): place for place in self.held_places}
         members: list[records.QueueMoveMember] = []
         kept: list[records.HeldPlace] = []
@@ -4981,10 +4998,10 @@ class AdmissionServer:
                 assignment = self._new_assignment(placement_request, candidate.destination, remote_start_hold_seconds)
                 key = execution_identity.attempt_key(episode, assignment.attempt)
                 self.assignments[key] = replace(self.assignments[key], permission=placement.PermissionConsumed(inputs.now))
-                if isinstance(cargo_folder, placement.CargoFolder):
-                    for slot_key, slot in list(self.slots.items()):
-                        if isinstance(slot, records.ContinuationSlot) and inputs.cargo_folders.get(slot.owner) == cargo_folder:
-                            del self.slots[slot_key]
+            if isinstance(cargo_folder, placement.CargoFolder):
+                for slot_key, slot in list(self.slots.items()):
+                    if isinstance(slot, records.ContinuationSlot) and inputs.cargo_folders.get(slot.owner) == cargo_folder:
+                        del self.slots[slot_key]
             proposed = cast(gate.ProposedAdmission, decision.admission)
             self.spacing = proposed.spacing
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
@@ -4997,6 +5014,8 @@ class AdmissionServer:
         assert isinstance(published, PublishedReplies)
         waiting_steps = published.view.reading.view.waiting
         positions = published.wait_positions
+        numbered_steps = tuple(step for step, (_, row) in zip(waiting_steps, published.view.reading.ordered, strict=True)
+                               if positions[records.waiter_owner(row)])
         decisions = {decision.owner: decision for decision in result.rows}
         for owner, position in positions.items():
             episode = by_owner.get(owner, "")
@@ -5013,13 +5032,13 @@ class AdmissionServer:
             else:
                 continue
             cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
-            floor_wait = "gpu_claim" in waiting.row and isinstance(cause, records.NeedsMemory)
+            floor_wait = gate.gpu_floor_wait(waiting.row, reason)
             order = decision.order_hold
             blocker = (positions.get(records.waiter_owner(order.waiter), 0)
                        if isinstance(cause, records.BehindHead) and isinstance(order, records.HeldBehindHead) else 0)
-            text = f"behind #{blocker}" if blocker else reason_phrase(reason, waiting_steps)
+            text = f"behind #{blocker}" if blocker else reason_phrase(reason, numbered_steps)
             if floor_wait:
-                position, label, reason = 0, "", cause
+                label = ""
             reply = wire.Wait(reason, position, label, text,
                 self._wait_snapshot(waiting, decision, inputs, config, reason, holder,
                                     "" if floor_wait else head_label, 0 if floor_wait else head_need))
@@ -5034,7 +5053,8 @@ class AdmissionServer:
             self.next_pass = self.clock.monotonic()
         remaining = {owner for owner, episode in by_owner.items() if episode in self.waiters}
         snapshot_owners = (inputs.waiter_orders.keys() | held_owners) & remaining
-        ordered = [(path, row) for path, row in visible_order if records.waiter_owner(row) in snapshot_owners]
+        ordered = [(path, row) for path, row in visible_order if (owner := records.waiter_owner(row)) in snapshot_owners
+                   and positions.get(owner, 1)]
         try:
             queue_snapshot.write_queue_snapshot(self.state_dir,
                 replace(inputs, ordered=ordered, spacing=self.spacing,
@@ -5465,11 +5485,9 @@ class AdmissionServer:
                   if (place := self.places.get(_place_key(request.owner, request.since))) is not None
                   and place.episode == request.episode}
         visible: list[records.WaitingStep] = []
-        positions: dict[str, int] = {}
         took_places = self._took_places()
-        for position, (path, row) in enumerate(ordered, 1):
+        for path, row in ordered:
             owner = records.waiter_owner(row)
-            positions[owner] = position
             took_place = took_places.get(owner, "")
             row_id = row.get("move_id", "")
             restored = row_id in hidden
@@ -5505,7 +5523,8 @@ class AdmissionServer:
                 took_place=took_place, what=row.get("what", "")))
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=tuple(visible)))
         reading = self._placement_reading(reading)
-        move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden)
+        positions = wait_positions(reading)
+        move_line = self._current_move_line(reading.ordered, self._movable_wait_ids() - hidden, positions)
         reading = replace(reading, view=replace(reading.view, move_line=move_line))
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
@@ -9503,6 +9522,10 @@ done
             if isinstance(request, wire.AdmitRequest) and (refused := self._replace_option_refusal(
                     request.run, request.identity, profile_repository_name(request.profile))) is not None:
                 return self._mutation_reply(key, refused)
+            try:
+                cargo_folder = requested_cargo_folder(request)
+            except ValueError as error:
+                return self._mutation_reply(key, wire.Refused(str(error)))
             if not isinstance(request, ServiceEstimatedAdmission):
                 identity = request.identity
                 if isinstance(request, wire.AdmitRequest) and not identity.session_id and isinstance(request.session, OwningSession):
@@ -9527,7 +9550,8 @@ done
             claim = previous.continuation_claim if previous is not None else NoContinuationClaim()
             if previous is not None and previous.connection is not connection:
                 self._remove_waiter(previous, claim_disposition=WaiterClaimDisposition.TRANSFER)
-            self.waiters[key] = WaitingAdmission(request, row, connection, continuation_claim=claim)
+            self.waiters[key] = WaitingAdmission(request, row, connection, continuation_claim=claim,
+                                                 cargo_folder=cargo_folder)
             self._save_place(request, row)
             self._run_place(request, row, (self.host,))
             self._watch_owner(request.owner)
@@ -9600,7 +9624,8 @@ done
         full_order = self._full_queue_order(self._ranked_waiters())
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
-        line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden)
+        positions = self.published.wait_positions if isinstance(self.published, PublishedReplies) else {}
+        line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden, positions)
         result = self._move_destination(request, self.move_revision)
         if isinstance(result, wire.QueueMoveConflict):
             self._log_queue_move_refusal(request, result.reason, line.revision)
@@ -9630,15 +9655,14 @@ done
             return
         by_id = {row[1].get("move_id", ""): (row, step)
                  for row, step in zip(reading.ordered, reading.view.waiting, strict=True)}
-        pairs = [by_id[member.row_id] for member in line.members]
+        pairs = [by_id[row_id] for row_id in self.move_revision.full_order if row_id in by_id]
         ordered = [row for row, _ in pairs]
         waiting = tuple(step for _, step in pairs)
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
         reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
-        wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
-                          if records.waiter_owner(row) in published.wait_positions}
+        positions = wait_positions(reading)
         view = wire.ViewReply(reading)
-        self._publish_replies(replace(published, view=view, wait_positions=wait_positions, placement_waits={},
+        self._publish_replies(replace(published, view=view, wait_positions=positions, placement_waits={},
                                       view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision

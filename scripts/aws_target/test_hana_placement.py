@@ -992,6 +992,30 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(report.outcome, placement.AttemptDeclined('Spot capacity unavailable'))
         self.assertEqual(report.path, placement.DispatchPathSettled())
 
+    def test_capacity_taken_after_assignment_returns_to_the_gpu_wait(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+        from scripts.direct.runner_result import UsableRunnerResult, read_result
+
+        owner = self.assignment.owner
+        scope = self.assignment.destination.scope
+        held = claim_state.HeldClaim(scope, self.root / 'other.json', {
+            'claim_id': 'other', 'episode': 'other', 'attempt': 'other', 'submitting_session': 'other',
+            'pid': owner.pid, 'proc_start': owner.start_time, 'what': 'other',
+            'worktree': str(self.root), 'since': '2026-01-01T00:00:00Z',
+        })
+        with (mock.patch.object(gpu_size_trial, 'live_gpu_claims', return_value=(held,)),
+                mock.patch.object(adapter, 'gpu_claim_limit', return_value=1)):
+            status, _, stderr, report = self.run_fake_gpu(0)
+        reason = placement.HANA_GPU_RUN_LIMIT_WAIT
+        self.assertIn(reason, stderr)
+        self.assertEqual(report.outcome, placement.PrelaunchRefused(reason))
+        self.assertEqual(report.evidence, execution_identity.ExecutionNotStarted())
+        self.assertEqual(report.path, placement.DispatchPathSettled())
+        self.assertEqual(placement.retry_decision(self.assignment.destination, reason, 0, 2), placement.RetryAt(0))
+        result = read_result(self.root / 'gpu-result', status, False)
+        assert isinstance(result, UsableRunnerResult)
+        self.assertEqual((result.word, result.reason), ('declined', 'busy'))
+
     def test_retains_capacity_when_cleanup_has_no_confirmation(self) -> None:
         status, stdout, _, report = self.run_fake_gpu('The GPU service ended', confirm_cleanup=False)
         self.assertEqual((status, stdout), (125, ''))

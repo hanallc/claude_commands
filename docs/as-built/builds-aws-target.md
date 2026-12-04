@@ -2329,6 +2329,7 @@ Running shows the local preparation step on natedev while it has a reservation.
 After preparation releases the reservation, Running shows the repository, job and GPU machine.
 Verify takes a Hana GPU claim for local `cargo mend` and `cargo clippy --fix`.
 At the AWS run limit, Verify shows `All Hana GPU claims are in use` and waits for a claim.
+If another run takes the last slot after assignment, the adapter returns the step to the same wait.
 These steps use the claim holder's local admission on natedev.
 Verify writes the repairs back before it sends the source for the next AWS judgment.
 The held slot of the same run adds no row.

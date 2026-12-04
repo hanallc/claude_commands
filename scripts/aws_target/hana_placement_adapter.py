@@ -878,6 +878,7 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     import os
     import shlex
     import signal
+    from scripts.build_queue.placement import CargoFolder
     from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
     from scripts.lib import build_folders, cancellation, cargo_target_config
     from scripts.production.gate import BuildHoldWait
@@ -920,7 +921,8 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     try:
         for sig in handlers:
             _ = signal.signal(sig, stop)
-        with queue_place(lint.argv, worktree, before_check=before_admission, cargo_folder=folder) as place:
+        with queue_place(lint.argv, worktree, before_check=before_admission,
+                         cargo_folder=CargoFolder(folder)) as place:
             before_admission()
             print(f'+ {shlex.join(lint.argv)}', flush=True)
             status = place.popen(lint.argv, cwd=worktree, env=environment).wait()
@@ -1018,10 +1020,10 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             claims = gpu_size_trial.live_gpu_claims(paths)
             if any(held.record['claim_id'] == claim_id for held in claims):
                 raise ValueError('This Hana GPU claim already exists')
-            if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
-                raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
             if len(claims) >= gpu_claim_limit():
                 raise ValueError(placement.HANA_GPU_RUN_LIMIT_WAIT)
+            if record['gpu_region'] and record['gpu_region'] in gpu_size_trial.full_gpu_regions(claims, claim_id):
+                raise ValueError(f"The Hana GPU region {record['gpu_region']} is busy")
             if any('gpu_region' not in held.record for held in claims):
                 raise ValueError('An earlier Hana GPU claim has no saved region')
             if any(held.path == path for held in claims):
@@ -1097,6 +1099,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         evidence: execution_identity.ExecutionEvidence
         outcome: placement.AttemptOutcome
         detail = ' '.join(result.reason.splitlines()) or 'The Hana GPU step was refused'
+        reason = detail
         word, status = 'declined', gpu_size_trial.NEXTEST_INFRASTRUCTURE_EXIT
         if service_started:
             evidence = execution_identity.ExecutionEvidenceUnavailable(result.reason, time.time())
@@ -1109,10 +1112,13 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             evidence = execution_identity.ExecutionNotStarted()
             if source_changed:
                 outcome = placement.PrelaunchRefused(result.reason)
+                reason = 'source_changed'
+            elif detail == placement.HANA_GPU_RUN_LIMIT_WAIT:
+                outcome = placement.PrelaunchRefused(detail)
+                reason = 'busy'
             else:
                 outcome = execution_identity.HanaCommandAdmissionRefused(detail)
                 word, status = 'hana_command_admission_refused', 75
-        reason = 'source_changed' if source_changed else detail
         write_text_atomic(result_file, f'outcome={word}\nreason={reason}\n')
         report = wire.ExecutionReport(admission_client.request_id(), assignment, reference,
             evidence, outcome, dispatch)

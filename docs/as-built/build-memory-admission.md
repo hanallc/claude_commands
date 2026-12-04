@@ -3208,9 +3208,12 @@ The local step's process must match the claim holder on this host.
 The service marks the local request with `gpu_claim: "hana-gpu"` while these checks pass.
 The holder skips memory order, pressure, start spacing, and local run and GPU slot limits.
 The holder waits if its need would leave less available memory than the safety floor.
-The wait line shows the safety floor from `safety_gib` without a place in the memory line.
+The admission reply shows the safety floor from `safety_gib`.
+The floor wait has no place in the memory line and cannot become its head.
 A natedev hold, disk floor, or occupied Cargo folder can still delay the step.
 Local lint sends its resolved Cargo output folder with its admission request.
+The service refuses an invalid absolute Cargo folder before the admission pass.
+The folder stays with the request if the claim ends while the step waits.
 Admission saves the step's memory reserve when it grants the step.
 The step's need reduces the room for later steps, including steps in the same pass.
 Later passes also subtract the part of each claim holder's need that measured use does not cover.
