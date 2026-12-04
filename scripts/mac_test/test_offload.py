@@ -2643,7 +2643,7 @@ else:
                         self.assertTrue(self.claim_file.exists(), output)
                         self.assertTrue(build_folders.copy_keep_file(checkout).exists())
                         report, = reports
-                        self.assertEqual(report.outcome, placement.AttemptDeclined("busy"))
+                        self.assertEqual(report.outcome, placement.AttemptCancelled("busy"))
                         self.assertIsInstance(report.path, placement.DispatchPathSettled)
                         if open_file:
                             self.assertIn("written file", self.wire_result().get("holder", ""))
