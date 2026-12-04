@@ -4933,7 +4933,7 @@ class ActionTest(unittest.TestCase):
         self.assertTrue(all(not row.get("Item") for row in change_review.review_rows(self.path)))
         directory = images.images_root(root)
         self.assertEqual(image_store.read_record(directory / picture["id"]).get("list_item"), "L1")
-        self.assertEqual(image_store.read_answers(directory, removed["id"]).get("list_item"), "L2")
+        self.assertEqual(image_store.read_record(directory / removed["id"]).get("list_item"), "L2")
 
     def test_backfill_restore_uses_saved_answers_after_interrupted_picture_deletion(self) -> None:
         args, backup = self._backfill_setup()

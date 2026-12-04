@@ -56,7 +56,7 @@ from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, mac_linux, target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
+    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
 from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
@@ -5188,7 +5188,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
-            (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
+            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -5210,6 +5210,127 @@ const refresh = createPageRefresh(tick);
                     self.assertNotIn("first step in line", row["reason"])
                 self.assertTrue(page["walk"])
                 self.assertGreater(page["room"], 0)
+
+    def test_a_wait_behind_another_follower_keeps_the_complete_reason(self) -> None:
+        head = admission_records.WaitingStep(201, "head-session", "builds", "test-affected", "/fixture", 1,
+            admission_records.GIB, admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()))
+        middle = replace(head, pid=202, session_id="middle-session", session_name="queue", step="verify hana", since=2,
+            reason=admission_records.BehindHead("builds", 1, "head-session"))
+        cause = admission_records.BehindHead("queue", 2, "middle-session")
+        reading = with_wait_reason(reservation_reading(), cause)
+        follower, = reading.view.waiting
+        head_reason = "retry after a memory stop: no room"
+        middle_reason = f"behind builds: test-affected, which waits for {head_reason}"
+        follower_reason = f"behind queue: verify hana, which waits for {middle_reason}"
+        blocker = admission_records.HeldBehindHead(admission_records.Waiter(
+            pid=middle.pid, start_time="", need=middle.need, since=middle.since,
+            session_name=middle.session_name, step=middle.step))
+        for waiting in ((head, middle, follower), (middle, head, follower)):
+            with self.subTest(order=[step.pid for step in waiting]):
+                moved = replace(reading, view=replace(reading.view, waiting=waiting))
+                reply = wait_reply(cause, 3, text=f"behind #{waiting.index(middle) + 1}")
+                snapshot = replace(reply.snapshot, head_reason=cause,
+                    decision=replace(reply.snapshot.decision, order_hold=blocker),
+                    blocker_phrase=admission_records.blocking_wait_phrase(middle.reason, waiting))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(moved)),
+                      redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(replace(reply, snapshot=snapshot))
+                self.assertIn(f"reason: {follower_reason}", output.getvalue().split("; "))
+                self.assertEqual({row["pid"]: row["reason"] for row in page["waiters"]},
+                    {head.pid: head_reason, middle.pid: middle_reason, follower.pid: follower_reason})
+
+    def test_a_move_keeps_the_recorded_blocker_when_session_and_join_time_match(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 1
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, unit="builds"))
+            other = fixture.request(since=since)
+            other = replace(other, identity=replace(other.identity, session_id=head.identity.session_id, unit="queue"))
+            follower = fixture.request()
+            server = fixture.server
+            for request in (head, other, follower):
+                self.assertIsInstance(server.handle_request(request)[0], wire.Wait)
+            wait = server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            order = wait.snapshot.decision.order_hold
+            assert isinstance(order, admission_records.HeldBehindHead)
+            self.assertEqual(admission_records.waiter_owner(order.waiter),
+                             admission_records.run_owner(head.owner.pid, head.owner.start_time))
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            line = before.view.move_line
+            assert isinstance(line, admission_records.QueueMoveLine)
+            self.assertEqual([row.pid for row in before.view.waiting], [head.owner.pid, other.owner.pid, follower.owner.pid])
+            moved, = server.handle_request(wire.QueueMoveRequest(
+                "move-matching-waiter", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in after.view.waiting], [other.owner.pid, head.owner.pid, follower.owner.pid])
+            self.assertEqual(server.waiters[follower.episode].last_reply, wait)
+            expected = "behind builds: test-affected, which waits for free memory"
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput()(wait)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+            for reading in (before, after):
+                with (self.subTest(order=[row.pid for row in reading.view.waiting]),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+                    page = memory_feed.reading()
+                    row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                    self.assertEqual(row["reason"], expected)
+
+    def test_caller_and_page_use_the_recorded_owner_at_the_second_link(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 3
+            other = fixture.request(since=since)
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, session_id=other.identity.session_id, unit="builds"))
+            middle = fixture.request(since=since + 1)
+            middle = replace(middle, identity=replace(middle.identity, unit="queue"))
+            follower = fixture.request()
+            for request in (other, head, middle, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            saved = fixture.server.waiters
+            head_owner = admission_records.waiter_owner(saved[head.episode].row)
+            links = {
+                admission_records.waiter_owner(saved[middle.episode].row): saved[head.episode].row,
+                admission_records.waiter_owner(saved[follower.episode].row): saved[middle.episode].row,
+            }
+            admission_pass = gate.admission_pass
+
+            def chain_pass(inputs: admission_records.QueueInputs, now: float,
+                           policy: admission_records.AdmissionPolicy) -> gate.PassResult:
+                result = admission_pass(inputs, now, policy)
+                rows: list[gate.PassRow] = []
+                for row in result.rows:
+                    if row.owner == head_owner:
+                        row = replace(row, reason=admission_records.NeedsMemory(),
+                            decision=replace(row.decision, order_hold=admission_records.NoOrderHold()))
+                    elif (blocker := links.get(row.owner)) is not None:
+                        row = replace(row, reason=admission_records.BehindHead(
+                            blocker.get("unit", ""), blocker["since"], blocker.get("session_id", "")),
+                            decision=replace(row.decision, order_hold=admission_records.HeldBehindHead(blocker)))
+                    rows.append(row)
+                return replace(result, rows=tuple(rows))
+
+            with mock.patch.object(gate, "admission_pass", side_effect=chain_pass):
+                _ = fixture.run_pass()
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in reading.view.waiting],
+                             [request.owner.pid for request in (other, head, middle, follower)])
+            wait = saved[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for free memory"
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(wait)
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            self.assertEqual(row["reason"], expected)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
@@ -5753,11 +5874,11 @@ const refresh = createPageRefresh(tick);
                         + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
                     _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
                     fixture.allow_next_start()
-                    expected = f"behind #1 · head builds: test-affected: 1 of 1 fixture runs on {fixture.server.host}"
+                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
                 else:
                     _ = fixture.occupy_host()
                     fixture.free(0)
-                    expected = "behind #1 · head builds: test-affected needs 8.0 GiB"
+                    expected = "behind builds: test-affected, which waits for free memory"
                 head = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
                 head = replace(head, identity=replace(head.identity, unit="builds"))
                 follower = fixture.request(step="test-affected", need=gib)
@@ -5800,7 +5921,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
                 page = memory_feed.reading()
                 admission_client.WaitOutput()(decoded)
-            expected = "behind #2 · compiler: nextest needs 18.0 GiB"
+            expected = "behind compiler: nextest, which waits for free memory"
             row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
             with self.subTest(display="Builds"):
                 self.assertEqual(row["reason"], expected)

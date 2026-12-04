@@ -46,14 +46,14 @@ if __name__ == "__main__":
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
 from scripts.production import update_registration
-from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
+from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
 
@@ -102,6 +102,38 @@ class ItemState(StrEnum):
     SCHEDULED = "Scheduled"
     DELIVERED = "Delivered"
     CLOSED = "Closed"
+
+
+class ListChip(StrEnum):
+    """Item 941: one Show chip for each state, and Parked for the hidden items."""
+
+    ALL = "all"
+    NEW = "new"
+    WORKING = "working"
+    NEEDS_ME = "needs-me"
+    # Item 1037: a question item is in one of three chips until it closes.
+    # Question: the question waits for nate's answer.
+    QUESTION = "question"
+    # Answering: nate asked, and the producer has not answered.
+    ANSWERING = "answering"
+    # Answered: the answer is back for nate to read.
+    ANSWERED = "answered"
+    BLOCKED = "blocked"
+    PAUSED = "paused"
+    DELIVERED = "delivered"
+    CLOSED = "closed"
+    PARKED = "parked"
+
+    @property
+    def label(self) -> str:
+        return self.value.replace("-", " ").capitalize()
+
+
+class OrdinaryStateChip(StrEnum):
+    FROM_ITEM_STATE = ""
+
+
+type ReplyChip = ListChip | OrdinaryStateChip
 
 
 class ItemMark(StrEnum):
@@ -351,11 +383,17 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
+                    "start-delay", "edit-title",
                     "edit-description", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
+
+    def matches(self, submitted: PageRequest) -> bool:
+        return (self.request == submitted.request and self.action == submitted.action
+                and self.parked_until == submitted.parked_until
+                and picture_links.same_request_words((self.words, submitted.words), (self.form_words, submitted.form_words)))
 
 
 class NoPageRequest(StrEnum):
@@ -1078,7 +1116,8 @@ class ListItem:
                 if entry.time == self.unread_since:
                     return
                 break
-            if isinstance(entry.what, MarkedRead) or isinstance(entry.what, FieldChange) and entry.what.action == "Closed":
+            if (isinstance(entry.what, MarkedRead) and entry.time >= self.unread_since
+                    or isinstance(entry.what, FieldChange) and entry.what.action == "Closed"):
                 break
         object.__setattr__(self, "unread_since", NoTimestamp.UNSET)
 
@@ -1415,8 +1454,8 @@ class GoNotDelivered:
 PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
-             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened | AskWithdrawn | GoGiven | GoStateChanged
-             | GoNotDelivered | PageActivity)
+             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
+             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 LogContent = str | ListEvent
 
 
@@ -2176,10 +2215,23 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
+def _validate_item_text(item: ListItem) -> None:
+    _line(item.title, "title")
+    if item.needs_me_sentence:
+        _line(item.needs_me_sentence, "Needs me sentence")
+    if item.state is ItemState.CLOSED:
+        _validate_closing_words(item.closing_words)
+    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+        _line(item.next_step, "how to try the repair")
+    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
+                        ("evidence", item.evidence), ("done_when", item.done_when)):
+        _ = _field_text(value, name)
+
+
 def _validate(item: ListItem) -> None:
     if item.number < 1:
         raise ListError("number must be positive")
-    _line(item.title, "title")
+    _validate_item_text(item)
     _ = staff_id(item.owner, "owner")
     _ = staff_id(item.producer, "producer")
     _validate_unit(item.unit)
@@ -2187,8 +2239,6 @@ def _validate(item: ListItem) -> None:
         raise ListError("invalid item state")
     if not item.marks.issubset(ItemMark):
         raise ListError("invalid item mark")
-    if item.needs_me_sentence:
-        _line(item.needs_me_sentence, "Needs me sentence")
     if item.work_group:
         _line(item.work_group, "work group")
     _ = _start_delay(item.start_delay_hours)
@@ -2214,9 +2264,7 @@ def _validate(item: ListItem) -> None:
         raise ListError("a schedule requires the Scheduled state and a start and words")
     if item.schedule is not NoSchedule.UNSET and item.parked_until is not NoTimestamp.UNSET:
         raise ListError("a Scheduled item cannot be parked")
-    if item.state == ItemState.CLOSED:
-        _validate_closing_words(item.closing_words)
-    elif item.closing_words:
+    if item.state is not ItemState.CLOSED and item.closing_words:
         raise ListError("only a Closed item can have closing words")
     _validate_dependencies(item.blocked_by, item.number)
     _validate_related(item.related_to, item.number)
@@ -2234,12 +2282,7 @@ def _validate(item: ListItem) -> None:
                 item.report.kind is not ReportKind.VALIDATION or item.report.submission_scope
                 or start.first_result_index < 0):
             raise ListError("invalid validation log position")
-    if item.state == ItemState.DELIVERED and isinstance(item.report, ListReport):
-        _line(item.next_step, "how to try the repair")
-    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
-                        ("evidence", item.evidence), ("done_when", item.done_when),
-                        ("description", item.description)):
-        _ = _field_text(value, name)
+    _ = _field_text(item.description, "description")
     seen_runs: set[str] = set()
     seen_logs: set[int] = set()
     for delivery in item.run_deliveries:
@@ -3083,6 +3126,10 @@ def _state_with_marks(item: ListItem) -> str:
 def _item_record(item: ListItem) -> record_store.RecordText:
     _validate(item)
     _check_tag_count(item.tags)
+    return _item_text(item)
+
+
+def _item_text(item: ListItem) -> record_store.RecordText:
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -3210,13 +3257,18 @@ def rollback_published_changes() -> Generator[None]:
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     before = _folder_stamp(store.folder())
-    fields, body = _item_record(item)
+    _publish_item(store, item, _item_record(item), previous_producer=previous_producer)
+    _record_handoffs(store.owner, item, before)
+
+
+def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: record_store.RecordText, *,
+                  previous_producer: staff.StaffId | None = None) -> None:
     store.record_list_publication()
     with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
                                same_item=_same_list_item):
         writes = _publication_writes.get()
         if writes is None:
-            store.write(item.id, fields, body)
+            store.write(item.id, text.fields, text.body)
         else:
             path = store.path(item.id)
             original = _list_record_bytes(path)
@@ -3224,11 +3276,10 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
             original_reviews = _review_keys(cast(object, json.loads(original_fields.get("reviews", "[]"))))
             added_reviews = tuple(key for key in item.reviews if key not in original_reviews)
             try:
-                store.write(item.id, fields, body)
+                store.write(item.id, text.fields, text.body)
             finally:
                 if added_reviews:
                     writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
-    _record_handoffs(store.owner, item, before)
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
@@ -4370,9 +4421,7 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     if not _is_question_type(item) and (work_type(item) or not isinstance(submission_question, NativeQuestionItem)):
         marks = changed.marks
         if changed.state in MARKABLE_STATES:
-            waits = any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in saved.values())
-            if waits:
+            if has_open_question_to_nate(changed):
                 marks |= {ItemMark.NEEDS_ME}
             elif ends_wait:
                 marks -= {ItemMark.NEEDS_ME}
@@ -5104,7 +5153,7 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investig
 def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
     previous = next((saved for entry in reversed(item.log) if isinstance(saved := entry.what, ChangeVerdict)
                      and saved.evidence_key == key), None)
-    if previous is not None and previous.words == words:
+    if previous is not None and picture_links.same_words(previous.words, words):
         return item
     moment = now()
     return replace(item, log=(*item.log, ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE)),
@@ -5245,7 +5294,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             item = previous
             if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
                     and saved.evidence_key == report.evidence_key):
-                updated_report = replace(saved, words=report.words, validation_log=report.validation_log)
+                words = saved.words if picture_links.same_words(saved.words, report.words) else report.words
+                updated_report = replace(saved, words=words, validation_log=report.validation_log)
                 if updated_report != saved:
                     item = replace(item, report=updated_report, updated=now())
         elif (previous is not None and isinstance(saved, NoListReport) and not report_elsewhere
@@ -5300,17 +5350,44 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
-            review_keys: tuple[str, ...] = ()) -> ListEdit:
+            review_keys: tuple[str, ...] = (),
+            reply_cutoff: Callable[[], Timestamp] | None = None) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys)
+                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
+
+
+class _LockedListStore:
+    """Give access to the store only while its write lock is held."""
+
+    _store: record_store.NumberedRecords | None = None
+
+    def __new__(cls) -> _LockedListStore:
+        raise TypeError("Acquire the List write lock to make a locked store.")
+
+    @staticmethod
+    @contextmanager
+    def hold(keeper: staff.StaffId) -> Generator[_LockedListStore]:
+        store = _store(keeper)
+        with store.locked():
+            locked = object.__new__(_LockedListStore)
+            locked._store = store
+            try:
+                yield locked
+            finally:
+                locked._store = None
+
+    def records(self) -> record_store.NumberedRecords:
+        if self._store is None:
+            raise RuntimeError("The List write lock is not held.")
+        return self._store
 
 
 def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
@@ -5321,10 +5398,13 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    question_move: QuestionMove,
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
-                   review_keys: tuple[str, ...]) -> ListEdit:
-    store = _store(keeper)
+                   review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
+                   locked_store: _LockedListStore | None = None) -> ListEdit:
+    store = _store(keeper) if locked_store is None else locked_store.records()
+    if store.owner != keeper:
+        raise RuntimeError("The List write lock is for another keeper.")
     _ = store.path(identity)
-    with store.locked():
+    with (store.locked() if locked_store is None else nullcontext()):
         if assigned_to is AllItems.INCLUDED:
             item = load(keeper, identity)
         else:
@@ -5352,7 +5432,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         entries: list[ItemChange] = []
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
-        if changed != item or schedule_changed or reads_question:
+        cutoff = reply_cutoff() if reply_cutoff is not None else NoTimestamp.UNSET
+        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime):
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             # A new type sorts the item and is no news for nate, as a tag is not.
@@ -5371,7 +5452,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 event = replace(event, fields=log_fields)
             elif mark_fields:
                 entries.append(ItemChange(moment, FieldChange("Updated", mark_fields), source))
-            entries.append(ItemChange(moment, event, source))
+            entries.append(ItemChange(cutoff if isinstance(cutoff, datetime) else moment, event, source))
             if tags_changed and not tags_only:
                 entries.append(ItemChange(moment, TagsChanged(changed.tags), source))
             if follow is not None:
@@ -5386,7 +5467,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             preserve_unread = (tags_only or type_only or keep_link_unread
                                or (_is_question_type(changed) and _staff_field_update(event, source))
                                or keep_reply_update and not stays_unread)
-            unread_since = (item.unread_since if preserve_unread
+            unread_since = (changed.unread_since if isinstance(cutoff, datetime)
+                            else item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -5612,6 +5694,160 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
             _save(store, replace(item, evidence=cleaned, updated=moment, log=(*item.log, *entries)))
             changed += 1
     return changed, unchanged
+
+
+@dataclass(frozen=True)
+class ListPictureLinksChanged:
+    keeper: staff.StaffId
+    item: str
+    deleted_pictures: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanupFailure:
+    keeper: staff.StaffId
+    item: str
+    reason: str
+
+    def message(self) -> str:
+        return f"{self.item} ({self.keeper}): {self.reason}"
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanup:
+    changes: tuple[ListPictureLinksChanged, ...] = ()
+    failures: tuple[PictureLinkCleanupFailure, ...] = ()
+
+
+_LOG_LINK_REFERENCES = frozenset(("source_key", "exchange_id", "request", "go_id", "keys", "delivered_change"))
+
+
+def _map_legacy_log_text(content: LegacyFieldChange, transform: Callable[[str], str]) -> str:
+    if content.action in ("Added", "Updated"):
+        return picture_links.map_quoted_text(content.note, transform)
+    return transform(content.note)
+
+
+def _map_log_text(value: object, transform: Callable[[str], str]) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if isinstance(value, dict):
+        return {key: text if key in _LOG_LINK_REFERENCES else _map_log_text(text, transform)
+                for key, text in cast(dict[str, object], value).items()}
+    if isinstance(value, tuple):
+        return tuple(_map_log_text(text, transform) for text in cast(tuple[object, ...], value))
+    if isinstance(value, list):
+        return [_map_log_text(text, transform) for text in cast(list[object], value)]
+    return value
+
+
+def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture_links.RewrittenPictureLinks]
+                                ) -> tuple[ListItem, tuple[str, ...]]:
+    pictures: list[str] = []
+
+    def clean(text: str) -> str:
+        change = rewrite(text)
+        pictures.extend(change.deleted_pictures)
+        return change.text
+
+    def read_schedule(raw: object) -> Schedule:
+        return _read_schedule(raw, lambda: item.schedule.run_allowance if isinstance(item.schedule, ScheduledSeries)
+                              else series_run_limit())
+
+    def clean_request_words(text: str) -> str:
+        return picture_links.map_request_words(text, clean)
+
+    def clean_log(entry: ItemChange) -> ItemChange:
+        event = entry.what
+        if isinstance(event, LegacyFieldChange):
+            note = _map_legacy_log_text(event, clean)
+            if note == event.note:
+                return entry
+            saved = {"note": note}
+        elif isinstance(event, ChangeVerdict):
+            words = clean(event.words)
+            return replace(entry, what=ChangeVerdict(event.evidence_key, words)) if words != event.words else entry
+        elif isinstance(event, TagsChanged):
+            tags = tuple(dict.fromkeys(Tag(clean(tag.text)) for tag in event.tags))
+            return replace(entry, what=TagsChanged(tags)) if tags != event.tags else entry
+        elif isinstance(event, str):
+            text = clean(event)
+            if text != event and not isinstance(entry, ImageAnswerChange):
+                _log_line(text, "log text")
+            return replace(entry, what=text) if text != event else entry
+        else:
+            fields = _log_content(event)
+            transform = clean_request_words if isinstance(event, PageActivity) else clean
+            saved = cast(dict[str, object], _map_log_text(fields, transform))
+            if saved == fields:
+                return entry
+        line = "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **saved}, ensure_ascii=False)
+        changed = _read_log_line(line, item.number, read_schedule)
+        if type(changed.what) is not type(event):
+            raise ListError("picture link cleanup changed the Log entry type")
+        return changed
+
+    report = item.report
+    changed = replace(item, title=clean(item.title), next_step=clean(item.next_step),
+                      latest_status=clean(item.latest_status), evidence=clean(item.evidence),
+                      done_when=clean(item.done_when), needs_me_sentence=clean(item.needs_me_sentence),
+                      closing_words=clean(item.closing_words), description=clean(item.description),
+                      report=replace(report, words=clean(report.words)) if isinstance(report, ListReport) else report,
+                      log=tuple(clean_log(entry) for entry in item.log))
+    return changed, tuple(pictures)
+
+
+def _save_picture_link_cleanup(store: record_store.NumberedRecords, item: ListItem) -> None:
+    _validate_item_text(item)
+    # The handoff keys stay the same. A later index read can refresh the folder stamp.
+    _publish_item(store, item, _item_text(item))
+
+
+def clean_picture_links(candidate: Callable[[bytes], bool], rewrite: Callable[[str], picture_links.RewrittenPictureLinks],
+                        *, write: bool) -> PictureLinkCleanup:
+    """Find and clean picture links in every List folder."""
+    root = record_store.state_root()
+    if not record_store.saved_path_exists(root):
+        return PictureLinkCleanup()
+    changes: list[ListPictureLinksChanged] = []
+    failures: list[PictureLinkCleanupFailure] = []
+    seen: set[Path] = set()
+    with record_store.list_destination_lock() if write else nullcontext():
+        for owner in sorted(root.iterdir()):
+            if owner.is_symlink() or not owner.is_dir():
+                continue
+            store = _store(staff.StaffId(owner.name))
+            folder = store.folder()
+            if not folder.is_dir() or (physical := record_store.folder_identity(folder)) in seen:
+                continue
+            seen.add(physical)
+            with store.locked() if write else nullcontext():
+                with os.scandir(folder) as scan:
+                    entries = sorted(scan, key=lambda entry: entry.name)
+                for entry in entries:
+                    identity = entry.name.removesuffix(".md")
+                    if identity == entry.name or not store.valid_id(identity):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        with open(entry.path, "rb") as stream:
+                            text = stream.read()
+                        if not candidate(text):
+                            continue
+                        fields, body = store.parse_text(identity, text.decode())
+                        item = _read_item(store, identity, fields, body)
+                        changed, pictures = _rewrite_item_picture_links(item, rewrite)
+                        if not pictures:
+                            continue
+                        if write:
+                            _save_picture_link_cleanup(store, changed)
+                        changes.append(ListPictureLinksChanged(store.owner, identity, pictures))
+                    except (OSError, ValueError, KeyError, TypeError, RecursionError, staff.StaffRefused) as error:
+                        reason = " ".join(str(error).removeprefix(f"{identity}: ").splitlines())
+                        failures.append(PictureLinkCleanupFailure(store.owner, identity, reason))
+    return PictureLinkCleanup(tuple(sorted(changes, key=lambda row: (row.keeper, int(row.item[1:])))),
+                              tuple(sorted(failures, key=lambda row: (row.keeper, int(row.item[1:])))))
 
 
 def schedule_revision(schedule: Schedule) -> str:
@@ -6662,6 +6898,7 @@ class _FolderRow:
     stamp: record_store.FileStamp
     number: int
     befores: tuple[int, ...]
+    related: tuple[int, ...]
     sources: tuple[tuple[int, NewItemSource], ...]
 
 
@@ -6682,9 +6919,10 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             if row is None or row.stamp != stamp:
                 try:
                     item = load(keeper, path.stem)
-                except (OSError, ListError):
+                except (OSError, ListError, UnicodeError):
                     continue
-                row = _FolderRow(stamp, item.number, after_numbers(item), tuple(new_item_sources(keeper, item)))
+                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
+                                 tuple(new_item_sources(keeper, item)))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()
@@ -6701,6 +6939,17 @@ def folder_links(keeper: staff.StaffId) -> tuple[dict[int, tuple[int, ...]], dic
     return ({row.number: row.befores for row in rows if row.befores},
             {number: source for row in sorted(rows, key=lambda row: row.number, reverse=True)
              for number, source in row.sources})
+
+
+def folder_sequence_links(keeper: staff.StaffId) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
+    """Read the links for the Sequence and the sources of new items."""
+    rows = tuple(_folder_rows(keeper))
+    links = SequenceLinkIndex(
+        SequenceLink(row.number, target, order)
+        for row in rows for order, targets in ((LinkOrder.AFTER, row.befores), (LinkOrder.RELATED, row.related))
+        for target in targets)
+    return links, {number: source for row in sorted(rows, key=lambda row: row.number, reverse=True)
+                   for number, source in row.sources}
 
 
 def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
@@ -6737,6 +6986,110 @@ def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[t
 class LinkOrder(StrEnum):
     RELATED = "related"
     AFTER = "after"
+
+
+@dataclass(frozen=True, order=True)
+class SequenceLink:
+    """A link stored on one List item."""
+
+    item: int
+    target: int
+    order: LinkOrder
+
+    @staticmethod
+    def of(item: ListItem) -> Iterator[SequenceLink]:
+        for order, targets in ((LinkOrder.AFTER, after_numbers(item)), (LinkOrder.RELATED, item.related_to)):
+            yield from (SequenceLink(item.number, target, order) for target in targets)
+
+    def involves(self, number: int) -> bool:
+        return number == self.item or number == self.target
+
+    def fields(self) -> tuple[int, int, LinkOrder]:
+        return self.item, self.target, self.order
+
+    @staticmethod
+    def read(value: object) -> SequenceLink:
+        fields = cast(list[object], value) if isinstance(value, list) else []
+        if (len(fields) != 3 or type(fields[0]) is not int or type(fields[1]) is not int
+                or not isinstance(fields[2], str) or fields[2] not in tuple(LinkOrder)):
+            raise ListError("Use the Sequence shown on this page.")
+        return SequenceLink(fields[0], fields[1], LinkOrder(fields[2]))
+
+
+class SequenceLinkIndex:
+    """Index the saved links by member and read each connected group once."""
+
+    def __init__(self, links: Iterable[SequenceLink]) -> None:
+        self._by_member: dict[int, set[SequenceLink]] = {}
+        self._groups: dict[int, tuple[SequenceLink, ...]] = {}
+        self._steps: dict[int, tuple[tuple[int, ...], ...]] = {}
+        for link in links:
+            self._by_member.setdefault(link.item, set()).add(link)
+            self._by_member.setdefault(link.target, set()).add(link)
+
+    def group(self, number: int) -> tuple[SequenceLink, ...]:
+        if number in self._groups:
+            return self._groups[number]
+        members, links, pending = {number}, set[SequenceLink](), [number]
+        while pending:
+            for link in self._by_member.get(pending.pop(), ()):
+                links.add(link)
+                for member in (link.item, link.target):
+                    if member not in members:
+                        members.add(member)
+                        pending.append(member)
+        group = tuple(sorted(links))
+        self._groups.update(dict.fromkeys(members, group))
+        return group
+
+    def members(self, number: int) -> set[int]:
+        return {number, *(member for link in self.group(number) for member in (link.item, link.target))}
+
+    def steps(self, number: int) -> tuple[tuple[int, ...], ...]:
+        if number in self._steps:
+            return self._steps[number]
+        group = self.group(number)
+        if not group:
+            return ((number,),)
+        members = {member for link in group for member in (link.item, link.target)}
+        befores: dict[int, list[int]] = {}
+        related: dict[int, set[int]] = {}
+        followed: set[int] = set()
+        for link in group:
+            if link.order is LinkOrder.AFTER:
+                befores.setdefault(link.item, []).append(link.target)
+                followed.add(link.target)
+            else:
+                related.setdefault(link.item, set()).add(link.target)
+                related.setdefault(link.target, set()).add(link.item)
+        levels: dict[int, int] = {}
+        # Keep the order of After links. Put an item with no followers in its first available step.
+        for member in sorted(followed):
+            if member not in levels:
+                for level, step in enumerate(sequence_steps(befores, member)):
+                    levels.update(dict.fromkeys(step, level))
+        for member, prior in befores.items():
+            if member not in followed:
+                levels[member] = 1 + max(levels.get(before, 0) for before in prior)
+        # A Related-only item takes the step of its nearest ordered item.
+        pending = sorted(levels)
+        if not pending:
+            pending = [min(members)]
+            levels[pending[0]] = 0
+        for member in pending:
+            for neighbour in sorted(related.get(member, ())):
+                if neighbour not in levels:
+                    levels[neighbour] = levels[member]
+                    pending.append(neighbour)
+        columns: dict[int, list[int]] = {}
+        for member in sorted(members):
+            columns.setdefault(levels[member], []).append(member)
+        steps = tuple(tuple(columns[level]) for level in sorted(columns))
+        self._steps.update(dict.fromkeys(members, steps))
+        return steps
+
+    def touching(self, members: Iterable[int]) -> set[SequenceLink]:
+        return {link for member in members for link in self._by_member.get(member, ())}
 
 
 def _shown_link(words: str) -> tuple[int, list[object]]:
@@ -6891,7 +7244,7 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
 
 
 def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
-    """Item 1089: link another item from the linked items table, as Related or After.
+    """Link another item as Related or After.
 
     The words name the item number and the order.
     """
@@ -6916,6 +7269,157 @@ def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
+def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageRequest) -> None:
+    change, event = _link_edit(lambda _: item)
+    _ = _change_locked(store.records().owner, item.id, change, event, PAGE_SOURCE, unread=True, page_action=request,
+                       assigned_to=AllItems.INCLUDED, question_move=QuestionMove.OTHER, action_words="",
+                       follow=None, review_keys=(), locked_store=store)
+
+
+def _readable_sequence_member(keeper: staff.StaffId, numbers: Iterable[int]) -> int | None:
+    for number in numbers:
+        try:
+            _ = load(keeper, f"L{number}")
+        except (ListError, OSError, UnicodeError):
+            continue
+        return number
+    return None
+
+
+def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Add an item after a shown step or in parallel with it."""
+    number, rest = _shown_link(request.words)
+    if len(rest) != 2 or not isinstance(rest[0], str) or rest[0] not in tuple(LinkOrder):
+        raise ListError("Use the Sequence shown on this page.")
+    order, column = LinkOrder(rest[0]), _related(rest[1])
+    with _LockedListStore.hold(keeper) as store:
+        item = load(keeper, identity)
+        try:
+            added = load(keeper, f"L{number}")
+        except (ListError, OSError, UnicodeError):
+            raise ListError(f"Item {number} does not exist.") from None
+        if _previous_page_request(added, request) is not NoPageRequest.ABSENT:
+            return item
+        links, _ = folder_sequence_links(keeper)
+        steps = links.steps(item.number)
+        if column not in steps:
+            raise ListError("The Sequence changed. Open the item again.")
+        if any(number in step for step in steps):
+            raise ListError(f"Item {number} is already in the Sequence.")
+        if order is LinkOrder.AFTER:
+            changed = added
+            for before in column:
+                changed = _wait_after(keeper, changed, before)
+        else:
+            anchor = _readable_sequence_member(keeper, column)
+            if anchor is None:
+                raise ListError("This step has no readable item to link to.")
+            changed = replace(added, related_to=(*added.related_to, anchor))
+            combined = SequenceLinkIndex((*links.group(item.number), *links.group(number), *SequenceLink.of(changed)))
+            proposed = combined.steps(number)
+            step = steps.index(column)
+            if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
+                raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
+        _save_sequence_links(store, changed, request)
+        return item
+
+
+def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
+                            number: int) -> set[SequenceLink]:
+    """Drop the member's links and keep the remaining members in one group."""
+    kept = {link for link in group if not link.involves(number)}
+    remaining = {member for link in group for member in (link.item, link.target)} - {number}
+    if len(remaining) < 2:
+        return kept
+    anchor = _readable_sequence_member(keeper, sorted(remaining))
+    if anchor is None:
+        return kept
+    index = SequenceLinkIndex(kept)
+    remaining.difference_update(index.members(anchor))
+    while remaining:
+        member = min(remaining)
+        kept.add(SequenceLink(anchor, member, LinkOrder.RELATED))
+        remaining.difference_update(index.members(member))
+    return kept
+
+
+class SequenceRestoreFailed(OSError):
+    """The List could not restore every record after an unlink failed."""
+
+
+def shown_sequence_unlink(identity: str, words: str) -> tuple[int, tuple[SequenceLink, ...]]:
+    number, rest = _shown_link(words)
+    if len(rest) != 1 or not isinstance(rest[0], list):
+        raise ListError("Use the Sequence shown on this page.")
+    group = tuple(sorted(set(SequenceLink.read(value) for value in cast(list[object], rest[0]))))
+    before = SequenceLinkIndex(group)
+    source = int(identity.removeprefix("L"))
+    if not group or group != before.group(source) or not any(link.involves(number) for link in group):
+        raise ListError("Use the Sequence shown on this page.")
+    return number, group
+
+
+def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Remove the shown member and keep a receipt on each record that changes."""
+    number, group = shown_sequence_unlink(identity, request.words)
+    before = SequenceLinkIndex(group)
+    source = int(identity.removeprefix("L"))
+    with _LockedListStore.hold(keeper) as store:
+        current, _ = folder_sequence_links(keeper)
+        kept = _detach_sequence_member(keeper, group, number)
+        owners = {link.item for link in kept.symmetric_difference(group)}
+        items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}
+        saved = {owner for owner, item in items.items()
+                 if _previous_page_request(item, request) is not NoPageRequest.ABSENT}
+        expected = {link for link in group if link.item not in saved} | {link for link in kept if link.item in saved}
+        if current.touching(before.members(source)) != expected:
+            raise ListError("The Sequence changed. Open the item again.")
+        new_links = kept.difference(group)
+        edits: list[ListItem] = []
+        for owner, item in items.items():
+            if owner in saved:
+                continue
+            dropped = tuple(link for link in group if link.item == owner and link not in kept)
+            changed = item
+            related = {link.target for link in dropped if link.order is LinkOrder.RELATED}
+            changed = replace(changed, related_to=tuple(target for target in item.related_to if target not in related))
+            for link in dropped:
+                if link.order is LinkOrder.AFTER:
+                    changed = _drop_after(keeper, changed, link.target)
+            added = tuple(sorted(link.target for link in new_links if link.item == owner))
+            changed = replace(changed, related_to=(*changed.related_to, *added))
+            _require_question_move(item, QuestionMove.OTHER, changed.state)
+            _validate(changed)
+            edits.append(changed)
+        records = store.records()
+        with ExitStack() as backups:
+            copies: dict[Path, Path] = {}
+            for item in edits:
+                path = records.path(item.id)
+                copies[path] = backups.enter_context(prepared_replacement(
+                    path, path.read_bytes(), mode=stat.S_IMODE(path.stat().st_mode)))
+            attempted: list[Path] = []
+            try:
+                for changed in edits:
+                    attempted.append(records.path(changed.id))
+                    _save_sequence_links(store, changed, request)
+            except BaseException as error:
+                failed: list[str] = []
+                for path in reversed(attempted):
+                    try:
+                        _ = copies[path].replace(path)
+                    except OSError:
+                        failed.append(path.stem)
+                try:
+                    sync_folder(records.folder())
+                except OSError:
+                    failed = [path.stem for path in attempted]
+                if failed:
+                    raise SequenceRestoreFailed(f"The unlink failed. The List could not restore {', '.join(failed)}.") from error
+                raise
+        return load(keeper, identity)
 
 
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
@@ -7047,9 +7551,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
-                if item_description(item) != page_edit.form_words:
+                if not picture_links.same_words(item_description(item), page_edit.form_words):
                     raise ListError("The description changed. Check the current description before saving.")
-            elif item.title != page_edit.form_words:
+            elif not picture_links.same_words(item.title, page_edit.form_words):
                 raise ListError("The title changed. Check the current title before saving.")
         elif "description" in changes and any(
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
@@ -8463,8 +8967,12 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if (isinstance(content, MarkedRead) or content == "Marked read"
-                or isinstance(content, FieldChange) and content.action == "Closed"):
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            if not include_park_receipts:
+                return
+            yield change
+            continue
+        if isinstance(content, FieldChange) and content.action == "Closed":
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
@@ -8476,34 +8984,42 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
+    read_times: list[datetime] = []
     for change in reversed(item.log):
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
-        if isinstance(change.what, MarkedRead) or change.what == "Marked read":
-            return
         content = change.what
-        if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            read_times.append(change.time)
+        elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
-            if identity not in item.legacy_read_replies:
+            if identity not in item.legacy_read_replies and question_path.answer_is_unread(change.time, read_times):
                 yield change
 
 
-def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
-    """Find replies that still need acknowledgment."""
+def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
+    """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
     read_times: list[datetime] = []
-    answers = set(linked_answers)
+    answers: dict[UnreadAnswerId, datetime] = {}
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
         if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             if question_path.answer_is_unread(change.time, read_times):
-                answers.add(content.question_id if isinstance(content, QuestionAnswered) else content.identity)
-        elif (isinstance(content, FieldChange) and content.action == "Parked"
+                identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
+                _ = answers.setdefault(identity, change.time)
+        elif (isinstance(content, MarkedRead) or content == "Marked read"
+              or isinstance(content, FieldChange) and content.action == "Parked"
               and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
               or isinstance(content, PageRequest) and content.action == "park"):
             read_times.append(change.time)
-    return frozenset(answers)
+    return answers
+
+
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
+    """Find replies that still need acknowledgment."""
+    return frozenset(unread_reply_times(item)).union(linked_answers)
 
 
 def _clear_unread(item: ListItem) -> ListItem:
@@ -8526,25 +9042,37 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
     return mark_read_edit(keeper, identity, source=source, update=update, page_request=page_request).item
 
 
+@dataclass(frozen=True)
+class PreparedReplyRead:
+    """Describe the replies at the cutoff and the Change receipts to save."""
+
+    cutoff: Timestamp
+    shown: bool
+    later: bool
+    save_changes: Callable[[], None]
+
+
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
                    signed_recipient: FeedbackRecipient | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None
                    ) -> ListEdit:
-    """Return the result and the item read under the write lock.
+    """Mark replies through the shown time while the List write lock is held."""
+    cutoff: Timestamp = NoTimestamp.UNSET
 
-    Mark read of an unread answer keeps the state of an ordinary item.
-    A page read clears the Needs me mark when no question or ask waits for nate.
-    """
     recipient = keeper if signed_recipient is LegacyFeedbackRecipient.KEEPER else signed_recipient
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        nonlocal cutoff
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
-        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
+        prepared = prepare_reply_read(item) if prepare_reply_read is not None else None
+        current = unread_reply_times(item) if prepared is None else {}
+        shown = prepared.shown if prepared is not None else bool(current)
+        later = prepared is not None and prepared.later
         if question:
-            if changed:
+            if changed or later or not question_can_mark_read(item, frozenset(), shown_linked_answer=shown):
                 raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
@@ -8552,23 +9080,28 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 if recipient is not ReadCurrentRecipient.CURRENT and item.owner != recipient:
                     raise ListError("The question recipient changed. Check it again before sending.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
-        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
-        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
+        if prepared is not None:
+            prepared.save_changes()
+            if shown:
+                cutoff = prepared.cutoff
+        elif shown and not changed:
+            cutoff = max(moment, max(current.values()))
         if question:
-            if not question_can_mark_read(item, unread_answers):
-                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if changed:
+        if later or (changed and not shown):
             return item
+        if changed:
+            return _with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         read = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
-        if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if shown or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _with_marks(read, read.marks - {ItemMark.NEEDS_ME})
+
     return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request,
-                   question_move=QuestionMove.READ,
+                   question_move=QuestionMove.READ, reply_cutoff=lambda: cutoff,
                    action_words=page_request.words if isinstance(page_request, PageRequest) else "")
 
 
@@ -8666,7 +9199,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
-        if isinstance(changed.question_kind, QuestionItemKind) and unread_answer_ids(changed):
+        if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))
@@ -8791,9 +9324,34 @@ def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recip
     return _change(keeper, identity, edit, event, "the List").item
 
 
+def reply_chip(*, open_question: bool = False, open_followup: bool = False, unread_answer: bool = False,
+               parked: bool = False, open_ask: bool = False, question_to_nate: bool = False,
+               question_state: ItemState | NoQuestionItem = NoQuestionItem.ORDINARY) -> ReplyChip:
+    """Find the Show chip for a question, an ask or an unread reply."""
+    if question_state is ItemState.CLOSED:
+        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
+    if open_ask:
+        return ListChip.ANSWERED if unread_answer else ListChip.NEEDS_ME
+    if question_to_nate and not parked:
+        return ListChip.QUESTION
+    if unread_answer and (parked or not open_followup):
+        return ListChip.ANSWERED
+    if open_question and not parked:
+        return ListChip.ANSWERING
+    if question_state is NoQuestionItem.ORDINARY or question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
+        return OrdinaryStateChip.FROM_ITEM_STATE
+    return ListChip.PARKED if parked else ListChip.ANSWERING
+
+
 def has_open_question(item: ListItem) -> bool:
     """Check if a List question or a native question item waits for an answer to nate."""
     return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
+
+
+def has_open_question_to_nate(item: ListItem) -> bool:
+    """Check if an agent's question waits for nate's answer."""
+    return any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in item.filed_exchanges)
 
 
 def asked_after_park(item: ListItem) -> bool:
@@ -8847,9 +9405,7 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:
     """Return True for an unparked item that waits for nate with no open question and no ask that nate can answer."""
     return (ItemMark.NEEDS_ME in item.marks and not has_open_question(item)
-            and not any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                        for exchange in item.filed_exchanges)
+            and not has_open_question_to_nate(item)
             and not answerable_asks(item, staff.snapshot()) and not parking_active(item.parked_until, moment))
 
 
@@ -8921,7 +9477,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                          "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
+                          "start-delay", "edit-title",
                           "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
@@ -9092,7 +9649,7 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         item = load(keeper, identity)
         previous = action_words_notice(item, request)
         if isinstance(previous, PageFeedback):
-            if previous.form_words != words:
+            if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
             settled = _settle_priority_words(store, item, previous, staff.RefuseUnappliedPriority.REQUEST)
             return PriorityWordsSubmission(settled, new_request=False)
@@ -9148,12 +9705,12 @@ def _previous_page_request(
                     target = _request_parking(recorded[0])
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
-            if key.form_words != request.form_words:
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
         elif key.action == request.action and request.action == "unpark":
-            if key.form_words != request.form_words:
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
-        elif key != request:
+        elif not key.matches(request):
             raise ListError("this request already has a different action or words")
     return previous
 
@@ -9384,7 +9941,8 @@ def _prepared_question_receiver(path: Path, request: PageRequest, routing: ListQ
         saved = delivery_state.read_fields(path)
     except FileNotFoundError:
         return ListQuestionRoute.CURRENT
-    if saved.get("request") != _request_fields(request):
+    prepared = saved.get("request")
+    if prepared != _request_fields(request):
         raise ListError("this request already has a different action or words")
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
@@ -9422,7 +9980,7 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
                 return change_page.NoMessageDelivery()
             recipient = question.recipient_id(keeper)
             delivery = _claim_question(_ListQuestionStore(keeper, request, ask_recipient=recipient),
-                                       item, request.words, recipient, status)
+                                       item, question.words, recipient, status)
             with suppress(OSError):
                 preparation.unlink()
             return delivery
@@ -9443,7 +10001,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
         _require_question_receiver(shown, receiver)
         questions = _ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
         open_question = next((question for question in item.questions if question.answer is None
-                              and question.words == request.words and question.recipient_id(keeper) == receiver.identity), None)
+                              and question.words == request.words
+                              and question.recipient_id(keeper) == receiver.identity), None)
         if open_question is not None:
             questions.save_request(item, request, open_question)
         elif item.question_kind is not NoQuestionItem.ORDINARY and item.state is not ItemState.WORKING and not followup:
@@ -9452,7 +10011,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
             record = {"request": _request_fields(request), "receiver_name": receiver.name,
                       **question_record.recipient_fields(receiver.recipient)}
             write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
-        delivery = _claim_question(questions, item, request.words, receiver.recipient, status)
+        delivery = _claim_question(questions, item, open_question.words if open_question is not None else request.words,
+                                   receiver.recipient, status)
         with suppress(OSError):
             preparation.unlink()
         return delivery
@@ -9549,13 +10109,18 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))
                      if ask.is_open and (picture.search(ask.what) or picture.search(ask.why)) else ask
                      for ask in item.asks)
-        changed = replace(_clear_unread(item), asks=asks)
-        changed = _with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
+        # A picture answer has no List reply cutoff.
+        has_unread_replies = bool(unread_reply_times(item))
+        changed = replace(item if has_unread_replies else _clear_unread(item), asks=asks)
+        marks = changed.marks - {ItemMark.NEEDS_ME}
+        if not has_unread_replies:
+            marks -= {ItemMark.NEW_ANSWER}
+        changed = _with_marks(changed, marks)
         log = item.log
         fields: LogFields = {**changes, **_mark_log_fields(item, changed)}
         if fields:
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
-        if item.unread_since is not NoTimestamp.UNSET:
+        if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
         answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
         _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
@@ -9614,8 +10179,12 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
         with store.locked():
             current = load(keeper, identity)
             latest = feedback_requests(current).get(request)
-            if latest is None or latest != feedback:
+            if latest is None:
                 return
+            # The delivery result keeps the latest words after cleanup.
+            if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
+                return
+            result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
             if latest.action is ReportVerdict.NOT_FIXED or latest.studio_save_notice:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
