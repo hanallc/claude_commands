@@ -2318,15 +2318,16 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
     count = log.markup.count(' data-log-index="')
-    signed = f' data-list-signatures="{html.escape(json.dumps(signatures), quote=True)}"' if signatures is not None else ''
-    return (f'<div class="list-panel list-panel-column"{signed}><div>' + needs_me_html(item) + done + report + asks
+    signature_template = (f'<template data-list-signatures="{html.escape(json.dumps(signatures), quote=True)}"></template>'
+                          if signatures is not None else '')
+    return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + log_toggle_html(log_id, count)
             + f'<div class="list-log-fold" id="{log_id}-panel" hidden>' + record_table.log_panel(log_id, log.markup) + '</div>'
-            + '</div></div>')
+            + '</div>' + signature_template + '</div>')
 
 
 class LinkedReviewRead(StrEnum):
@@ -2945,7 +2946,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
 
 def detail_revision(entry: ListRecord, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
-    version = re.sub(r' data-list-signatures="[^"]*"', '', version, count=1)
+    version = re.sub(r'<template data-list-signatures="[^"]*"></template>', '', version, count=1)
     # Keep the feedback fingerprints in the detail revision.
     version = re.sub(r'(name="request" value=")[a-f0-9]{32}', r'\1', version)
     version = re.sub(r'(name="token" value=")[a-f0-9]{64}', r'\1', version)

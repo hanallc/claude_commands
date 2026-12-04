@@ -330,7 +330,9 @@ class StaffRoutingTests(unittest.TestCase):
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = (config / "review_links.conf").write_text(
+            "unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n"
+            + "verdict_commit_wait_seconds=30\nverdict_commit_retry_ms=50\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         row = {"#": "C1", "Producer": self.unit.id}
         stale = self.root / "stale-child.md"
@@ -368,7 +370,8 @@ class StaffRoutingTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         setting = config / "review_links.conf"
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n"
+                               + "verdict_commit_wait_seconds=30\nverdict_commit_retry_ms=50\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         router = self.router()
         row = {"#": "C1"}
@@ -395,11 +398,13 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = stamped.owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(expected, doc))
         self.assertEqual(stamped.owner(row, listing), assignment.owner)
-        _ = setting.write_text("unrouted_alert_recipient=missing\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=missing\npage_typing_quiet_seconds=2\n"
+                               + "verdict_commit_wait_seconds=30\nverdict_commit_retry_ms=50\n")
         self.assertEqual(router.owner_and_production(listing, row).owner, expected)
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n"
+                               + "verdict_commit_wait_seconds=30\nverdict_commit_retry_ms=50\n")
         doc.unlink()
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))

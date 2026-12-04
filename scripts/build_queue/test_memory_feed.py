@@ -3976,7 +3976,8 @@ process.stdout.write(JSON.stringify({
         folder = root / "fixture folder"
         _ = self.configuration.write_text(f"output_folder={folder}\n")
         _ = (self.root / "review_links.conf").write_text(
-            "# whole: 1..65535\nserver_port=9432\n# range: 0..60\npage_typing_quiet_seconds=2\n")
+            "# whole: 1..65535\nserver_port=9432\n# range: 0..60\npage_typing_quiet_seconds=2\n"
+            + "# range: 0..120\nverdict_commit_wait_seconds=30\n# whole: 1..1000\nverdict_commit_retry_ms=50\n")
         folder.mkdir(parents=True)
         page = folder / "memory_live.html"
         _ = page.write_text("published page")
@@ -3996,7 +3997,8 @@ process.stdout.write(JSON.stringify({
         folder = root / "fixture"
         _ = self.configuration.write_text(f"output_folder={folder}\n")
         _ = (self.root / "review_links.conf").write_text(
-            "# whole: 1..65535\nserver_port=9432\n# range: 0..60\npage_typing_quiet_seconds=2\n")
+            "# whole: 1..65535\nserver_port=9432\n# range: 0..60\npage_typing_quiet_seconds=2\n"
+            + "# range: 0..120\nverdict_commit_wait_seconds=30\n# whole: 1..1000\nverdict_commit_retry_ms=50\n")
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root), "REVIEW_LINKS_HOST": "fixture.example"}),
               mock.patch.object(memory_feed, "publish_page", side_effect=AssertionError("The link must not publish the page")),

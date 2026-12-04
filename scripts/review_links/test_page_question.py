@@ -69,7 +69,8 @@ class PageQuestionTests(unittest.TestCase):
         config.mkdir()
         _ = (config / 'review_links.conf').write_text(
             '# whole: 1..20\ndelivery_tries=2\n# range: 0..300\ndelivery_pause_seconds=0\n'
-            + '# range: 0..60\npage_typing_quiet_seconds=2\n')
+            + '# range: 0..60\npage_typing_quiet_seconds=2\n'
+            + '# range: 0..120\nverdict_commit_wait_seconds=30\n# whole: 1..1000\nverdict_commit_retry_ms=50\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         self.store = FixtureStore()
         self.status = change_page.DeliveryStatus(self.root / 'delivery')

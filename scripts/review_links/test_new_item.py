@@ -201,7 +201,8 @@ class NewItemTests(ServerFixture):
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = (folder / "review_links.conf").write_text(
-            "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
+            "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n"
+            + "verdict_commit_wait_seconds=30\nverdict_commit_retry_ms=50\n")
         self.map_row(NATEDEV, DWIGHT)
         self.map_row(POSTMASTER, BOB)
         notices: list[tuple[staff.StaffId, str]] = []
