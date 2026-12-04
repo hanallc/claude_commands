@@ -780,6 +780,20 @@ class AwsCombinedTableTests(PageCostFixture):
     await settle();
     check(sent.length === 1 && document.querySelector("#amount-status").textContent
           === "Use a whole number of 1 or more for us-east-1.", "Zero is refused before a send");
+    pencil().click();
+    data.quota_amounts = {standard: {"us-east-1": 8}, gpu: {"us-west-2": 64, "eu-west-1": 32, "us-east-1": 256}};
+    pencil().click();
+    for (const [region, value] of [["us-east-1", "128"], ["eu-west-1", ""]]) {
+      const input = wanted(region).querySelector("input");
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+    }
+    save().click();
+    await settle();
+    check(sent.length === 2 && sent[1].amounts.gpu["us-west-2"] === 64, "Save keeps the removed region's amount");
+    check(sent[1].amounts.gpu["us-east-1"] === 128, "Save keeps the edited amount");
+    check(!Object.hasOwn(sent[1].amounts.gpu, "eu-west-1"), "Save removes the cleared amount");
+    check(sent[1].amounts.standard["us-east-1"] === 8, "Save keeps the other group's amount");
 """, quota_history=(
             {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
         ))
@@ -1285,27 +1299,40 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
             self.assertEqual(updated_card['rows'][0][4], updated_gate)
             read.assert_called_once_with(self.state)
 
-        with self.subTest(regions='configuration changes during publication'):
-            original_config = config.read_text()
-            read_inputs = run_cost.read_gate_pricing_inputs
+        original_config = config.read_text()
+        read_inputs = run_cost.read_gate_pricing_inputs
 
-            def read_before_config_change(directory: Path, stamp: int, values: conf.ConfigRead,
-                                          policy: conf.ConfigRead) -> run_cost.GatePricingInputs:
-                inputs = read_inputs(directory, stamp, values, policy)
-                self.configure_gate(f'spot_candidate_regions={north}')
-                return inputs
+        def record_gate_config(message: str) -> None:
+            _ = ledger_test_support.git_only(['git', '-C', str(self.root), 'add', config.name], check=True)
+            _ = ledger_test_support.git_only(['git', '-C', str(self.root), 'commit', '-qm', message], check=True)
+            self.configure_gate('spot_candidate_regions=')
 
-            try:
-                with mock.patch.object(run_cost, 'read_gate_pricing_inputs', side_effect=read_before_config_change):
-                    changed_source = publish()
-            finally:
-                _ = config.write_text(original_config)
-            changed_page = cast(aws_page.PageData, payload(changed_source, 'aws-prices-data'))
-            changed_gate = ledger.mapping(payload(changed_source, 'aws-gate-time-data'))
-            self.assertEqual(changed_page['regions'], page['regions'])
-            self.assertEqual(changed_page['prices'], page['prices'])
-            self.assertEqual(changed_page['quotas'], page['quotas'])
-            self.assertEqual(changed_gate, data)
+        for recovery in (False, True):
+            with self.subTest(regions='configuration changes during publication', recovery=recovery):
+                def read_before_config_change(directory: Path, stamp: int, values: conf.ConfigRead,
+                                              policy: conf.ConfigRead) -> run_cost.GatePricingInputs:
+                    inputs = read_inputs(directory, stamp, values, policy)
+                    self.configure_gate(f'spot_candidate_regions={north}')
+                    if recovery:
+                        record_gate_config('Record the changed regions')
+                    return inputs
+
+                try:
+                    if recovery:
+                        self.commit_settings()
+                        record_gate_config('Record the original regions')
+                    with mock.patch.object(run_cost, 'read_gate_pricing_inputs', side_effect=read_before_config_change):
+                        changed_source = publish()
+                    next_page = cast(aws_page.PageData, payload(publish(), 'aws-prices-data'))
+                finally:
+                    _ = config.write_text(original_config)
+                changed_page = cast(aws_page.PageData, payload(changed_source, 'aws-prices-data'))
+                changed_gate = ledger.mapping(payload(changed_source, 'aws-gate-time-data'))
+                self.assertEqual(changed_page['regions'], page['regions'])
+                self.assertEqual(changed_page['prices'], page['prices'])
+                self.assertEqual(changed_page['quotas'], page['quotas'])
+                self.assertEqual(changed_gate, data)
+                self.assertEqual(next_page['regions'], [north])
 
         values, policy = conf.read(config), conf.read(self.settings)
         with self.subTest(deployment='valid types with a null entry'):

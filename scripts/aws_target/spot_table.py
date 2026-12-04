@@ -155,10 +155,12 @@ class SpotTables:
 
 
 def spot_tables(directory: Path, now: int, gate_configuration: conf.ConfigRead, *,
+                configured_regions: tuple[str, ...] | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                 settings_path: Path | None = None, gate_pricing: run_cost.GatePricingInputs | None = None) -> SpotTables:
     """Read prices, quotas, run costs, billed hours, and the reason for each unavailable value."""
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
-    regions = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+    regions = (tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+               if isinstance(configured_regions, conf.UseConfiguredValue) else configured_regions)
     standard = machines.listed('cpu', gate_configuration)
     gpu = tuple(size for size in gpu_price_sizes(gate_configuration) if size not in standard)
     document = read_snapshot(directory)

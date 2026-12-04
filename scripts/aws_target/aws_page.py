@@ -797,9 +797,10 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
         placement = ()
     gate_configuration = cloud_gate.settings()
-    configured_regions = frozenset(gate_configuration.words('spot_candidate_regions'))
+    region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+    configured_regions = frozenset(region_list)
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
-    tables = spot_table.spot_tables(directory, now, gate_configuration,
+    tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
                                    settings_path=settings_path, gate_pricing=gate_pricing)
     try:
         saved_amounts = quota_amounts.read(directory)
