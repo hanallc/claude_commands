@@ -118,6 +118,24 @@ class ClearIdentityResult(Enum):
     STAFFED = "staff owns the current conversation"
 
 
+def preserve_review(owner: staff.StaffRow) -> None:
+    """Save review state before a handoff changes the current session ID."""
+    try:
+        adhoc_items.record_review_session(owner)
+    except (OSError, ValueError) as error:
+        print(f"staff identity: legacy review session: {error}", file=sys.stderr)
+    try:
+        adhoc_items.migrate_count(legacy=adhoc_items.count_file(owner.current_session),
+                                  path=adhoc_items.count_file(owner.id))
+    except (OSError, ValueError) as error:
+        print(f"staff identity: legacy review count: {error}", file=sys.stderr)
+    try:
+        _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
+                                             str(owner.current_session), release_now=owner.kind != "producer")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"staff identity: legacy review import: {error}", file=sys.stderr)
+
+
 def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> ClearIdentityResult:
     if payload.get("source") != "clear" and payload.get("reason") != "clear":
         return ClearIdentityResult.NOT_CLEAR
@@ -142,17 +160,7 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
     if payload.get("hook_event_name") != "SessionEnd":
         owner = record.by_current_session(proof.old_id)
         if owner is not None and proof.old_id != proof.new_id:
-            try:
-                adhoc_items.migrate_count(legacy=adhoc_items.count_file(proof.old_id),
-                                          path=adhoc_items.count_file(owner.id))
-            except (OSError, ValueError) as error:
-                print(f"staff identity: legacy review count: {error}", file=sys.stderr)
-            try:
-                _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
-                    str(proof.old_id), release_now=owner.kind != "producer")
-            except (OSError, ValueError) as error:
-                # The old hold stays on disk for the global sweep; the identity update must still run.
-                print(f"staff identity: legacy review import: {error}", file=sys.stderr)
+            preserve_review(owner)
         try:
             _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:

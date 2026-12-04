@@ -73,6 +73,7 @@ from scripts.agents.stop_results import (
     ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
+from scripts.hooks import staff_session_identity
 
 from scripts.agents.stop_results import shutdown_state_root
 
@@ -203,6 +204,7 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
             fields["source_pane"] = asdict(source_pane)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+        staff_session_identity.preserve_review(row)
         admitted = staff.update_current_session(row.current_session, identity,
                                                 home=staff.SessionHome(transcript.config_dir.absolute()))
         _ = pane_launch.staff_admitted(admitted)
@@ -224,6 +226,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
         if row.current_session != pending.session:
+            staff_session_identity.preserve_review(row)
             admitted = staff.update_current_session(row.current_session, pending.session,
                                                     home=staff.SessionHome(pending.home.absolute()))
             _ = pane_launch.staff_admitted(admitted)
