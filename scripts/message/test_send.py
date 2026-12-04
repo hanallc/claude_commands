@@ -4190,7 +4190,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 saved = send.read_key_states()[batch.receipt].get("codex_batch_queue")
                 assert saved is not None
                 self.assertEqual(saved["thread"], "recipient")
-                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
                 self.assertEqual(review_hold.reserved_batch(key), batch)
             with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)):
                 self.assertEqual(send.release_producer_batch(key).outcome, "pending")
@@ -4203,7 +4203,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertFalse(review_hold.has_producer_batch(key))
                 self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
-            self.assertEqual(transport, ["thread/queue/list", "thread/turns/list"] * 3 + ["thread/queue/add"] * 2)
+            receipt_check = ["thread/queue/list", "thread/turns/list"]
+            self.assertEqual(transport, receipt_check * 3 + ["thread/queue/add", *receipt_check, "thread/queue/add"])
             refused, notice = copies
             self.assertEqual(refused, notice)
             self.assertIn("This notice may repeat.", notice.splitlines())
@@ -4213,6 +4214,104 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(saved.count("First report."), 1)
             self.assertEqual(saved.count("Second report."), 1)
             self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+
+    def test_codex_batch_checks_the_original_receipt_after_failed_retries(self) -> None:
+        at = self.producer_batch()
+        owner = self.daemon_owner()
+        owner.socket.parent.mkdir(parents=True)
+        row = daemon_session_row(owner, "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        key = review_hold.BatchRecipientKey("recipient")
+        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
+        requests: list[dict[str, object]] = []
+        receipt_visible = Event()
+
+        def daemon(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            request = receive_frame(connection)
+            if request["method"] == "thread/queue/add":
+                requests.append(cast(dict[str, object], request["params"]))
+                if receipt_visible.is_set():
+                    reply(connection, request, {})
+                elif len(requests) == 2:
+                    send_frame(connection, {"id": request["id"], "error": {"code": -32602, "message": "fixture refusal"}})
+            else:
+                self.assertEqual(request["method"], "thread/queue/list")
+                reply(connection, request, {"data": requests[:1] if receipt_visible.is_set() else []})
+                if not receipt_visible.is_set():
+                    history = receive_frame(connection)
+                    self.assertEqual(history["method"], "thread/turns/list")
+                    reply(connection, history, {"data": []})
+
+        with mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])):
+            for body in ("First report.", "Second report."):
+                result = send.send(local_options(["--to", "codex:recipient", "--text", body]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+            with (FakeDaemon(owner.socket, daemon),
+                  mock.patch.object(send, "now", return_value=at + timedelta(seconds=60))):
+                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+            owner.socket.unlink()
+            batch = review_hold.reserved_batch(key)
+            self.assertIsInstance(batch, review_hold.ReservedMessageBatch)
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
+                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+            with FakeDaemon(owner.socket, daemon, repeat=True):
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=121)):
+                    self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+                    self.assertEqual(review_hold.reserved_batch(key), batch)
+                receipt_visible.set()
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=122)):
+                    self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+                    self.assertFalse(review_hold.has_producer_batch(key))
+        _original, refused = requests
+        notice, = cast(list[dict[str, str]], refused["input"])
+        self.assertIn("This notice may repeat.", notice["text"].splitlines())
+
+    def test_codex_batch_with_a_legacy_unmarked_pane_retries_after_the_wait(self) -> None:
+        at = self.producer_batch()
+        owner = self.daemon_owner()
+        row = replace(daemon_session_row(owner, "recipient", "Recipient"),
+                      reach=roster.Messageable("codex:recipient"), pane=HerdrPlace("fixture", "w1:p1"))
+        (self.root / "sessions/recipient.json").unlink()
+        key = review_hold.BatchRecipientKey("recipient")
+        _ = write_config_fixture(self.root / "config/send.conf", "codex_batch_receipt_wait_seconds=60")
+        prompts: list[str] = []
+
+        def prompt(_place: HerdrPlace, text: str, *, target: str, timeout: float,
+                   before_prompt: Callable[[], None]) -> None:
+            self.assertEqual(target, "recipient")
+            self.assertGreater(timeout, 0)
+            before_prompt()
+            prompts.append(text)
+
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+              mock.patch.object(send, "_prompt_pane", side_effect=prompt)):
+            for body in ("First report.", "Second report."):
+                result = send.send(local_options(["--to", "codex:recipient", "--text", body]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60)):
+                stop_in_child(lambda: send.release_producer_batch(key), send, "mark_batch_submitting")
+                batch = review_hold.reserved_batch(key)
+                assert isinstance(batch, review_hold.ReservedMessageBatch)
+                with send.key_states() as states:
+                    del states[batch.receipt]["codex_batch_pane"]
+                    del states[batch.receipt]["codex_batch_wait_started"]
+                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)):
+                self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                self.assertEqual(prompts, [])
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
+                result = send.release_producer_batch(key)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertFalse(review_hold.has_producer_batch(key))
+                self.assertEqual(send.release_producer_batch(key).detail, "no message batch is due")
+        text, = prompts
+        self.assertIn("This notice may repeat.", text.splitlines())
+        self.assertIn(f"Batch receipt: {batch.receipt}", text.splitlines())
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 
     def test_codex_batch_recovers_a_legacy_target_after_an_unreadable_receipt(self) -> None:
         at = self.producer_batch()

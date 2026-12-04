@@ -35,7 +35,11 @@ def path_text(node: ast.expr, bindings: dict[str, ast.expr], depth: int = 0) -> 
         return ""
     node = bound_value(node, bindings)
     if isinstance(node, ast.JoinedStr):
-        return "".join(literal(part) if isinstance(part, ast.Constant) else "{value}" for part in node.values)
+        return "".join(path_text(part, bindings, depth + 1) for part in node.values)
+    if isinstance(node, ast.FormattedValue):
+        if node.conversion in (-1, ord("s")) and node.format_spec is None:
+            return path_text(node.value, bindings, depth + 1) or "{value}"
+        return "{value}"
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         base = path_text(node.left, bindings, depth + 1)
         part = path_text(node.right, bindings, depth + 1)
@@ -258,6 +262,18 @@ class SessionSendTests(unittest.TestCase):
             + 'proc.run(["cat", str(sender)])\n'
         )
         self.assertEqual(python_sender_bypasses(source), [5])
+
+    def test_source_check_resolves_the_sender_path_inside_an_f_string(self) -> None:
+        source = (
+            'root = Path("/example/scripts")\n'
+            + 'message = root / "message"\n'
+            + 'sender = message / "send.py"\n'
+            + """subprocess.run([python, f"{root / 'message' / 'send.py'}", "--to", address])\n"""
+            + """subprocess.run(f"python3 '{sender}' --to fixture", shell=True)\n"""
+            + 'saved = [f"{sender}"]\n'
+            + 'subprocess.run(["cat", f"{sender}"])\n'
+        )
+        self.assertEqual(python_sender_bypasses(source), [4, 5])
 
     def test_sender_callers_install_the_guard_in_set_up_module(self) -> None:
         scripts = Path(__file__).resolve().parents[1]

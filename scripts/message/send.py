@@ -510,12 +510,17 @@ class CodexBatchPaneTarget(TypedDict):
     text: str
 
 
+class CodexBatchReceiptTarget(TypedDict, total=False):
+    codex_batch_queue: CodexBatchQueueTarget
+    codex_batch_pane: CodexBatchPaneTarget
+
+
 class LegacyWorkerPaneTarget(TypedDict):
     worker: str
     session: str
 
 
-class KeyState(TypedDict):
+class KeyState(CodexBatchReceiptTarget):
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
     pending: NotRequired[dict[str, str | PendingDelivery]]
@@ -527,8 +532,7 @@ class KeyState(TypedDict):
     once_remote: NotRequired[OnceRemoteDestination]
     once_delivery_interrupted: NotRequired[bool]
     user_question: NotRequired[LegacyQuestionSend]
-    codex_batch_queue: NotRequired[CodexBatchQueueTarget]
-    codex_batch_pane: NotRequired[CodexBatchPaneTarget]
+    codex_batch_earlier_targets: NotRequired[list[CodexBatchReceiptTarget]]
     codex_batch_wait_started: NotRequired[float]
     codex_batch_may_repeat: NotRequired[bool]
     legacy_worker_pane: NotRequired[LegacyWorkerPaneTarget]
@@ -2076,6 +2080,9 @@ def record_once_locked(keys: Iterable[str]) -> None:
         if "codex_batch_pane" in state:
             del state["codex_batch_pane"]
             changed = True
+        if "codex_batch_earlier_targets" in state:
+            del state["codex_batch_earlier_targets"]
+            changed = True
         if "codex_batch_wait_started" in state:
             del state["codex_batch_wait_started"]
             changed = True
@@ -2298,16 +2305,33 @@ def start_batch_submission(state: KeyState, pid: int, started: str) -> None:
     state["batch_submission"] = SubmittingBatch(stage="submitting", owner_pid=pid, owner_start=started)
 
 
-def mark_batch_submitting(key: str) -> None:
+def mark_batch_submitting(key: str, codex: CodexBatchReceiptTarget | None = None) -> None:
     pid = os.getpid()
     owner = process_start.process_start(pid)
     if not isinstance(owner, process_start.Started):
         raise ValueError("the batch owner lifetime is unknown")
     with key_states(require_readable=True) as states:
-        state = states[key]
-        start_batch_submission(state, pid, owner.start)
-        if "codex_batch_queue" in state or "codex_batch_pane" in state:
+        state = states.setdefault(key, {"last": {}}) if codex is not None else states[key]
+        if codex is not None:
+            queue = state.pop("codex_batch_queue", None)
+            pane = state.pop("codex_batch_pane", None)
+            if state.get("codex_batch_may_repeat"):
+                earlier: CodexBatchReceiptTarget = {}
+                if queue is not None:
+                    earlier["codex_batch_queue"] = queue
+                if pane is not None:
+                    earlier["codex_batch_pane"] = pane
+                if earlier:
+                    targets = state.setdefault("codex_batch_earlier_targets", [])
+                    if earlier not in targets:
+                        targets.append(earlier)
+            if "codex_batch_queue" in codex:
+                state["codex_batch_queue"] = codex["codex_batch_queue"]
+            if "codex_batch_pane" in codex:
+                state["codex_batch_pane"] = codex["codex_batch_pane"]
+            state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
             state["codex_batch_wait_started"] = now().timestamp()
+        start_batch_submission(state, pid, owner.start)
 
 
 def batch_submission_started(key: str) -> bool:
@@ -2320,6 +2344,17 @@ def retry_batch_submission(key: str) -> None:
     """Allow retry after a definite refusal."""
     with key_states(require_readable=True) as states:
         states[key]["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+
+
+def refuse_codex_batch_submission(key: str) -> None:
+    """Remove the latest target only if this attempt reached the write boundary."""
+    with key_states(require_readable=True) as states:
+        state = states.get(key, {"last": {}})
+        attempt = state.get("batch_submission")
+        if attempt is not None and attempt["stage"] == "submitting":
+            _ = state.pop("codex_batch_queue", None)
+            _ = state.pop("codex_batch_pane", None)
+            state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
 
 
 def resolve_postmaster_claim(states: KeyStates, key: str, recipient: str,
@@ -2990,7 +3025,8 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "codex_batch_queue", "codex_batch_pane", "legacy_worker_pane", "batch_submission", "clearing", "clearings")):
+                "codex_batch_queue", "codex_batch_pane", "codex_batch_earlier_targets",
+                "legacy_worker_pane", "batch_submission", "clearing", "clearings")):
             del states[key]
 
 
@@ -5521,19 +5557,15 @@ def deliver_codex(
         digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
         target = CodexBatchQueueTarget(thread=recipient.thread_id, message_id=f"message-review-{digest}",
                                        text=text, socket=str(recipient.daemon.socket))
-        with key_states(require_readable=True) as states:
-            state = states.setdefault(key, {"last": {}})
-            state["codex_batch_queue"] = target
-            _ = state.pop("codex_batch_pane", None)
-            state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
         queued = codex_daemon.queue(recipient.daemon, target["thread"], target["text"], timeout=timeout,
-                                   message_id=target["message_id"], before_write=partial(mark_batch_submitting, key))
+                                   message_id=target["message_id"],
+                                   before_write=partial(mark_batch_submitting, key, {"codex_batch_queue": target}))
         if isinstance(queued, codex_daemon.Queued):
             record_once(key)
         elif isinstance(queued, codex_daemon.QueueUnconfirmed):
             return CodexBatchPending("pending", queued.reason)
         else:
-            retry_batch_submission(key)
+            refuse_codex_batch_submission(key)
     elif (message.review_delivery or message.once_per_key) and message.key is not None:
         digest = hashlib.sha256(json.dumps((message.key, review_recipient)).encode()).hexdigest()
         queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout,
@@ -5574,16 +5606,12 @@ def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str,
     from scripts.lib.script_envelope import script_prompt
 
     prompt = script_prompt(f"{text}\n\nBatch receipt: {key}")
-    with key_states(require_readable=True) as states:
-        state = states.setdefault(key, {"last": {}})
-        _ = state.pop("codex_batch_queue", None)
-        state["codex_batch_pane"] = CodexBatchPaneTarget(thread=recipient.thread_id, text=prompt)
-        state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+    target = CodexBatchPaneTarget(thread=recipient.thread_id, text=prompt)
     try:
         _prompt_pane(recipient.place, prompt, target=recipient.thread_id, timeout=timeout,
-                     before_prompt=partial(mark_batch_submitting, key))
+                     before_prompt=partial(mark_batch_submitting, key, {"codex_batch_pane": target}))
     except herdr.HerdrCommandNotStarted as error:
-        retry_batch_submission(key)
+        refuse_codex_batch_submission(key)
         return Result("failed", str(error))
     except (herdr_types.HerdrFailure, OSError) as error:
         return CodexBatchPending("pending", str(error) or CODEX_PANE_UNCONFIRMED)
@@ -6628,6 +6656,17 @@ def codex_batch_pane_received(target: CodexBatchPaneTarget) -> bool:
     return False
 
 
+def codex_batch_received(state: KeyState, *, timeout: float) -> bool:
+    for target in (*state.get("codex_batch_earlier_targets", []), state):
+        pane = target.get("codex_batch_pane")
+        if pane is not None and codex_batch_pane_received(pane):
+            return True
+        queue = target.get("codex_batch_queue")
+        if queue is not None and codex_batch_queue_received(queue, timeout=timeout):
+            return True
+    return False
+
+
 def allow_codex_batch_retry(key: str) -> bool:
     """Save the repeat warning before another delivery can start."""
     wait = conf.read_or_repository("send", missing_keys_from_repository=True).number(
@@ -6651,18 +6690,19 @@ def send_once(options: Options, key: str) -> Result:
     state = read_key_states(require_readable=batch_release).get(key, {"last": {}})
     pane = state.get("legacy_worker_pane")
     batch = state.get("batch_submission")
-    codex_queue = state.get("codex_batch_queue")
-    codex_pane = state.get("codex_batch_pane")
     may_repeat = state.get("codex_batch_may_repeat", False)
-    if (codex_queue is not None or codex_pane is not None) and (batch is None or batch["stage"] == "submitting"):
-        received = (codex_batch_pane_received(codex_pane) if codex_pane is not None else
-                    codex_queue is not None and codex_batch_queue_received(codex_queue, timeout=options.timeout))
-        if received:
+    has_codex_target = "codex_batch_queue" in state or "codex_batch_pane" in state
+    # An old Codex pane saved only the submission marker. Claude saved a postmaster claim or worker target.
+    codex_waiting = batch["stage"] == "submitting" if batch is not None else has_codex_target
+    other_submission = pane is not None or any(attempt.get("once_per_key") for attempt in pending_deliveries(state).values())
+    if batch_release and not other_submission and (codex_waiting or may_repeat):
+        if codex_batch_received(state, timeout=options.timeout):
             record_once(key)
             return Result("skipped", ONCE_ACCEPTED)
-        if not allow_codex_batch_retry(key):
-            return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
-        may_repeat = True
+        if codex_waiting:
+            if not allow_codex_batch_retry(key):
+                return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
+            may_repeat = True
     if batch_release and may_repeat:
         body = f"{CODEX_BATCH_REPEAT_NOTICE}\n\n{options.text or ''}"
         options = options._replace(text=body, codex_batch_may_repeat=True)
