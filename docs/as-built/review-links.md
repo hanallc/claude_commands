@@ -3367,6 +3367,7 @@ Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+An **Answered** Question offers **Mark read** after its unread mark clears.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.

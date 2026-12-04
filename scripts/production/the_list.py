@@ -7917,9 +7917,8 @@ NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again.
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
                            shown_linked_answer: bool = False) -> bool:
     """Allow acknowledgment of a reply in every question state."""
-    answered_update = item.state is ItemState.ANSWERED and isinstance(item.unread_since, datetime)
     return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (answered_update or bool(unread_answers) or shown_linked_answer))
+            and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,

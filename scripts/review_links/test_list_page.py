@@ -4179,8 +4179,32 @@ window.fetch=()=>new Promise(resolve=>{
                     self.assertFalse(list_page.waiting_updates(news))
                     detail = saved.get("detail_html", "")
                     self.assertIn(exchange.question, detail)
-                    self.assertNotIn('value="read">Mark read</button>', detail)
+                    if state is the_list.ItemState.WORKING:
+                        self.assertNotIn('value="read">Mark read</button>', detail)
+                    else:
+                        current = the_list.load(row.keeper, identity)
+                        _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
+                        self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.WORKING)
         _ = path.write_text(working)
+
+        with self.subTest(question="from nate"):
+            key = "submission/question/read-field-updates"
+            reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+                list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+            pending = replace(reply, exchange_id="followup:2", question="Will it fit a phone?",
+                              answer=list_exchange.QuestionWithoutAnswer.OPEN)
+            with the_list.lock_exchange_source(key) as source:
+                row = the_list.file_exchanges(source, (reply, pending), reply.question,
+                                              linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+            identity = f"L{row.number}"
+            path = the_list.folder(row.keeper) / f"{identity}.md"
+            _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            current = the_list.load(row.keeper, identity)
+            self.assertIs(current.state, the_list.ItemState.ANSWERED)
+            self.assertFalse(list_page.waiting_updates(news))
+            _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
+            self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.CLOSED)
 
         unread_moves = (
             ("approval ask", "question/approval", list_exchange.Source.STAFF_QUESTION,

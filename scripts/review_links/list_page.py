@@ -1157,8 +1157,6 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
     unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
-    can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
-                if question else unread)
     if question and entry.item.state is the_list.ItemState.ANSWERED:
         suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
         owner = entry.item.owner
@@ -1171,14 +1169,15 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
-        read = mark_read_button(suggestion, tooltip=tooltip) if can_read else ''
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + read
+                + ask + mark_read_button(suggestion, tooltip=tooltip)
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
+    can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
+                if question else unread)
     has_report = isinstance(entry.item.report, the_list.ListReport)
     works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -5976,7 +5975,7 @@ function primaryMark(state,marks){
  return marks.includes(mark) ? mark : undefined;
 }
 const questionNeedsRead=data=>data.questionItem!==undefined &&
- ((data.state==='Answered' && data.unread==='true') || data.unreadAnswer==='true');
+ (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
  const parked=isParked(data) && data.askedAfterPark!=='true';
