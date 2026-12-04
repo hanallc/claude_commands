@@ -39,8 +39,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell",
-                        "package-check"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -211,7 +210,7 @@ class NewsItemCache:
             interval = self._interval
             if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
                     or monotonic() - interval.finished_at >= seconds):
-                item_sets = read_items(tuple(page for page in pages if page.identity != "delivered"))
+                item_sets = read_items(pages)
                 interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
@@ -219,7 +218,7 @@ class NewsItemCache:
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
     """Collect the current item sets and record what the open page has seen."""
-    item_sets = read_news_items(root, tuple(page for page in pages if page.identity != "delivered"))
+    item_sets = read_news_items(root, pages)
     return _record_news(root, pages, opened, item_sets)
 
 
@@ -253,35 +252,16 @@ def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid:
     return _unseen_items(seen, scope, items)
 
 
-def delivered_news(root: Path, items: frozenset[str]) -> frozenset[str]:
-    return item_news(root, "delivered", items)
-
-
-def mark_items_seen(root: Path, scope: str, shown: frozenset[str],
-                    current_items: Callable[[], frozenset[str]]) -> None:
-    """Save the shown keys that still belong to this scope."""
-    _update_seen_items(root, scope, lambda previous: (previous | shown) & current_items())
-
-
 def remember_items_seen(root: Path, scope: str, shown: frozenset[str], *, recover_invalid: bool = False) -> None:
     """Add the confirmed keys and keep earlier keys."""
-    _update_seen_items(root, scope, lambda previous: previous | shown, recover_invalid=recover_invalid)
-
-
-def _update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
-                       recover_invalid: bool = False) -> None:
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         seen = _read_seen(folder, recover_invalid=recover_invalid)
         previous = seen.get(scope, frozenset())
-        items = update(previous)
+        items = previous | shown
         if items != previous:
             seen[scope] = items
             _write_seen(folder, seen)
-
-
-def mark_delivered_seen(root: Path, shown: frozenset[str], current_items: Callable[[], frozenset[str]]) -> None:
-    mark_items_seen(root, "delivered", shown, current_items)
 
 
 def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
@@ -290,17 +270,12 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         seen = _read_seen(folder)
-        delivered = read_news_items(root, tuple(page for page in pages if page.identity == "delivered"))
         fresh: list[str] = []
         updated = dict(seen)
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
-        for identity, items in {**item_sets, **delivered}.items():
-            if identity == "delivered":
-                if identity != opened and _unseen_items(seen, identity, items):
-                    fresh.append(identity)
-                continue
+        for identity, items in item_sets.items():
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items

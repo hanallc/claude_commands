@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts.aws_target import hana_guest, hana_protocol, hana_receiver, hana_render, hana_runner
 from scripts.lib import conf
+from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -27,6 +28,43 @@ RUNTIME_LIST = ROOT / hana_render.RUNTIME_FILE_LIST
 IMAGE_LIST = ROOT / 'scripts/aws_target/hana_image.files'
 RENDER_LIST = ROOT / 'scripts/aws_target/hana_render.files'
 IMAGE_SOURCE_HASH = ROOT / 'scripts/aws_target/hana_image.sha256'
+
+REMOVE_RENDERED_COPY = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path.cwd()))
+from scripts.lib import build_copies, build_folders, finished_output
+from scripts.lint import tmp_sweep
+
+root = Path(sys.argv[1])
+source = root / 'hana'
+origin = root / 'origin' / 'hana.git'
+subprocess.run(['git', 'init', '-q', '--bare', str(origin)], check=True)
+subprocess.run(['git', 'init', '-q', str(source)], check=True)
+subprocess.run(['git', '-C', str(source), 'remote', 'add', 'origin', str(origin)], check=True)
+subprocess.run(['git', '-C', str(source), 'commit', '-qm', 'Fixture', '--allow-empty'], check=True)
+commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+with build_copies.take_copy(source, commit, showrunner='hana', unit='aws-hana', work='fixture',
+                            purpose='hana-source', selection=build_copies.ExactCopyRequest(1)) as copy:
+    path = copy.path
+    record = build_folders.numbered_copy_record(path)
+    assert isinstance(record, build_folders.NumberedCopySource), record
+os.utime(path / build_folders.COPY_USE_STAMP, (0, 0))
+
+proc = root / 'proc'
+proc.mkdir()
+with (patch.object(tmp_sweep, 'PROC_DIR', str(proc)),
+      patch.object(tmp_sweep, 'lsof_paths', return_value=tmp_sweep.ProcessUsesKnown([])),
+      patch.object(finished_output, 'read_mac_process_table', return_value={})):
+    build_copies.remove_numbered_copy(path, unused_before=time.time() - 86400)
+assert not path.exists(), path
+assert not record.git_directory.exists(), record.git_directory
+"""
 
 # The guest does not ship these imports for host operations, tests, and type annotations.
 UNSHIPPED_IMPORTS = {
@@ -41,11 +79,12 @@ UNSHIPPED_IMPORTS = {
     'buildlog/step_context.py': {'lib/cargo_target_config.py'},
     'copies/copies.py': {'lint/tmp_sweep.py', 'agents/remote.py', 'accounts/__init__.py', 'accounts/accounts.py',
         'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py',
-        'mac_test/mac_transport.py'},
+        'mac_test/mac_transport.py', 'lib/mac_process_executable.py'},
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},
     'lib/limit_stops.py': {'lib/main_publish.py'},
+    'lib/public_items.py': {'production/change_routing.py', 'production/the_list.py', 'review_links/go_ledger.py'},
     'lib/python_startup/sitecustomize.py': {'lib/testing_folders.py'},
     'lib/scratch.py': {'direct/phase_table.py', 'production/proposals_table.py', 'production/unit_lookup.py',
         'production/production_doc.py', 'direct/plan_history.py', 'accounts/__init__.py', 'accounts/accounts.py'},
@@ -323,6 +362,15 @@ class HanaRenderTests(unittest.TestCase):
                 + '"scripts.aws_target.hana_placement", "scripts.buildlog.transfer_bytes"))',
                 str(runtime)], cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
+            with self.subTest('Remove an idle copy with the rendered runtime'):
+                guest = Path(temporary).resolve() / 'guest'
+                private = private_copy_config(guest)
+                removed = subprocess.run(
+                    [sys.executable, '-IB', '-c', REMOVE_RENDERED_COPY, str(guest)],
+                    cwd=runtime, env={**os.environ, **private.environment, 'HOME': str(guest)},
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                )
+                self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
             launcher = runtime / 'scripts/build_queue/program_start.py'
             startup = subprocess.run([sys.executable, '-E', '-B', str(launcher)], cwd=runtime,
                                      capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)

@@ -46,7 +46,7 @@ from scripts.whoami.account_test_support import create_claude_account, stored_ro
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
+ACCOUNT_SETTINGS = "next_move_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -166,14 +166,17 @@ class MovesBoardTests(unittest.TestCase):
         shown_after_end = timedelta(minutes=10)
         running = accounts_page.moves_board((original,), end, timezone.utc, 75, (), shown_after_end=shown_after_end)
         dialog = accounts_page.moves_dialog((original,), timezone.utc, 75)
+        self.assertIn('data-stop-move="units">Stop move</button>', running)
+        self.assertIn(f'data-show-move-progress="{original.batch_id}">Show</button>', dialog)
         for view in (running, dialog):
-            self.assertIn('data-stop-move="units">Stop move</button>', view)
             self.assertNotIn("data-move-back", view)
 
         for selection_id in ("", original.selection_id):
             with self.subTest(selection_id=selection_id):
                 individual = replace(original, selection_id=selection_id, stop_allowed=False)
                 self.assertNotIn("data-stop-move", accounts_page.moves_dialog((individual,), timezone.utc, 75))
+                self.assertNotIn("data-stop-move", accounts_page.moves_board(
+                    (individual,), end, timezone.utc, 75, shown_after_end=shown_after_end))
 
         moved = moves.MemberMoved(end, end - AT, "start", "claude5")
         skipped = moves.MemberMoveFailed(end, end - AT, "Stopped by nate", "claude5",
@@ -262,9 +265,12 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn('aria-label="1 of 4 moved, 1 starts"', board)
         self.assertIn('<span class="next-muted">1 starts</span>', board)
         two_starting = replace(move, members=(*move.members[:3], replace(stopping, state=stopped.state)))
-        for summary, view in (("1 starts", board), ("2 start", accounts_page.moves_dialog((two_starting,), timezone.utc, 75))):
-            self.assertIn(f'aria-label="1 of 4 moved, {summary}"', view)
-            self.assertIn(f'<span class="next-muted">{summary}</span>', view)
+        two_dialog = accounts_page.moves_dialog((two_starting,), timezone.utc, 75)
+        two_card = accounts_page.moves_board((two_starting,), AT + timedelta(seconds=60), timezone.utc, 75, (),
+                                            shown_after_end=timedelta(minutes=10))
+        self.assertIn('aria-label="1 of 4 moved, 2 start"', two_dialog)
+        self.assertIn('aria-label="1 of 4 moved, 2 start"', two_card)
+        self.assertIn('<span class="next-muted">2 start</span>', two_card)
         self.assertIn('class="mv-start" style="width:25.000%"', board)
         self.assertIn('class="mv-now" style="width:25.000%"', board)
         self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
@@ -645,7 +651,7 @@ MOVE_DIALOG_PROBE = '''<script>
   key('Escape');
   check(!dialog.open && document.activeElement===button('units'),'Escape returns focus to the next cell');
   starts('showrunners');
-  check(percent.value==='3' && measure('all-models').checked && target('claude1').checked && when('reset').checked
+  check(percent.value==='0' && measure('all-models').checked && target('claude1').checked && when('reset').checked
    && resetTime.textContent==='Sun 11-15 17:00 UTC','the dialog shows a saved reset entry checked with its time');
   cancel.click();
   check(!dialog.open && saves.length===0 && document.activeElement===button('showrunners'),'Cancel sends no request');
@@ -707,7 +713,7 @@ MOVE_DIALOG_PROBE = '''<script>
   freshPage=EMPTY_PAGE;
   reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='3' && measure('all-models').checked && target('').checked && whenSet.disabled,
+  check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
@@ -788,15 +794,20 @@ class AccountsPageTests(unittest.TestCase):
  try{
   const card=document.querySelector('section.mv-card');
   const dialog=document.querySelector('#accounts-moves-dialog');
-  for(const container of [card,dialog]){
-   if(container===dialog) dialog.showModal();
-   const details=container.querySelector('.mv-units');
+  for(const fromDialog of [false,true]){
+   if(fromDialog){
+    card.querySelector('[data-close-move-progress]').click();
+    dialog.showModal();
+    dialog.querySelector('[data-show-move-progress]').click();
+    check(!dialog.open && !card.hidden,'Show opens the full card.');
+   }
+   const details=card.querySelector('.mv-units');
    details.querySelector('summary').click();
    const table=details.querySelector('table');
    const button=table.querySelector('[data-show-move-members]');
    const visibleNames=()=>[...table.querySelectorAll('td:first-child:not([colspan])')]
     .filter(cell=>cell.getClientRects().length).map(cell=>cell.textContent).join(',');
-   const label=container===card?'The card':'The dialog';
+   const label=fromDialog?'The card opened by Show':'The card';
    check(visibleNames()===names(9),label+' shows the first nine members.');
    check(button.innerText==='… 25 more' && button.getAttribute('aria-expanded')==='false',
     label+' shows the reveal row.');
@@ -805,6 +816,7 @@ class AccountsPageTests(unittest.TestCase):
    check(button.getAttribute('aria-expanded')==='true',label+' reports the expanded state.');
    button.click();
    check(visibleNames()===names(9),label+' returns to the preview.');
+   details.querySelector('summary').click();
   }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -835,7 +847,8 @@ window.fetch=(path,options)=>path===location.pathname
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const card=()=>document.querySelector('[data-accounts] .mv-card');
  const current=()=>card()?.querySelector('.mv-current');
- const earlier=()=>document.querySelector('#accounts-moves-dialog table[aria-label="Earlier moves"]');
+ const earlier=()=>document.querySelector('#accounts-moves-dialog tbody[aria-label="Earlier moves"]');
+ const running=()=>document.querySelector('#accounts-moves-dialog tbody[aria-label="Running moves"]');
  const refresh=index=>new Promise((resolve,reject)=>{
   movePage=index;
   const view=document.querySelector('[data-accounts]');
@@ -852,10 +865,11 @@ window.fetch=(path,options)=>path===location.pathname
   await refresh(1);
   check(card() && current() && !earlier(),'show progress for the first move');
   await refresh(2);
-  check(!card() && earlier()?.querySelector('tbody').rows.length===1,
+  check(!card() && earlier()?.rows.length===1,
    'remove the card and show the completed move in the Moves dialog');
   await refresh(3);
-  check(current() && earlier()?.querySelector('tbody').rows.length===1,'show the next move and keep the earlier one');
+  check(current() && running()?.rows.length===1 && earlier()?.rows.length===1 &&
+   running().closest('table')===earlier().closest('table'),'show the next move and keep the earlier one in the same table');
   await refresh(1);
   check(current() && !earlier(),'remove Earlier moves when its records are gone');
   await refresh(0);
@@ -864,6 +878,99 @@ window.fetch=(path,options)=>path===location.pathname
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         page = pages[0].replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_running_move_can_be_closed_and_reopened_from_the_live_dialog(self) -> None:
+        move = replace(move_progress_fixture(), stop_allowed=True)
+        request = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+                                           moves.MemberWaiting(AT, "the quota check", "claude1"),
+                                           moves.MoveMemberKind.REQUEST)
+        waiting = replace(move, batch_id="e" * 32, members=(request,))
+        reading = sort_reading()
+        reading = replace(reading, rows=tuple(replace(row, login="") for row in reading.rows),
+                          checked_at=AT + timedelta(minutes=2))
+        second_moved = replace(move.members[3], state=move.members[0].state)
+        running = replace(move, members=(*move.members[:3], second_moved))
+        finished = replace(running, members=(*running.members[:2],
+                                             replace(running.members[2], state=move.members[0].state), second_moved))
+        pages: list[bytes] = []
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
+            for progress in (move, running, finished, waiting):
+                with patch.object(moves, "read_move_progress", return_value=(progress,)):
+                    pages.append(accounts_page.AccountsRender(accounts_page.page(), .1, reading.checked_at.timestamp())
+                                 .with_recent_times((.1,)))
+        initial = page_frame.with_owner(pages[0], "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
+                                        lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
+                                        actions=accounts_page.page_actions()).decode()
+        setup = r"""<script>
+const movePages=PAGES, realFetch=fetch;
+let movePage=0, posts=0;
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return realFetch(path,options);
+ if(options?.method==='POST') posts++;
+ return Promise.resolve(new Response(movePages[movePage]));
+};
+</script>""".replace("PAGES", json.dumps([page.decode() for page in pages]).replace("</", "<\\/"))
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const card=()=>document.querySelector('[data-accounts] .mv-card');
+ const icon=document.querySelector('[data-page-action="accounts-moves"]');
+ const dialog=document.querySelector('#accounts-moves-dialog');
+ const show=()=>dialog.querySelector('[data-show-move-progress]');
+ const row=()=>show()?.closest('tr');
+ const bar=()=>row()?.cells[3].querySelector('.mv-bar');
+ const dot=()=>icon.hasAttribute('data-moves-running') && getComputedStyle(icon,'::after').width==='6px';
+ const refresh=index=>new Promise((resolve,reject)=>{
+  movePage=index;
+  const view=document.querySelector('[data-accounts]');
+  const observer=new MutationObserver(()=>{
+   if(view.isConnected) return;
+   observer.disconnect();clearTimeout(deadline);resolve();
+  });
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+  observer.observe(view.parentElement,{childList:true});
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ });
+ try{
+  check(dot() && icon.title==='Moves: 1 running','Show the dot and the running count.');
+  const close=card()?.querySelector('[data-close-move-progress]');
+  check(close?.title==='Close','Show Close on the running card.');
+  close?.click();
+  check(card()?.hidden && dot(),'Hide the card and keep the move running.');
+  icon.click();
+  check(dialog.open && bar()?.getAttribute('aria-label')==='1 of 4 moved','Show the bar in the result cell.');
+  check(row()?.cells[3].textContent?.includes('1 of 4 moved'),'Show the count in the result cell.');
+  check(row() && !row().querySelector('[data-clear-move]'),'Keep Clear off the running row.');
+  check(row() && !row().querySelector('[data-stop-move]'),'Keep Stop move off the compact row.');
+  await refresh(1);
+  check(card()?.hidden && dot(),'Keep the card closed during a refresh.');
+  check(bar()?.getAttribute('aria-label')==='2 of 4 moved','Update the bar while the card is closed.');
+  show()?.click();
+  check(!dialog.open && card()?.hidden===false,'Show opens the full card.');
+  check(card()?.querySelector('[data-stop-move="units"]')?.textContent==='Stop move','Show Stop move on the full card.');
+  check(card()?.querySelector('.mv-bar')?.getAttribute('aria-label')==='2 of 4 moved','Show the same progress in the card.');
+  icon.click();
+  await refresh(2);
+  check(dialog.open && !dot() && icon.title==='Moves','Remove the dot when the move ends.');
+  const result=dialog.querySelector('tr[data-move-row]');
+  check(!show() && !result?.querySelector('.mv-bar') && result?.querySelector('[data-clear-move]'),
+   'Show the normal result and Clear when the move ends.');
+  check(result?.cells[3].textContent?.includes('3 of 4 moved'),'Show the completed move count.');
+  await refresh(3);
+  const waitText='Waits for the quota check to end.';
+  check(row()?.cells[3].textContent?.includes(waitText),'Show the wait in the running row.');
+  check(row() && !bar() && !row().cells[3].textContent.includes('0 of 1 moved'),'Omit the count while the move waits.');
+  check(show()?.textContent==='Show','Keep Show available while the move waits.');
+  show()?.click();
+  check(!dialog.open && card()?.hidden===false && card().textContent.includes(waitText),'Show opens the waiting card.');
+  check(posts===0,'Close and Show send no move command.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = initial.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_moves_page_hides_retry_on_the_target_or_while_an_operation_holds_the_member(self) -> None:
@@ -1874,7 +1981,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         weekly = usage_store.StoredWindow(left=60, at=AT.isoformat(), resets=(AT + timedelta(days=4)).isoformat())
         fable = usage_store.StoredWindow(left=9, at=AT.isoformat(), resets=(AT + timedelta(days=2)).isoformat())
         rows = [
-            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable), AT, ()),
+            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable, fable_reset_count=3), AT, ()),
             make_row(replace(claude, label="claude2"),
                      usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "left": 100}), AT, ()),
             make_row(replace(claude, label="claude3"),
@@ -1892,13 +1999,13 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = [cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S)) for line in lines]
         self.assertEqual([row[4] for row in cells[2:]], [accounts_page.DASH, "", "", ""])
         self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9%", "100%"])
-        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["—", "—", "—", "12", "0", "—"])
-        self.assertIn('title="Claude does not give this count to our tools."', cells[0][11])
+        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["3", "—", "—", "12", "0", "—"])
+        self.assertEqual(cells[1][11], accounts_page.DASH)
         orders = rendered_sort_orders(markup, "accounts")
         self.assertEqual(orders["Fable left"], [0, 1, 2, 3, 4, 5])
         self.assertEqual(orders["Fable left-reverse"], [1, 0, 2, 3, 4, 5])
-        self.assertEqual(orders["reset count"], [4, 3, 0, 1, 2, 5])
-        self.assertEqual(orders["reset count-reverse"], [3, 4, 0, 1, 2, 5])
+        self.assertEqual(orders["reset count"], [4, 0, 3, 1, 2, 5])
+        self.assertEqual(orders["reset count-reverse"], [3, 0, 4, 1, 2, 5])
 
     def test_weekly_reset_orange_weight(self) -> None:
         for position, expected in ((0, 0), (0.125, 0.25), (0.25, 0.5), (0.5, 2 / 3), (1, 1)):
@@ -4392,7 +4499,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
                               ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
-        self.assertIn('data-move-percent="1"', markup)
+        self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
@@ -4695,6 +4802,10 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         status, body = post({**settings, **invalid})
                         self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
                         self.assertEqual(errors.getvalue().count(reason), 1)
+                self.assertEqual(post({**settings, "percent": "0"})[0], 200)
+                zero, second, third = next_moves.read_next_moves()
+                self.assertEqual(zero, replace(first, id=zero.id, at_percent=0))
+                self.assertEqual((second, third), (later, other))
                 reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
                 self.assertEqual(post({"to": "claude3", "reset": reset.isoformat()})[0], 200)
                 first = next_moves.read_next_moves()[0]
@@ -4738,19 +4849,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         entry = next_moves.ClaudeGroupMove("unit-fixture", "units", 0, 0, "claude2", AT,
                                          at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
-        for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
-                                  (AT + timedelta(hours=3), ["", ""])):
-            with self.subTest(checked_at=checked_at), patch.object(
-                    accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
-                page = accounts_page.page().decode()
-                self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
-                              + "at reset</span>", page)
-                self.assertIn(html.escape(json.dumps({"units": ["3", "all-models", *saved]}), quote=True), page)
+        for configured_percent in ("0", "3"):
+            _ = write_config_fixture(conf.path("accounts"), f"next_move_percent={configured_percent}\n")
+            for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
+                                      (AT + timedelta(hours=3), ["", ""])):
+                with self.subTest(percent=configured_percent, checked_at=checked_at), patch.object(
+                        accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
+                    page = accounts_page.page().decode()
+                    self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
+                                  + "at reset</span>", page)
+                    settings = {"units": [configured_percent, "all-models", *saved]}
+                    self.assertIn(html.escape(json.dumps(settings), quote=True), page)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
                 replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
