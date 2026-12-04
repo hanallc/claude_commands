@@ -3370,6 +3370,7 @@ Matching progress profiles still determine the running need.
 
 GPU input preparation uses a `build` row for its repository.
 Hana GPU Verify takes an AWS claim before each compiling step, including local mend and Clippy repair.
+For local mend and Clippy repair, the local memory grant ends the previous step's planned hold.
 The service checks the current assignment, consumed permission, and saved claim on each pass.
 The local step's process must match the claim holder on this host.
 The service marks the local request with `gpu_claim: "hana-gpu"` while these checks pass.

@@ -8868,8 +8868,14 @@ done
         self.assignments[key] = saved
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
+            from scripts.aws_target.hana_placement_adapter import gpu_local_lint
+
             self._granted(submitted.run, _placed_step(submitted))
-            self._end_plan_slots(submitted.run, submitted.plan)
+            kind = submitted.constraints.command_kind
+            # For Hana GPU lint that runs locally, the local grant ends the planned hold.
+            if (not is_hana_gpu_destination(destination)
+                    or gpu_local_lint(kind if isinstance(kind, str) else "", submitted.constraints.command) is None):
+                self._end_plan_slots(submitted.run, submitted.plan)
             self._authorize_remote_verify_slot(submitted, key)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)

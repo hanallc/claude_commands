@@ -9145,6 +9145,58 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertIsInstance(granted, wire.FirstAuthorization)
             self.assertFalse(fixture.server.slots)
 
+    def test_hana_gpu_lint_keeps_the_planned_hold_until_local_admission(self) -> None:
+        from scripts.aws_target import hana_placement_adapter
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
+        )
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        commands = (
+            ("mend", ("env", "RUSTC_WRAPPER=", "cargo", "mend", "--all-targets")),
+            ("clippy", (*hana_placement_adapter.GPU_CLIPPY_REPAIR_PREFIX, "cargo", "clippy", "--fix")),
+        )
+        for step, command in commands:
+            with self.subTest(step=step), PlacementFixture() as fixture:
+                _ = (fixture.root / "build_targets.conf").write_text(
+                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                    + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                    + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
+                _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\nexecution_transport=hana-gpu\n")
+                run = fixture.run_owner()
+                first = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+                grant = fixture.finish_step(first)
+                fixture.allow_next_start()
+                self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+                request = placement_request(fixture)
+                owner = wire.Owner(request.owner.pid, request.owner.start_time)
+                lint = replace(fixture.request(owner=owner, episode="local-lint", need=9 * GIB, step=step, run=run),
+                               plan=records.StepPlan(2, 2))
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+                request = replace(request, run=run, plan=lint.plan, profile=lint.profile, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        command=command, command_kind="lint", candidates=(placement.PlacementCandidate(destination),)))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                claim = adopt_assignment(fixture, request, assignment)
+                permission, = fixture.server.handle_request(consume_permission("gpu-lint", assignment, claim))
+                self.assertIsInstance(permission, wire.FirstAuthorization)
+
+                fixture.free(11 * GIB)
+                with mock.patch.object(hana_placement_adapter, "gpu_claim_is_held", return_value=True):
+                    waiting, = fixture.server.handle_request(lint)
+                    assert isinstance(waiting, wire.Wait), waiting
+                    self.assertIsInstance(waiting.reason, records.NeedsMemory)
+                    self.assertEqual(waiting.position, 0)
+                    self.assertIn(grant.reservation, fixture.server.planned_slots)
+
+                    fixture.free(12 * GIB)
+                    _ = fixture.run_pass()
+                self.assertIn(lint.episode, fixture.server.reservations)
+                self.assertNotIn(grant.reservation, fixture.server.planned_slots)
+
     def test_an_oversized_head_starts_alone_but_unreadable_host_or_pressure_holds_it(self) -> None:
         for blocked in ("clear", "pressure", "unreadable pressure", "unreadable host"):
             with self.subTest(blocked=blocked), AdmissionFixture() as fixture:
