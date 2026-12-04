@@ -961,8 +961,8 @@ def read_submission(value: object) -> ReviewSubmission:
             raise SubmissionError("Invalid saved image digest.")
         image_digests.append((identity, digest))
     page = _text(row.get("page", ""), "Console page", 32, allow_empty=True)
-    if page and page not in page_frame.OWNER_PAGES:
-        raise SubmissionError("Invalid page in Review submission.")
+    if page not in page_frame.OWNER_PAGES:
+        page = ""
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")

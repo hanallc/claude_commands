@@ -3210,6 +3210,26 @@ function installCardTransport(view){
         self.assertIn(notice, sources.notices.values())
         self.assertIn(notice, snapshot.notices)
 
+    def test_linked_review_read_keeps_records_from_retired_and_unknown_pages(self) -> None:
+        owner = self.ready_submission_recipient()
+        expected_pages: dict[str, str] = {}
+        for page, expected in (('delivered', ''), ('unknown-page', ''), ('review', 'review')):
+            request = self.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
+            origin = new_item_dialog.ReviewSubmission(request.request_id, 'a' * 64, request.evidence, (), page=page)
+            record = investigation.file(owner.id, f'Report from {page}', request.words,
+                                        waiting_why='The owner checks the report.', submission=origin)
+            expected_pages[review_items.investigation_record_key(record)] = expected
+
+        cache = list_page.LinkedReviewCache()
+        sources = review_items.ReviewSourceStamps()
+        records = cache.read(self.root, staff.snapshot(), keys=expected_pages, sources=sources)
+        self.assertEqual(sources.notices, {})
+        for key, expected in expected_pages.items():
+            self.assertIn(key, records)
+            origin = review_items.submission_origin(records[key])
+            assert isinstance(origin, new_item_dialog.ReviewSubmission)
+            self.assertEqual(origin.page, expected)
+
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
         key = self.question()
