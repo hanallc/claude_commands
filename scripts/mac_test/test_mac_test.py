@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from contextlib import chdir, contextmanager, redirect_stdout, redirect_stderr
 from collections.abc import Callable, Generator, Mapping
+from enum import Enum
 import io
 import json
 import fcntl
@@ -3159,6 +3160,23 @@ class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
 
 
+class FenceGroupFailure(Enum):
+    NONE = "none"
+    HOLDERS_EXIT_DURING_SCAN = "holders exit during scan"
+    UNREADABLE_HOLDER_CLOSES_FENCE = "unreadable holder closes fence"
+    SIGNAL_DENIED = "signal denied"
+
+
+class StoppedCopyGroupCase(TypedDict):
+    expected: list[str]
+    holders_end_on_term: NotRequired[bool]
+    pid_loses_fence: NotRequired[bool]
+    group_reused: NotRequired[bool]
+    unreadable_pids: NotRequired[tuple[int, ...]]
+    separate_holder: NotRequired[bool]
+    failure: NotRequired[FenceGroupFailure]
+
+
 class ClaimWatchTests(NotificationGuardedTestCase):
     machine_id: str = "11111111-2222-3333-4444-555555555555"
     original_root: str = ".local/state/mac-test/mirror"
@@ -4184,27 +4202,41 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
                     self.assertEqual(stderr.getvalue(), f"cannot release: the remote start fence {reason}\n")
 
     def test_stopped_copy_signals_only_the_start_fence_process_groups(self) -> None:
-        cases = {
-            "the fence holders stay": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False, (), False),
-            "another group member stays": (["2344 SIGTERM", "2344 SIGKILL"], True, False, False, (), False),
-            "a PID loses the fence": (["2344 SIGTERM", "2344 SIGKILL"], False, True, False, (), False),
-            "new work reuses the group ID": (["2344 SIGTERM"], True, False, True, (), False),
-            "a later member confirms the group": (["2344 SIGTERM", "2344 SIGKILL"], False, False, False, (2345,), False),
-            "an unreadable group does not stop another group": (
-                ["2348 SIGTERM", "2348 SIGKILL"], False, False, False, (2345, 2346), True
-            ),
+        cases: dict[str, StoppedCopyGroupCase] = {
+            "the fence holders stay": {"expected": ["2344 SIGTERM", "2344 SIGKILL"]},
+            "another group member stays": {
+                "expected": ["2344 SIGTERM", "2344 SIGKILL"], "holders_end_on_term": True,
+            },
+            "a PID loses the fence": {
+                "expected": ["2344 SIGTERM", "2344 SIGKILL"], "pid_loses_fence": True,
+            },
+            "new work reuses the group ID": {
+                "expected": ["2344 SIGTERM"], "holders_end_on_term": True, "group_reused": True,
+            },
+            "a later member confirms the group": {
+                "expected": ["2344 SIGTERM", "2344 SIGKILL"], "unreadable_pids": (2345,),
+            },
+            "an unreadable group does not stop another group": {
+                "expected": ["2348 SIGTERM", "2348 SIGKILL"], "unreadable_pids": (2345, 2346), "separate_holder": True,
+            },
+            "an unreadable member outlives the fence holders": {
+                "expected": [], "failure": FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN,
+            },
+            "an unreadable holder closes the fence": {
+                "expected": [], "failure": FenceGroupFailure.UNREADABLE_HOLDER_CLOSES_FENCE,
+            },
+            "a denied signal preserves the earlier identity error": {
+                "expected": ["2344 SIGTERM"], "unreadable_pids": (2345,), "failure": FenceGroupFailure.SIGNAL_DENIED,
+            },
         }
-        for case, (expected, holders_end_on_term, pid_loses_fence, group_reused, unreadable_pids,
-                   separate_holder) in cases.items():
+        for case, options in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 root = Path(directory)
                 paths = mac_test.StatePaths(root / "state")
                 paths.directory.mkdir()
                 with mock.patch.object(self, "root", root), mock.patch.object(self, "paths", paths), \
                      mock.patch.dict(os.environ, {"HOME": directory, "MAC_TEST_STATE_DIR": str(paths.directory)}):
-                    self.check_stopped_copy_groups(expected=expected, holders_end_on_term=holders_end_on_term,
-                                                   pid_loses_fence=pid_loses_fence, group_reused=group_reused,
-                                                   unreadable_pids=unreadable_pids, separate_holder=separate_holder)
+                    self.check_stopped_copy_groups(**options)
 
     def test_stopped_copy_refuses_a_different_mac_before_signalling(self) -> None:
         self.check_stopped_copy_groups(expected=[], replacement_mac=True)
@@ -4212,7 +4244,8 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
     def check_stopped_copy_groups(self, *, expected: list[str], holders_end_on_term: bool = False,
                                   pid_loses_fence: bool = False, replacement_mac: bool = False,
                                   group_reused: bool = False, unreadable_pids: tuple[int, ...] = (),
-                                  separate_holder: bool = False) -> None:
+                                  separate_holder: bool = False,
+                                  failure: FenceGroupFailure = FenceGroupFailure.NONE) -> None:
         from scripts.copies import copies
         from scripts.mac_test import eligibility, offload
         from scripts.mac_test.offload_test_commands import write_shell
@@ -4240,6 +4273,8 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
             member.touch()
         if separate_holder:
             (self.root / "second-group-holder").touch()
+        if failure is FenceGroupFailure.UNREADABLE_HOLDER_CLOSES_FENCE:
+            (self.root / "single-holder").touch()
         write_shell(self.root / "lsof", r'''
 if [[ ${!#} == "$FENCE_FILE" ]]; then
     case " $* " in
@@ -4251,7 +4286,9 @@ if [[ ${!#} == "$FENCE_FILE" ]]; then
         if [[ ! -e gone ]]; then
             printf 'p2345\0cworker\0\n'
         fi
-        printf 'p2346\0cchild\0\n'
+        if [[ ! -e single-holder ]]; then
+            printf 'p2346\0cchild\0\n'
+        fi
     fi
     if [[ -e second-group-holder ]]; then
         printf 'p2350\0csecond worker\0\n'
@@ -4261,7 +4298,8 @@ else
     printf 'p3456\nn/elsewhere\n'
 fi
 ''')
-        write_shell(self.root / "pgrep", 'exit 1\n' if replacement_mac or separate_holder else 'printf "4567\\n"\n')
+        no_leftovers = replacement_mac or separate_holder or failure is not FenceGroupFailure.NONE
+        write_shell(self.root / "pgrep", 'exit 1\n' if no_leftovers else 'printf "4567\\n"\n')
         python = f'''import ctypes, errno, os, pathlib, signal, struct, sys, time
 
 def group_of(pid):
@@ -4276,6 +4314,8 @@ def group_of(pid):
 def signal_group(group, number):
     with open("groups", "a") as log:
         print(group, signal.Signals(number).name, file=log)
+    if {failure is FenceGroupFailure.SIGNAL_DENIED!r}:
+        raise PermissionError(errno.EPERM, "fixture refused the group signal")
     if group == 2348 and {separate_holder!r}:
         if number == signal.SIGKILL:
             pathlib.Path("second-group-holder").unlink()
@@ -4300,13 +4340,25 @@ class Libproc:
             pids = [2346] if {pid_loses_fence!r} else [2345, 2346]
             if pathlib.Path("group-member").exists():
                 pids.append(2349)
+            if {failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN!r}:
+                pids.append(2349)
         if buffer is None:
             return len(pids) * ctypes.sizeof(ctypes.c_int)
         buffer[:len(pids)] = pids
+        if {failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN!r}:
+            pathlib.Path("ended").touch()
         return len(pids) * ctypes.sizeof(ctypes.c_int)
 
     def proc_pidinfo(self, pid, flavor, argument, buffer, size):
         assert (flavor, argument, size) == (3, 1, 136), (flavor, argument, size)
+        if {failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN!r} and pid == 2349:
+            ctypes.set_errno(errno.EPERM)
+            return 0
+        if {failure is FenceGroupFailure.UNREADABLE_HOLDER_CLOSES_FENCE!r} and pid == 2345 and pid not in self.read_pids:
+            self.read_pids.add(pid)
+            pathlib.Path("gone").touch()
+            ctypes.set_errno(errno.EPERM)
+            return 0
         if pid in {unreadable_pids!r} and pid in self.read_pids:
             ctypes.set_errno(errno.EPERM)
             return 0
@@ -4371,6 +4423,15 @@ exec(program)
             self.assertIsInstance(answer, mac_test.ClaimReleaseRefused)
             assert isinstance(answer, mac_test.ClaimReleaseRefused)
             self.assertIn("start fence process group 2344", answer.reason)
+        elif failure is not FenceGroupFailure.NONE:
+            result = results[0]
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("dispatch_start_settled=", result.stdout)
+            self.assertIn("PID 2349" if failure is FenceGroupFailure.HOLDERS_EXIT_DURING_SCAN else "PID 2345",
+                          result.stderr)
+            if failure is FenceGroupFailure.SIGNAL_DENIED:
+                self.assertIn("SIGTERM: [Errno 1] fixture refused the group signal", result.stderr)
+            self.assertIsInstance(answer, mac_test.ClaimReleaseRefused)
         else:
             self.assertIn("leftovers=1\n", results[0].stdout)
             self.assertEqual(answer, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))

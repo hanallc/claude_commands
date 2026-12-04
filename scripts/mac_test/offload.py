@@ -725,7 +725,7 @@ def signal_if_member(library, group, members, number, errors, *, unreadable=()):
             return False
         except OSError as error:
             errors.append(f"start fence process group {group}, {number.name}: {error}")
-            return False
+            break
         return True
     errors.extend(unreadable)
     errors.extend(unresolved)
@@ -743,11 +743,17 @@ def stop_fence_groups():
             candidates[pid] = process_member(library, int(pid))
         except OSError as error:
             unknown_groups[pid] = error
+    current_holders = fence_holders(path)
     errors = []
+    for pid, error in unknown_groups.items():
+        try:
+            if process_member(library, int(pid)) is None:
+                continue
+        except OSError:
+            pass
+        errors.append(f"start fence holder PID {int(pid)}: {error}")
     groups = {}
-    for pid in fence_holders(path):
-        if pid in unknown_groups:
-            errors.append(f"start fence holder PID {int(pid)}: {unknown_groups[pid]}")
+    for pid in current_holders:
         if (member := candidates.get(pid)) is not None:
             groups.setdefault(member[0], {})[int(pid)] = member
 
@@ -766,7 +772,7 @@ def stop_fence_groups():
         for pid, member in holders.items():
             if members.get(pid) == member:
                 original_holders[pid] = member
-        if signal_if_member(library, group, original_holders, signal.SIGTERM, errors):
+        if signal_if_member(library, group, original_holders, signal.SIGTERM, errors, unreadable=unreadable):
             signalled[group] = members, unreadable
     if signalled:
         time.sleep(1)
