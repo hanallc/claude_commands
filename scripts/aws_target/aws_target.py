@@ -21,7 +21,7 @@ from decimal import Decimal
 import fcntl
 from functools import partial
 import json
-from math import inf
+from math import inf, isfinite
 from pathlib import Path
 import re
 import os
@@ -839,9 +839,9 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
 
     def account_step() -> object:
-        tick_deadline = deadline
-        if tick_deadline is None:
-            tick_deadline = started + conf.read(workload_path).whole('controller_tick_timeout_s')
+        tick_deadline = started + conf.read(workload_path).whole('controller_tick_timeout_s')
+        if deadline is not None and isfinite(deadline):
+            tick_deadline = min(tick_deadline, deadline)
         # Keep one second to save results and stop timed-out commands.
         limit = _ACCOUNT_REFRESH_DEADLINE.set(tick_deadline - 1)
         token = _ACCOUNT_REFRESH_CLOCK.set(clock)

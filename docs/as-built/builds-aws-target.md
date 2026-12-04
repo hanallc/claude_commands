@@ -1265,7 +1265,8 @@ The account refresh uses the controller clock unless the caller supplies a refre
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
 The controller tries the hold write again if it sees the refusal code and finds no hold.
 The supervisor passes its monotonic deadline to the tick child.
-The account refresh uses that deadline for AWS calls and notice sends.
+The account refresh uses the earlier of the supervisor deadline and the configured deadline.
+Without a finite supervisor deadline, it uses the configured deadline.
 The refresh keeps one second to save results and stop commands.
 The ledger records alert 68 before it attempts the failure notice.
 Alert 68 sends one notice per failure streak with a key from the first failure.

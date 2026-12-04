@@ -2581,11 +2581,13 @@ class LedgerTests(CostFixture):
         partial.__cause__ = refusal
         expected = key_refusal.KeyRefused('InvalidClientTokenId', at + 20, False)
         workload = self.root / 'hana_aws.conf'
+        tick_timeout = conf.read(workload).whole('controller_tick_timeout_s')
         api = aws_target.AwsCli('fixture', 'us-east-2', 30)
-        cases = ((0, 0, 25, 1), (0, 25, 19, 0), (2, 25, 17, 0), (44, 0, None, 0))
-        for startup_seconds, read_seconds, failure_timeout, cap_sends in cases:
-            with self.subTest(startup_seconds=startup_seconds, read_seconds=read_seconds):
-                directory = self.state / f'{startup_seconds}-{read_seconds}'
+        cases = ((0, 0, 25, 1, None), (0, 25, 19, 0, None), (2, 25, 17, 0, None), (44, 0, None, 0, None),
+                 (0, 25, 19, 0, 'inf'), (0, 25, 19, 0, str(tick_timeout + 10)))
+        for startup_seconds, read_seconds, failure_timeout, cap_sends, deadline in cases:
+            with self.subTest(startup_seconds=startup_seconds, read_seconds=read_seconds, deadline=deadline):
+                directory = self.state / f'{startup_seconds}-{read_seconds}-{deadline}'
                 book = ledger.CostLedger(directory)
                 account = aws_target.AccountRefresh(self.settings, directory, clock=lambda: at + 20)
                 saved_holds: list[key_refusal.KeyRefused | key_refusal.NoKeyRefusal] = []
@@ -2614,16 +2616,23 @@ class LedgerTests(CostFixture):
                                          clock=lambda: at)
                 ran = False
 
+                def run_tick(arguments: list[str]) -> int:
+                    with (mock.patch.object(sys, 'argv', arguments),
+                          mock.patch.object(aws_target, 'controller_tick', side_effect=tick)):
+                        return aws_target.main()
+
                 def run(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                     nonlocal elapsed, ran
-                    self.assertEqual(options['timeout'], conf.read(workload).whole('controller_tick_timeout_s'))
+                    self.assertEqual(options['timeout'], tick_timeout)
                     ran = True
                     elapsed += startup_seconds
-                    with (mock.patch.object(sys, 'argv', arguments[1:]),
-                          mock.patch.object(aws_target, 'controller_tick', side_effect=tick)):
-                        return subprocess.CompletedProcess(arguments, aws_target.main())
+                    return subprocess.CompletedProcess(arguments, run_tick(arguments[1:]))
 
-                def serve() -> int:
+                def run_case() -> int:
+                    if deadline is not None:
+                        return run_tick(['aws_target.py', 'tick', '--settings', str(self.settings),
+                                         '--directory', str(directory), '--hana-settings', str(workload),
+                                         '--tick-deadline', deadline])
                     return aws_target.serve(self.settings, directory, workload, run=run, pause=lambda _: None,
                                             keep_running=lambda: not ran, code_version=lambda: 'fixture')
 
@@ -2635,7 +2644,7 @@ class LedgerTests(CostFixture):
                     if failure_timeout is None:
                         with book.transaction() as state:
                             state.cost_explorer_reads.append(at - 86400)
-                        self.assertEqual(serve(), 0)
+                        self.assertEqual(run_case(), 0)
                         fetch.assert_not_called()
                         failure.assert_not_called()
                         limit.assert_not_called()
@@ -2646,7 +2655,7 @@ class LedgerTests(CostFixture):
                         self.assertNotIn(68, active.active(now=at))
                         continue
                     with self.assertRaises(SystemExit) as stopped:
-                        _ = serve()
+                        _ = run_case()
                     self.assertEqual(active.active(now=at)[68].since, at)
                 self.assertEqual(stopped.exception.code, 45)
                 fetch.assert_called_once()
