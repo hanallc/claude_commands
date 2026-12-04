@@ -1051,20 +1051,23 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
-  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
-  This is the accepted cost of a check that ends (morty, Dec 3).
+  After an approval, the check keeps passed sentences across edits.
+  After a refusal, the check reports all new model findings and keeps earlier findings whose quotes still match the draft.
+  The rewrite request includes those findings.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
   It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   After a code or model rule fails, the check asks for one rewrite that preserves the draft's facts, names, numbers, and choices.
-  The check runs the code rules again. For kinds with a model review, it also reviews the entire rewrite with the model.
+  The check runs the code rules again. For kinds with a model review, it sends the original draft and the entire rewrite.
+  The model must confirm that the rewrite preserves every fact, number, name, and choice.
   List fields and efficiency candidates use only the code rules to check the rewrite.
   If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
   The writer can also send their own corrected text.
   The cache accepts the exact checked rewrite for the request without a model call for seven days.
+  A resend with `--revise-title` can use the approval under the former title.
+  The change check uses the same field trimming when it saves and reads a rewrite approval.
   An edit to the rewrite follows the normal check. If the rewrite fails or the model is unavailable, the refusal shows the original findings.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.

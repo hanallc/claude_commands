@@ -132,10 +132,10 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
     result = _check_draft(draft, kind, context, key)
     if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        suggestion = _suggest_rewrite(draft, kind, context, result)
-        if suggestion:
-            details = result.questions if isinstance(result, review.QuestionAwaitingFacts) else result.details
-            return review.QuestionReviewFailed(result.question, (*details, suggestion), result.failures)
+        result = _check_rewrite(draft, kind, context, result)
+        if isinstance(result, review.QuestionRewriteSuggested):
+            # Registration callers display details and quoted findings separately.
+            return replace(result, details=(_format_refusal(result, include_quotes=False),))
     return result
 
 
@@ -169,7 +169,8 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
     if kind in _FAST_ONLY:
         return review.QuestionAccepted(draft.text)
     words = draft.full_text
-    model = _model_context(replace(context, key=key or review.QuestionKey(kind, words)), draft)
+    model_key = replace(key or review.QuestionKey(kind, words), console_filing=True)
+    model = _model_context(replace(context, key=model_key), draft)
     if model.caption_layout is None:
         result = review.review_question(model.key, words, console_kind=kind)
     else:
@@ -177,24 +178,37 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
     return replace(result, question=draft.text) if draft.has_separate_title else result
 
 
-def _suggest_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                     held: review.QuestionReviewFailed | review.QuestionAwaitingFacts) -> str:
+type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
+
+
+def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
+                   held: HeldDraft) -> HeldDraft:
     if isinstance(held, review.QuestionReviewFailed) and not held.failures:
-        return ""
+        return held
     rewritten = review.rewrite_console_text(context, draft, held)
     if rewritten == "no rewrite" or rewritten == draft or _draft_failures(rewritten, kind):
-        return ""
+        return held
     if rewritten.has_separate_title != draft.has_separate_title:
-        return ""
+        return held
     if kind not in _FAST_ONLY and not review.console_rewrite_passes(_model_context(context, rewritten),
-                                                                  rewritten.full_text):
-        return ""
+                                                                  rewritten.full_text, original=draft):
+        return held
     if not review.save_approved_console_rewrite(context, rewritten):
-        return ""
-    return ("\n\nThe Console check rewrote the draft.\n\n"
-            f"{rewritten.full_text}\n\n"
-            "Send this text again as written only if it is clear and keeps the same facts. "
-            "Otherwise, send your own corrected text.\n\n")
+        return held
+    details = held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details
+    return review.QuestionRewriteSuggested(held.question, details, held.failures, checked_rewrite=rewritten)
+
+
+def _format_refusal(held: HeldDraft, *, include_quotes: bool = True) -> str:
+    details = held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details
+    quotes = tuple(f"{failure.rule}: {failure.quote}" for failure in held.failures) if include_quotes else ()
+    message = "; ".join((*details, *quotes))
+    if isinstance(held, review.QuestionRewriteSuggested):
+        message += ("\n\nThe Console check rewrote the draft.\n\n"
+                    f"{held.checked_rewrite.full_text}\n\n"
+                    "Send this text again as written only if it is clear and keeps the same facts. "
+                    "Otherwise, send your own corrected text.\n\n")
+    return message
 
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
@@ -206,25 +220,21 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
         key = identity
     drafts = (text,) if isinstance(text, str) else text
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
-    reasons: list[str] = []
-    first_held: tuple[review.ConsoleDraft, review.QuestionReviewFailed | review.QuestionAwaitingFacts] | None = None
+    held_drafts: list[tuple[review.ConsoleDraft, HeldDraft]] = []
     for words in drafts:
         if not words.strip():
             continue
         draft = review.ConsoleDraft(words, title)
         result = _check_draft(draft, kind, context, key)
         if isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
-            details = result.questions if isinstance(result, review.QuestionAwaitingFacts) else result.details
-            reasons.extend(details)
-            reasons.extend(f"{failure.rule}: {failure.quote}" for failure in result.failures)
-            if first_held is None and (result.failures or isinstance(result, review.QuestionAwaitingFacts)):
-                first_held = draft, result
+            held_drafts.append((draft, result))
+    for index, (draft, held) in enumerate(held_drafts):
+        if held.failures or isinstance(held, review.QuestionAwaitingFacts):
+            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held)
+            break
+    reasons = [reason for _, held in held_drafts if (reason := _format_refusal(held).rstrip())]
     if reasons:
-        message = f"Revise the {kind} draft. " + "; ".join(reasons)
-        if first_held is not None:
-            draft, held = first_held
-            message += _suggest_rewrite(draft, kind, context, held).rstrip()
-        raise refusal(message)
+        raise refusal(f"Revise the {kind} draft. " + "; ".join(reasons))
 
 
 def main(arguments: Sequence[str]) -> int:

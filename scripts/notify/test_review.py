@@ -1183,7 +1183,8 @@ class LocalReviewTests(unittest.TestCase):
     def test_console_check_rechecks_model_rewrites_before_suggesting_them(self) -> None:
         from scripts.console_text import check as console_text
 
-        draft = review.Draft("demo", "0", "", NoActionRequired(), "In phase 4, the panel opens.", False)
+        draft = review.Draft("demo", "0", "", NoActionRequired(),
+                             "In phase 4, the panel opens. Use the new view.", False)
         revised = replace(draft, body="The panel opens. Use the new view.")
         failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
         recheck_failure = review.RuleFailureRecord(rule="console-standard-8", quote="the new view")
@@ -1191,8 +1192,10 @@ class LocalReviewTests(unittest.TestCase):
         suggestion = {"title": "", "text": revised.body}
         real_review = review.review_question
         for label, responses in (
-            ("passes", [original, suggestion, verdict(revised), verdict(replace(revised, body="The panel opens."))]),
-            ("fails", [original, suggestion, verdict(revised, "rewrite", failed_rules=[recheck_failure])]),
+            ("passes", [original, suggestion, verdict(revised) | {"preserves_original": True},
+                        verdict(replace(revised, body="The panel opens."))]),
+            ("fails", [original, suggestion, verdict(revised, "rewrite", failed_rules=[recheck_failure])
+                       | {"preserves_original": True}]),
             ("rewrite unavailable", [original, "timeout"]),
             ("recheck unavailable", [original, suggestion, "timeout"]),
         ):
@@ -1219,7 +1222,11 @@ class LocalReviewTests(unittest.TestCase):
                     else:
                         self.assertEqual(len(rechecks), 1)
                         self.assertIn(revised.body, rechecks[0])
+                        self.assertIn(draft.body, rechecks[0])
                     if label == "passes":
+                        self.assertIsInstance(outcome, review.QuestionRewriteSuggested)
+                        assert isinstance(outcome, review.QuestionRewriteSuggested)
+                        self.assertEqual(outcome.checked_rewrite, review.ConsoleDraft(revised.body))
                         message = "\n".join(outcome.details)
                         self.assertIn("rewrote", message)
                         self.assertIn(revised.body, message)
@@ -1348,6 +1355,7 @@ class LocalReviewTests(unittest.TestCase):
             ),
         )
         real_review = review.review_question
+        prior_findings: set[tuple[str, str]] = set()
         for number, (text, quotes, questions, rewritten) in enumerate(drafts, 1):
             with self.subTest(draft=number):
                 draft = review.Draft("demo", "0", "", NoActionRequired(), text, False)
@@ -1355,20 +1363,28 @@ class LocalReviewTests(unittest.TestCase):
                 asked = [ConsoleQuestionJSON(text=question, quote=quotes[0][1]) for question in questions]
                 reader = verdict(draft, "ask" if asked else "rewrite", failed_rules=failures, questions=asked)
                 runner = ConsoleEditingReviewer((reader, {"title": "", "text": rewritten},
-                                                 verdict(replace(draft, body=rewritten))))
+                                                 verdict(replace(draft, body=rewritten))
+                                                 | {"preserves_original": True}))
 
                 def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
                     return real_review(key, text, runner=runner, console_kind=console_kind)
 
                 with (mock.patch.object(review, "review_question", new=run),
                       mock.patch.object(review, "run_process", new=runner)):
-                    identity = f"list/825/Q1/{number}"
+                    identity = "list/825/Q1"
                     with self.assertRaises(ValueError) as held:
                         console_text.require(text, "reply", identity=identity)
                     reason = str(held.exception)
                     self.assertIn(rewritten, reason)
                     for rule, quote in quotes:
                         self.assertIn(f"{rule}: {quote}", reason)
+                    request = cast(dict[str, object], json.loads(runner.prompts[1].split("\n", 1)[1]))
+                    reported = cast(list[review.RuleFailureRecord], request["failed_rules"])
+                    prior_findings.update(quotes)
+                    for rule, quote in prior_findings:
+                        if quote in text:
+                            self.assertIn(f"{rule}: {quote}", reason)
+                            self.assertIn(review.RuleFailureRecord(rule=rule, quote=quote), reported)
                     for question in questions:
                         self.assertIn(question, reason)
                     console_text.require(rewritten, "reply", identity=identity)
@@ -1387,7 +1403,7 @@ class LocalReviewTests(unittest.TestCase):
                 draft = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
                 responses: list[Mapping[str, object] | Literal["timeout"]] = [{"title": "", "text": rewritten}]
                 if kind == "reply":
-                    responses.append(verdict(draft))
+                    responses.append(verdict(draft) | {"preserves_original": True})
                 runner = ConsoleEditingReviewer(responses)
                 real_review = review.review_question
 
@@ -1403,6 +1419,113 @@ class LocalReviewTests(unittest.TestCase):
                     self.assertIn("omit-file-path", runner.prompts[0])
                     console_text.require(rewritten, kind, refusal=FilingRefused)
                     self.assertEqual(len(runner.prompts), 2 if kind == "reply" else 1)
+
+    def test_console_rewrite_rejects_changed_facts_and_choices(self) -> None:
+        from scripts.console_text import check as console_text
+
+        key = review.QuestionKey("demo", "panel")
+        text = "In phase 4, Ada sees 12 items. Choose Keep or Remove."
+        revised = "Mia sees 21 items. Choose Keep."
+        draft = review.Draft("demo", "0", "", NoActionRequired(), text, False)
+        failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
+        runner = ConsoleEditingReviewer((
+            verdict(draft, "rewrite", failed_rules=[failure]),
+            {"title": "", "text": revised},
+            verdict(replace(draft, body=revised)) | {"preserves_original": False},
+            "timeout",
+        ))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        with (mock.patch.object(review, "review_question", new=run),
+              mock.patch.object(review, "run_process", new=runner)):
+            outcome = console_text.check(text, "reply", key=key)
+            self.assertEqual(outcome, review.QuestionReviewFailed(text, (), (review.RuleFailure(**failure),)))
+            self.assertIn(text, runner.prompts[2])
+            self.assertIn(revised, runner.prompts[2])
+            self.assertEqual(console_text.check(revised, "reply", key=key),
+                             review.QuestionReviewUnavailable(revised, "timeout"))
+            self.assertEqual(len(runner.prompts), 4)
+
+    def test_console_question_accepts_a_checked_rewrite_with_a_revised_title(self) -> None:
+        from scripts.console_text import check as console_text
+
+        title = "Phase 4 opens the panel"
+        revised_title = "The panel opens"
+        text = "The panel shows the saved files."
+        original = review.Draft("demo", "0", "", NoActionRequired(), f"## {title}\n\n{text}", False)
+        revised = replace(original, body=f"## {revised_title}\n\n{text}")
+        failure = review.RuleFailureRecord(rule="console-standard-5", quote="Phase 4")
+        runner = ConsoleEditingReviewer((
+            verdict(original, "rewrite", failed_rules=[failure]),
+            {"title": revised_title, "text": text},
+            verdict(revised) | {"preserves_original": True},
+        ))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        with (mock.patch.object(review, "review_question", new=run),
+              mock.patch.object(review, "run_process", new=runner)):
+            key = review.QuestionKey("demo", title)
+            outcome = console_text.check(text, "question", key=key, title=title)
+            self.assertIsInstance(outcome, review.QuestionReviewFailed)
+            assert isinstance(outcome, review.QuestionReviewFailed)
+            self.assertIn(revised.body, "\n".join(outcome.details))
+            revised_key = replace(key, text=revised_title, title_change=review.QuestionTitleChange(title))
+            self.assertEqual(console_text.check(text, "question", key=revised_key, title=revised_title),
+                             review.QuestionAccepted(text))
+            self.assertEqual(len(runner.prompts), 3)
+
+    def test_console_rewrite_approval_survives_change_filing_trimming(self) -> None:
+        from scripts.production import change_review
+
+        title = "Keep the icons visible"
+        see = "Both icons stay visible."
+        rewritten = f"## {title}\n\nOpen the panel. \n\nYou see: {see} "
+        checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": rewritten},
+            verdict(checked) | {"preserves_original": True},
+        ))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        document = self.root / "production.md"
+        _ = document.write_text("# Production\n")
+        _ = fixture_member("showrunner", name="demo", doc=staff.LiveDoc(remote.local_machine(), document))
+        arguments = ["add", "--production", "demo", "--list", str(self.root / "change-review.md"),
+                     "--change", title, "--see", see]
+        errors = io.StringIO()
+        with (mock.patch.object(review, "review_question", new=run),
+              mock.patch.object(review, "run_process", new=runner),
+              mock.patch.object(change_review, "append_rows", return_value=["| C1 |"]) as append_rows,
+              redirect_stderr(errors), redirect_stdout(io.StringIO())):
+            self.assertEqual(change_review.main([*arguments, "--check", "Open the panel in /tmp/layout.toml."]), 1)
+            self.assertIn("Open the panel.", errors.getvalue())
+            append_rows.assert_not_called()
+            self.assertEqual(change_review.main([*arguments, "--check", "Open the panel. "]), 0, errors.getvalue())
+            self.assertEqual(append_rows.call_args.args[1], [change_review.Visible(title, "Open the panel.", see)])
+            self.assertEqual(len(runner.prompts), 2)
+
+    def test_console_require_keeps_original_refusal_when_reviewer_config_is_missing(self) -> None:
+        from scripts.console_text import check as console_text
+
+        class FilingRefused(ValueError):
+            pass
+
+        self.notify_config.unlink()
+        runner = ConsoleEditingReviewer(())
+        with (mock.patch.object(review, "run_process", new=runner),
+              mock.patch.object(subprocess, "run", new=REAL_PROCESS_RUN)):
+            with self.assertRaisesRegex(FilingRefused, r"^Revise the list field draft\. omit-file-path: /tmp/layout\.toml$"):
+                console_text.require("See /tmp/layout.toml.", "list field", refusal=FilingRefused)
+        self.assertEqual(runner.prompts, [])
 
     def test_console_filing_holds_send_with_extra_fields_or_blank_rule_names(self) -> None:
         from scripts.console_text import check as console_text
