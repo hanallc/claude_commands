@@ -4218,6 +4218,54 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('The window stays open.', block)
         self.assertNotIn('Keep the width.', block)
 
+    def test_picture_answer_keeps_unrelated_list_replies_under_answered(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        item = self.add('Check the layout')
+        root = self.root / 'reviews'
+        status = change_page.DeliveryStatus(root)
+        stamp = NOW - timedelta(minutes=1)
+        key = 'submission/question/layout'
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, 'followup:1',
+            list_exchange.Direction.ANSWER_TO_NATE, 'Which layout fits?', stamp, list_exchange.Nate.USER,
+            OWNER.id, list_exchange.ExchangeAnswer('Keep the width.', stamp, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question,
+                linked=investigation.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        identity = the_list.ReturnedAnswerId(key, reply.exchange_id)
+        before = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.unread_reply_times(before), {identity: stamp})
+        shown_read = self.rendered_list_read(before, status)
+
+        shot = self.root / 'layout.png'
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(root)
+        pictures = [image_store.register_file(shot, directory, title, owner=OWNER.id,
+                    list_item=item.id, list_keeper=MORTY.id) for title in ('Check the width', 'Check the height')]
+        question = question_record.Question('Q1', stamp.isoformat(), 'Does the picture fit?',
+                                            question_record.Answer('It fits.', stamp.isoformat()))
+        for picture in pictures:
+            picture['questions'] = [question_record.stored(question)]
+            image_store.write_record(directory / picture['id'], picture)
+        selected, other = (picture['id'] for picture in pictures)
+        with patch.object(change_page, 'send_with_retries', return_value=[]):
+            result = images.submit(root, urlencode({'image': selected, 'action': 'approved',
+                'token': images.request_token(images.console_token(root), selected),
+                'feedback_round': images.feedback_round({'Q1'})}), status)
+        self.assertIsInstance(result, images.ImageAnswerSent)
+        self.assertIn('feedback_at', image_store.read_record(directory / selected))
+        self.assertNotIn('feedback_at', image_store.read_record(directory / other))
+
+        after = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.unread_reply_times(after), {identity: stamp})
+        poll = list_page.saved_action_state(MORTY.id, item.id, status=status)
+        self.assertEqual((poll.get('reply_chip'), poll.get('unread_answer')), ('answered', 'true'))
+        _, _ = list_page.save_action(root, urlencode(shown_read), status)
+        read = the_list.load(MORTY.id, item.id)
+        self.assertFalse(the_list.unread_reply_times(read))
+        receipt, = (entry for entry in read.log if isinstance(entry.what, the_list.MarkedRead))
+        self.assertEqual(receipt.time, stamp)
+
     def test_mark_read_refuses_an_unseen_reply_from_a_new_link(self) -> None:
         item = self.add('Check the layout')
         _, page, status = self.linked_change_records(item)

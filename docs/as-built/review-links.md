@@ -3638,7 +3638,8 @@ The writer checks that the question is still open.
 The server sends the answer to the owner's staff id.
 For a linked picture, the server saves the verdict and the user's words in the List log before it sends.
 The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
-It marks the item read and keeps open List questions.
+It clears only the unread replies of that picture. Other unread List replies stay unread.
+It keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
 An answer clears the Needs me mark and keeps the work state.
 Feedback changes Delivered to Working. Approval leaves Delivered for the producer to close.

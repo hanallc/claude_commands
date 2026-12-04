@@ -8893,13 +8893,18 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))
                      if ask.is_open and (picture.search(ask.what) or picture.search(ask.why)) else ask
                      for ask in item.asks)
-        changed = replace(_clear_unread(item), asks=asks)
-        changed = _with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
+        # A picture answer has no List reply cutoff.
+        has_unread_replies = bool(unread_reply_times(item))
+        changed = replace(item if has_unread_replies else _clear_unread(item), asks=asks)
+        marks = changed.marks - {ItemMark.NEEDS_ME}
+        if not has_unread_replies:
+            marks -= {ItemMark.NEW_ANSWER}
+        changed = _with_marks(changed, marks)
         log = item.log
         fields: LogFields = {**changes, **_mark_log_fields(item, changed)}
         if fields:
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
-        if item.unread_since is not NoTimestamp.UNSET:
+        if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
         answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
         _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
