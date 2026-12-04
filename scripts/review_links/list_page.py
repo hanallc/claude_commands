@@ -30,6 +30,7 @@ from scripts.production import change_review, delivery_state, footer_counts, rep
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
+from scripts.review_links.accounts_page_data import EDIT_PENCIL as TITLE_PENCIL
 from scripts.review_links import image_store, images, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
@@ -2912,16 +2913,6 @@ _PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^
 def request_search_words(item: the_list.ListItem) -> str:
     """Read the request words that the text search matches, without pasted file paths."""
     return _PASTED_PATH.sub(" ", the_list.added_words(item))
-
-
-# Lucide pencil, from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
-TITLE_PENCIL = (
-    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
-    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
-    ' aria-hidden="true" focusable="false">'
-    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
-    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
-)
 
 
 def description_body_html(item: the_list.ListItem) -> str:

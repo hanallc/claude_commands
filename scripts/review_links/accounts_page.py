@@ -21,6 +21,7 @@ from scripts.accounts import account_faults, accounts, login_sittings, moves, ne
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, waiting_rows
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
+from scripts.review_links.accounts_page_data import EDIT_PENCIL
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
@@ -1352,9 +1353,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     if not context_column:
         return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders, descending=ROLE_COUNT_COLUMNS,
                            unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
-    from scripts.review_links import list_page
     heading = ('<button type="button" data-context-edit aria-label="Edit max context"'
-               + ' title="Edit max context" aria-pressed="false">' + list_page.TITLE_PENCIL + '</button> max context')
+               + ' title="Edit max context" aria-pressed="false">' + EDIT_PENCIL + '</button> max context')
     columns = (*ROLE_COLUMNS[:2], MAX_CONTEXT_COLUMN, *ROLE_COLUMNS[2:])
     return _split_card("Roles", "roles", "role", columns, rows, orders, descending=ROLE_COUNT_COLUMNS,
                        unsorted=(BUSY_LINE_HEADING, MAX_CONTEXT_COLUMN["key"]), attributes=' data-detail-columns="0,1,2,3"',
