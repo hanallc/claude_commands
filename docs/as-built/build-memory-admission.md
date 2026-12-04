@@ -354,10 +354,14 @@ A live launch holder can still prevent settlement.
 The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
 The alert links to one For-you action for the attempt.
 The action shows `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest <row-id>`.
-Use the eight-character row ID from `build_targets.py status`.
-The command requires one held guest without end proof and checks that its launch holder ended.
-The command saves end proof for the exact attempt.
-Saved end proof completes the action automatically.
+Use the eight-character attempt ID from the alert or `build_targets.py status`.
+The command checks that the launch holder ended.
+It reads QEMU processes on the saved Mac route and compares the hardware UUID when the journal has one.
+It saves end proof only if all running QEMU processes started after the arm time.
+The queue uses the proof when the pending start marker clears.
+The command reports whether the saved queue state still holds the slot.
+The queue completes the action after it saves slot closure.
+It saves pending action completions across restarts and retries failed writes on each pass.
 The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
 A failed start or an existing unit does not use the interval.
 The queue saves each successful reconcile start in the admission state at once.

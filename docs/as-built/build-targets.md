@@ -119,7 +119,7 @@ Without a matching row, `target_platform` returns no answer and status 1.
   For a claim from an earlier day, status includes the date and zone.
 - A guest claim shows on the `mac-linux` line.
   A consumed guest slot shows `mac-linux: busy · <row> [<row-id>] since <time>` from the saved queue state.
-  The row ID contains the first eight characters of the episode.
+  The row ID contains the first eight hex characters of the SHA-256 hash of the full attempt key.
   This line also applies when the claim file is missing.
   The start time is when the queue records that the gate consumed its launch permission.
 - `command_status` collects holder sessions and calls `roster.unit_labels_for` once.

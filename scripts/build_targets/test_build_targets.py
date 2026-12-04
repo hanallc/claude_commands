@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -447,6 +448,7 @@ class StatusTests(IsolatedBuildTargetTest):
         request = wire.PlacementRequest(assignment.episode, owner, timestamp, profile, constraints,
                                         wire.Identity("", "", "test", "tree", what="devtools: test named"))
         key = attempt_key(assignment.episode, assignment.attempt)
+        row_id = hashlib.sha256(key.encode()).hexdigest()[:8]
         saved = records.SavedPlacementAssignment(assignment, permission=placement.PermissionConsumed(timestamp))
         state = admission_service.ServiceState({}, {}, {}, records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={key: saved})
@@ -455,7 +457,7 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = path.write_text(wire.encode_record(state))
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
             self.assertEqual(self.capture_status(), (
-                0, "mac: free\nmac-linux: busy · devtools: test named [07983b58] since 13:05 PDT\n", ""))
+                0, f"mac: free\nmac-linux: busy · devtools: test named [{row_id}] since 13:05 PDT\n", ""))
             state.assignments[key] = replace(saved, state=placement.ClosedAssignment("lost"))
             _ = path.write_text(wire.encode_record(state))
             self.assertEqual(self.capture_status(), (0, "mac: free\nmac-linux: free\n", ""))

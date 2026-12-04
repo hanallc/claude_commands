@@ -2017,17 +2017,53 @@ class PlacementStatusTests(unittest.TestCase):
 
 
 class GuestPlacementProbeTests(unittest.TestCase):
+    def test_guest_actions_use_an_id_for_each_attempt(self) -> None:
+        from scripts.build_targets import mac_linux
+        from scripts.for_you import action
+
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": folder, "REVIEW_LINKS_HOST": "review.fixture"})):
+            episode = "07983b58-episode"
+            actions = action.ActionStore()
+            first = execution_identity.attempt_key(episode, "1")
+            old = actions.add(title=f"End Mac Linux guest row {episode[:8]}",
+                command=f"end-guest {episode[:8]}", machine="natedev", cwd=folder, requested_by="build-queue",
+                reason="Fixture cleanup", waits="The Mac Linux guest slot", concerns="Mac Linux",
+                dedupe_key=f"guest-cleanup-{first}", key=str(uuid5(NAMESPACE_URL, f"guest-cleanup-{first}")),
+                completion="automatic")
+            for attempt in ("1", "2"):
+                key = execution_identity.attempt_key(episode, attempt)
+                _ = mac_linux.guest_cleanup_action(key, "Fixture cleanup")
+            records = {record.dedupe_key: record for record in actions.list()}
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[old.dedupe_key].key, old.key)
+            for attempt in ("1", "2"):
+                key = execution_identity.attempt_key(episode, attempt)
+                record = records[f"guest-cleanup-{key}"]
+                expected = hashlib.sha256(key.encode()).hexdigest()[:8]
+                self.assertTrue(record.command.endswith(f" end-guest {expected}"), record.command)
+                self.assertTrue(record.title.endswith(expected), record.title)
+
+    def test_admission_fixture_overrides_an_inherited_action_folder(self) -> None:
+        from scripts.for_you import action
+
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": folder}), AdmissionFixture() as fixture):
+            self.assertEqual(action.actions_folder(), fixture.root / "actions")
+
     def test_end_guest_command_checks_the_short_id_and_frees_the_slot(self) -> None:
         from scripts.build_queue.placement_test_support import (
-            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
-            mac_linux_and_natedev_request, publish_candidate, write_guest_launch,
+            FIXTURE_GUEST_ROUTE, ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_proof,
         )
         from scripts.build_targets import mac_linux, target_config
+        from scripts.for_you import action
+        from scripts.mac_test import claim_state
 
         with (PlacementFixture(private_child_starts=True) as fixture,
               mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
               mock.patch.object(mac_linux, "reconcile_unproven", return_value=False),
-              mock.patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(fixture.root / "actions"),
+              mock.patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(fixture.root / "actions"), "REVIEW_LINKS_HOST": "review.fixture",
                                           "VERIFY_PROC_ROOT": str(fixture.proc.path)})):
             request = mac_linux_and_natedev_request(fixture)
             request = replace(request, episode="07983b58-first")
@@ -2036,8 +2072,14 @@ class GuestPlacementProbeTests(unittest.TestCase):
             holder = guest_gate(fixture, assignment)
             grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
             assert isinstance(grant, wire.FirstAuthorization), grant
-            write_guest_launch(fixture, grant.claim, holder)
+            mac, guest = FIXTURE_GUEST_ROUTE.ssh_hops
+            uuid = "12345678-1234-1234-1234-123456789abc"
+            write_guest_proof(fixture, grant.claim, result="awaiting arm", detail="Fixture arm record",
+                mac_host=mac, guest_host=guest, guest_user=FIXTURE_GUEST_ROUTE.guest_user, mac_hardware_uuid=uuid,
+                guest_checkout={"machine_id": "guest-machine", "path": "/fixture"},
+                holder={"pid": holder.pid, "start": holder.start_time})
             key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+            row_id = hashlib.sha256(key.encode()).hexdigest()[:8]
             journal = target_config.mac_linux_end_proof_journal()
             before = journal.read_bytes()
 
@@ -2052,33 +2094,60 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 self.assertEqual(journal.read_bytes(), before)
 
             with self.subTest("no match"):
-                refuse("12345678", "No held, unproven Mac Linux guest has that row ID.")
+                refuse("07983b58", "No held Mac Linux guest has that row ID.")
             with self.subTest("live holder"):
-                refuse("07983b58", "The Mac Linux launch holder can still be live.")
+                refuse(row_id, "The Mac Linux launch holder can still be live.")
             original = fixture.server.assignments[key]
-            duplicate = replace(assignment, episode="07983b58-second")
+            duplicate = replace(assignment, attempt=f"{int(assignment.attempt, 16) + 1:032x}")
             duplicate_key = execution_identity.attempt_key(duplicate.episode, duplicate.attempt)
             fixture.server.assignments[duplicate_key] = replace(original, assignment=duplicate)
             fixture.server.persist()
             with self.subTest("two matches"):
-                refuse("07983b58", "More than one held, unproven Mac Linux guest has that row ID.")
+                with (mock.patch.object(mac_linux, "guest_row_id", return_value=row_id),
+                      redirect_stderr(errors := io.StringIO())):
+                    self.assertEqual(mac_linux.end_guest(row_id), 1)
+                    self.assertEqual(errors.getvalue(), "More than one held Mac Linux guest has that row ID.\n")
+                    self.assertEqual(journal.read_bytes(), before)
             del fixture.server.assignments[duplicate_key]
             fixture.server.persist()
             fixture.end_owner(holder)
             fixture.end_owner(wire.Owner(assignment.owner.pid, assignment.owner.start_time))
             (fixture.proc.path / str(holder.pid) / "stat").unlink()
             (fixture.proc.path / str(assignment.owner.pid) / "stat").unlink()
-            result = command("07983b58")
-            self.assertEqual((result.returncode, result.stdout, result.stderr),
-                             (0, "The Mac Linux guest slot is free. The queue will update its status.\n", ""))
+            for rc, reply, reason in (
+                (255, "", "Cannot read QEMU processes on the Mac for this guest row."),
+                (0, f"mac {uuid}\n1 Sat Oct 31 12:00:00 2026\n",
+                 "A QEMU process that started at or before the arm time still runs on the Mac."),
+                (0, f"mac {uuid}\ninvalid QEMU start\n", "Cannot read QEMU processes on the Mac for this guest row."),
+                (0, "mac 12345678-1234-1234-1234-123456789abd\n", "The Mac hardware UUID differs from the saved UUID."),
+            ):
+                with (self.subTest(reason=reason),
+                      mock.patch.object(mac_linux, "run_guest_ssh", return_value=subprocess.CompletedProcess([], rc, reply, "")) as ssh,
+                      redirect_stderr(errors := io.StringIO()), redirect_stdout(output := io.StringIO())):
+                    status = mac_linux.end_guest(row_id)
+                    self.assertEqual((status, output.getvalue(), errors.getvalue()), (1, "", reason + "\n"))
+                    self.assertEqual(journal.read_bytes(), before)
+                    self.assertIn(mac, cast(tuple[str, ...], ssh.call_args.args[0]))
+            paths = claim_state.StatePaths(journal.parent, assignment.destination.target, platform="linux")
+            pending = claim_state.pending_start_path(paths,
+                claim_state.ClaimIdentity(grant.claim.claim_id, grant.claim.episode, grant.claim.attempt))
+            pending.parent.mkdir()
+            pending.touch()
+            actions = action.ActionStore()
+            _ = mac_linux.guest_cleanup_action(key, "Fixture cleanup")
+            record, = actions.list()
+            with (mock.patch.object(mac_linux, "run_guest_ssh", return_value=subprocess.CompletedProcess(
+                    [], 0, f"mac {uuid}\n2 Sun Nov 1 00:00:00 2026\n", "")),
+                  redirect_stdout(output := io.StringIO())):
+                self.assertEqual(mac_linux.end_guest(row_id), 0)
+            self.assertEqual(output.getvalue(), "End proof saved. The Mac Linux guest slot is held by a pending start marker.\n")
             row, = journal.read_bytes()[len(before):].splitlines()
             proof = cast(dict[str, object], json.loads(row))
             self.assertEqual((proof["attempt"], proof["claim"], proof["result"], proof["detail"]),
                              (key, grant.claim.claim_id, "proven", "The user ended the guest row by hand."))
             after = journal.read_bytes()
-            result = command("07983b58")
-            self.assertEqual((result.returncode, result.stderr),
-                             (1, "No held, unproven Mac Linux guest has that row ID.\n"))
+            result = command(row_id)
+            self.assertEqual((result.returncode, result.stdout), (0, output.getvalue()))
             self.assertEqual(journal.read_bytes(), after)
             _ = fixture.run_pass()
             evidence_key = fixture.server.host_evidence_key(request, assignment.destination)
@@ -2086,7 +2155,22 @@ class GuestPlacementProbeTests(unittest.TestCase):
             assert isinstance(worker, ManualEvidenceWorker)
             self.assertEqual(worker.probe_next(), evidence_key)
             _ = fixture.run_pass()
+            self.assertTrue(service.saved_guest_slots(fixture.state_dir))
+            self.assertEqual(actions.get(record.key).status, "open")
+            pending.unlink()
+            result = command(row_id)
+            self.assertEqual((result.returncode, result.stdout), (
+                0, "End proof saved. The queue still holds the Mac Linux guest slot for this attempt.\n"))
+            _ = fixture.run_pass()
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
             self.assertEqual(service.saved_guest_slots(fixture.state_dir), ())
+            self.assertEqual(actions.get(record.key).status, "done")
+            fixture.server.assignments[duplicate_key] = replace(original, assignment=duplicate)
+            fixture.server.persist()
+            result = command(row_id)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (1, "", "No held Mac Linux guest has that row ID.\n"))
+            self.assertEqual(journal.read_bytes(), after)
 
     def test_unsettled_guest_alerts_once_and_limits_reconcile_starts(self) -> None:
         from scripts.alerts import switch
@@ -2149,13 +2233,14 @@ class GuestPlacementProbeTests(unittest.TestCase):
             _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
             with self.subTest("one alert"):
                 attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                row_id = hashlib.sha256(attempt.encode()).hexdigest()[:8]
                 actions = action.ActionStore()
                 record, = actions.list()
                 self.assertEqual(record.command, "~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py"
-                                 + f" end-guest {assignment.episode[:8]}")
+                                 + f" end-guest {row_id}")
                 self.assertEqual(record.completion, "automatic")
                 expected = mock.call("builds",
-                    f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {assignment.attempt}). "
+                    f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {row_id}). "
                     + f"The guest slot is still held after {limit} seconds. The Mac hardware UUID is unknown for this route."
                     + f" Hand step: {action.card_url(record.key)}",
                     once_key=f"guest-cleanup-{attempt}")
@@ -2210,7 +2295,54 @@ class GuestPlacementProbeTests(unittest.TestCase):
                     _ = fixture.run_pass()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
                     alert.assert_not_called()
-                    self.assertEqual(actions.get(record.key).status, "done")
+                    self.assertEqual(actions.get(record.key).status, "open")
+
+    def test_guest_action_completion_retries_after_slot_closure_and_restart(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate, write_guest_proof,
+        )
+        from scripts.build_targets import mac_linux
+        from scripts.for_you import action
+
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(fixture.root / "actions"),
+                                          "REVIEW_LINKS_HOST": "review.fixture"})):
+            request = mac_linux_and_natedev_request(fixture)
+            evidence = publish_candidate(fixture, request).key
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            grant, = consume_guest_permission(fixture, assignment, holder, proof_required=True)
+            assert isinstance(grant, wire.FirstAuthorization), grant
+            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+            _ = mac_linux.guest_cleanup_action(key, "Fixture cleanup")
+            actions = action.ActionStore()
+            record, = actions.list()
+            fixture.end_owner(holder)
+            fixture.end_owner(wire.Owner(assignment.owner.pid, assignment.owner.start_time))
+            with mock.patch.object(action.ActionStore, "mark_done", side_effect=OSError("fixture write failed")) as done:
+                write_guest_proof(fixture, grant.claim, result="proven", detail="The guest gave end proof")
+                _ = fixture.run_pass()
+                worker = fixture.server.host_readers[evidence].worker
+                assert isinstance(worker, ManualEvidenceWorker)
+                self.assertEqual(worker.probe_next(), evidence)
+                _ = fixture.run_pass()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+                self.assertEqual(service.saved_guest_slots(fixture.state_dir), ())
+                self.assertEqual(actions.get(record.key).status, "open")
+                done.assert_called_once()
+                _ = fixture.run_pass()
+                _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+                self.assertEqual(done.call_count, 2)
+                self.assertEqual(service.read_state(fixture.state_dir).pending_guest_cleanup_actions, (key,))
+            fixture.restart()
+            _ = fixture.run_pass()
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
+            self.assertEqual(actions.get(record.key).status, "done")
+            _ = fixture.run_pass()
+            _ = fixture.run_pass()
+            self.assertEqual(service.read_state(fixture.state_dir).pending_guest_cleanup_actions, ())
 
     def test_guest_reconcile_keeps_its_last_start_across_a_restart(self) -> None:
         self.assert_guest_reconcile_across_restart(clock_moves_back=False)

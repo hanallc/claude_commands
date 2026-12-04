@@ -1595,8 +1595,7 @@ after=$(managed_guest_process {original}) || exit 1
 [ "$before" = "$after" ] || exit 1
 printf 'managed guest %s %s %s\\n' "$hardware" "$machine" "${{before#* }}"
 '''
-    command = ('ssh', '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}', *SSH_OPTIONS,
-               settings.ssh_hops[0], 'LC_ALL=C /bin/sh -c ' + shlex.quote(shell))
+    command = _mac_guest_command(settings.ssh_hops[0], shell)
     reply = run_guest_ssh(command, min(GUEST_CLEANUP_TIMEOUT_SECONDS, settings.unreachable_wait_seconds))
     receipt = re.fullmatch(r'managed guest ([^ ]+) ([0-9a-f]{32}) ([^\n]+)\n', reply.stdout)
     if reply.returncode != 0 or receipt is None:
@@ -1606,6 +1605,11 @@ printf 'managed guest %s %s %s\\n' "$hardware" "$machine" "${{before#* }}"
     if mac_uuid is None or process is None:
         return None
     return receipt[2], ManagedGuest(mac_uuid, process)
+
+
+def _mac_guest_command(host: str, shell: str) -> tuple[str, ...]:
+    return ('ssh', '-o', f'ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}', *SSH_OPTIONS,
+            host, 'LC_ALL=C /bin/sh -c ' + shlex.quote(shell))
 
 
 def managed_guest_replaced(launch: GuestLaunchRecovery, original: ManagedGuest | LegacyGuestRetirement) -> bool:
@@ -1998,8 +2002,6 @@ def _write_guest_end(key: str, claim: str,
     else:
         row['result'] = 'proven' if isinstance(evidence, GuestEndProven) else 'not started'
     _append_guest_end_row(row, check=check)
-    if not isinstance(evidence, ArmedGuestAttempt):
-        _complete_guest_cleanup_action(key)
 
 
 def _append_guest_end_row(row: dict[str, object], *, check: Callable[[], None] | None = None) -> None:
@@ -2060,6 +2062,7 @@ class GuestLaunchRecovery:
     holders: tuple[GuestLaunchHolder, ...] = ()
     retirement_evidence: ManagedGuest | LegacyGuestRetirement | GuestRetirementEvidenceUnavailable = MISSING_MAC_IDENTITY
     awaiting_arm_at: float = 0
+    mac_hardware_uuid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2115,7 +2118,8 @@ def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
                            'holder': {'pid': holder.pid, 'start': holder.start}})
 
 
-def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, require_holder_ended: bool = False
+def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, require_holder_ended: bool = False,
+                    claim_id: str = ''
                     ) -> EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
     from scripts.build_queue.execution_identity import attempt_key
     from scripts.build_queue.placement import Pending
@@ -2126,6 +2130,8 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
     holders: dict[tuple[str, GuestLaunchHolder], None] = {}
     conflicting_address = False
     conflicting_retirement_proof = False
+    mac_ids: set[str] = set()
+    invalid_mac_id = False
     recorded = False
     proven = False
     try:
@@ -2141,9 +2147,11 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
                             or isinstance(when, bool) or not math.isfinite(when)):
                         continue
                     kind = row.get('result')
+                    claim = ledger.text(row, 'claim')
+                    if claim_id and claim_id != claim:
+                        continue
                     if kind in ('proven', 'not started', 'unproven', 'awaiting arm', 'arm abandoned'):
                         recorded = True
-                    claim = ledger.text(row, 'claim')
                     if kind in ('proven', 'not started'):
                         if for_alert:
                             return EndProofSaved()
@@ -2168,6 +2176,10 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
                         identity = GuestCheckoutIdentity(
                             ledger.text(saved_guest, 'machine_id'), ledger.text(saved_guest, 'path'))
                         mac_uuid = claim_state.mac_machine_id(row.get('mac_hardware_uuid'))
+                        if mac_uuid is not None:
+                            mac_ids.add(mac_uuid)
+                        elif 'mac_hardware_uuid' in row:
+                            invalid_mac_id = True
                         process = ManagedGuestProcess.read(row.get('managed_process'))
                         evidence: ManagedGuest | LegacyGuestRetirement | GuestRetirementEvidenceUnavailable
                         if mac_uuid is not None and process is not None:
@@ -2198,6 +2210,8 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
         return Pending(f'The Mac Linux end proof journal is unavailable: {error}')
     if require_holder_ended and any(holder.may_be_live() for _, holder in holders):
         raise GuestEndRefused(GUEST_HOLDER_LIVE)
+    if require_holder_ended and (invalid_mac_id or len(mac_ids) > 1):
+        raise GuestEndRefused('The saved Mac hardware UUID is invalid or inconsistent.')
     if conflicting_address:
         return Pending('The Mac Linux guest address changed for this attempt.')
     if conflicting_retirement_proof and launch is not None:
@@ -2207,6 +2221,8 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
         return EndProofSaved()
+    if launch is not None and require_holder_ended:
+        launch = replace(launch, mac_hardware_uuid=next(iter(mac_ids), None))
     if isinstance(result, GuestEndRecovery):
         return replace(result, launch=launch if launch is not None and launch.claim == result.claim else None)
     if not recorded:
@@ -2225,7 +2241,6 @@ def guest_cleanup_notice(episode: str, attempt: int) -> EndProofSaved | GuestCle
     """Give the alert detail when the journal has no end proof."""
     recovery = _read_guest_end(episode, attempt, for_alert=True)
     if isinstance(recovery, EndProofSaved):
-        _complete_guest_cleanup_action(execution_identity.attempt_key(episode, f'{attempt:032x}'))
         return recovery
     launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
     missing = launch is None or isinstance(launch, GuestLaunchUnrecorded)
@@ -2243,29 +2258,39 @@ def _guest_cleanup_action_id(key: str) -> str:
     return str(uuid5(NAMESPACE_URL, f'guest-cleanup-{key}'))
 
 
-def guest_cleanup_action(episode: str, key: str, reason: str) -> str:
+def guest_row_id(key: str) -> str:
+    """Name one queue attempt in status, alerts, and hand commands."""
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def guest_cleanup_action(key: str, reason: str) -> str:
     """File the hand command once for this attempt and link its action."""
     from scripts.for_you import action
 
-    row_id = episode[:8]
+    row_id = guest_row_id(key)
     command = '~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest ' + shlex.quote(row_id)
     record = action.ActionStore().add(title=f'End Mac Linux guest row {row_id}', command=command,
         machine=store.host_name(), cwd=str(Path.home()), requested_by=GUEST_CLEANUP_REQUESTER, reason=reason,
         waits='The Mac Linux guest slot', concerns='Mac Linux', dedupe_key=f'guest-cleanup-{key}',
-        key=_guest_cleanup_action_id(key), completion='automatic')
+        key=_guest_cleanup_action_id(key), completion='automatic', refresh_open_command=True)
     return action.card_url(record.key)
 
 
-def _complete_guest_cleanup_action(key: str) -> None:
-    """Complete an existing action after the journal contains proof."""
+def complete_guest_cleanup_action(key: str) -> bool:
+    """Complete the exact action after the queue saves slot closure."""
     from scripts.for_you import action
 
-    with suppress(OSError, ValueError):
+    try:
         actions = action.ActionStore()
         record = actions.get(_guest_cleanup_action_id(key))
         if (record.status == 'open' and record.completion == 'automatic'
                 and record.requested_by == GUEST_CLEANUP_REQUESTER and record.dedupe_key == f'guest-cleanup-{key}'):
-            _ = actions.mark_done(record.key, evidence='The journal contains end proof for this Mac Linux guest.')
+            _ = actions.mark_done(record.key, evidence='The queue released this Mac Linux guest slot.')
+    except action.ActionNotFound:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False) -> Settled | Pending:
@@ -2274,13 +2299,43 @@ def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False)
 
     result = _read_guest_end(episode, attempt)
     if isinstance(result, EndProofSaved):
-        _complete_guest_cleanup_action(execution_identity.attempt_key(episode, f'{attempt:032x}'))
         return Settled()
     if isinstance(result, GuestLaunchUnrecorded):
         return Settled() if legacy_holder_ended else Pending('The legacy Mac Linux launch holder can still be live.')
     if isinstance(result, (GuestEndRecovery, GuestLaunchRecovery)):
         return Pending('The Mac Linux guest end remains unproven')
     return result
+
+
+def _prove_guest_end_by_hand(launch: GuestLaunchRecovery) -> None:
+    """Refuse hand proof while an older QEMU process runs on the saved route."""
+    shell = MANAGED_GUEST_PROCESS + '''\
+TZ=UTC0
+export TZ
+hardware=$(mac_hardware_uuid) || exit 1
+processes=$(/bin/ps -axww -o pid=,lstart=,args=) || exit 1
+printf 'mac %s\\n' "$hardware"
+printf '%s\\n' "$processes" | /usr/bin/awk '
+    $7 ~ /(^|\\/)qemu-system-[[:alnum:]_-]+$/ { print $1, $2, $3, $4, $5, $6 }'
+'''
+    unavailable = 'Cannot read QEMU processes on the Mac for this guest row.'
+    try:
+        limit = target_config.unreachable_wait_seconds(conf.read('build_targets'))
+        reply = run_guest_ssh(_mac_guest_command(launch.ssh_hops[0], shell), min(GUEST_CLEANUP_TIMEOUT_SECONDS, limit))
+    except (GuestUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise GuestEndRefused(unavailable) from error
+    header, _, processes = reply.stdout.partition('\n')
+    mac_uuid = claim_state.mac_machine_id(header.removeprefix('mac ')) if header.startswith('mac ') else None
+    if reply.returncode != 0 or mac_uuid is None or not reply.stdout.endswith('\n'):
+        raise GuestEndRefused(unavailable)
+    if launch.mac_hardware_uuid is not None and mac_uuid != launch.mac_hardware_uuid:
+        raise GuestEndRefused('The Mac hardware UUID differs from the saved UUID.')
+    for line in processes.splitlines():
+        process = ManagedGuestProcess.read(line)
+        if process is None:
+            raise GuestEndRefused(unavailable)
+        if process.started_at <= launch.awaiting_arm_at:
+            raise GuestEndRefused('A QEMU process that started at or before the arm time still runs on the Mac.')
 
 
 def end_guest(row_id: str) -> int:
@@ -2297,17 +2352,16 @@ def end_guest(row_id: str) -> int:
             held = saved_guest_attempts(store.root() / 'admission')
         except FileNotFoundError:
             held = ()
-        matches = [saved for saved in held if saved.assignment.episode[:8] == row_id
-                   and not isinstance(_read_guest_end(saved.assignment.episode,
-                       scaler_attempt_number(saved.assignment.attempt), for_alert=True), EndProofSaved)]
+        matches = [saved for saved in held if guest_row_id(execution_identity.attempt_key(
+            saved.assignment.episode, saved.assignment.attempt)) == row_id]
         if not matches:
-            raise GuestEndRefused('No held, unproven Mac Linux guest has that row ID.')
+            raise GuestEndRefused('No held Mac Linux guest has that row ID.')
         if len(matches) > 1:
-            raise GuestEndRefused('More than one held, unproven Mac Linux guest has that row ID.')
+            raise GuestEndRefused('More than one held Mac Linux guest has that row ID.')
         return matches[0]
 
     try:
-        if len(row_id) != 8:
+        if re.fullmatch(r'[0-9a-f]{8}', row_id) is None:
             raise GuestEndRefused('Use the eight-character Mac Linux row ID.')
         saved = find_guest()
         assignment = saved.assignment
@@ -2317,7 +2371,7 @@ def end_guest(row_id: str) -> int:
             raise GuestEndRefused('The Mac Linux guest row has no exact claim.')
         attempt = scaler_attempt_number(assignment.attempt)
 
-        def require_ended() -> None:
+        def read_launch() -> GuestLaunchRecovery | EndProofSaved:
             host = store.host_name()
             holder = saved.holder
             if isinstance(holder, ClaimHolderIdentity) and (
@@ -2329,23 +2383,44 @@ def end_guest(row_id: str) -> int:
             if (not pending or not isinstance(holder, ClaimHolderIdentity)) and (
                     owner.host != host or GuestLaunchHolder(owner.pid, owner.start_time).may_be_live()):
                 raise GuestEndRefused(GUEST_HOLDER_LIVE)
-            _ = _read_guest_end(assignment.episode, attempt, require_holder_ended=True)
+            recovery = _read_guest_end(assignment.episode, attempt, require_holder_ended=True, claim_id=claim.claim_id)
+            if isinstance(recovery, EndProofSaved):
+                return recovery
+            launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
+            if not isinstance(launch, GuestLaunchRecovery) or launch.awaiting_arm_at <= 0:
+                raise GuestEndRefused('The Mac Linux guest row has no saved Mac route or arm time.')
+            return launch
 
         def check() -> None:
-            if find_guest() != saved:
+            if find_guest() != saved or read_launch() != launch:
                 raise GuestEndRefused('The Mac Linux guest row changed. Try again.')
-            require_ended()
 
-        require_ended()
-        _write_guest_end(execution_identity.attempt_key(assignment.episode, assignment.attempt), claim.claim_id,
-                         GuestEndProven(), 'The user ended the guest row by hand.', check=check)
+        launch = read_launch()
+        if isinstance(launch, GuestLaunchRecovery):
+            _prove_guest_end_by_hand(launch)
+            _write_guest_end(execution_identity.attempt_key(assignment.episode, assignment.attempt), claim.claim_id,
+                             GuestEndProven(), 'The user ended the guest row by hand.', check=check)
     except GuestEndRefused as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, ValueError, RecursionError):
         print('Cannot read the Mac Linux guest row or save its end proof.', file=sys.stderr)
         return 1
-    print('The Mac Linux guest slot is free. The queue will update its status.')
+    try:
+        paths = claim_state.StatePaths(target_config.ssh_target_state_directory(TARGET), TARGET, platform='linux')
+        identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
+        held = saved_guest_attempts(store.root() / 'admission')
+        if not held:
+            status = 'The Mac Linux guest slot is free.'
+        elif all(row.assignment != assignment for row in held):
+            status = 'Another attempt holds the Mac Linux guest slot.'
+        elif claim_state.pending_start_exists(paths, identity):
+            status = 'The Mac Linux guest slot is held by a pending start marker.'
+        else:
+            status = 'The queue still holds the Mac Linux guest slot for this attempt.'
+    except (OSError, ValueError, RecursionError):
+        status = 'Cannot confirm the Mac Linux guest slot state.'
+    print(f'End proof saved. {status}')
     return 0
 
 
