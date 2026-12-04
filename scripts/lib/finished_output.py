@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Literal, TypeGuard, cast, overload, override
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
 from urllib.parse import unquote, urlsplit
 
 from scripts.buildlog.repository import build_repository_name, checkout_git_environment
@@ -31,6 +31,9 @@ from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
+
+if TYPE_CHECKING:
+    from scripts.lint import tmp_sweep
 
 
 FINISHED_REASON = "finished build folder"
@@ -1125,6 +1128,33 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable) -> str:
+    """Keep unreadable processes unless Linux confirms they exited."""
+    from scripts.lint import tmp_sweep
+
+    failure = tmp_sweep.removal_process_scan_failure(uses)
+    if not failure or sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return failure
+    # A PID from proc must name the same process in the caller's namespace.
+    try:
+        status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        return failure
+    if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
+        return failure
+    unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
+    unreadable.update(process.pid for process in uses.kernel_hidden)
+    for pid in unreadable:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        return failure
+    return ""
+
+
 def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
     """Check staff and process use while holding the copy's Cargo locks."""
     from scripts.lint import tmp_sweep
@@ -1161,7 +1191,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
         prefix, ignored_self_fds=frozenset(descriptors),
         read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
     )
-    if failure := tmp_sweep.removal_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses):
         return removal_guard.single_line(failure)
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
@@ -1219,7 +1249,7 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    if failure := tmp_sweep.removal_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses):
         print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
         return ()
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)

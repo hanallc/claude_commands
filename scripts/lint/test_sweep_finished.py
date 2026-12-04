@@ -217,6 +217,17 @@ class FinishedFolderTests(unittest.TestCase):
                 line, = errors.getvalue().splitlines()
                 self.assertIn("process use scan is incomplete", line)
 
+    def test_expiry_lists_output_after_an_unreadable_process_exits(self) -> None:
+        _, path = self.old_output()
+        (self.proc / "self").mkdir()
+        _ = (self.proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
+        scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
+              mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
+            self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
+        probe.assert_called_once_with(FIRST_FIXTURE_PID, 0)
+
     def test_partial_lsof_keeps_the_expiry_batch(self) -> None:
         _ = self.old_output()
         _ = self.old_output("another")
