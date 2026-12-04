@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import runpy
 import shlex
@@ -25,7 +26,7 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from typing import NamedTuple, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.hooks.test_showrunner_guard import AGENT_REASON, GuardFixture
+from scripts.hooks.test_showrunner_guard import AGENT_REASON, DRIVER as GUARD_DRIVER, GuardFixture
 
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
@@ -152,6 +153,8 @@ class IsolatedHookTests(unittest.TestCase):
         self.home.mkdir()
         temp = self.root / "temp"
         temp.mkdir()
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text('{"schema":2,"rows":[]}\n', encoding="utf-8")
         # Start afresh: never inherit a director's active run, state, pane or log paths.
         self.environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         self.environment.update({
@@ -161,18 +164,19 @@ class IsolatedHookTests(unittest.TestCase):
             "CLAUDE_CONTEXT_HOOK_DEBUG": "0", "CLAUDE_CONTEXT_HOOK_MODE": "dynamic",
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-length"),
-            "STAFF_FILE": str(self.root / "staff.json"),
-            "STAFF_FILE": str(self.root / "staff.json"),
+            "STAFF_FILE": str(staff_file),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "PYTHONPYCACHEPREFIX": BYTECODE.name,
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        if "tool_name" in payload:
+            payload = {"session_id": "dispatcher-test", **payload}
         return subprocess.run([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), *arguments], input=json.dumps(payload),
                               text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
                               env=self.environment, cwd=self.root)
 
-    def call_dispatch(self, event: str, hooks: Sequence[hook_dispatch.HookSpec],
+    def call_dispatch(self, event: str, hooks: Sequence[hook_dispatch.HookRegistration],
                       payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
         """Run the dispatcher main in this process with `hooks` as the event table.
 
@@ -629,6 +633,15 @@ class FakeHookTests(IsolatedHookTests):
 
 
 class SettingsRegistrationTests(IsolatedHookTests):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        config = self.root / "config"
+        _ = write_config_fixture(config / "copies.conf", "guard_timeout_seconds=10\n")
+        _ = write_config_fixture(config / "showrunner_write_guard.conf",
+                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\n")
+        self.environment["CONF_DIR"] = str(config)
+
     def test_matching_hooks_share_parent_imports_and_frozen_objects(self) -> None:
         copy_modules = ["scripts.copies.copies", "scripts.copies.copy_guard", "scripts.lib.conf",
                         "scripts.production.staff"]
@@ -685,8 +698,8 @@ class SettingsRegistrationTests(IsolatedHookTests):
         driver = (
             "import sys, json, re\n"
             + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + "tools = ('Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'PushNotification', '')\n"
-            + "print(json.dumps({event: max(sum(spec.timeout for spec in table "
+            + "tools = ('Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Agent', 'PushNotification', '')\n"
+            + "print(json.dumps({event: max(sum(spec.timeout + getattr(spec, 'fault_timeout', 0) for spec in table "
             + "if spec.matcher is None or re.fullmatch(spec.matcher, tool)) for tool in tools) "
             + "+ (dispatch.PRE_TOOL_USE_OVERHEAD_SECONDS if event == 'pre_tool_use' "
             + "else dispatch.DISPATCH_OVERHEAD_SECONDS) for event, table in dispatch.EVENTS.items()}))\n"
@@ -696,10 +709,10 @@ class SettingsRegistrationTests(IsolatedHookTests):
         required_timeouts = parsed_output(result.stdout)
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
-        # The retired banned-word hooks leave 600 s in the PostToolUse and Stop registrations.
+        # PostToolUse uses part of the retired hook budget for the write report.
         for event, settings_event, registered_timeout, retired_allowance in (
-            ("pre_tool_use", "PreToolUse", 3050, 0),
-            ("post_tool_use", "PostToolUse", 2430, 600),
+            ("pre_tool_use", "PreToolUse", 3060, 0),
+            ("post_tool_use", "PostToolUse", 2430, 594),
             ("stop", "Stop", 1850, 600),
         ):
             with self.subTest(event=event):
@@ -715,7 +728,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
                 self.assertIn("timeout", dispatchers[0])
                 timeout = dispatchers[0]["timeout"]
                 self.assertEqual(timeout, registered_timeout)
-                self.assertEqual(cast(int, timeout), cast(int, required_timeouts[event]) + retired_allowance)
+                self.assertEqual(timeout, math.ceil(cast(float, required_timeouts[event])) + retired_allowance)
 
     def test_dispatch_tables_equal_legacy_files_matchers_and_timeouts(self) -> None:
         driver = (
@@ -733,15 +746,18 @@ class SettingsRegistrationTests(IsolatedHookTests):
             event: [list(row) for row in rows] for event, rows in LEGACY.items()
         }
         expected["pre_tool_use"][-1][0] = "../copies/copy_guard.py"
+        matcher = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
+        expected["pre_tool_use"].append(["showrunner_guard.py", matcher, 7.1])
         expected["post_tool_use"].append(["post-tool-use-push-delivered.py", "PushNotification", 600])
         expected["post_tool_use"].append(["post-tool-use-sendmessage-miss.py", "SendMessage", 600])
+        expected["post_tool_use"].append(["showrunner_guard_writes.py", matcher, 5.1])
         self.assertEqual(parsed_output(result.stdout), expected)
 
     def test_each_event_registers_dispatch_once_and_removes_old_python_commands(self) -> None:
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
         for event, settings_event, matcher in (
-            ("pre_tool_use", "PreToolUse", "Bash|Write|NotebookEdit"),
+            ("pre_tool_use", "PreToolUse", "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"),
             ("post_tool_use", "PostToolUse", ""),
             ("stop", "Stop", ""),
         ):
@@ -774,7 +790,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         settings = parsed_output(settings_path.read_text(encoding="utf-8"))
         registrations = object_fields(settings["hooks"])
         for event, payload, expected in (
-            ("PostToolUse", {"tool_name": "Write", "tool_input": {
+            ("PostToolUse", {"session_id": "dispatcher-test", "tool_name": "Write", "tool_input": {
                 "file_path": str(self.root / "notes.txt"), "content": "A zorblax claim.",
             }}, EventOutcome(0, {"continue": True}, "")),
             ("Stop", {"session_id": "dispatcher-test", "last_assistant_message": "A zorblax claim."},
@@ -982,7 +998,8 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "    results.append((result.returncode, result.stdout, result.stderr))\n"
             + "print(json.dumps(results))\n"
         )
-        payloads = [{"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd} for command in commands]
+        payloads = [{"session_id": "dispatcher-test", "tool_name": "Bash",
+                     "tool_input": {"command": command}, "cwd": cwd} for command in commands]
         result = self.run_python(["-c", driver], {"payloads": payloads})
         self.assertEqual(result.returncode, 0, result.stderr)
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
@@ -1101,6 +1118,83 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
 
 class ShowrunnerGuardDispatchTests(GuardFixture):
+    def test_guard_child_faults_refuse_only_calls_with_known_protected_scope(self) -> None:
+        driver = textwrap.dedent("""
+            import os, sys, time
+            from scripts.hooks import hook_dispatch as dispatch, showrunner_guard as guard
+
+            child_fault = sys.argv.pop()
+            if child_fault == "timeout":
+                dispatch.ShowrunnerGuardHook.timeout = property(lambda self: 0.1)
+
+            def failed_pipe():
+                raise OSError("fixture pipe error")
+
+            if child_fault in ("setup", "scope timeout"):
+                dispatch.os.pipe = failed_pipe
+            if child_fault == "scope timeout":
+                original_scope = guard._scope
+
+                def delayed_scope(*args):
+                    time.sleep(0.3)
+                    return original_scope(*args)
+
+                guard._scope = delayed_scope
+
+            def fail_guard(path):
+                if child_fault == "timeout":
+                    time.sleep(60)
+                elif child_fault == "exit":
+                    raise RuntimeError("fixture child error")
+                elif child_fault == "no report":
+                    os._exit(0)
+                elif child_fault == "nonfinite":
+                    print('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'
+                          '"permissionDecisionReason":"fixture"}, "extension":1e400}')
+                else:
+                    print('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}')
+
+            dispatch._execute = fail_guard
+        """) + GUARD_DRIVER
+        protected = {"file_path": str(self.main / "commands" / "new.md")}
+        outside = {"file_path": str(self.outside / "note.md")}
+        config = self.main / "config/showrunner_write_guard.conf"
+        defaults = config.read_text()
+        for fault, inputs, session, refusal, unknown, detail in (
+            ("timeout", protected, self.session_id, True, "", "The hook exceeded its deadline."),
+            ("exit", protected, self.session_id, True, "", "fixture child error"),
+            ("no report", protected, self.session_id, True, "", "The hook exited without a report."),
+            ("setup", protected, self.session_id, True, "", "fixture pipe error"),
+            ("scope timeout", protected, self.session_id, False, "target", "fixture pipe error"),
+            ("invalid", protected, self.session_id, True, "", "The hook returned an invalid result."),
+            ("nonfinite", protected, self.session_id, True, "", "The hook returned an invalid result."),
+            ("exit", outside, self.session_id, False, "", "fixture child error"),
+            ("exit", protected, self.legacy_session, False, "", "fixture child error"),
+            ("exit", {}, self.session_id, False, "target", "fixture child error"),
+            ("exit", protected, "", False, "identity", "fixture child error"),
+        ):
+            with self.subTest(fault=fault, inputs=inputs, session=session):
+                _ = config.write_text(defaults.replace("policy_timeout_seconds=2", "policy_timeout_seconds=0.05")
+                                      if fault == "scope timeout" else defaults)
+                result = self.run_fixture(["-c", driver, "dispatch", json.dumps(self.fixtures), "", fault], {
+                    "session_id": session, "cwd": str(self.main), "tool_name": "Edit", "tool_input": inputs,
+                })
+                if refusal:
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("The showrunner guard hook failed for a protected call.", result.stderr)
+                    self.assertIn(detail, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output = parsed_output(result.stdout)
+                    self.assertNotIn("hookSpecificOutput", output)
+                    self.assertIn(detail, str(output["systemMessage"]))
+                    if unknown:
+                        self.assertIn(f"showrunner guard: unknown {unknown}:", result.stderr)
+                        if fault == "scope timeout":
+                            self.assertIn("The guard scope check exceeded the policy timeout.", result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, "")
+
     def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
         target = self.main / "commands/new.md"
         cases: tuple[tuple[str, dict[str, object]], ...] = (
@@ -1118,6 +1212,31 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
                     self.assertIn(AGENT_REASON, reason)
         self.assert_allow(self.run_front("dispatch", "Read", {"file_path": str(target)}))
         self.assert_unknown(self.run_front("dispatch", "Bash", {}), "target")
+        with self.subTest(host="unenrolled Mac"):
+            driver = textwrap.dedent("""
+                import os, sys
+                from scripts.hooks import hook_dispatch as dispatch
+
+                run_dispatch = dispatch.main
+
+                def run_as_mac():
+                    sys.platform = "darwin"
+                    os.environ.pop("STAFF_FILE")
+                    run_dispatch()
+
+                def unexpected_child(*args):
+                    raise AssertionError("The guard must skip its child on an unenrolled Mac.")
+
+                dispatch.run_hook = unexpected_child
+                dispatch.main = run_as_mac
+            """) + GUARD_DRIVER
+            for front in ("dispatch", "dispatch post"):
+                result = self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), ""], {
+                    "session_id": self.session_id, "tool_name": "Edit", "cwd": str(self.main),
+                    "tool_input": {"file_path": str(target)},
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_allow(result)
         with self.subTest(other_hook="refuses"):
             _ = (self.root / "refusing_hook.py").write_text(
                 "import sys\nprint('fixture hook refuses', file=sys.stderr)\nraise SystemExit(2)\n"

@@ -171,11 +171,17 @@ class DirectPublication:
 
 
 @dataclass(frozen=True)
+class MoveFiles:
+    script: Path
+    arguments: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AgentLaunch:
     """The tool launches a built-in agent."""
 
 
-Operation = FileWrite | GitChange | DirectPublication | AgentLaunch
+Operation = FileWrite | GitChange | DirectPublication | MoveFiles | AgentLaunch
 TargetCandidate = Operation | GitRepositoryWrite | Unknown
 Policy = Callable[[Enrolled, tuple[Operation, ...]], Decision]
 
@@ -196,15 +202,23 @@ def _items(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
 
 
-def policy_timeout() -> float:
+def policy_timeout(*, repository_default: bool = False) -> float:
     from scripts.lib import conf
 
     with conf.diagnostics(report=False):
-        config = conf.read_or_repository("showrunner_write_guard")
+        config = (conf.read(Path(__file__).resolve().parents[2] / "config/showrunner_write_guard.conf")
+                  if repository_default else conf.read_or_repository("showrunner_write_guard"))
         timeout = config.value("policy_timeout_seconds", float, recover_invalid=False)
     if not math.isfinite(timeout) or timeout < 0.001:
         raise ValueError("invalid showrunner guard policy timeout")
     return timeout
+
+
+def fault_scope_timeout() -> float:
+    try:
+        return policy_timeout()
+    except (OSError, ValueError):
+        return policy_timeout(repository_default=True)
 
 
 def _max_shell_target_scopes() -> int:
@@ -217,11 +231,7 @@ def _max_shell_target_scopes() -> int:
 
 def hook_timeout() -> float:
     """Reserve time to resolve scope and render the policy decision."""
-    try:
-        policy_seconds = policy_timeout()
-    except (OSError, ValueError):
-        policy_seconds = 2
-    return policy_seconds + post_hook_timeout()
+    return fault_scope_timeout() + post_hook_timeout()
 
 
 def post_hook_timeout() -> float:
@@ -283,6 +293,8 @@ def _transcript(payload: dict[str, object], session: str, home: Path) -> Path | 
 
 
 def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
+    if not showrunner_guard_writes.guard_applies_here():
+        return NotEnrolled()
     from scripts.production import staff
 
     session = payload.get("session_id")
@@ -454,8 +466,45 @@ def _refusal(operation: Operation) -> Deny:
             return Deny(f"Git {command} changes a protected checkout at {targets[0]}.\n{PERMITTED_ROUTES}")
         case DirectPublication(command):
             return Deny(f"Run publication through the serving merge unit. Command: {command}.")
+        case MoveFiles():
+            return Deny("Cannot run move-files without proof of an open approval for this executor and both destinations.")
         case AgentLaunch():
             return Deny(f"{AGENT_REFUSAL}\n\n{PERMITTED_ROUTES}")
+
+
+def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
+    from scripts.lib.showrunner_state import state_root
+    from scripts.production import production_doc, production_lifecycle as lifecycle, staff
+    from scripts.production.production_names import MOVE_RECORD
+
+    try:
+        if call.script != Path(lifecycle.__file__).resolve():
+            return Deny("Use the installed production_lifecycle.py for move-files.")
+        options = list(call.arguments)
+        options.remove("move-files")
+        match options:
+            case ["--production", reference]:
+                pass
+            case [option] if option.startswith("--production="):
+                reference = option.removeprefix("--production=")
+            case _:
+                return Deny("Use move-files with one --production value.")
+
+        production = production_doc.read_production(reference)
+        target = staff.native_id(production.owner.id)
+        approval = lifecycle.read_move_approval(state_root() / target / MOVE_RECORD)
+        if isinstance(approval, lifecycle.NoMoveApproval):
+            return Deny("The move approval is missing.")
+        if (approval.production != production.name or approval.target_staff_id != target
+                or approval.executor_staff_id != enrolled.staff_id):
+            return Deny("The move approval must name this production and executor.")
+        _ = lifecycle.require_move_window(approval)
+        plan = lifecycle.move_plan(production, lifecycle.doc_lines(production))
+        if approval.destinations != plan.destinations:
+            return Deny("The move approval must name both move destinations.")
+    except (production_doc.Refusal, OSError, ValueError) as error:
+        return Deny(f"Cannot run move-files. {error}")
+    return Allow()
 
 
 def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Deny:
@@ -467,6 +516,11 @@ def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Den
             if (operation.permitted_runtime_file or path in (paths.live_doc, paths.log)
                     or path != paths.notes and path.is_relative_to(paths.notes)):
                 continue
+        if isinstance(operation, MoveFiles):
+            approval = _approved_move(enrolled, operation)
+            if isinstance(approval, Allow):
+                continue
+            return approval
         return _refusal(operation)
     return Allow()
 
@@ -876,21 +930,21 @@ def _canonical_program(program: str, scope: ShellScope) -> str:
     return invoked if invoked in WRAPPERS and invoked not in SHELL_BUILTINS and resolved not in PUBLICATION else resolved
 
 
-def _publication_script(arguments: list[str], cwd: Path | Unknown) -> str:
+def _python_script_index(arguments: list[str]) -> int:
     index = 0
     while index < len(arguments):
         word = arguments[index]
         if word == "-m":
-            return arguments[index + 1].rsplit(".", 1)[-1] + ".py" if index + 1 < len(arguments) else ""
+            break
         if word == "-c" or word == "-":
-            return ""
+            return len(arguments)
         if word == "--":
             index += 1
             break
         if not word.startswith("-"):
             break
         index += 2 if word in {"-W", "-X", "--check-hash-based-pycs"} else 1
-    return _path(arguments[index], cwd).name if index < len(arguments) else ""
+    return index
 
 
 def _set_directory(scope: ShellScope, cwd: Path | Unknown) -> None:
@@ -1186,7 +1240,7 @@ class ShellTargets:
                             raise TargetError("the builtin name depends on a shell expansion")
                         return
                     continue
-                self._inspect(name, arguments, local, local if "/" in program else destination)
+                self._inspect(program, name, arguments, local, local if "/" in program else destination)
             except shell.ShellWorkLimit:
                 raise
             except Exception as error:
@@ -1195,7 +1249,7 @@ class ShellTargets:
         if not wrapped:
             scope.variables.update(local.variables)
 
-    def _inspect(self, name: str, args: list[str], local: ShellScope, scope: ShellScope) -> None:
+    def _inspect(self, program: str, name: str, args: list[str], local: ShellScope, scope: ShellScope) -> None:
         if name in {"cd", "pushd", "popd"}:
             _directory_builtin(name, args, scope)
         elif name == "dirs":
@@ -1207,15 +1261,31 @@ class ShellTargets:
             self.operations.extend(_git_operation(args, local.cwd, local.variables))
         elif name in PUBLICATION:
             self.operations.append(DirectPublication(name))
+        elif name == "production_lifecycle.py" and "move-files" in args:
+            entry = shutil.which(program, path=local.variables.get("PATH")) if "/" not in program else program
+            self.operations.append(MoveFiles(_path(entry or program, local.cwd), tuple(args)))
         elif re.fullmatch(r"python(?:[23][0-9.]*)?|py", name):
-            script = _publication_script(args, local.cwd)
-            if script in PUBLICATION:
-                self.operations.append(DirectPublication(script))
+            self._inspect_python(args[_python_script_index(args):], local.cwd)
         elif name in {"bash", "sh", "zsh", "dash"}:
             for index, arg in enumerate(args[:-1]):
                 if re.fullmatch(r"-[A-Za-z]*c", arg):
                     self._scan(args[index + 1], local)
                     break
+
+    def _inspect_python(self, args: list[str], cwd: Path | Unknown) -> None:
+        if not args or args == ["-m"]:
+            return
+        script, *options = args
+        if script == "-m":
+            module, *options = options
+            name = module.rsplit(".", 1)[-1] + ".py"
+            script = module.replace(".", "/") + ".py"
+        else:
+            name = _path(script, cwd).name
+        if name in PUBLICATION:
+            self.operations.append(DirectPublication(name))
+        elif name == "production_lifecycle.py" and "move-files" in options:
+            self.operations.append(MoveFiles(_path(script, cwd), tuple(options)))
 
     def _scan(self, command: str, scope: ShellScope) -> None:
         if command == shell.UNKNOWN_VALUE:
@@ -1577,6 +1647,11 @@ def _evaluate_tool(
             return Deny(f"{_refusal(operations[0]).reason}\n{enrollment.reason}")
         return Unknown("target", enrollment.reason)
     if operations:
+        if policy is decide and any(isinstance(operation, MoveFiles) for operation in operations):
+            try:
+                _ = import_module("scripts.production.production_lifecycle")
+            except (Exception, SystemExit) as error:
+                return Deny(f"Cannot load the move approval reader. {error}")
         decision = _bounded_policy(policy, enrollment, operations, policy_timeout_seconds)
         if isinstance(decision, Deny):
             return decision
@@ -1591,6 +1666,29 @@ def claude_front(
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
                     tools=CLAUDE_TOOLS, record_writes=True)
+
+
+def after_child_fault(raw: str, detail: str) -> Decision:
+    """Check the call again within the configured policy timeout."""
+    result: Future[Decision] = Future()
+    refusal = Deny(f"The showrunner guard hook failed for a protected call. {detail}")
+
+    def check_scope() -> None:
+        try:
+            decision = evaluate(raw, tools=CLAUDE_TOOLS, policy=lambda enrolled, operations: refusal,
+                                policy_timeout_seconds=timeout)
+            result.set_result(decision)
+        except BaseException as error:
+            result.set_exception(error)
+
+    try:
+        timeout = fault_scope_timeout()
+        Thread(target=check_scope, daemon=True).start()
+        return result.result(timeout=timeout)
+    except TimeoutError:
+        return Unknown("target", "The guard scope check exceeded the policy timeout.")
+    except (Exception, SystemExit) as error:
+        return Unknown("target", str(error))
 
 
 def codex_front(

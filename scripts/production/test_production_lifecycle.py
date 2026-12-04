@@ -145,10 +145,11 @@ class LifecycleTests(LifecycleFixture):
         tip, index = self.git("rev-parse", "main"), (common / "index").read_bytes()
         offset = timezone(timedelta(hours=-5))
         now = datetime.now(UTC).astimezone(offset)
+        approval_args = ("--production", target.name, "--executor", executor.name,
+                         "--window-start", (now - timedelta(minutes=1)).isoformat(),
+                         "--window-end", (now + timedelta(minutes=10)).isoformat())
         with mock.patch.object(production_lifecycle, "require_approval_terminal"):
-            approved = self.run_lifecycle("approve-move", "--production", target.name,
-                "--executor", executor.name, "--window-start", (now - timedelta(minutes=1)).isoformat(),
-                "--window-end", (now + timedelta(minutes=10)).isoformat())
+            approved = self.run_lifecycle("approve-move", *approval_args)
         self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
         approval = cast(dict[str, object], json.loads(approved.stdout))
         self.assertEqual(approval["status"], {"kind": "open"})
@@ -157,6 +158,11 @@ class LifecycleTests(LifecycleFixture):
         approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
         original_approval = approval_path.read_bytes()
         _ = self.env.pop("CODEX_THREAD_ID", None)
+        self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
+        from_agent = self.run_lifecycle("approve-move", *approval_args)
+        self.assertNotEqual(from_agent.returncode, 0, from_agent.stdout)
+        self.assertIn("outside an agent session", from_agent.stdout + from_agent.stderr)
+        self.assertEqual(approval_path.read_bytes(), original_approval)
         for caller, changes, diagnostic in (
             (target, {}, "approval must name this production, executor, and both destinations"),
             (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},

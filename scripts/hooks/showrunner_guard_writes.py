@@ -30,6 +30,11 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
+def guard_applies_here() -> bool:
+    """Use the guard on the staff host and in private test fixtures."""
+    return sys.platform != "darwin" or bool(os.environ.get("STAFF_FILE"))
+
+
 class CheckoutSnapshot(TypedDict):
     index: dict[str, list[str]]
     worktree: dict[str, str]

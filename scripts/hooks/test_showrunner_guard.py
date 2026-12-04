@@ -11,7 +11,9 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from contextlib import redirect_stdout
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -21,7 +23,8 @@ from scripts.copies import shell_syntax
 from scripts.hooks import showrunner_guard
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import staff
+from scripts.production import production_doc, production_lifecycle as lifecycle, showrunners, staff
+from scripts.production.production_names import MOVE_RECORD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -739,6 +742,55 @@ class ShowrunnerGuardTests(GuardFixture):
             result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, fault="unavailable cwd")
             self.assertIn(AGENT_REASON, self.assert_deny(result))
 
+    def test_move_files_uses_the_executor_window_and_destinations_from_the_approval(self) -> None:
+        self.environment["USER_ZONE"] = "UTC"
+        self.create_main()
+        legacy = self.root / "legacy-move"
+        _ = self.git("worktree", "add", "-b", "moving", str(legacy))
+        doc = legacy / "moving-production.md"
+        _ = doc.write_text("# Moving\n\n- **Merge branch:** `moving`\n")
+        _ = (legacy / "moving-log.md").write_text("Original LOG.\n")
+        state = Path(self.environment["SHOWRUNNER_STATE_DIR"])
+        with patch.dict(os.environ, self.environment, clear=True):
+            moving = fixture_member("showrunner", name="moving", doc=staff.LiveDoc(remote.local_machine(), doc),
+                                    showrunner_log=staff.ShowrunnerLog(Path("moving-log.md")))
+            record = staff.snapshot()
+            executor = record.by_current_session(self.session_id)
+            assert executor is not None
+            production = production_doc.read_production(moving, record)
+            now = datetime.now(UTC)
+            with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), redirect_stdout(io.StringIO()):
+                lifecycle.approve_move(production, executor, now - timedelta(minutes=1),
+                                       now + timedelta(minutes=1), lifecycle.doc_lines(production))
+        approval_path = state / moving.id / MOVE_RECORD
+        original = lifecycle.read_move_approval(approval_path)
+        assert isinstance(original, lifecycle.MoveApproval)
+        script = ROOT / "scripts/production/production_lifecycle.py"
+        command = shlex.join(["python3", str(script), "move-files", "--production", moving.name])
+        changed = replace(original.destinations, log=self.main / "different.log")
+        expired = replace(original, approved_at=now - timedelta(minutes=3),
+                          window_start=now - timedelta(minutes=3), window_end=now - timedelta(minutes=2))
+        for case, approval, session, call, reason in (
+            ("open", original, self.session_id, command, ""),
+            ("other executor", original, self.other_session, command, "must name this production and executor"),
+            ("other production", replace(original, production="other"), self.session_id, command,
+             "must name this production and executor"),
+            ("other destination", replace(original, destinations=changed), self.session_id, command,
+             "must name both move destinations"),
+            ("closed", replace(original, status=lifecycle.MoveClosed(original.approved_at)),
+             self.session_id, command, "requires an open approval"),
+            ("expired", expired, self.session_id, command, "requires an open approval"),
+            ("additional Git write", original, self.session_id, command + " && git add source.py",
+             "Git add changes a protected checkout"),
+        ):
+            with self.subTest(case=case):
+                _ = approval_path.write_text(approval.encode())
+                result = self.run_front("claude", "Bash", {"command": call}, session_id=session)
+                if reason:
+                    self.assertIn(reason, self.assert_deny(result))
+                else:
+                    self.assert_allow(result)
+
     def test_resolver_errors_refuse_known_protection_and_report_unknown_target(self) -> None:
         owner_doc = str(self.main / "owner-production-live.md")
         other_doc = str(self.other_main / "other-production-live.md")
@@ -933,11 +985,12 @@ class GuardReadinessTests(GuardReadinessFixture):
         driver = """import runpy, sys
 from scripts.hooks import hook_dispatch
 guard, registration = sys.argv[1:]
-spec = hook_dispatch.SHOWRUNNER_GUARD
-other_hooks = tuple(hook for hook in hook_dispatch.PRE_TOOL_USE if hook != spec)
-hook_dispatch.PRE_TOOL_USE = other_hooks if registration == "missing pre" else (*other_hooks, spec)
-if registration != "missing post":
-    hook_dispatch.POST_TOOL_USE = (*hook_dispatch.POST_TOOL_USE, hook_dispatch.SHOWRUNNER_GUARD_POST)
+if registration == "missing pre":
+    hook_dispatch.PRE_TOOL_USE = tuple(hook for hook in hook_dispatch.PRE_TOOL_USE
+                                      if hook != hook_dispatch.SHOWRUNNER_GUARD)
+elif registration == "missing post":
+    hook_dispatch.POST_TOOL_USE = tuple(hook for hook in hook_dispatch.POST_TOOL_USE
+                                       if hook != hook_dispatch.SHOWRUNNER_GUARD_POST)
 sys.argv = [guard, "record-ready"]
 runpy.run_path(guard, run_name="__main__")
 """

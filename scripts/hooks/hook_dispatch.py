@@ -95,6 +95,12 @@ class ShowrunnerGuardHook:
 
         return hook_timeout()
 
+    @property
+    def fault_timeout(self) -> float:
+        from scripts.hooks.showrunner_guard import fault_scope_timeout
+
+        return fault_scope_timeout()
+
 
 SHOWRUNNER_GUARD = ShowrunnerGuardHook()
 
@@ -112,6 +118,7 @@ class ShowrunnerGuardPostHook:
 
 
 SHOWRUNNER_GUARD_POST = ShowrunnerGuardPostHook()
+HookRegistration = HookSpec | CopyPolicyHook | ShowrunnerGuardHook | ShowrunnerGuardPostHook
 
 
 @dataclass(frozen=True)
@@ -138,6 +145,7 @@ PRE_TOOL_USE = (
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
     CopyPolicyHook(),
+    SHOWRUNNER_GUARD,
 )
 POST_TOOL_USE = (
     HookSpec("post-tool-use-basedpyright.py", "Edit|MultiEdit|Write"),
@@ -145,6 +153,7 @@ POST_TOOL_USE = (
     HookSpec("post-tool-use-context-usage.py", None),
     HookSpec("post-tool-use-push-delivered.py", "PushNotification"),
     HookSpec("post-tool-use-sendmessage-miss.py", "SendMessage"),
+    SHOWRUNNER_GUARD_POST,
 )
 STOP = (
     HookSpec("compaction-marker-clear.py", None, 10),
@@ -189,6 +198,10 @@ HookOutput = TypedDict("HookOutput", {
 
 class HookDeadlineExpired(Exception):
     """The parent did not receive the hook result within its budget."""
+
+
+class InvalidHookOutput(ValueError):
+    """The output does not match the event's hook fields."""
 
 
 def _execute(path: Path) -> None:
@@ -316,6 +329,8 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
             else:
                 report = _read_hook_report(reader, deadline, pending)
         except HookDeadlineExpired:
+            if path.name == SHOWRUNNER_GUARD.filename:
+                return HookResult(path.name, 1, "", "The hook exceeded its deadline.")
             return HookResult(path.name, 0, "", "")
         finally:
             if not report:
@@ -323,9 +338,13 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
                     os.kill(pid, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
     if report:
-        code, stdout, stderr = cast(tuple[int, str, str], json.loads(report))
+        code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
+        if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+            raise ValueError("Invalid hook report.")
         return HookResult(path.name, code, stdout, stderr)
     code = os.waitstatus_to_exitcode(status)
+    if code == 0 and path.name == SHOWRUNNER_GUARD.filename:
+        return HookResult(path.name, 1, "", "The hook exited without a report.")
     return HookResult(path.name, 128 - code if code < 0 else code, "", "")
 
 
@@ -373,6 +392,18 @@ def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _read_hook_output(stdout: str, event: str) -> dict[str, object]:
+    loaded = cast(object, json.loads(stdout, parse_constant=_reject_json_constant))
+    if not isinstance(loaded, dict):
+        raise InvalidHookOutput()
+    document = _mapping(cast(HookOutput, cast(object, loaded)))
+    if not _valid_output(document, event):
+        raise InvalidHookOutput()
+    # Check that the JSON encoder accepts the values and depth.
+    _ = json.dumps(document, allow_nan=False)
+    return document
+
+
 def _merge_fields(documents: Sequence[dict[str, object]]) -> dict[str, object]:
     merged: dict[str, object] = {}
     for document in documents:
@@ -415,17 +446,9 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
         document: dict[str, object] = {}
         if result.exit_code == 0 and result.stdout.strip():
             try:
-                loaded = cast(object, json.loads(result.stdout, parse_constant=_reject_json_constant))
-                if not isinstance(loaded, dict):
-                    invalid = True
-                else:
-                    # Known JSON keys are described by HookOutput; the mapping also
-                    # retains extension keys whose first values must survive merging.
-                    document = _mapping(cast(HookOutput, cast(object, loaded)))
-                    invalid = not _valid_output(document, event)
-                    # Reject parser/encoder depth-limit disagreements per hook,
-                    # before they could prevent the other hooks' JSON rendering.
-                    _ = json.dumps(document, allow_nan=False)
+                document = _read_hook_output(result.stdout, event)
+            except InvalidHookOutput:
+                invalid = True
             except (ValueError, RecursionError):
                 invalid = True
                 debug.append(result.stdout.rstrip("\n"))
@@ -458,7 +481,39 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
     return DispatchResult(0, json.dumps(merged) if merged else "", "\n".join(debug))
 
 
-def _shared_dependencies(hooks: Sequence[HookSpec | CopyPolicyHook]) -> list[str]:
+def _showrunner_result(result: HookResult, payload: str) -> HookResult:
+    if result.exit_code == 2:
+        return result
+    if result.exit_code == 0:
+        if not result.stdout.strip():
+            return result
+        try:
+            document = _read_hook_output(result.stdout, "pre_tool_use")
+        except (ValueError, RecursionError):
+            pass
+        else:
+            output = _mapping(document.get("hookSpecificOutput"))
+            reason = output.get("permissionDecisionReason")
+            if output.get("permissionDecision") == "deny" and isinstance(reason, str) and reason.strip():
+                return result
+        detail = "The hook returned an invalid result."
+    else:
+        detail = result.stderr.strip() or f"Exit {result.exit_code}."
+
+    from scripts.hooks import showrunner_guard
+
+    decision = showrunner_guard.after_child_fault(payload, detail)
+    if isinstance(decision, showrunner_guard.Deny):
+        return HookResult(result.filename, 2, "", decision.reason)
+    if isinstance(decision, showrunner_guard.Unknown):
+        reason = " ".join(decision.reason.splitlines())
+        warning = f"{result.filename} hook error: {detail}"
+        return HookResult(result.filename, 0, json.dumps({"systemMessage": warning}),
+                          f"showrunner guard: unknown {decision.scope}: {reason}")
+    return HookResult(result.filename, 1, "", detail)
+
+
+def _shared_dependencies(hooks: Sequence[HookRegistration]) -> list[str]:
     filenames = {hook.filename for hook in hooks}
     modules: list[str] = []
     if CopyPolicyHook.filename in filenames:
@@ -498,17 +553,24 @@ def _freeze_parent_heap() -> Generator[None]:
             gc.unfreeze()
 
 
-def _run_hooks(event: str, hooks: Iterable[HookSpec | CopyPolicyHook], payload: str) -> DispatchResult:
+def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str) -> DispatchResult:
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
-            timeout = (lambda spec=spec: spec.timeout) if isinstance(spec, CopyPolicyHook) else spec.timeout
-            results.append(run_hook(HOOKS / spec.filename, payload, timeout))
+            timeout = spec.timeout if isinstance(spec, HookSpec) else lambda spec=spec: spec.timeout
+            if not isinstance(spec, ShowrunnerGuardHook):
+                results.append(run_hook(HOOKS / spec.filename, payload, timeout))
+                continue
+            try:
+                result = run_hook(HOOKS / spec.filename, payload, timeout)
+            except Exception as error:
+                result = HookResult(spec.filename, 1, "", f"{type(error).__name__}: {error}")
+            results.append(_showrunner_result(result, payload))
     return combine_results(event, results)
 
 
-def _approved_hooks(hooks: Sequence[HookSpec | CopyPolicyHook],
-                    control: socket.socket) -> Generator[HookSpec | CopyPolicyHook]:
+def _approved_hooks(hooks: Sequence[HookRegistration],
+                    control: socket.socket) -> Generator[HookRegistration]:
     control.setblocking(False)
     for spec in hooks:
         # The dispatcher sends no data after approval. EOF means it exited.
@@ -520,7 +582,7 @@ def _approved_hooks(hooks: Sequence[HookSpec | CopyPolicyHook],
             return
 
 
-def _preloaded_dispatch(event: str, hooks: Sequence[HookSpec | CopyPolicyHook],
+def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
                         payload: str, modules: Sequence[str]) -> DispatchResult:
     deadline = time.monotonic() + HOOK_SETUP_SECONDS
     parent, child = socket.socketpair()
@@ -576,6 +638,11 @@ def main() -> NoReturn:
         staff_start.record_hook_start(session, "claude")
     tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
     hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
+    if sys.platform == "darwin":
+        from scripts.hooks.showrunner_guard_writes import guard_applies_here
+
+        if not guard_applies_here():
+            hooks = [spec for spec in hooks if not isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook))]
     modules = _shared_dependencies(hooks)
     result = _preloaded_dispatch(event, hooks, payload, modules) if modules else _run_hooks(event, hooks, payload)
     if result.stdout:

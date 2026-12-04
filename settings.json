@@ -323,12 +323,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|NotebookEdit",
+        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3050
+            "timeout": 3060
           }
         ]
       },
