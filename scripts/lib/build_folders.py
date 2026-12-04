@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import fcntl
 import os
 import errno
+import pwd
 import re
 import shlex
 import signal
@@ -52,8 +53,10 @@ if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
-# gate.py gives each test module its own TMPDIR folder and names it in this variable.
+TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
+# The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
+GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -345,6 +348,14 @@ class GateSuiteFolder(UniqueBuildFolder):
     owner: _GateSuiteOwner = field(default_factory=_GateSuiteOwner.current, init=False)
 
 
+@final
+@dataclass(frozen=True)
+class TestRunFolder(UniqueBuildFolder):
+    """Allocate the private folder for a direct test run."""
+
+    prefix: str = field(default="r", init=False)
+
+
 @dataclass(frozen=True)
 class StableOwnerFolder:
     """The request holds the name, parent, and mode for an owner folder."""
@@ -584,12 +595,24 @@ class LiveBuildRootInTest(AssertionError):
     """A test fixture configuration gives the live build root."""
 
 
-@cache
 def _template_build_root() -> str:
-    """Return the build root that the repository configuration gives this host."""
+    """Read the repository build root for this host."""
     from scripts.lib import conf
 
     return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
+def live_build_root() -> Path:
+    """Use the parent run's live build root or resolve it from the repository configuration."""
+    if inherited := os.environ.get(TEST_LIVE_BUILD_ROOT_ENV):
+        return Path(inherited).resolve()
+    try:
+        configured = _template_build_root()
+    except Unusable as error:
+        raise LiveBuildRootInTest(f"Cannot determine the host build root for the test run: {error}") from error
+    if configured == "~" or configured.startswith("~/"):
+        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
+    return Path(configured).expanduser().resolve()
 
 
 @contextmanager
@@ -609,29 +632,36 @@ def active_test_run_folder() -> Path | None:
     if _test_run_folder is not None:
         return _test_run_folder
     inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
-    return Path(inherited).resolve() if inherited else None
+    return Path(inherited) if inherited else None
 
 
 def _private_test_folders(root: Path) -> list[Path]:
     """The folders in the root that only this test run uses: its run folder and its gate module folder."""
     run = active_test_run_folder()
-    module = os.environ.get(GATE_MODULE_FOLDER_ENV)
-    folders = [run, Path(module).resolve() if module else None]
+    module = os.environ.get(GATE_MODULE_TEMP_DIR)
+    folders = [run, Path(module) if module else None]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 
-def _refuse_live_root_in_test(root: Path, configured: str) -> None:
-    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
-    if "CONF_DIR" not in os.environ:
-        return
-    run = active_test_run_folder()
-    if run is None:
-        return
-    resolved = root.resolve()
-    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
-        return
-    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
-                              + "Give the fixture a private build root.")
+def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[], dict[int, str]]) -> bool:
+    try:
+        with build_folder_lock.open_folder_parent(folder, root, create=False) as directory:
+            lease = _read_folder_lease(folder, directory)
+            pid = lease.get("pid")
+            start = lease.get("process_start")
+            if not (lease.get("test_run") is True and lease.get("released") is False
+                    and type(pid) is int and isinstance(start, str) and bool(start)
+                    and stat.S_ISDIR(os.stat(folder.name, dir_fd=directory, follow_symlinks=False).st_mode)
+                    and running_starts().get(pid) == start):
+                return False
+            descriptor = build_folder_lock.open_lock(folder, directory, create=False)
+            try:
+                return (not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, build_folder_lock.NO_WAIT)
+                        and build_folder_lock.lock_current(folder, directory, descriptor))
+            finally:
+                os.close(descriptor)
+    except (OSError, ValueError):
+        return False
 
 
 @contextmanager
@@ -891,7 +921,8 @@ def _fixed_placement_scratch_paths() -> list[Path]:
     return paths
 
 
-def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_checkout: bool = False) -> Path:
+def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_checkout: bool = False,
+                            checked_root: Path | Literal["check-all-ancestors"] = "check-all-ancestors") -> Path:
     """Check the placement before fixed checkouts can use the root."""
     from scripts.lib import session_folder
 
@@ -899,6 +930,11 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
         raise InvalidFixedBuildRoot(f"{root}: the fixed build root must be absolute")
     try:
         canonical = root.resolve()
+        run = active_test_run_folder() if "CONF_DIR" in os.environ else None
+        private_root = run / "build" if run is not None else None
+        if (private_root is not None and (root != canonical or (root != private_root
+                and (checked_root != private_root or not root.is_relative_to(private_root))))):
+            private_root = None
         cwd = os.getcwd()
         cargo_home = os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo")
         for key, output in cargo_target_config.cargo_folder_settings([], cwd, os.environ).items():
@@ -907,13 +943,15 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                           if key == "build-dir" else (output.base / output.value).resolve())
             except cargo_target_config.NoCargoManifest:
                 continue
-            if _fixed_path_is_within(canonical, target):
+            if (_fixed_path_is_within(canonical, target)
+                    and not (private_root is not None and _fixed_path_is_within(private_root.parent, target))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({target})")
         for ancestor in (canonical, *canonical.parents):
-            if (_fixed_path_is_within(ancestor, ancestor.parent / "target")
-                    or _entry_exists(ancestor / ".rustc_info.json")):
+            check_ancestor = private_root is None or ancestor.is_relative_to(private_root)
+            if check_ancestor and (_fixed_path_is_within(ancestor, ancestor.parent / "target")
+                                   or _entry_exists(ancestor / ".rustc_info.json")):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({ancestor})")
-            if (_entry_exists(ancestor / ".git")
+            if (check_ancestor and _entry_exists(ancestor / ".git")
                     and not (allow_managed_checkout and ancestor == canonical
                              and _fixed_checkout_can_use_allocator(canonical))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Git checkout ({ancestor})")
@@ -930,7 +968,8 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                     value.replace("${TMPDIR}", str(inherited_temporary_parent())))))
         for location in (*_fixed_placement_scratch_paths(), *configured_roots):
             scratch = location.expanduser().resolve()
-            if _fixed_path_is_within(canonical, scratch):
+            if (_fixed_path_is_within(canonical, scratch)
+                    and not (private_root is not None and _fixed_path_is_within(private_root.parent, scratch))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a scratch root ({scratch})")
         for location in configured_roots:
             scratch = location.expanduser().resolve()
@@ -941,36 +980,43 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
     return canonical
 
 
-def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
-    """Return the build root and its configured text; a root that use_build_root selected has no text."""
+def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
+    """Read the build root before test isolation."""
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return root, None
+            return root
         settings = _settings()
-    configured = settings.text("roots.build")
-    return Path(configured).expanduser(), configured
+    return Path(settings.text("roots.build")).expanduser()
+
+
+def _build_root_for_run(configured_root: Path) -> Path:
+    """Use the private build root when the test configuration resolves to the live root."""
+    if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
+            and configured_root.resolve() == (live := live_build_root())):
+        private = run / "build"
+        resolved = private.resolve()
+        if resolved == live or not path_within(resolved, run):
+            raise LiveBuildRootInTest(f"{private}: cannot use {resolved} as the private build root")
+        return private
+    return configured_root
 
 
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
                form: PerUnitBuildFolders | FixedRepositoryBuildFolders = _PER_UNIT_BUILD_FOLDERS) -> Path:
     """Read the build root. Check placement for the fixed layout."""
     if isinstance(form, PerUnitBuildFolders):
-        root, configured = _configured_build_root(settings)
-        if configured is not None:
-            _refuse_live_root_in_test(root, configured)
-        return root
+        return _build_root_for_run(_configured_build_root(settings))
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return _check_fixed_build_root(root, _settings())
+            return _check_fixed_build_root(_build_root_for_run(root), _settings())
         settings = _settings()
     try:
         configured = settings.text("roots.build", recover_invalid=False)
     except (RuntimeError, Unusable) as error:
         raise InvalidFixedBuildRoot(f"roots.build: {error}") from error
-    root = Path(configured).expanduser()
-    _refuse_live_root_in_test(root, configured)
+    root = _build_root_for_run(Path(configured).expanduser())
     return _check_fixed_build_root(root, settings)
 
 
@@ -996,22 +1042,32 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
             raise InvalidFolderForm(f"{key}: unknown build folder form {value!r}")
 
 
-def _root_for_paths(*paths: Path) -> Path:
-    """Return the resolved build root to test whether the paths are in it.
+def _guard_live_root_in_test() -> bool:
+    return "CONF_DIR" in os.environ and (bool(os.environ.get(TEST_LIVE_BUILD_ROOT_ENV))
+                                        or active_test_run_folder() is not None)
 
-    A path outside the root does not use the root, so only a path in the root gets the fixture check.
-    A test socket folder under roots.system is outside the root (List 431 base red on natedev).
-    A path in the test run folder or the gate module folder is private to the test. On natedev both
-    folders, and the TMPDIR in them, are under /build, so such a path gets no check either.
-    """
-    root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
-    resolved = root.resolve()
-    private = _private_test_folders(resolved)
-    if configured is not None and any((_claim_locations(path, resolved) or path.resolve() == resolved)
-                                      and not any(path.resolve().is_relative_to(folder) for folder in private)
-                                      for path in paths):
-        _refuse_live_root_in_test(root, configured)
-    return resolved
+
+def _root_for_paths(*paths: Path) -> Path:
+    """Check the paths against the live root and return the effective root for claims."""
+    if _guard_live_root_in_test():
+        live = live_build_root()
+        private = _private_test_folders(live)
+        # Read the live ancestry once per check. A process can lose an ancestor between calls.
+        running_starts = cache(process_start.running_ancestor_starts)
+
+        @cache
+        def owns_folder(folder: Path) -> bool:
+            return _owns_test_run_folder(folder, live, running_starts)
+
+        for path in paths:
+            resolved = path.resolve()
+            if ((Path(os.path.abspath(path)).is_relative_to(live) or resolved.is_relative_to(live))
+                    and not any(resolved.is_relative_to(folder) for folder in private)
+                    and not any(owns_folder(folder) for folder in (resolved, *resolved.parents)
+                                if folder != live and folder.is_relative_to(live))):
+                raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
+                                          + "Give the fixture a private build root.")
+    return _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT)).resolve()
 
 
 def repo_word(repository: Path) -> str:
@@ -1829,9 +1885,20 @@ def _linux_mount_points() -> tuple[Path, ...]:
 
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
+    return _may_remove_build_path(path, owner_finished=False)
+
+
+def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
     physical = path.resolve()
+    if _guard_live_root_in_test() and path_within(live_build_root(), physical):
+        return False
     root = _root_for_paths(physical)
-    if (path_within(root, physical) or physical == Path("/build")
+    if path_within(root, physical):
+        # The run owner can remove its run folder after the lease ends.
+        if not (owner_finished and physical == active_test_run_folder() and root == physical / "build"
+                and root != _configured_build_root(UseConfiguredValue.CURRENT).resolve()):
+            return False
+    if (physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
     if physical.parent in (root, Path("/build")):
@@ -1840,6 +1907,13 @@ def may_remove_build_path(path: Path) -> bool:
         except FileNotFoundError:
             return False
     return True
+
+
+def _may_remove_after_release(path: Path, *, owner_finished: bool) -> bool:
+    """Use the owner exception only when the marked run ends."""
+    if owner_finished and "CONF_DIR" in os.environ and path.resolve() == active_test_run_folder():
+        return _may_remove_build_path(path, owner_finished=True)
+    return may_remove_build_path(path)
 
 
 def may_remove_folder_tree(*paths: Path) -> bool:
@@ -2032,12 +2106,16 @@ class FixedFolderRemovalRules:
     lock_timing: build_folder_lock.ProbeTiming
 
     @classmethod
-    def read(cls) -> FixedFolderRemovalRules:
+    def read(
+        cls, *, effective_root: Path | Literal["resolve-effective-root"] = "resolve-effective-root",
+    ) -> FixedFolderRemovalRules:
+        """Read the rules and verify the root with an open directory."""
         settings = _settings()
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
-        # The scan only identifies the root; the fixture root check runs where a path is claimed or removed.
-        build = _build_root_path(_configured_build_root(UseConfiguredValue.CURRENT)[0])
+        if not isinstance(effective_root, Path):
+            effective_root = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT))
+        build = _build_root_path(effective_root)
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:
@@ -2959,7 +3037,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
                 yield UnreadableNumberedCopySource(path, "numbered copy has no source record")
 
 
-def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released: bool = False,
+def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, request: _AllocationRequest,
+                 released: bool = False,
                  ready: bool = True, copy_fields: Iterable[tuple[str, object]] = (),
                  registration: FixedCheckoutRegistrationState = _FIXED_CHECKOUT_NOT_REGISTERED) -> None:
     now = datetime.now(timezone.utc).isoformat()
@@ -2969,6 +3048,13 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
     if spec.kind == "fixed-repository":
         record.update(machine=spec.machine, repository=spec.repository)
         _set_fixed_lease_registration(record, registration)
+    if isinstance(request, TestRunFolder):
+        record.update(test_run=True, released=False)
+        pid = spec.owner_pid or os.getpid()
+        started = (process_start.proc_table_start(pid, Path("/proc")) if os.uname().sysname == "Linux"
+                   else process_start.process_start(pid))
+        if isinstance(started, process_start.Started):
+            record["process_start"] = started.start
     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
         if released:
             record = _read_folder_lease(path, directory)
@@ -3205,7 +3291,7 @@ def _create_build_folder(request: _AllocationRequest,
                                                      str(spec.copy_checkout.source)) from error
                     new_folder = existing is None
                     if spec.kind != "copy":
-                        _write_lease(path, directory, allocation, registration=registration)
+                        _write_lease(path, directory, allocation, request=original, registration=registration)
                     if existing is None:
                         mode = original.mode if isinstance(original, StableOwnerFolder) else 0o777 if stable and spec.kind != "main" else 0o700
                         try:
@@ -3254,7 +3340,7 @@ def _create_build_folder(request: _AllocationRequest,
                     if spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout):
                         if not checkout_ready:
                             _copy_creation_fields(path, allocated, spec.copy_checkout.source, copy_fields)
-                        _write_lease(path, directory, allocation, ready=False, copy_fields=copy_fields.items())
+                        _write_lease(path, directory, allocation, request=original, ready=False, copy_fields=copy_fields.items())
                     if (spec.kind == "copy" and isinstance(spec.copy_checkout, CopyCheckout)
                             and (new_folder or not checkout_ready)):
                         _ = subprocess.run(["git", "-C", str(spec.copy_checkout.source), "worktree", "add", "--detach",
@@ -3275,8 +3361,10 @@ def _create_build_folder(request: _AllocationRequest,
                     os.set_inheritable(descriptor, True)
                     _register_build_lock(descriptor, path)
                     if isinstance(request, _TemporaryFolderRequest):
+                        test_run_owner = os.getpid() if isinstance(original, TestRunFolder) else "not-test-run"
                         _ = request.cleanup.callback(_finish_temporary, path, directory, allocated,
                                                      descriptor=descriptor, temporary=not stable,
+                                                     test_run_owner=test_run_owner,
                                                      keep_on_exit=request.keep_on_exit)
                     return path
                 except BaseException:
@@ -3474,7 +3562,7 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                    wait: bool = True, repair_access: bool = False,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                    before_stage: RemovalTreeAction | None = None,
-                   review_temporary: bool = False) -> FolderRemovalResult:
+                   review_temporary: bool = False, owner_finished: bool = False) -> FolderRemovalResult:
     """Rename the checked tree, check for new leases, and delete it."""
     import secrets
 
@@ -3500,7 +3588,7 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
             return _removal_lease_refusal(refusal)
         if not os.path.samestat(current, allocated):
             return FolderRemovalResult.CLEANUP_KEPT
-        if not stat.S_ISDIR(current.st_mode) or not may_remove_build_path(path):
+        if not stat.S_ISDIR(current.st_mode) or not _may_remove_after_release(path, owner_finished=owner_finished):
             return FolderRemovalResult.PROTECTED
         stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True)
         if not isinstance(stage, HeldFolderRemovalLease):
@@ -4076,7 +4164,7 @@ def check_fixed_repository_placement(
     root = build_root(settings=settings, form=form)
     repository = _form_name(repo)
     parent = root / repository
-    if _check_fixed_build_root(parent, settings) != parent:
+    if _check_fixed_build_root(parent, settings, checked_root=root) != parent:
         raise InvalidFixedBuildRoot(f"{parent}: the fixed checkout parent must not be a symbolic link")
     if _CI_ADMISSION_DIRECTORY.match(machine) or machine == "typecheck-venv":
         raise InvalidFixedBuildRoot(f"{parent / machine}: the fixed checkout cannot use a scratch directory name")
@@ -4087,7 +4175,7 @@ def check_fixed_repository_placement(
         except FileNotFoundError:
             registration = FixedCheckoutNotRegistered()
         _check_unregistered_fixed_checkout(checkout, checkout_source, registration)
-    if _check_fixed_build_root(checkout, settings, allow_managed_checkout=True) != checkout:
+    if _check_fixed_build_root(checkout, settings, allow_managed_checkout=True, checked_root=root) != checkout:
         raise InvalidFixedBuildRoot(f"{checkout}: the fixed checkout must not be a symbolic link")
     return checkout
 
@@ -4372,7 +4460,7 @@ def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
                 if spec.kind == "copy" and not _copy_is_kept(path, directory):
                     with suppress(FileNotFoundError):
                         os.unlink(copy_keep_file(path).name, dir_fd=directory)
-                _write_lease(path, directory, spec, released=True)
+                _write_lease(path, directory, spec, request=spec, released=True)
         finally:
             _release_build_folder(path)
 
@@ -4408,7 +4496,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
                          transient_lock: bool = False,
                          before_stage: RemovalTreeAction | None = None,
                          owner_finished: bool = False, detailed_refusal: bool = False) -> FolderRemovalResult:
-    if not may_remove_build_path(path):
+    if not _may_remove_after_release(path, owner_finished=owner_finished):
         return FolderRemovalResult.PROTECTED
     for _attempt in range(2):
         with ExitStack() as parents:
@@ -4457,7 +4545,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | No
             try:
                 result = _remove_folder(path, directory, allocated, wait=wait, repair_access=repair_access,
                                         child_locks=child_locks, delete=delete, before_stage=before_stage,
-                                        review_temporary=review_temporary)
+                                        review_temporary=review_temporary, owner_finished=owner_finished)
                 if result is not FolderRemovalResult.REMOVED:
                     return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
             except TemporaryFolderReview:
@@ -4969,10 +5057,15 @@ class _ScratchBorrowerCheck(Protocol):
 
 def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
                       descriptor: int, temporary: bool,
+                      test_run_owner: int | Literal["not-test-run"],
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove") -> None:
     if _locks.get(descriptor) != path:
         return
-    _release_build_folder(path, descriptor=descriptor)
+    try:
+        if test_run_owner == os.getpid():
+            _publish_lease(path, directory, {**_read_folder_lease(path, directory), "released": True})
+    finally:
+        _release_build_folder(path, descriptor=descriptor)
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:

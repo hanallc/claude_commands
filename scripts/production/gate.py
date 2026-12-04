@@ -133,7 +133,6 @@ if TYPE_CHECKING:
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
-GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
 # The largest measured module was 0.52 GiB; this includes the 1.2 growth margin.
 UNRECORDED_MODULE_RESERVATION_MIB = 640
 # A module still running this long is killed and the run is red: a hung module holds every gate
@@ -1644,15 +1643,16 @@ raise SystemExit(99)
     owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
     # A module can run gate code, so it gets none of the caller's gate targets or placement.
     inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
-    return {**inherited, **owner, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+    roots = private_roots(root)
+    return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,
             "STAFF_FILE": str(root / "staff.json"),
-            GATE_MODULE_TEMP_DIR: str(root),
+            build_folders.GATE_MODULE_TEMP_DIR: roots[build_folders.TEST_RUN_FOLDER_ENV],
             "HERDR_PANE_RECORD_DIR": str(root / "herdr-panes"),
             "BUILDLOG_DIR": str(buildlog),
-            **private_roots(root),
+            **roots,
             "TEST_TIMES_OUT": str(root / "test-times.json"),
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(root / "live-memory-reads.jsonl"),
             "PATH": str(tools) + os.pathsep + environment.get("PATH", os.defpath)}
@@ -2611,10 +2611,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if (time_limit_report and isinstance(time_limit, gate_record.GateTimeLimit)
                                 and isinstance(time_limit.history_factor, float)
                                 and not isinstance(suite_location, GateBoxParent)):
-                            from scripts.lib import limit_stops
-
-                            limit_stops.record(limit_stops.ConfigLimit("gate", "gate_time_limit_factor"),
-                                               time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
+                            _record_gate_time_stop(time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
                         for request in pending:
                             result = GateJobResult(request.suite, request.module, 124, 0,
@@ -5341,12 +5338,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+_gate_stop_records: ContextVar[ExitStack | Literal["write now"]] = ContextVar("gate_stop_records", default="write now")
+
+
+def _record_gate_time_stop(factor: float, work: str) -> None:
+    from scripts.lib import limit_stops
+
+    limit = limit_stops.ConfigLimit("gate", "gate_time_limit_factor")
+    records = _gate_stop_records.get()
+    if isinstance(records, ExitStack):
+        _ = records.callback(limit_stops.record, limit, factor, work)
+    else:
+        limit_stops.record(limit, factor, work)
+
+
+@contextmanager
+def _affected_gate_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
+    caller_state = os.environ.get("XDG_STATE_HOME")
+    with ExitStack() as records, test_run_folder(parent) as folder:
+        if caller_state is None:
+            _ = os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = caller_state
+        # Write after the test folder restores the caller's run marker.
+        token = _gate_stop_records.set(records)
+        try:
+            yield folder
+        finally:
+            _gate_stop_records.reset(token)
+
+
 def run_gate_command(args: GateArguments, target: GateTarget) -> int:
     if args.affected or args.tests_only:
         source = Path(args.repo).expanduser().resolve()
         check_named_modules(source, args.modules)
         mode = SuiteMode.TARGETED if args.affected else SuiteMode.GATE
-        outer_run = test_run_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
+        outer_run = _affected_gate_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
         with gate_cleanup_scope(outer_run) as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
             return run_tests_only(args, mode, assigned)

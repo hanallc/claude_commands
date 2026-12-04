@@ -42,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders, waiting_rows
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
@@ -362,6 +363,59 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SHOWRUNNER_STATE_DIR"], str(root / "showrunner-state"))
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
+
+    def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            for index, outer in enumerate(({}, {testing_folders.RUN_FOLDER_ENV: str(parent / "outer")})):
+                with self.subTest(outer=outer):
+                    module = parent / f"module-{index}"
+                    module.mkdir()
+                    environment = gate.test_module_environment(
+                        module, {"XDG_STATE_HOME": str(parent / "caller-state"), **outer})
+                    # The runner consumes the module lease before loading tests.
+                    del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                    self.assertEqual(environment[build_folders.GATE_MODULE_TEMP_DIR], str(module))
+                    self.assertEqual(environment.get(testing_folders.RUN_FOLDER_ENV), str(module))
+                    self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
+
+            with self.subTest(module="replaced with a link"):
+                live = parent / "live"
+                module = live / "module"
+                peer = live / "peer"
+                module.mkdir(parents=True)
+                peer.mkdir()
+                alias = parent / "alias"
+                alias.symlink_to(live, target_is_directory=True)
+                configuration = parent / "config"
+                write_private_build_roots(configuration / "build_folders.conf", parent / "fixture-build", host_name())
+                with mock.patch.dict(os.environ, {build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+                    environment = gate.test_module_environment(alias / module.name,
+                                                               {**os.environ, "CONF_DIR": str(configuration)})
+                del environment[build_folders.GATE_MODULE_FOLDER_ENV]
+                markers = (build_folders.GATE_MODULE_TEMP_DIR, testing_folders.RUN_FOLDER_ENV)
+                probe = """from pathlib import Path
+import sys
+from scripts.lib import build_folders
+with build_folders.build_folder_use(Path(sys.argv[1])):
+    print("module access")
+"""
+                command = [sys.executable, "-S", "-c", probe, str(alias / module.name)]
+                for marker in markers:
+                    self.assertEqual(environment[marker], str(module))
+                result = subprocess.run(command, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "module access\n")
+                _ = module.rename(live / "former")
+                module.symlink_to(peer, target_is_directory=True)
+                for marker in markers:
+                    with self.subTest(marker=marker):
+                        child = {name: value for name, value in environment.items() if name not in markers or name == marker}
+                        refused = subprocess.run(command, env=child, capture_output=True, text=True,
+                                                 timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                        self.assertIn("LiveBuildRootInTest", refused.stderr)
 
     def test_gate_child_does_not_inherit_placement_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1521,7 +1575,7 @@ gate.run_gate_suites = fail_suites
         existing.mkdir(parents=True)
         for inherited in (temporary / "missing-module", existing, self.root):
             with (self.subTest(inherited=inherited),
-                  mock.patch.dict(self.environment, {gate.GATE_MODULE_TEMP_DIR: str(inherited)}),
+                  mock.patch.dict(self.environment, {build_folders.GATE_MODULE_TEMP_DIR: str(inherited)}),
                   mock.patch.object(gate, "gate_temporary", wraps=gate.gate_temporary) as allocate):
                 self.clear_gate_events()
                 result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
@@ -1542,6 +1596,7 @@ gate.run_gate_suites = fail_suites
         inherited_run.mkdir(parents=True)
         deep_tmpdir = gate_root / "gate-invocation-abcdefghijklmnopqrstuvwxyz"
         deep_tmpdir.mkdir()
+        caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
             for inherited in (gate_root, inherited_run, deep_tmpdir):
                 with self.subTest(mode=flag, inherited=inherited):
@@ -1549,10 +1604,12 @@ gate.run_gate_suites = fail_suites
                     job_folders: list[Path] = []
 
                     def prepare_module(root: Path, environment: dict[str, str]) -> dict[str, str]:
+                        self.assertEqual(environment["XDG_STATE_HOME"], caller_state)
                         job_folders.append(root)
                         return prepare(root, environment)
 
-                    environment = {"TMPDIR": str(inherited), "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+                    environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
+                                   "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
                           mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
