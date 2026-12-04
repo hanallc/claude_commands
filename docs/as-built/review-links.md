@@ -3871,9 +3871,11 @@ Each change row shows its number and title, On main, ETA and Verdict.
 A change always has its merged commit, so On main reads **on main** or **not yet** and ETA shows —.
 The Verdict column has three icon buttons with labels that show on hover and focus.
 Unselected icons are grey. The selected icon uses green for **Works**, red for **Does not work**, or blue for **Showrunner checks**.
+An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.
 The thumbs-down button saves the words from the item box. An empty box saves a verdict without words.
-The item box clears when the page confirms the save. It keeps any words typed after the send starts.
+The first reply or a late receipt clears the submitted words if the item box still has them.
+The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
 **Showrunner checks** opens the change card and puts the cursor in its comment box.
 The user can also open the Review card from the change title.
 The card shows the change age and an amber **Open** badge.

@@ -2114,7 +2114,7 @@ def change_verdict_cell(state: review_items.ReviewState, verdict: str, actions: 
         command = ('data-change-open="validate"' if action == 'validate' else f'data-change-verdict="{action}"')
         pending = ' class="change-check-pending"' if action == selected == 'validate' else ''
         route = fault_route if action == 'not works' else ''
-        disabled = ' disabled' if action not in actions else ''
+        disabled = ' aria-disabled="true"' if action not in actions else ''
         buttons.append(f'<span class="change-verdict-choice"><button type="button" {command}{pending}{route}{disabled}'
                        + f' id="change-{identity}-{icon}" aria-label="{label}"'
                        + f' aria-pressed="{str(selected == action).lower()}">{change_verdict_icon(icon)}</button>'
@@ -4939,8 +4939,9 @@ color:var(--accent)}
 .change-verdicts button{display:grid;place-items:center;width:30px;min-height:28px;margin:0;padding:0;
  border:1px solid transparent;border-radius:5px;background:none;color:var(--ink-3);cursor:pointer}
 .change-verdicts button svg{width:18px;height:18px}
-.change-verdicts button:hover:enabled,.change-verdicts button:focus-visible{border-color:var(--line);background:var(--hover)}
-.change-verdicts button:disabled{cursor:default}
+.change-verdicts button:hover:not([aria-disabled=true],:disabled),.change-verdicts button:focus-visible{
+ border-color:var(--line);background:var(--hover)}
+.change-verdicts button:is([aria-disabled=true],:disabled){cursor:default}
 .change-verdicts [aria-pressed=true][data-change-verdict=works]{color:light-dark(#067847,#34bd91)}
 .change-verdicts [aria-pressed=true][data-change-verdict="not works"]{color:light-dark(#b5222b,#ff747b)}
 .change-verdicts [aria-pressed=true][data-change-open=validate]{color:var(--accent)}
@@ -6664,7 +6665,7 @@ function bindLinkedChange(card,view){
  details.addEventListener('toggle',()=>void load());
  const notice=card.querySelector('[data-change-notice]');
  const showNotice=text=>showActionFailure(notice,text);
- const quick=card.querySelectorAll('[data-change-verdict]:enabled');
+ const quick=card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])');
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
@@ -6684,13 +6685,13 @@ function bindLinkedChange(card,view){
   };
   await saveReviewAction(data,{
    url:reviewPagePath,form,hold,button,saveOnly:!button,
+   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
    sending:()=>{
     card.dataset.changeSaving='true';
     setCardSubmitting(form,true);quick.forEach(control=>control.disabled=true);
    },
    confirmedSave:result=>{
     refresh=true;
-    itemWords?.clear();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -6714,7 +6715,7 @@ function bindLinkedChange(card,view){
    : reviewActionData(form,action);
   void send(form,data,action==='not works' ? button : undefined,button);
  });
- card.querySelector('[data-change-open="validate"]:enabled')?.addEventListener('click',async()=>{
+ card.querySelector('[data-change-open="validate"]:not([aria-disabled=true])')?.addEventListener('click',async()=>{
   details.open=true;
   await load();
   const form=slot.querySelector('[data-review-form]');

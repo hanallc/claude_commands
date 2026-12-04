@@ -3859,16 +3859,67 @@ window.fetch=()=>new Promise(resolve=>{
  check(itemWords().value==='','An empty item box stays empty.');
  check(button(2,'not works').form.elements.feedback.value==='This draft belongs to the review card.',
        'The review card keeps its draft.');
+ const edit=(field,words)=>{
+  field.value=words;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const fetchPage=window.fetch.bind(window);
+ for(const [number,sent,newer] of [[3,'The first label overlaps.',''],
+                                  [4,'The second label overlaps.','The zoom also matters.']]){
+  await openChange(number);
+  const changeDraft=()=>button(number,'not works').form.elements.feedback;
+  const previousDraft=changeDraft();
+  edit(changeDraft(),'Keep the words in the change card.');
+  edit(itemWords(),sent);
+  let releaseReceipt,receiveReceipt;
+  const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
+  const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  window.fetch=async(url,options)=>{
+   const response=await fetchPage(url,options);
+   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
+    receiveReceipt(await response.clone().json());
+    await delayReceipt;
+   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
+            (await response.clone().json()).words_saved===true){
+    return Response.json(null);
+   }
+   return response;
+  };
+  try{
+   thumb(number,'not works').click();
+   await ready(()=>change(number).querySelector('[data-change-notice]').textContent.includes('not known'),
+               'the unconfirmed verdict');
+   check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
+   if(newer) edit(itemWords(),newer);
+   const receipt=await receiptReady;
+   check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+  }finally{
+   releaseReceipt();
+   window.fetch=fetchPage;
+  }
+  await paint();
+  await refreshList();
+  await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
+  await openChange(number);
+  check(changeDraft()!==previousDraft,'The saved verdict refreshes the change card.');
+  check(itemWords().value===newer,'The late receipt clears only the sent item words for C'+number+'.');
+  check(changeDraft().value==='Keep the words in the change card.','The late receipt preserves the change draft for C'+number+'.');
+ }
 """)
             self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
                               for row in ('C1', 'C2')], ['not works: The window closes too soon.', 'not works'])
             fault, = [delivery for delivery in deliveries if 'The window closes too soon.' in delivery.message]
             self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C3', 'C4')],
+                             ['not works: The first label overlaps.', 'not works: The second label overlaps.'])
             self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
         with self.studio_linked_changes_fixture() as (_item, page, status, deliveries):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C3', 'The change is obsolete.', NOW,
+                                                       page.production))
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const icon=(number,label)=>change(number).querySelector('button[aria-label="'+label+'"]');
@@ -3884,6 +3935,25 @@ window.fetch=()=>new Promise(resolve=>{
  press(2,'validate','Check the recipient hint.');
  await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
  check(heading()==='Changes · 1 of 5 closed','Only Works counts as closed.');
+ const details=change(2).querySelector('details');
+ if(details.open) details.querySelector('summary').click();
+ const fetchPage=window.fetch.bind(window),posts=[];
+ window.fetch=(url,options)=>{
+  if(url===reviewPagePath && options?.method==='POST') posts.push(options.body.get('outcome'));
+  return fetchPage(url,options);
+ };
+ try{
+  for(const [number,label] of [[2,'Showrunner checks'],[3,'Works'],[3,'Does not work']]){
+   const control=icon(number,label);
+   check(control.getAttribute('aria-disabled')==='true',label+' announces that it is unavailable.');
+   control.focus();
+   check(document.activeElement===control && getComputedStyle(control.nextElementSibling).display!=='none',
+         'Keyboard focus shows the '+label+' tooltip.');
+   control.click();
+  }
+  await paint();
+  check(!details.open && !posts.length,'Unavailable icons open no card and send no verdict.');
+ }finally{window.fetch=fetchPage;}
 """)
             self.assertTrue(status.slots(page, 'C2').validation_requested)
             check, = [delivery for delivery in deliveries if 'Check the recipient hint.' in delivery.message]
