@@ -1,5 +1,6 @@
 """Check the Builds page Save against the live configuration."""
 
+import re
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,41 @@ from scripts.review_links import console_tune
 
 
 class BuildLimitSaveTests(unittest.TestCase):
+    def test_hana_gpu_base_settings_save_with_gpu_test_children(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        configuration = directory / "build_targets.conf"
+        _ = configuration.write_text(
+            "lanes.hana-gpu.hana=4\nlanes.hana-gpu.hana.gpu_tests=2\n"
+            + "# range: 0.01..10\ncap.hana-gpu.hana=0.25\n"
+            + "# range: 0.01..10\ncap.hana-gpu.hana.gpu_tests=0.50\n", encoding="utf-8")
+        _ = (directory / "machines.conf").write_text("aliases=natedev\n", encoding="utf-8")
+        with mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                            "XDG_STATE_HOME": str(directory / "state")}):
+            for key, value, child, next_value in (
+                ("lanes.hana-gpu.hana", "5", "2", "6"),
+                ("cap.hana-gpu.hana", "0.30", "0.50", "0.35"),
+            ):
+                with self.subTest(key=key):
+                    saved = live_settings.stage_save(live_settings.WaitingChange("build_targets", key, value, "Save."))
+                    self.assertIsInstance(saved, live_settings.StagedSave)
+                    settings = conf.settings(configuration.read_text(encoding="utf-8"))
+                    self.assertEqual(settings[key].value, value)
+                    self.assertEqual(settings[f"{key}.gpu_tests"].value, child)
+
+                    with configuration.open("a", encoding="utf-8") as file:
+                        _ = file.write(f"{key}.natedev={child}\n")
+                    before = configuration.read_bytes()
+                    with self.assertRaisesRegex(conf.Unusable, rf"has host override {re.escape(key)}\.natedev"):
+                        _ = live_settings.stage_save(
+                            live_settings.WaitingChange("build_targets", key, next_value, "Save."))
+                    self.assertEqual(configuration.read_bytes(), before)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                self.assertEqual([(change.key, change.value) for change in journal.changes],
+                                 [("lanes.hana-gpu.hana", "5"), ("cap.hana-gpu.hana", "0.30")])
+
     def test_saves_hana_and_its_gpu_limits_to_their_own_lanes(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = fixture_git_environment(directory)
@@ -25,6 +61,7 @@ class BuildLimitSaveTests(unittest.TestCase):
         configuration = directory / "build_targets.conf"
         _ = configuration.write_text(
             f"{hana_key}=1\n{local_key}=2\n{aws_key}=4\n", encoding="utf-8")
+        _ = (directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         legacy = directory / "build_admission.conf"
         _ = legacy.write_text("# whole: 1..\ngpu_test_slots=7\n", encoding="utf-8")
         with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),

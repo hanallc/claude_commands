@@ -168,7 +168,7 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     for machine, rows in cells.items():
         for name, key in rows:
             entry = entries.get(key)
-            if entry is None or conf.host_override(config.source, entries, key) is not None:
+            if entry is None or conf.host_override(entries, key) is not None:
                 continue
             live = config.origin(key, editable_lane_count)
             if not isinstance(live, conf.UsableLiveValue):

@@ -88,7 +88,7 @@ def affects_guest_config(key: str, configuration: Path) -> bool:
     stem = configuration.stem
     if stem == 'build_targets' and key == 'enabled.hana-aws':
         return True
-    if stem == 'hana_aws' and key == HANA_TARGET_ALIAS_KEY:
+    if stem == 'hana_aws' and key in (HANA_TARGET_ALIAS_KEY, 'enabled'):
         return True
     keys = IMAGE_SETTINGS.get(stem, ())
     if not any(key == base or key.startswith(base + '.') for base in keys):

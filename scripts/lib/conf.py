@@ -792,21 +792,14 @@ def full_model_color_key(file: str | Path, key: str) -> bool:
     ) is not None
 
 
-def host_override(file: str | Path, settings: dict[str, Setting], key: str) -> str | None:
-    """Find an override. Require a known host suffix for full model color keys."""
+def host_override(settings: dict[str, Setting], key: str) -> str | None:
+    """Find a child key whose suffix names a known host."""
     prefix = f"{key}."
     candidates = [candidate for candidate in settings if candidate.startswith(prefix)]
-    is_build_targets = file.name == "build_targets.conf" if isinstance(file, Path) else file == "build_targets"
-    if is_build_targets and key == "lanes.natedev.hana":
-        gpu_key = f"{prefix}gpu_tests"
-        candidates = [candidate for candidate in candidates
-                      if candidate != gpu_key and not candidate.startswith(f"{gpu_key}.")]
     if not candidates:
         return None
-    if not full_model_color_key(file, key):
-        return candidates[0]
     names = known_host_names()
-    return next((candidate for candidate in candidates if host_suffix(candidate, names) == candidate[len(prefix):]), None)
+    return next((candidate for candidate in candidates if candidate[len(prefix):].casefold() in names), None)
 
 
 def editable_line(file: str | Path, key: str) -> tuple[int, str]:
@@ -818,7 +811,7 @@ def editable_line(file: str | Path, key: str) -> tuple[int, str]:
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
-        if (candidate := host_override(source, settings, key)) is not None:
+        if (candidate := host_override(settings, key)) is not None:
             raise ValueError(
                 f"{key} at line {setting.line + 1} has host override "
                 + f"{candidate} at line {settings[candidate].line + 1}"

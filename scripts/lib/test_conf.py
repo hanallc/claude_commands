@@ -1040,6 +1040,7 @@ conf_reads.record('disabled')
                 _ = conf.editable_line("example", "other")
 
     def test_editable_line_refuses_host_overrides_and_names_both_source_lines(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         self.write("# whole: 1..\ncount=3\n# whole: 1..\ncount.remote=4\n")
         before = self.path.read_bytes()
         with mock.patch("socket.gethostname", return_value="local"):
@@ -1051,6 +1052,7 @@ conf_reads.record('disabled')
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_editable_line_refuses_overrides_for_keys_outside_model_colors(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         for stem, key in (("example", "model.provider"), ("example", "model.gpt-6.2-sol"),
                           ("statusline", "model.provider")):
             with self.subTest(stem=stem, key=key):
@@ -1063,6 +1065,7 @@ conf_reads.record('disabled')
                         _ = conf.editable_line(stem, key)
 
     def test_editable_hana_lanes_keep_their_own_host_override_checks(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         source = self.directory / "build_targets.conf"
         key = "lanes.natedev.hana"
         gpu_key = f"{key}.gpu_tests"
