@@ -1585,6 +1585,26 @@ class PendingMoveRequest:
     request: LatestMoveRequest
 
 
+@dataclass(frozen=True)
+class SavedMoveRequestKey:
+    """Identify a saved request by its ID and scope within a member's queue."""
+
+    request_id: str
+    target: str
+    explicit_group_scope: bool
+
+    @classmethod
+    def from_request(cls, request: LatestMoveRequest) -> SavedMoveRequestKey:
+        return cls(request.request_id, request.target, request.explicit_group_scope)
+
+
+class NoSavedMoveRetry:
+    """The hand move has no saved request to retry."""
+
+
+_NO_SAVED_MOVE_RETRY = NoSavedMoveRetry()
+
+
 def latest_request_path(native_session: str) -> Path:
     return store_file().parent / "latest-requests" / native_row_key(native_session)
 
@@ -1827,13 +1847,61 @@ def _save_hand_queue(identity: str, queued: dict[str, ClaimOwner]) -> None:
         path.unlink(missing_ok=True)
 
 
-def queue_hand_move(identity: str, request_id: str, owner: ClaimOwner) -> None:
-    """Register a hand move in arrival order under the claim lock."""
+def _hand_retry_path(identity: str) -> Path:
+    queue = _hand_queue_path(identity)
+    return queue.parent.with_name("hand-move-retries") / queue.name
+
+
+def _hand_retries(identity: str) -> dict[str, SavedMoveRequestKey]:
+    path = _hand_retry_path(identity)
+    try:
+        raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(raw, dict):
+            raise ValueError("invalid hand move retries")
+        retries: dict[str, SavedMoveRequestKey] = {}
+        for request_id, fields in cast(dict[str, object], raw).items():
+            match fields:
+                case [str(saved_id), str(target), bool(group_scope)] if request_id and saved_id and target:
+                    retries[request_id] = SavedMoveRequestKey(saved_id, target, group_scope)
+                case _:
+                    raise ValueError("invalid saved request key for a hand move retry")
+        return retries
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError):
+        path.unlink(missing_ok=True)
+        return {}
+
+
+def _save_hand_retries(identity: str, retries: dict[str, SavedMoveRequestKey]) -> None:
+    path = _hand_retry_path(identity)
+    if retries:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fields = {batch_id: (retry.request_id, retry.target, retry.explicit_group_scope)
+                  for batch_id, retry in retries.items()}
+        write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def queue_hand_move(identity: str, request_id: str, owner: ClaimOwner, *,
+                    retry: SavedMoveRequestKey | NoSavedMoveRetry = _NO_SAVED_MOVE_RETRY
+                    ) -> SavedMoveRequestKey | NoSavedMoveRetry:
+    """Register a hand move and return the saved request it retries."""
     with claim_lock():
         queued = _hand_queue(identity)
-        if request_id not in queued:
-            queued[request_id] = owner
-            _save_hand_queue(identity, queued)
+        retries = _hand_retries(identity)
+        if request_id in queued:
+            return retries.get(request_id, _NO_SAVED_MOVE_RETRY)
+        current = {batch_id: key for batch_id, key in retries.items() if batch_id in queued}
+        if isinstance(retry, SavedMoveRequestKey):
+            current[request_id] = retry
+        if current != retries:
+            # Write the retry key before publishing the queue entry. Older readers see the same queue format.
+            _save_hand_retries(identity, current)
+        queued[request_id] = owner
+        _save_hand_queue(identity, queued)
+        return retry
 
 
 def move_holds_session(identity: str) -> bool:
@@ -1961,7 +2029,12 @@ def end_hand_move(identity: str, request_id: str) -> None:
     with claim_lock():
         queued = _hand_queue(identity)
         if queued.pop(request_id, None) is not None:
-            _save_hand_queue(identity, {key: owner for key, owner in queued.items() if _claim_owner_is_live(owner)})
+            queued = {key: owner for key, owner in queued.items() if _claim_owner_is_live(owner)}
+            _save_hand_queue(identity, queued)
+            retries = _hand_retries(identity)
+            current = {batch_id: key for batch_id, key in retries.items() if batch_id in queued}
+            if current != retries:
+                _save_hand_retries(identity, current)
 
 
 def write_latest_request(native_session: str, request: LatestMoveRequest, *, name: str = "") -> None:
@@ -2012,18 +2085,23 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
     raise ValueError("invalid latest move request")
 
 
+def read_pending_move_request(native_session: str) -> PendingMoveRequest | NoLatestMoveRequest:
+    """Read the request and display name for one native session."""
+    return _read_move_request(latest_request_path(native_session))
+
+
 def read_latest_request(native_session: str) -> LatestMoveRequest | NoLatestMoveRequest:
-    saved = _read_move_request(latest_request_path(native_session))
+    saved = read_pending_move_request(native_session)
     return saved if isinstance(saved, NoLatestMoveRequest) else saved.request
 
 
 def record_move_source(native_session: str, request_id: str, source_account: str) -> bool:
-    """Save the first known source only if this request still owns the move."""
+    """Save the source if this request still owns the move."""
     with claim_lock():
         saved = _read_move_request(latest_request_path(native_session))
         if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
             return False
-        if not saved.request.source_account and source_account:
+        if source_account and saved.request.source_account != source_account:
             write_latest_request(native_session, replace(saved.request, source_account=source_account), name=saved.member.name)
         return True
 
