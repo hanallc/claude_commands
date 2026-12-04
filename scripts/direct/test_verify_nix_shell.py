@@ -242,7 +242,7 @@ class VerifyScriptPinTests(NixFixture):
         _ = shutil.copytree(SCRIPTS / "lib", scripts / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         _ = shutil.copytree(SCRIPTS / "build_hold", scripts / "build_hold", ignore=shutil.ignore_patterns("__pycache__"))
         # The folder removal guard reads the repository name and the staff rows.
-        for path in ("buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
+        for path in ("agents/staff_record.py", "buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
                      "production/staff.py", "production/production_names.py"):
             (scripts / path).parent.mkdir(exist_ok=True)
             _ = shutil.copy2(SCRIPTS / path, scripts / path)

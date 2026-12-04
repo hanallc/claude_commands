@@ -16,6 +16,7 @@ scripts/agents/pane_record.py
 scripts/agents/remote.py
 scripts/agents/session_types.py
 scripts/agents/shutdown_record.py
+scripts/agents/staff_record.py
 scripts/agents/stop_results.py
 scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
@@ -94,6 +95,7 @@ scripts/herdr/worker_panes.py
 scripts/history/history.py
 scripts/history/rounds.py
 scripts/hooks/session-start-temp-root.py
+scripts/hooks/showrunner_guard_deadline.py
 scripts/hooks/showrunner_guard_writes.py
 scripts/lib/agent_program.py
 scripts/lib/agent_scope.py
