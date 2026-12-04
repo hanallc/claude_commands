@@ -367,14 +367,7 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     return windows
 
 
-class SavedCompactWindow(NamedTuple):
-    role: CompactRole
-    window: int
-    publication: RegistryPublication
-    detail: str
-
-
-def save_compact_window(role: CompactRole, window: int) -> SavedCompactWindow:
+def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
     """Validate the section and save one role through the shared registry writer."""
     from scripts.lib import autocompact
 
@@ -387,8 +380,7 @@ def save_compact_window(role: CompactRole, window: int) -> SavedCompactWindow:
         _ = checked_compact_windows(text)
         return registry_rows.replay(text, changes, False)
 
-    saved = save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}", edit_latest=edit)
-    return SavedCompactWindow(role, int(value), saved.publication, saved.detail)
+    return save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}", edit_latest=edit)
 
 
 def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> LaunchSettings:

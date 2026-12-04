@@ -581,11 +581,14 @@ def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveF
         return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
     try:
         saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
+        window = RoleContextWindows.from_registry(saved.text).windows.get(role)
+        if window is None:
+            raise ValueError(f"The registry has no saved max context for {role}.")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
     if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
-        return ContextWindowSaved(saved.role, saved.window, f"Max context is saved locally. Publication failed. {saved.detail}")
-    return ContextWindowSaved(saved.role, saved.window)
+        return ContextWindowSaved(role, window, f"Max context is saved locally. Publication failed. {saved.detail}")
+    return ContextWindowSaved(role, window)
 
 
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
@@ -2745,7 +2748,10 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   keepMoveDetails(fresh);
   if(page.querySelector('[data-page-facts][data-read-error]')){
    for(const cell of view.querySelectorAll('[data-context-cell]')){
-    fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`)?.replaceWith(cell.cloneNode(true));
+    const received=fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`);
+    if(received && !received.querySelector('[data-context-value]')?.dataset.contextValue){
+     received.replaceWith(cell.cloneNode(true));
+    }
    }
   }
   const moving = movePeriod();
