@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -7223,19 +7223,38 @@ done
         from scripts.mac_test.claim_state import RepositoryScope
 
         registry = _provider_configuration().read("build_targets")
-        if not target_config.target_enabled(registry, destination.target):
-            return "mac_linux_off" if is_mac_linux_guest(destination) else "off"
+        guest = is_mac_linux_guest(destination)
+        off = "mac_linux_off" if guest else "off"
+        recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
+        try:
+            if not target_config.target_enabled(registry, destination.target,
+                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch):
+                return off
+        except conf.Unusable as error:
+            return f"{off}. {error}"
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
-        elif destination.provider == "scaler" or is_mac_linux_guest(destination):
+        elif destination.provider == "scaler" or guest:
             name = "claude_commands"
         elif isinstance(destination.scope, RepositoryScope):
             name = KnownRepository(destination.scope.name, destination.scope.key).policy_name
         else:
             name = ""
         if name and name != "unknown" and not Path(name).is_absolute():
-            if isinstance(target_config.lane_limit(registry, destination.target, name), target_config.ClosedLane):
-                return "mac_linux_off" if is_mac_linux_guest(destination) else placement.LANE_CLOSED
+            closed = off if guest else placement.LANE_CLOSED
+            try:
+                if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
+                              target_config.ClosedLane):
+                    return closed
+            except conf.Unusable as error:
+                return f"{closed}. {error}"
+        if destination.provider == "scaler":
+            from scripts.aws_target.config import lane_spot_limits
+
+            try:
+                _ = lane_spot_limits(registry, f"{destination.target}.claude_commands")
+            except conf.Unusable as error:
+                return f"AWS prelaunch evidence is unavailable. {error}"
         return ""
 
     def _can_hold_local_place(self, request: wire.PlacementRequest) -> bool:
@@ -7651,7 +7670,8 @@ done
             refusal = next((candidate.eligibility.reason for candidate in candidates
                 if candidate.destination.target == "mac"
                 and isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT, placement.LANE_CLOSED)), "")
+                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT)
+                and not candidate.eligibility.reason.startswith(placement.LANE_CLOSED)), "")
             if refusal:
                 return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                     placement.ClosedAssignment(refusal), placement.NoLaunchPermission(refusal),
@@ -7659,7 +7679,8 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                    and candidate.eligibility != placement.TemporaryExclusion(placement.LANE_CLOSED)
+                    and not (isinstance(candidate.eligibility, placement.TemporaryExclusion)
+                             and candidate.eligibility.reason.startswith(placement.LANE_CLOSED))
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),

@@ -155,11 +155,24 @@ SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
+def live_target_value[T](registry: conf.ConfigRead, key: str, convert: Callable[[str], T]) -> T:
+    """Read a required value from the live target registry."""
+    if not isinstance(registry.settings, dict):
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': cannot read the live registry")
+    if registry.effective_key(key) not in registry.settings:
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': key is missing")
+    return registry.value(key, convert, recover_invalid=False)
+
+
 def target_enabled(registry: conf.ConfigRead, target: str, *,
-                   missing: bool | conf.UseConfiguredValue = False) -> bool:
+                   missing: bool | conf.UseConfiguredValue = False, recover_missing: bool = False) -> bool:
     """Read the switch for new work on this target."""
-    return replace(registry, repository_allowed=False).value(
-        f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
+    key = f"enabled.{target}"
+    if isinstance(missing, conf.UseConfiguredValue) and not recover_missing:
+        return live_target_value(registry, key, conf.on_off)
+    if not recover_missing:
+        registry = replace(registry, repository_allowed=False)
+    return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
 
 
 def lane_repository_name(repository: str) -> str:
@@ -214,8 +227,9 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
         count = int(raw)
         return CappedLane(count) if count else ClosedLane()
 
-    return replace(registry, repository_allowed=False).value(
-        key, limit, default=conf.UseConfiguredValue.CURRENT if required else ClosedLane(), recover_invalid=False)
+    if required:
+        return live_target_value(registry, key, limit)
+    return replace(registry, repository_allowed=False).value(key, limit, default=ClosedLane(), recover_invalid=False)
 
 
 def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, LaneLimit]:
@@ -229,9 +243,10 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
 
 def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
     """Return zero when the target switch denies new work."""
-    missing = conf.UseConfiguredValue.CURRENT if required else False
+    recover_switch = target == "mac-linux" and not required and registry.repository_allowed
+    missing = conf.UseConfiguredValue.CURRENT if required or recover_switch else False
     return (lane_limit(registry, target, repository, required=required)
-            if target_enabled(registry, target, missing=missing) else ClosedLane())
+            if target_enabled(registry, target, missing=missing, recover_missing=recover_switch) else ClosedLane())
 
 
 class LiveConfiguration(Enum):

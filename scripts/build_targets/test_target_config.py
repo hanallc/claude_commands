@@ -17,6 +17,15 @@ class LaneConfigurationTests(unittest.TestCase):
             registry = conf.read_or_repository("build_targets", missing_keys_from_repository=True)
             self.assertFalse(target_config.target_enabled(registry, "mac-linux"))
 
+    def test_required_guest_switch_does_not_read_history(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text("lanes.mac-linux.claude_commands=1\n")
+            registry = conf.read(path)
+            with (patch.object(conf, "_committed_settings", side_effect=AssertionError("Read committed settings")),
+                  self.assertRaisesRegex(conf.Unusable, "enabled.mac-linux")):
+                _ = target_config.enabled_lane_limit(registry, "mac-linux", "claude", required=True)
+
     def test_lane_values(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "build_targets.conf"

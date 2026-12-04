@@ -418,6 +418,7 @@ def new_run_settings() -> GuestSettings | GuestNotStarted | str:
     gives GuestNotStarted."""
     registry = conf.read('build_targets')
     try:
+        # Gate start requires the live switch, as gate discovery does.
         if not target_config.target_enabled(registry, TARGET, missing=conf.UseConfiguredValue.CURRENT):
             return f'{TARGET} is off (build_targets.conf enabled.{TARGET}=off)'
         if isinstance(target_config.lane_limit(registry, TARGET, 'claude_commands'), target_config.ClosedLane):

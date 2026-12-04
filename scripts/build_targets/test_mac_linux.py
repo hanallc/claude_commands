@@ -31,7 +31,7 @@ from unittest.mock import Mock, call, patch
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
@@ -3521,6 +3521,10 @@ with (patch.object(conf, 'read', read_config),
               patch.object(conf, '_repository_path', return_value=fallback)):
             _ = os.environ.pop('CONF_DIR', None)
             self.assertEqual(mac_test.free_now(paths, configuration, self.repo), 'free')
+            gate_settings = mac_linux.new_run_settings()
+            assert isinstance(gate_settings, str), gate_settings
+            self.assertIn('enabled.mac-linux', gate_settings)
+            self.assertIsInstance(admission_service.mac_linux_backoff(time.time()), admission_service.MacLinuxReadyForProbe)
 
     def test_free_now_reads_the_probe_backoff_for_a_registered_guest(self) -> None:
         _ = write_config_fixture(self.registry, 'pinned_targets=hana-gpu,mac-linux\n')

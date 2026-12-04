@@ -1827,10 +1827,10 @@ The measured inputs imply an estimated peak near 32 GiB during preparation and a
 Local measurement needs about 19 GiB because only one extracted archive remains at a time.
 These estimates cover the trial folder; Nix store use is separate.
 
-The service checks candidate regions in their configured order.
-It checks deployed candidate regions whose applied G and VT Spot quota fits the largest enabled GPU type in `test_machines`.
+The service reads the applied G and VT Spot quota in each deployed candidate region.
+A failed quota read excludes that region from the comparison.
 The service refuses a type with no configured vCPU count.
-The service uses the cheapest live Spot offer for each comparison type, up to `cap.trial=1.00`.
+For each type, the service uses the cheapest live Spot offer within `cap.trial` in a region with enough quota.
 If no region fits, the refusal reports the required vCPUs and each region's applied value.
 The quota request size remains separate from this selection rule.
 It checks regional offerings and current Spot prices.
@@ -1885,6 +1885,8 @@ The assigned Hana caller returns the saved result and reports pending terminatio
 The queue retains the claim until cleanup is confirmed.
 The booking stays open until reconciliation confirms termination.
 A size trial saves the current box result and waits for cleanup before it can resume with another box.
+A comparison booking outside the home region includes the transfer of `hana-tests.tar.zst` from the home bucket.
+A resumed Hana worker tries the next eligible offer when cleanup confirms that the previous booking sent no launch request.
 A Hana worker checks for earlier open GPU bookings before offer selection and again before launch.
 The worker checks every `gpu_size_trial_result_poll_s` seconds while it waits.
 The preparation wait has its own deadline. The launch wait uses the stop time from booking.

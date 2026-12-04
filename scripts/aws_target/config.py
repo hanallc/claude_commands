@@ -1,7 +1,7 @@
 """Require live, validated settings before permitting AWS spending."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -81,9 +81,8 @@ class SpotPolicy:
 
 def lane_spot_limits(registry: conf.ConfigRead, lane: str) -> tuple[machines.MachineKind, Decimal]:
     """Read the required kind and hourly cap from the target registry."""
-    registry = replace(registry, repository_allowed=False)
-    kind = registry.value(f'needs.{lane}', machines.machine_kind, recover_invalid=False)
-    cap = registry.value(f'cap.{lane}', machines.spot_cap, recover_invalid=False)
+    kind = target_config.live_target_value(registry, f'needs.{lane}', machines.machine_kind)
+    cap = target_config.live_target_value(registry, f'cap.{lane}', machines.spot_cap)
     return kind, cap
 
 

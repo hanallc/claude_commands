@@ -163,8 +163,8 @@ If a request has no creation time, the command uses its last update time.
 If a request has neither date, the command shows `age unknown`.
 The command keeps unknown status text and counts the request as open.
 A quota with no history prints `No requests.`
-The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The trial and report use the largest vCPU count among the enabled GPU types in `test_machines`.
+The final summary lists the regions that fit every enabled GPU type and the requests that remain open.
+The report uses the largest vCPU count among the enabled GPU types in `test_machines`.
 An approved request does not prove that its value is applied.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -419,17 +419,16 @@ The existing gate policy remains unchanged.
 The separate GPU policy permits quota and offering reads.
 
 The second command checks the private scaler credential file and starts a transient service.
-The service checks candidate regions in their configured order.
-It checks each deployed candidate region whose applied G and VT Spot quota fits the largest enabled type in `test_machines`.
-For each type, it takes the cheapest live Spot offer within `cap.trial` across those regions.
+The service reads the applied G and VT Spot quota in each deployed candidate region.
+A failed quota read excludes that region from the comparison.
+For each type, the service takes the cheapest live Spot offer within `cap.trial` in a region with enough quota.
 An unknown type-size vCPU count stops selection before AWS reads.
 If no region fits, the refusal shows the required vCPUs and each region's applied value.
 `gpu_spot_quota_request_vcpus` still controls the separate quota request size.
 It reports `not offered` for missing types.
 It reports `price above max` when no offered zone fits the configured maximum.
-It never substitutes another type or region.
-
 The service uploads the archive, closure, manifest, and runtime files to the home-region bucket.
+A booking outside the home region includes the cost to transfer `hana-tests.tar.zst` and the other downloaded inputs.
 It removes its temporary upload payload after upload, including an upload failure.
 When the online run ends, it saves the result or error and removes the archive, closure export, source tar, and Cargo cache.
 Metadata, reports, samples, and logs remain for comparison.
