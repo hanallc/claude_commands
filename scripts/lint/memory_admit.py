@@ -291,6 +291,7 @@ class AdmittedEvent(QueueLifeIdentity):
     room: NotRequired[int]
     loan: NotRequired[int]
     fit: NotRequired[Literal["free", "loan"]]
+    aws_gate_state: NotRequired[str]
 
 
 class LeftEvent(QueueLifeIdentity):

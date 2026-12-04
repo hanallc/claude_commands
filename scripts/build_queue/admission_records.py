@@ -1345,6 +1345,25 @@ class QueueMoveUnavailable(_FieldlessTag):
     """The service did not publish an order that supports moves."""
 
 
+class NoAwsGateRefusal(_FieldlessTag):
+    """The local step has no AWS switch or slot refusal to report."""
+
+
+class AwsGateOff(_FieldlessTag):
+    """A switch excludes the AWS gate from the run."""
+
+
+@dataclass(frozen=True)
+class AwsGateLimitReached:
+    """The AWS gate cannot start because its places are in use."""
+
+    used: int
+    limit: int
+
+
+AwsGateRefusal = NoAwsGateRefusal | AwsGateOff | AwsGateLimitReached
+
+
 @dataclass(frozen=True)
 class WaitingStep:
     """The waiting step holds its caller, memory need, wait reason, and run identity."""
@@ -1372,6 +1391,7 @@ class WaitingStep:
     # "failed" or "waiting": the run took the place of an older run of its unit (rules 13 and 20).
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -2644,6 +2664,7 @@ class AdmissionWaitSnapshot:
     head_reason: WaitReason = ReadyForAdmission()
     holder: WaitHolder = field(default_factory=NoHolder)
     blocker_phrase: str = field(default="", kw_only=True)
+    aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
 
 
 def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:

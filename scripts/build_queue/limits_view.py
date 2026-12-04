@@ -40,6 +40,8 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "local": "natedev",
     "mac": "mac",
     "aws": "AWS",
+    "cloud_gate_repository": "claude_commands",
+    "off": "off",
     "not_available": "Not available",
     "count": "{used} of {limit}",
     "limit": "Limit {limit}",
@@ -134,7 +136,18 @@ WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitW
 
 ADMISSION_SETTINGS = "build_admission"
 HANA_GPU_TESTS = "hana GPU tests"
-CLOUD_GATE_REPOSITORY = "claude_commands"
+CLOUD_GATE_REPOSITORY = PAGE_WORDS["cloud_gate_repository"]
+
+
+def aws_gate_state_text(state: records.AwsGateRefusal) -> str:
+    """Use the Build limits labels for the AWS gate state."""
+    aws = PAGE_WORDS["aws"]
+    if isinstance(state, records.AwsGateOff):
+        return f"{aws}: {PAGE_WORDS['off']}"
+    if isinstance(state, records.AwsGateLimitReached):
+        count = PAGE_WORDS["count"].format(used=state.used, limit=state.limit)
+        return f"{aws} {CLOUD_GATE_REPOSITORY}: {count}"
+    return ""
 
 
 @dataclass(frozen=True)
