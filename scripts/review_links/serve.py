@@ -2266,13 +2266,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if picture_delete or seconds or existing or route.path in LIST_ACTION_PATHS:
                 allow_direct = route.path in LIST_ACTION_PATHS and not (picture_delete or seconds or existing)
                 if allow_direct:
-                    self.hold_post(route, seconds, request_id, "", settings=settings, allow_direct=True)
+                    self.hold_post(route, seconds, request_id, "", allow_direct=True)
                     return
                 attempt = (self.review_save_attempt() if not picture_delete and
                            (route.path == review_page.PAGE_PATH or route.path in LIST_ACTION_PATHS) else '')
                 with server.review_attempts.processing(attempt, admitting_hold=True) as admission:
                     if admission is ReviewSaveAdmission.ACCEPTED:
-                        self.hold_post(route, seconds, request_id, attempt, settings=settings, picture_delete=picture_delete)
+                        self.hold_post(route, seconds, request_id, attempt, picture_delete=picture_delete)
                     else:
                         self.review_attempt_reply(admission, hold_admission=True)
                 return
@@ -2636,7 +2636,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         settings = conf.read("review_links")
         seconds = settings_page.undo_seconds(server.store_folder, settings)
         if seconds or (request_id and server.send_holds.has_hold(request_id)):
-            self.hold_post(route, seconds, request_id, "", settings=settings)
+            self.hold_post(route, seconds, request_id, "")
         else:
             self.build_kill_post(route.query)
 
@@ -4806,7 +4806,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(status, fields, hold=marker)
 
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str, *,
-                  settings: conf.ConfigRead, picture_delete: bool = False, allow_direct: bool = False) -> None:
+                  picture_delete: bool = False, allow_direct: bool = False) -> None:
         """Hold a marked send for Undo."""
         server = cast(ReviewLinksServer, self.server)
         if not self.same_origin(required=not allow_direct) or route.query:
@@ -4846,8 +4846,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if not self.same_origin(required=True):
                     self.hold_admission_refusal(route.path, 403, "Send from the console page.")
                     return
-                remove_settings = settings if picture_delete else replace(settings, repository_allowed=True)
-                seconds = remove_settings.whole("undo_seconds.remove")
+                seconds = conf.read_or_repository("review_links").whole("undo_seconds.remove")
                 review_attempt = ""
             elif allow_direct:
                 if self.headers.get_content_type() != "application/x-www-form-urlencoded":
