@@ -3493,9 +3493,9 @@ Item 1661. 67 supervise processes hold about 104 MiB each, about 6.3 GiB of swap
 The supervise path imports only what it needs. Measure resident and swap size before and after on natedev.
 
 ### Phase awswhy — A run that allows AWS names the AWS state when it waits or starts on natedev  · status: todo
-**From builds, 2026-12-04 05:50 EST (fault, nate I343).** The linus batch ED merge gate (pid 1440784) waited 182 s and started on natedev at 04:23 EST (queue_times.jsonl line 14272). AWS had 9 of 9 slots in use from 04:17 to 04:23 (cloud_gate.conf `slots=9`; the aws-gate claim journals in ~/.local/state/buildlog/admission). The natedev claude run slot freed first, so placement took natedev. That follows the rule, but no record and no live line named the full AWS slots.
+**From builds, 2026-12-04 05:50 EST (fault, nate I343).** The linus batch ED merge gate (pid 1440784) waited 182 s and started on natedev at 04:23 EST (queue_times.jsonl line 14272). AWS was full: 8 of 8 from 04:18 to 04:23, the limit `cloud_gate_slots=8` in build_admission.conf (Build limits table: row claude_commands, column AWS). Proof: 8 cloud-gate controller units ran at 04:19:57 and at 04:22:59 (`journalctl --user -u 'cloud-gate-*'`). Two places freed at 04:20:13 and 04:20:37; other runs took them. The natedev claude run slot freed first, so placement took natedev. That follows the rule, but no record and no live line named the full AWS limit. (Corrected 08:12: the first count, 9 of 9, used cloud_gate.conf `slots=9`, which is the module limit of one paired trial; bob 08:05.)
 
-1. While a run that allows AWS waits for a natedev cause, its wait line also names the AWS state: off, or N of M slots in use.
+1. While a run that allows AWS waits for a natedev cause, its wait line also names the AWS state: off, or the count of the limit that refuses it, named as on the Build limits table (bob's rule), for example "AWS claude_commands: 8 of 8".
 2. When such a run starts on natedev, its admitted record in queue_times.jsonl names the AWS state at that time.
 3. The Builds page row shows the same text as the wait line.
 4. Tests: replay the ED case (AWS full, then the natedev run limit frees). Check the wait line, the admitted record and the page row.
