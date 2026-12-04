@@ -37,7 +37,7 @@ from scripts.direct import runner_result
 from scripts.lib import conf, process_start
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import eligibility, offload
 
 
@@ -67,11 +67,8 @@ class HanaOffloadTests(unittest.TestCase):
         _ = self.transport.settings.write_text("""\
 execution_transport=hana-control
 host=fixture-host
-enabled=on
 repository_identity=https://github.com/hanallc/hana
 kinds=check
-# whole: 1..
-max_steps=1
 # whole: 1..
 free_floor_gib=30
 # whole: 1..
@@ -1146,6 +1143,8 @@ route_test
     def assert_terminal_guest_refusal(self, code: CommandAdmissionRefusalCode, reason: str, *,
                                       refusal_in_fence_ack: bool, release_succeeds: bool) -> None:
         queue = self.enterContext(queue_fixtures.PlacementFixture())
+        _ = write_config_fixture(queue.root / 'build_targets.conf',
+                                 'enabled.configured-target=on\nlanes.configured-target.hana=1\n')
         _ = self.enterContext(mock.patch.object(admission_service, 'HostEvidenceWorker', queue_fixtures.ManualEvidenceWorker))
         target = target_config.SshTarget(self.request.target, 'linux', self.transport.settings)
         _ = self.enterContext(mock.patch.object(target_config, 'read_targets', return_value=(target,)))

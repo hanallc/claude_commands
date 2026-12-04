@@ -22,7 +22,6 @@ from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedD
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -55,7 +54,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
+    the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
@@ -71,13 +70,11 @@ def without_scripts(markup: str) -> str:
 class FixtureCardFields(TypedDict):
     parked: bool
     visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
-    unread_answers: frozenset[the_list.UnreadAnswerId]
+    replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
-    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
-    change_read: NotRequired[str]
 
 
 def rows_with_fixture_cards[**P](
@@ -96,13 +93,12 @@ def rows_with_fixture_cards[**P](
         schedule = fields["schedule"]
         parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
         body = list_page.details(
-            entry, today, secret, reviews, names, fields["visibility"], fields["unread_answers"],
+            entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
-                                                   list_page.ItemSequence.of(item, links)),
-            change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
+            change_keys=fields.get("change_keys", frozenset()), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
@@ -118,12 +114,6 @@ FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
-
-
-def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, state and ETA cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -1342,22 +1332,11 @@ async function studioUntil(condition,message){
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
-    def check_list_tag_editor(self, steps: str) -> None:
-        self.check_list_browser_actions(r'''
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>row().querySelector('.list-row [data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
- await wait(()=>editor());
- input().focus();
-''' + steps, open_number=1)
-
-    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
+    def check_list_browser_actions(self, steps: str, *, open_number: int, undo_seconds: int = 10,
+                                   remove_undo_seconds: int = 5) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
-        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        _ = write_config_fixture(config, f"undo_seconds={undo_seconds}\nundo_seconds.remove={remove_undo_seconds}\n")
         results: list[list[str]] = []
         complete = threading.Event()
         probe = r'''<script>
@@ -1383,8 +1362,11 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
-                    self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
+                    content = markup.replace("</body>", probe + "</body>").encode()
+                    self.html_response(200, self.studio_picture_deletes(content))
                     return None
                 return super().send_head()
 
@@ -1673,7 +1655,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
- const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
+ const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=async()=>{
   const fetchList=window.fetch;
@@ -2122,7 +2104,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
                                 schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
-        return list_page.detail_panel(entry, sections, today, names, unread_answers, progress, schedule=schedule)
+        return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
+                                      progress, schedule=schedule)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2216,8 +2199,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")
         secret = change_browser.browser_manifest(folder)[0]
-        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret)
-        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+        replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
+        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
+                                            change_read=replies.read_data() if action == "read" else "")
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
@@ -3581,14 +3567,17 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
- // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
- const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
- ownerPicker.click();
- const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
- check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
-  Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
-  'The zero staff chips stay visible, enabled and dimmed.');
- ownerPicker.click();
+ const ownerPicker=document.querySelector('#list-owner-type');
+ ownerPicker.focus();
+ const ownerMenu=document.getElementById(ownerPicker.getAttribute('aria-controls'));
+ const zeroOwner=ownerMenu.querySelector('[data-value-option="staff:'+OWNER+'"]');
+ check(ownerMenu.matches(':popover-open') && zeroOwner?.querySelector('b').textContent==='0' &&
+  zeroOwner.getBoundingClientRect().width>0,'The Owner menu shows the suggestion with a count of zero.');
+ const zeroProducer=staffChip('producer',DWIGHT);
+ check(zeroProducer.dataset.filterCount==='0' && !zeroProducer.hidden && !zeroProducer.disabled &&
+  Number(getComputedStyle(zeroProducer).opacity)<1 && zeroProducer.getBoundingClientRect().width>0,
+  'The Producer chip with a count of zero stays visible, enabled and dimmed.');
+ ownerPicker.blur();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,

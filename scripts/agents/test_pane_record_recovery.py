@@ -240,7 +240,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
             _ = write_config_fixture(configuration / source.name)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
+        registry = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
         for pid in (123, 4242):
             self.native_processes[pid] = herdr.NativeAgentProcess(herdr.EnvironmentThread(self.row.current_session),

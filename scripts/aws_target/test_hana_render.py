@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts.aws_target import hana_guest, hana_protocol, hana_receiver, hana_render, hana_runner
 from scripts.lib import conf
+from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -27,6 +28,78 @@ RUNTIME_LIST = ROOT / hana_render.RUNTIME_FILE_LIST
 IMAGE_LIST = ROOT / 'scripts/aws_target/hana_image.files'
 RENDER_LIST = ROOT / 'scripts/aws_target/hana_render.files'
 IMAGE_SOURCE_HASH = ROOT / 'scripts/aws_target/hana_image.sha256'
+
+REMOVE_RENDERED_COPY = """
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path.cwd()))
+from scripts.lib import build_copies, build_folders, finished_output
+from scripts.lint import tmp_sweep
+
+root = Path(sys.argv[1])
+source = root / 'hana'
+origin = root / 'origin' / 'hana.git'
+subprocess.run(['git', 'init', '-q', '--bare', str(origin)], check=True)
+subprocess.run(['git', 'init', '-q', str(source)], check=True)
+subprocess.run(['git', '-C', str(source), 'remote', 'add', 'origin', str(origin)], check=True)
+subprocess.run(['git', '-C', str(source), 'commit', '-qm', 'Fixture', '--allow-empty'], check=True)
+commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+with build_copies.take_copy(source, commit, showrunner='hana', unit='aws-hana', work='fixture',
+                            purpose='hana-source', selection=build_copies.ExactCopyRequest(1)) as copy:
+    path = copy.path
+    record = build_folders.numbered_copy_record(path)
+    assert isinstance(record, build_folders.NumberedCopySource), record
+os.utime(path / build_folders.COPY_USE_STAMP, (0, 0))
+
+proc = root / 'proc'
+proc.mkdir()
+with (patch.object(tmp_sweep, 'PROC_DIR', str(proc)),
+      patch.object(tmp_sweep, 'lsof_paths', return_value=tmp_sweep.ProcessUsesKnown([])),
+      patch.object(finished_output, 'read_mac_process_table', return_value={})):
+    build_copies.remove_numbered_copy(path, unused_before=time.time() - 86400)
+assert not path.exists(), path
+assert not record.git_directory.exists(), record.git_directory
+
+with build_copies.take_copy(source, commit, showrunner='hana', unit='aws-hana', work='fixture',
+                            purpose='hana-source', selection=build_copies.ExactCopyRequest(1)):
+    pass
+rename = build_folders._rename_without_replacing
+
+def stop_after_staging(directory, source, destination):
+    rename(directory, source, destination)
+    if source == path.name and destination.startswith('.removing-'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+with patch.object(tmp_sweep, 'removal_process_paths', return_value=tmp_sweep.ProcessUsesKnown([])):
+    child = os.fork()
+    if child == 0:
+        with patch.object(build_folders, '_rename_without_replacing', stop_after_staging):
+            build_copies.remove_numbered_copy(path)
+        os._exit(1)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL, status
+    pending = build_folders.numbered_copy_record(path)
+    assert isinstance(pending, build_folders.NumberedCopyRemovalPending), pending
+    assert pending.checkout_stage is not None
+    stage = path.with_name(pending.checkout_stage.name)
+    assert stage.is_dir() and not path.exists(), stage
+    with build_folders.git_directory_lock(pending.copy.git_directory, exclusive=False):
+        kept, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(kept, build_copies.KeptCopy), kept
+        assert stage.is_dir(), stage
+        assert build_folders.numbered_copy_record(path) == pending
+    released, = build_copies.release_unit_copies(path.parent)
+    assert released == build_copies.ReleasedCopy(path, 0), released
+    assert not path.exists() and not stage.exists(), (path, stage)
+    assert not pending.copy.git_directory.exists(), pending.copy.git_directory
+    assert not build_folders.lease_path(path).exists(), path
+"""
 
 # The guest does not ship these imports for host operations, tests, and type annotations.
 UNSHIPPED_IMPORTS = {
@@ -41,11 +114,12 @@ UNSHIPPED_IMPORTS = {
     'buildlog/step_context.py': {'lib/cargo_target_config.py'},
     'copies/copies.py': {'lint/tmp_sweep.py', 'agents/remote.py', 'accounts/__init__.py', 'accounts/accounts.py',
         'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py',
-        'mac_test/mac_transport.py'},
+        'mac_test/mac_transport.py', 'lib/mac_process_executable.py'},
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},
     'lib/limit_stops.py': {'lib/main_publish.py'},
+    'lib/public_items.py': {'production/change_routing.py', 'production/the_list.py', 'review_links/go_ledger.py'},
     'lib/python_startup/sitecustomize.py': {'lib/testing_folders.py'},
     'lib/scratch.py': {'direct/phase_table.py', 'production/proposals_table.py', 'production/unit_lookup.py',
         'production/production_doc.py', 'direct/plan_history.py', 'accounts/__init__.py', 'accounts/accounts.py'},
@@ -110,7 +184,7 @@ class HanaRenderTests(unittest.TestCase):
                         _ = shutil.copyfile(ROOT / entry, destination)
             _ = shutil.copyfile(RUNTIME_LIST, checkout / RUNTIME_LIST.relative_to(ROOT))
             targets = image_inputs / 'config/build_targets.conf'
-            target_values = ('loopback.shell_timeout_s=7\nloopback.shell_timeout_s.fixture-guest=11\n'
+            target_values = ('enabled.hana-aws=on\nloopback.shell_timeout_s=7\nloopback.shell_timeout_s.fixture-guest=11\n'
                 + '# range: 1..\nloopback.command_timeout_s.fixture-guest=23\n'
                 + 'loopback.command_timeout_s.fixture-other=29\nsync.rsync_timeout_s=60\n')
             _ = targets.write_text(target_values)
@@ -130,7 +204,7 @@ class HanaRenderTests(unittest.TestCase):
             _ = copies.write_text(copies_config)
             configuration_path = image_inputs / 'config/hana_aws.conf'
             _ = configuration_path.write_text(
-                'host=fixture-guest\nenabled=on\n# whole: 1..\nguard_grace_seconds=60\n'
+                'host=fixture-guest\n# whole: 1..\nguard_grace_seconds=60\n'
                 + '# whole: 1..\nwatchdog_check_seconds=1\n'
                 + '# whole: 1..\npermit_max_seconds=1800\n# whole: 1..\nstep_cpu_limit=4\n'
                 + '# whole: 1..\nstep_memory_gib=24\n# whole: 1..\nmount_timeout_seconds=15\n'
@@ -164,7 +238,7 @@ class HanaRenderTests(unittest.TestCase):
             self.assertEqual({path.name for path in output.iterdir()}, {*expected_modes, 'runtime'})
             configuration = conf.read(configuration_path)
             with mock.patch('socket.gethostname', return_value='fixture-guest'):
-                files = (*hana_guest.render_files(hana_guest.read_settings(configuration), device=Path('/dev/sdf')),
+                files = (*hana_guest.render_files(hana_guest.read_settings(configuration, enabled=True), device=Path('/dev/sdf')),
                          *hana_receiver.render_files(hana_receiver.read_settings(configuration, command_timeout_s=23.0)))
             for file in files:
                 actual = output / file.path.name
@@ -304,8 +378,13 @@ class HanaRenderTests(unittest.TestCase):
                 _ = configuration_path.write_text(original.replace(
                     'result_transfer_timeout_s.fixture-guest=83', 'result_transfer_timeout_s.fixture-guest=89'))
                 self.assertNotEqual(hana_render.guest_digest(configuration_path, checkout=image_inputs), digest)
-            _ = configuration_path.write_text(original.replace('enabled=on', 'enabled=off'))
+            _ = configuration_path.write_text(original)
+            _ = targets.write_text(target_values.replace('enabled.hana-aws=on', 'enabled.hana-aws=off'))
             self.assertNotEqual(hana_render.guest_digest(configuration_path, checkout=image_inputs), digest)
+            _ = targets.write_text(target_values.replace('enabled.hana-aws=on', 'enabled.hana-aws=invalid'))
+            with self.assertRaisesRegex(conf.Unusable, "enabled.hana-aws='invalid'"):
+                _ = hana_render.guest_digest(configuration_path, checkout=image_inputs)
+            _ = targets.write_text(target_values)
             self.assertEqual({str(path.relative_to(runtime)) for path in runtime.rglob('*') if path.is_file()},
                              ({*runtime_entries} - {str(hana_render.RUNNER_ENTRY)}) | {
                                  'runner.py', 'config/hana_aws.conf', 'config/build_targets.conf',
@@ -323,6 +402,15 @@ class HanaRenderTests(unittest.TestCase):
                 + '"scripts.aws_target.hana_placement", "scripts.buildlog.transfer_bytes"))',
                 str(runtime)], cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
+            with self.subTest('Remove an idle copy and recover a saved stage with the rendered runtime'):
+                guest = Path(temporary).resolve() / 'guest'
+                private = private_copy_config(guest)
+                removed = subprocess.run(
+                    [sys.executable, '-IB', '-c', REMOVE_RENDERED_COPY, str(guest)],
+                    cwd=runtime, env={**os.environ, **private.environment, 'HOME': str(guest)},
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                )
+                self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
             launcher = runtime / 'scripts/build_queue/program_start.py'
             startup = subprocess.run([sys.executable, '-E', '-B', str(launcher)], cwd=runtime,
                                      capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)

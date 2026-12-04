@@ -1195,14 +1195,34 @@ finish_verify_verb_list() {
     # Use the interrupted status when Bash reports no signal status to EXIT.
     if (( status == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then status=128; fi
     if [[ -n "$child" && "$child" != "$VERIFY_VERB_PREVIOUS_JOB" ]]; then collect_child "$child" TERM; fi
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then
+        if [[ -s "$VERIFY_PLAN_PROGRESS" && -n "${BUILDLOG_RUN:-}" && -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+            verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" end-step-plan --run "$BUILDLOG_RUN" || true
+        fi
+        rm -f -- "$VERIFY_PLAN_PROGRESS"
+    fi
     finish_verify_run "$status"
+    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     finish_verify_script_pin
     exit "$status"
 }
 
+verify_step_count() {
+    local count=0
+    case "$1" in
+        lint)
+            if lint_config_enabled mend; then count=$((count + 1)); fi
+            if lint_config_enabled clippy; then count=$((count + 1)); fi
+            ;;
+        final) count=2 ;;
+        *) count=1 ;;
+    esac
+    printf '%s\n' "$count"
+}
+
 run_verify_verbs() {
-    local verb length offset=0 status step_list=0
-    local -a session_args=() words=()
+    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0
+    local -a session_args=() words=() counts=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
         step_list=1
@@ -1215,15 +1235,25 @@ run_verify_verbs() {
         VERIFY_STEP_LENGTHS+=("${#words[@]}")
         VERIFY_STEP_WORDS+=("${words[@]}")
     done
-    # Close the startup helper before the children open their own helpers.
-    exec 70>&- 71<&-
-    unset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
+    for length in "${VERIFY_STEP_LENGTHS[@]}"; do
+        local count
+        count=$(verify_step_count "${VERIFY_STEP_WORDS[offset]}")
+        counts+=("$count")
+        plan_remaining=$((plan_remaining + count))
+        offset=$((offset + length))
+    done
+    offset=0
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
+    VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    plan_total=$plan_remaining
+    # Keep the parent helper for plan cleanup. Each child opens its own helper.
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
-        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 bash "$VERIFY_START_DIR/verify.sh" \
-            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 &
+        plan_remaining=$((plan_remaining - counts[index]))
+        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
+            VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
+            bash "$VERIFY_START_DIR/verify.sh" \
+            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 70>&- 71<&- &
         status=0
         wait "$!" || status=$?
         VERIFY_VERB_PREVIOUS_JOB=$!
@@ -1237,6 +1267,8 @@ run_verify_verbs() {
         (( status == 0 )) || exit "$status"
         # A request probe prepares only the first step for its caller.
         [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || break
+        if [[ -s "$VERIFY_PLAN_PROGRESS" ]]; then read -r plan_offset plan_total < "$VERIFY_PLAN_PROGRESS"; fi
+        index=$((index + 1))
         offset=$((offset + length))
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
         unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID
@@ -1281,7 +1313,9 @@ verify_helper() {
         *) set -- --normal "$@" ;;
     esac
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
-        if [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
+        # Plan cleanup has no wait output. The helper can capture its diagnostics.
+        if [[ "${3:-}" != end-step-plan ]] &&
+                [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
             export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
         fi
         # Read caller values before local variables can replace them.
@@ -1556,6 +1590,7 @@ run_step() {
     local linux_coverage=0 coverage_candidate=0
     local VERIFY_WAIT_DIR=${HOLD_WAIT_DIR:-}
     local PINNED_TARGET=${PINNED_TARGET:-} HANA_GPU_COST_ACTIVE=0
+    local HANA_GPU_LOCAL_LINT=0
     local -a HANA_GPU_COST_ARGS=()
     STEP_PASSED_MAC_TARGET=""
     if [[ "${command[0]:-}" == env ]]; then
@@ -1588,14 +1623,17 @@ run_step() {
         esac
     fi
     if [[ "$CMD" == lint && "$PINNED_TARGET" == hana-gpu ]] &&
-        { [[ "${command[cargo_index]:-}" != clippy ]] || step_writes_tree "$@"; }; then
-        PINNED_TARGET=natedev
-        local -x BUILDLOG_PINNED_TARGET=natedev
+        { [[ "${command[cargo_index]:-}" == mend ]] ||
+            { [[ "${command[cargo_index]:-}" == clippy ]] && step_writes_tree "$@"; }; }; then
+        HANA_GPU_LOCAL_LINT=1
+        coverage_candidate=0 linux_coverage=0
         local MAC_LEAVE_SETTINGS=""
     fi
     local -x BUILDLOG_VERIFY_VERB="${CMD:-}" BUILDLOG_VERIFY_CALL="${VERIFY_CALL_TEXT:-}"
     local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
     export BUILDLOG_VERIFY_POSITION
+    local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
+    local verify_step_numbered=0
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if buildlog_step_compiles "$@"; then
             local STEP_WRITES_TREE=0
@@ -1610,8 +1648,9 @@ run_step() {
         local -x BUILDLOG_HOLD_WAIT_FILE="$VERIFY_WAIT_DIR/seconds"
     fi
     # A reservation for this call must not cover the next step's local waits.
-    if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
-        release_wait_claim
+    if [[ -n "${HOLD_WAIT_DIR:-}" && ( -s "$HOLD_WAIT_DIR/ssh-reservation" ||
+            -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ) ]]; then
+        release_wait_claim || return $?
     fi
     # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
     local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
@@ -1646,7 +1685,7 @@ run_step() {
     RUN_LAST_ATTEMPT_KILLED=0
     step_log="$(mktemp "${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/step-output.XXXXXX")"
     if buildlog_step_compiles "$@"; then
-        if [[ "$PINNED_TARGET" == hana-gpu ]]; then HANA_GPU_COST_ACTIVE=1; fi
+        if [[ "$PINNED_TARGET" == hana-gpu && "$HANA_GPU_LOCAL_LINT" == 0 ]]; then HANA_GPU_COST_ACTIVE=1; fi
         if [[ "${CMD:-}" == doc && -n "${DOC_REPO_TOP:-}" && "${BUILDLOG_PREPARED_COPY:-}" != "$DOC_REPO_TOP" ]]; then
             VERIFY_COPY_SOURCE=$DOC_REPO_TOP
         elif [[ "$STEP_WRITES_TREE" == 0 && -n "${COPIES_STEP_SOURCE:-}" &&
@@ -1957,42 +1996,49 @@ require_taplo() {
     fi
 }
 
-workspace_taplo() (
-    # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
-    cd "$(git rev-parse --show-toplevel)" || return
-    local listing file pattern character index
-    local -a files=()
-    listing="$(mktemp)" || return
-    if ! git ls-files -z -- '*.toml' > "$listing"; then
-        rm -f "$listing"
-        return 1
-    fi
-    while IFS= read -r -d '' file; do
-        # Taplo expands arguments as globs, even after --. Select each literal path.
-        pattern=""
-        for ((index=0; index<${#file}; index++)); do
-            character=${file:index:1}
-            case "$character" in
-                '['|']'|'*'|'?') pattern+="[$character]" ;;
-                *) pattern+="$character" ;;
-            esac
-        done
-        files+=("$pattern")
-    done < "$listing"
-    rm -f "$listing"
-    # No paths means a repository scan to Taplo, so skip the empty set.
-    (( ${#files[@]} )) || return 0
-    # Format the copy, but judge the worktree that CI will receive.
-    if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
-        cd "$LINT_COPY_TREE" || return
-    fi
+workspace_taplo() {
     local status=0
-    run taplo fmt "$@" -- "${files[@]}" || status=$?
-    if [[ "$status" != 0 && "${1:-}" == --check ]]; then
-        echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+    (
+        # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
+        cd "$(git rev-parse --show-toplevel)" || return
+        local listing file pattern character index
+        local -a files=()
+        listing="$(mktemp)" || return
+        if ! git ls-files -z -- '*.toml' > "$listing"; then
+            rm -f "$listing"
+            return 1
+        fi
+        while IFS= read -r -d '' file; do
+            # Taplo expands arguments as globs, even after --. Select each literal path.
+            pattern=""
+            for ((index=0; index<${#file}; index++)); do
+                character=${file:index:1}
+                case "$character" in
+                    '['|']'|'*'|'?') pattern+="[$character]" ;;
+                    *) pattern+="$character" ;;
+                esac
+            done
+            files+=("$pattern")
+        done < "$listing"
+        rm -f "$listing"
+        # No paths means a repository scan to Taplo, so skip the empty set.
+        (( ${#files[@]} )) || return 0
+        # Format the copy, but judge the worktree that CI will receive.
+        if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
+            cd "$LINT_COPY_TREE" || return
+        fi
+        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+        fi
+        return "$status"
+    ) || status=$?
+    # Taplo cannot run with a reservation. The subshell keeps the identity if give-back fails.
+    if (( status != 0 )) && [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+        CLAIM_GIVE_BACK_FAILED=1
     fi
     return "$status"
-)
+}
 
 example_features() {
     load_metadata
@@ -2338,8 +2384,7 @@ format_verify_call() {
     done
 }
 format_verify_call "${VERIFY_ORIGINAL_ARGS[@]}"
-VERIFY_STEP_COUNT=1
-if [[ "$CMD" == final ]]; then VERIFY_STEP_COUNT=2; fi
+VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
@@ -2567,13 +2612,18 @@ buildlog_memory_event() {
             fi
             ;;
         provider\ *)
-            local diagnostic target name eligibility reason settings platform
+            local diagnostic target holder name eligibility reason settings platform
             diagnostic="$(phase_wait_holder_flags provider "${1#provider }")" || return $?
             target=${diagnostic%%$'\n'*}
+            holder=${diagnostic#*$'\n'}
             while IFS=$'\t' read -r name eligibility reason settings platform; do
                 if [[ "$name" == "$target" && "$platform" == macos ]]; then
+                    if [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* &&
+                        "$holder" == "$MAC_VERB ${PKG:-workspace} (kept for cleanup)" ]]; then
+                        break
+                    fi
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=busy BUILDLOG_MAC_S=0
-                    BUILDLOG_MAC_HOLDER=${diagnostic#*$'\n'}
+                    BUILDLOG_MAC_HOLDER=$holder
                     break
                 fi
             done <<< "$STEP_TARGET_TABLE"
@@ -2643,8 +2693,12 @@ collect_hold_wait() {
 # cleanup requests: a new Python process for each request made the exit slow.
 restart_verify_helper() {
     if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        local killed=0
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null && killed=1
         wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+        if [[ "$killed" == 1 && -t "${VERIFY_EXIT_STDERR_FD:-2}" ]]; then
+            printf '\n' >&2 || true
+        fi
     fi
     exec 70>&- 71<&-
     VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
@@ -2682,7 +2736,12 @@ finish_hold_wait() {
     collect_hold_wait
     if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY"; fi
     if [[ -n "$HOLD_WAIT_DIR" ]]; then
-        remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        if (( ${1:-0} == 0 )); then
+            remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        else
+            find "$HOLD_WAIT_DIR" -mindepth 1 -maxdepth 1 \
+                ! -name ssh-reservation ! -name ssh-reservation.identity -exec rm -rf -- {} + || true
+        fi
         HOLD_WAIT_DIR=""
     fi
     [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
@@ -2718,6 +2777,7 @@ LINT_USED_REMOTE_MEND=0
 LINT_USED_DUAL_JUDGMENT=0
 LINT_NATEDEV_FOLLOWUP_STATUS=0
 PLACEMENT_FAILED=0
+CLAIM_GIVE_BACK_FAILED=0
 RUN_STARTED=0
 CALL_NOTED=0
 TOKEN_WAIT_S=0
@@ -3152,7 +3212,9 @@ try_mac_test() {
         runner_args+=(--claim-owner-pid $$ --claim-id "$claim_id" --episode "$episode" --attempt "$attempt"
             --claim-session "$claim_session")
     fi
-    if declare -F release_token >/dev/null; then release_token || return $?; fi
+    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]] && declare -F release_token >/dev/null; then
+        release_token || return $?
+    fi
     if [[ "$MAC_VERB" != nextest ]]; then runner_args+=(--verb "$MAC_VERB"); fi
     local remote_kind
     remote_kind=$(remote_step_kind)
@@ -3184,7 +3246,11 @@ try_mac_test() {
         runner_args+=(-- "${MAC_VERB_ARGS[@]}")
     fi
 
-    export BUILDLOG_TARGET="$selected_target"
+    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
+        export BUILDLOG_TARGET=natedev
+    else
+        export BUILDLOG_TARGET="$selected_target"
+    fi
     # A Mac pass is recorded like a natedev one, judged on the tree as it was
     # when the Mac run began, with the output it printed.
     if [[ "$CMD" == test && -z "$TREE_WATCH_PID" ]]; then
@@ -3196,9 +3262,9 @@ try_mac_test() {
     MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
     # Both tee processes inherit this descriptor before a signal removes the file.
     exec 9>>"$MAC_LOG_FILE"
-    if [[ "$selected_is_mac" == 1 ]]; then step_state on_mac; else
-        step_state on_ssh "$selected_target"
-    fi
+    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
+    elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
+    else step_state on_ssh "$selected_target"; fi
     # Apply forwarded values in Python. Bash can make these names readonly or arrays.
     # The pipe preserves bytes and keeps values outside argv.
     local VERIFY_MAC_ENV_PY='
@@ -3217,7 +3283,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     local runner="$MAC_RUNNER"
     if [[ "$selected_target" == hana-gpu ]]; then
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
-        HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+            HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
+        fi
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
             --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
@@ -3247,7 +3315,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$runner" != /* ]]; then runner=$PWD/$runner; fi
             cd -- "$runner_root" || exit $?
         fi
-        if [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
+            export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
+            VERIFY_PY_HELPER=STEP_OWNER_PY exec_verify_live_python -c "$STEP_OWNER_PY" \
+                "$BOARD_DIR/locks/cargo.d" "$$" "${VERIFY_LIVE_PY:-$PY}" "$runner" "${runner_args[@]}"
+        elif [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
             exec_verify_live_python "$runner" "${runner_args[@]}"
         else
             VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
@@ -3262,7 +3334,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     else
         runner_status=$?
     fi
-    if [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
+    if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && -n "${MEND_LOG:-}" ]]; then
+        wait "$runner_stdout_pid" || true
+        wait "$runner_stderr_pid" || true
+        cat "$MAC_LOG_FILE" >> "$MEND_LOG" || true
+    elif [[ "$selected_target" == hana-gpu && "$MAC_VERB" == clippy && "$runner_status" == 101 && -n "${CLIPPY_LOG:-}" ]]; then
         # Drain both streams before the repair check reads the diagnostics.
         if ! wait "$runner_stdout_pid" || ! wait "$runner_stderr_pid" || ! cat "$MAC_LOG_FILE" >>"$CLIPPY_LOG"; then
             CLIPPY_DIAGNOSTICS_INCOMPLETE=1
@@ -3272,7 +3348,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     trap - INT TERM HUP
     eval "$caller_traps"
     MAC_RUNNER_PID=""
-    release_wait_claim
+    release_wait_claim || return $?
 
     if result_text="$(verify_helper "$VERIFY_START_DIR/runner_result.py" \
         "$MAC_RESULT_FILE" "$runner_status" "$selected_is_mac")"; then
@@ -3326,7 +3402,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     fi
 
     LAST_TARGET_OUTCOME="$result_word" LAST_TARGET_REASON="$result_reason"
-    if [[ "$CMD" == lint && "$MAC_VERB" == mend-* && ( "$result_word" == passed || "$result_word" == failed ) ]]; then
+    if [[ "$CMD" == lint && "${HANA_GPU_LOCAL_LINT:-0}" == 0 && "$MAC_VERB" == mend-* &&
+            ( "$result_word" == passed || "$result_word" == failed ) ]]; then
         LINT_USED_REMOTE_MEND=1
     fi
     BUILDLOG_MAC="$result_word"
@@ -3339,7 +3416,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     if [[ "$selected_is_mac" == 0 ]]; then
         BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
     fi
-    if [[ "$selected_target" == hana-gpu && ( "$result_word" == passed || "$result_word" == failed ) ]]; then
+    if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 &&
+            ( "$result_word" == passed || "$result_word" == failed ) ]]; then
         HANA_GPU_COST_ARGS+=(--completed)
     fi
     case "$result_word" in
@@ -3353,7 +3431,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             export BUILDLOG_TARGET=""
             if [[ "$selected_is_mac" == 1 && "$result_word" == lost \
                     && "$result_reason" == cleanup_unconfirmed ]]; then
-                echo 'verify.sh: the Mac does not answer; stop and submit again' >&2
+                echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
             if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
@@ -3363,7 +3441,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             exec 9>&-
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
-            if [[ "${linux_coverage:-0}" == 1 || "$selected_target" == hana-gpu ]]; then
+            if [[ "${linux_coverage:-0}" == 1 ||
+                    ( "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ) ]]; then
                 printf 'verify.sh: %s failed on %s (exit %s).\n' "$MAC_VERB" "$selected_target" "$runner_status" >&2
             fi
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then return "$runner_status"; fi
@@ -3386,7 +3465,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 exec 9>&-
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
-                if [[ "$selected_target" == hana-gpu ]]; then
+                if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
                     printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
                 fi
                 return 0
@@ -3626,6 +3705,9 @@ route_compiling_step() {
     fi
     if [[ "${PLACEMENT_OUTCOME:-}" != retry ]]; then PLACEMENT_EPISODE=""; fi
     PLACEMENT_COMMAND=("$@")
+    if [[ "$PINNED_TARGET" == hana-gpu && -n "$GPU_TEST_MODE" && "$1" == cargo && "${2:-}" == nextest ]]; then
+        PLACEMENT_COMMAND=(env "HANA_GPU_TEST_MODE=$GPU_TEST_MODE" "$@")
+    fi
     PLACEMENT_SESSION=$(verify_helper "$BUILD_TARGETS_SCRIPT" submitting-session) || return $?
     export PLACEMENT_SESSION
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
@@ -3636,7 +3718,7 @@ route_compiling_step() {
     fi
     buildlog_begin "$@" || true
     BUILDLOG_PLACEMENT_PREPARED=1
-    if [[ "${STEP_WRITES_TREE:-0}" == 0 ]]; then
+    if [[ "${STEP_WRITES_TREE:-0}" == 0 || "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
         shift
         if [[ "$command" == env ]]; then
             while [[ "${1:-}" == *=* || "${1:-}" == -u ]]; do
@@ -3699,9 +3781,33 @@ target_for_settings() {
 
 release_wait_claim() {
     [[ -n "${HOLD_WAIT_DIR:-}" ]] || return 0
-    local claim_id="" episode="" attempt="" claim_session=""
+    local claim_id="" episode="" attempt="" claim_session="" target="" answer="" status=0
     if [[ -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
+        if ! IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"; then
+            echo 'verify.sh: cannot read the reservation identity for give-back' >&2
+            status=1
+        elif [[ ! -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+            echo 'verify.sh: the saved reservation has no target for give-back' >&2
+            status=12
+        elif ! IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation"; then
+            echo 'verify.sh: cannot read the reservation target for give-back' >&2
+            status=1
+        elif [[ -z "$target" || -z "$claim_id" || -z "$episode" || -z "$attempt" ]]; then
+            echo 'verify.sh: the saved reservation has an incomplete claim identity' >&2
+            status=12
+        else
+            answer="$(verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
+                --episode "$episode" --attempt "$attempt" --target "$target" 2>&1)" || status=$?
+            if (( status == 12 )) && [[ "$answer" == "cannot give back: process $$ holds no taken-over claim" ]]; then
+                status=0
+            elif (( status != 0 )); then
+                printf 'verify.sh: Mac claim give-back failed: %s\n' "${answer:-exit $status}" >&2
+            fi
+        fi
+        if (( status != 0 )); then
+            CLAIM_GIVE_BACK_FAILED=1
+            return "$status"
+        fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
             --episode "$episode" --attempt "$attempt" --session "$claim_session" >/dev/null 2>&1 || true
     fi
@@ -3714,7 +3820,7 @@ try_reserved_target() {
     [[ -n "${PLACEMENT_ASSIGNMENT_FILE:-}" && -s "$PLACEMENT_ASSIGNMENT_FILE" ]] || return 2
     [[ "${PLACEMENT_PROVIDER:-local}" != local ]] || return 2
     if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && ! -f "$MAC_RUNNER" ]]; then
-        release_wait_claim
+        release_wait_claim || return $?
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
             --reason runner >/dev/null || return $?
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos ]]; then
@@ -3743,6 +3849,9 @@ try_reserved_target() {
 pinned_target_refuse() {
     local reason=$1
     [[ "$reason" != command ]] || reason="the target cannot run this command"
+    if [[ "$PINNED_TARGET" == hana-gpu && "$reason" == off ]]; then
+        reason='cloud gates are off (enabled.hana-gpu=off in build_targets.conf)'
+    fi
     printf 'verify.sh: target %s refused: %s\n' "$PINNED_TARGET" "$reason" >&2
     note_event failed "$SECONDS" 0 "" 0 2
     finish_hana_gpu_cost
@@ -3832,6 +3941,22 @@ publish_placement_wait() {
     mv -- "$pending_wait" "${pending_wait%.pending}-$PLACEMENT_CALL_NUMBER" || true
 }
 
+record_verify_step_plan() {
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" && -s "$VERIFY_PLAN_PROGRESS" ]]; then
+        read -r VERIFY_PLAN_NUMBER VERIFY_PLAN_TOTAL < "$VERIFY_PLAN_PROGRESS"
+    fi
+    VERIFY_PLAN_NUMBER=$((${VERIFY_PLAN_NUMBER:-${VERIFY_PLAN_OFFSET:-0}} + 1))
+    local steps_left=$((${VERIFY_STEP_COUNT:-1} - ${BUILDLOG_VERIFY_POSITION:-1} + ${VERIFY_PLAN_FOLLOWUP:-0}))
+    if (( steps_left < 0 )); then steps_left=0; fi
+    local needed_total=$((VERIFY_PLAN_NUMBER + ${VERIFY_PLAN_REMAINING:-0} + steps_left))
+    if (( ${VERIFY_PLAN_TOTAL:-0} < needed_total )); then VERIFY_PLAN_TOTAL=$needed_total; fi
+    BUILDLOG_STEP_PLAN="$VERIFY_PLAN_NUMBER/$VERIFY_PLAN_TOTAL"
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then
+        printf '%s %s\n' "$VERIFY_PLAN_NUMBER" "$VERIFY_PLAN_TOTAL" > "$VERIFY_PLAN_PROGRESS" || return $?
+    fi
+    verify_step_numbered=1
+}
+
 placement_once() {
     local repository="${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}"
     local token=none reply line route="" status=0 monitor=0 refresh_source=${1:-0}
@@ -3882,7 +4007,8 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
-    if [[ "${GPU_TEST_MODE:-}" == only && "${PLACEMENT_COMMAND[0]:-}" == cargo && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
+    if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
+            || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
         placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
     fi
     # An adopted copy replays the parent's request with its original owner.
@@ -3901,10 +4027,14 @@ placement_once() {
         placement_args+=(--target mac)
     fi
     [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
-    [[ "${STEP_WRITES_TREE:-0}" == 0 ]] || placement_args+=(--writes-tree)
+    # The Hana GPU assignment holds capacity for local lint. It does not send the repair to the box.
+    if [[ "${STEP_WRITES_TREE:-0}" == 1 && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+        placement_args+=(--writes-tree)
+    fi
     [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
             --token none --request-file "$BUILDLOG_FIRST_STEP_REQUEST" -- "${PLACEMENT_COMMAND[@]}"
         return $?
@@ -3921,6 +4051,7 @@ placement_once() {
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || return $?
         IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
+        if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
         return 0
     fi
     [[ -z "${PINNED_TARGET:-}" ]] || placement_args+=(--pinned-refusals)
@@ -3930,6 +4061,7 @@ placement_once() {
     [[ -d "$pending_wait" ]] || mkdir -- "$pending_wait" || return $?
     # An empty file means the client did not return a measurement.
     : > "$wait_result" || return $?
+    if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
     # A builtin wait lets the parent handle signals during a service outage.
     local placement_previous_job_pid=${!:-}
     PLACEMENT_CLIENT_ACTIVE=1
@@ -3959,26 +4091,37 @@ placement_once() {
                 printf '%s\n' "${line#left }"
                 buildlog_memory_event left ;;
             refused$'\t'*)
+                local refusal=${line#*$'\t'}
+                if [[ "$refusal" == 'retry deadline has not passed'
+                        && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
+                    refusal=$last_decline
+                fi
+                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                        && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
+                            || "$refusal" == 'retry deadline has not passed'
+                            || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
+                    case "$refusal" in
+                        'retry deadline has not passed') refusal=busy ;;
+                        'the Mac must answer before the run can start') refusal=unreachable ;;
+                    esac
+                    BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
+                    # Give a waiting Mac-only step one probe before the backoff ends.
+                    if [[ "$refusal" == backoff && "$MAC_BACKOFF_PROBED" == 0 ]]; then
+                        MAC_BACKOFF_PROBED=1
+                        verify_helper "$BUILD_TARGETS_SCRIPT" probe-backoff --target mac || BUILDLOG_MAC_REASON=unreachable
+                    fi
+                    step_state waiting_mac
+                    return 78
+                fi
                 if [[ -n "${PINNED_TARGET:-}" ]]; then
-                    pinned_target_refuse "${line#*$'\t'}"
+                    pinned_target_refuse "$refusal"
                 fi
                 if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
-                    LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=${line#*$'\t'}
+                    LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
                     status=$LINT_LEFT_QUEUE_STATUS
                     continue
                 fi
-                BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=${line#*$'\t'} BUILDLOG_MAC_S=0
-                # The backoff can outlast a short outage, so one fresh probe decides a Mac-only
-                # step. After it, the step waits while the service still reports the cleared backoff.
-                if [[ "$BUILDLOG_MAC_REASON" == backoff && "$MAC_ONLY" == 1 ]]; then
-                    local probe_args=(probe-backoff --target mac)
-                    [[ "$MAC_BACKOFF_PROBED" == 0 ]] || probe_args+=(--no-probe)
-                    if verify_helper "$BUILD_TARGETS_SCRIPT" "${probe_args[@]}"; then
-                        MAC_BACKOFF_PROBED=1
-                        return 78
-                    fi
-                    [[ "$MAC_BACKOFF_PROBED" == 1 ]] || BUILDLOG_MAC_REASON=unreachable
-                fi
+                BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=$refusal BUILDLOG_MAC_S=0
                 mac_only_refuse "$BUILDLOG_MAC_REASON" ;;
             *) route=$line ;;
         esac
@@ -4157,6 +4300,14 @@ route_test() {
         collect_routing_wait
         if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
+            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+                release_wait_claim || return $?
+            fi
+            if [[ "$PINNED_TARGET" == hana-gpu ]]; then
+                verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                    --pid "$PLACEMENT_OWNER_PID" --reason "the Hana GPU run requires an AWS claim" || return $?
+                pinned_target_refuse 'the Hana GPU run requires an AWS claim'
+            fi
             if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                 verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                     --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
@@ -4232,9 +4383,25 @@ route_test() {
                 continue
             fi
         fi
-        try_reserved_target "$last_decline" || return $?
+        local runner_status=0 TOKEN_RENEWER_PID=""
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then
+            acquire_token local || return $?
+            record_token_wait
+            start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
+        fi
+        try_reserved_target "$last_decline" || runner_status=$?
+        if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then stop_token_renewer; fi
+        if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            release_wait_claim || return $?
+        fi
+        (( runner_status == 0 )) || return "$runner_status"
         [[ "$MAC_PASSED" != 1 ]] || return 0
-        if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked ]]; then
+        if [[ "${LAST_TARGET_REASON:-}" == mac_restarted ]]; then
+            last_decline=mac_restarted
+            continue
+        fi
+        if [[ "${LINT_MAC_FIX:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != blocked
+                && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass did not run" >/dev/null 2>&1 || true
             return "$LINT_LEFT_QUEUE_STATUS"
@@ -4247,14 +4414,16 @@ route_test() {
             wait_reason=$last_decline
         fi
         # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy
+                && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
-        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy ]]; then
+        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             mac_only_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
                 && -n "$BUILDLOG_MAC_HOLDER" && "$BUILDLOG_MAC_HOLDER" != "$wait_holder" ]]; then
+            echo 'verify.sh: the Mac is busy.' >&2
             printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
             wait_holder=$BUILDLOG_MAC_HOLDER
         fi
@@ -4479,6 +4648,7 @@ user_clock() {
 
 cache_record() {
     local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
     (( EXIT_STATUS != 125 )) || return 1
@@ -4611,7 +4781,17 @@ fi
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds"
 export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
-trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; finish_verify_script_pin; exit "$hold_status"' EXIT
+trap 'hold_status=$?
+    interrupt_hold_wait
+    release_status=0
+    release_wait_claim || release_status=$?
+    if (( hold_status == 0 )); then hold_status=$release_status; fi
+    finish_hold_wait "$release_status"
+    remove_step_record
+    finish_verify_run "$hold_status"
+    finish_verify_script_pin
+    exit "$hold_status"
+' EXIT
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -5390,7 +5570,7 @@ fi
 # or is interrupted still hands the token back instead of leaving its peers to
 # wait out the hold.
 verify_cleanup() {
-    local status=$1 outcome=ran code="${EXIT_STATUS}"
+    local status=$1 outcome=ran release_status=0
     if [[ "$EXIT_STATUS" == "$TREE_CHANGED_STATUS" ]]; then status=cancelled; fi
     if [[ -n "${DOC_COPY_OWNER_PID:-}" ]]; then step_close_checkout stop; fi
     if [[ -n "${COPY_RUN_WATCH_PID:-}" ]]; then collect_child "$COPY_RUN_WATCH_PID" TERM; fi
@@ -5402,6 +5582,15 @@ verify_cleanup() {
     fi
     stop_copy_watch || true
     if [[ "$status" != interrupted ]]; then interrupt_hold_wait; fi
+    release_wait_claim || release_status=$?
+    if (( release_status != 0 && EXIT_STATUS == 0 )); then
+        EXIT_STATUS=$release_status
+        status=error
+    fi
+    if [[ -n "${VERIFY_PLAN_NUMBER:-}" && -n "${BUILDLOG_RUN:-}" &&
+            -z "${VERIFY_PLAN_PROGRESS:-}" && -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" end-step-plan --run "$BUILDLOG_RUN" >/dev/null 2>&1 || true
+    fi
     finish_run "${status}" || true
     # finish_run notes only a run with a record log; every other call is noted
     # here (note_event notes a call once). Its build time is unknown.
@@ -5410,10 +5599,10 @@ verify_cleanup() {
         cancelled) outcome=cancelled ;;
         interrupted) outcome=interrupted ;;
     esac
-    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
+    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${EXIT_STATUS}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    finish_hold_wait
+    finish_hold_wait "$release_status"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
     if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
@@ -5423,7 +5612,6 @@ verify_cleanup() {
         EXIT_STATUS=1
     fi
     [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
-    release_wait_claim
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" --pid "${PLACEMENT_OWNER_PID:-$$}" \
             --reason "verify ended" >/dev/null 2>&1 || true
@@ -5680,7 +5868,10 @@ run_lint_judgment() {
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
-        if invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
+        # A repair can follow this judgment. A later batch step already keeps the hold.
+        local judgment_followup=0
+        if (( ${VERIFY_PLAN_REMAINING:-0} == 0 )); then judgment_followup=1; fi
+        if VERIFY_PLAN_FOLLOWUP=$judgment_followup invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
             :
         else
             clippy_status=$?
@@ -5702,6 +5893,7 @@ run_lint_judgment() {
             fi
             lint_copy_begin
             clippy_tree_before="$(lint_fix_tree_key)"
+            local saved_followup=${VERIFY_PLAN_FOLLOWUP:-0} VERIFY_PLAN_FOLLOWUP=1
             for ((clippy_fix_pass=1; HOLD_LINT == 0 && clippy_fix_pass<=clippy_fix_limit; clippy_fix_pass++)); do
                 lint_rewrite invoke_clippy_fix --workspace --all-targets --all-features --keep-going || true
                 lint_rewrite fmt_cargo "${FMT_SCOPE[@]}"
@@ -5715,6 +5907,7 @@ run_lint_judgment() {
                 fi
                 clippy_tree_before="$clippy_tree_after"
             done
+            VERIFY_PLAN_FOLLOWUP=$saved_followup
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0
@@ -6004,10 +6197,6 @@ case "$CMD" in
         parse_lint_arguments "$@"
         if [[ -n "$PKG" ]]; then require_member "$PKG"; fi
         require_taplo
-        # Only mend and clippy take queue steps. Repairs reuse their positions.
-        VERIFY_STEP_COUNT=0
-        if lint_config_enabled mend; then VERIFY_STEP_COUNT=$((VERIFY_STEP_COUNT + 1)); fi
-        if lint_config_enabled clippy; then VERIFY_STEP_COUNT=$((VERIFY_STEP_COUNT + 1)); fi
         run_lint_sequence
         ;;
     doc)

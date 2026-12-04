@@ -78,6 +78,145 @@ raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
 
 
 class RemovalProofTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_mirror_removal_checks_the_mount_for_each_root_spelling(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mirror-mount-proof-"))).resolve()
+        home = base / "home"
+        nested = home / "build" / "mounted"
+        approved = home / "mirrors"
+        nested.mkdir(parents=True)
+        approved.mkdir()
+        (home / "alias").symlink_to(nested, target_is_directory=True)
+        environment = config_environment(base)
+        config = Path(environment["CONF_DIR"])
+        write_private_build_roots(config / "build_folders.conf", home, conf.local_host_key_name())
+        bwrap = shutil.which("bwrap")
+        self.assertIsNotNone(bwrap)
+        assert bwrap is not None
+        checkout = Path(__file__).resolve().parents[2]
+        program = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+from scripts.copies import copies
+from scripts.copies.copies_test_support import mirror_arguments
+from scripts.lib import build_folders
+from scripts.mac_test import floor_claims
+
+root, action = sys.argv[1:]
+tree = Path(root) / "repository"
+mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+if action == "refuse":
+    for operation in ("mirror-receive", "mirror-remove"):
+        args = mirror_arguments(mirror, operation)
+        try:
+            if operation == "mirror-receive":
+                copies.receive_metadata(tree, args)
+            else:
+                copies.mirror_remove(args)
+        except build_folders.RemovalTreeChanged as error:
+            assert "crosses a mount" in str(error), error
+        else:
+            raise AssertionError(f"{operation} accepted {tree}")
+        assert not tree.exists(), tree
+else:
+    copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
+    payload = tree / "payload"
+    payload.touch()
+    with patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())):
+        assert copies.mirror_remove(mirror_arguments(mirror, "mirror-remove")) == 0
+    assert not tree.exists(), tree
+"""
+        command = [bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
+                   "--dev", "/dev", "--proc", "/proc", "--bind", str(base), str(base),
+                   "--bind", str(nested), str(nested), "--bind", str(approved), str(approved)]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            if log := os.environ.get(name):
+                folder = str((checkout / log).parent)
+                command.extend(["--bind", folder, folder])
+        for spelling, setting, action in ((nested, "~/alias", "refuse"), (home / "alias", "~/alias", "refuse"),
+                                          (approved, "~/mirrors", "remove")):
+            with self.subTest(spelling=spelling):
+                _ = write_config_fixture(config / "mac_test.conf", f"mirror_root={setting}\n")
+                result = subprocess.run([*command, "--", sys.executable, "-B", "-c", program, str(spelling), action],
+                                        cwd=checkout, env={**os.environ, **environment, "HOME": str(home),
+                                                           "PYTHONPATH": str(checkout),
+                                                           "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"},
+                                        text=True, capture_output=True, check=False, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_mirror_remove_refuses_a_same_inode_mount_after_opening_the_parent(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mirror-remount-proof-"))).resolve()
+        home = base / "home"
+        root = home / "mirrors"
+        (root / "ordinary").mkdir(parents=True)
+        environment = config_environment(base)
+        config = Path(environment["CONF_DIR"])
+        write_private_build_roots(config / "build_folders.conf", home, conf.local_host_key_name())
+        _ = write_config_fixture(config / "mac_test.conf", "mirror_root=~/mirrors\n")
+        unshare = shutil.which("unshare")
+        assert unshare is not None
+        checkout = Path(__file__).resolve().parents[2]
+        program = """
+from contextlib import contextmanager
+import ctypes
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.copies import copies
+from scripts.copies.copies_test_support import mirror_arguments
+from scripts.lib import build_folders, removal_guard
+from scripts.mac_test import floor_claims
+
+tree = Path.home() / "mirrors/ordinary/repository"
+mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
+payload = tree / "payload"
+payload.write_text("keep")
+authority = floor_claims.removal_authority_path(tree)
+saved = (tree / floor_claims.MIRROR_RECORD).read_bytes()
+authority.write_bytes(saved)
+first_open = copies.mirror_removal_parent
+
+@contextmanager
+def mount_after_open(path):
+    with first_open(path) as parent:
+        mount = ctypes.CDLL(None, use_errno=True).mount
+        name = os.fsencode(parent.path)
+        bind = 4096
+        if mount(name, name, None, ctypes.c_ulong(bind), None) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), parent.path)
+        new = os.open(parent.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            assert os.path.samestat(os.fstat(new), os.fstat(parent.directory))
+            assert removal_guard.mount_id(new) != parent.mount
+        finally:
+            os.close(new)
+        yield parent
+
+with (patch.object(copies, "mirror_removal_parent", mount_after_open),
+      patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset()))):
+    try:
+        copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
+    except build_folders.RemovalTreeChanged as error:
+        assert "mirror parent changed" in str(error), error
+    else:
+        raise AssertionError("mirror-remove accepted a new mount with the same inode")
+assert payload.read_text() == "keep"
+assert authority.read_bytes() == saved
+"""
+        command = [unshare, "--user", "--map-root-user", "--mount", "--propagation", "private",
+                   "--pid", "--fork", "--mount-proc"]
+        result = subprocess.run([*command, "--", sys.executable, "-B", "-c", program], cwd=checkout,
+                                env={**os.environ, **environment, "HOME": str(home), "PYTHONPATH": str(checkout),
+                                     "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"},
+                                text=True, capture_output=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_mac_cull_can_write_only_to_approved_output_on_the_mirror_mount(self) -> None:
         base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-cull-proof-"))).resolve()
@@ -375,6 +514,36 @@ assert result.removed > 0, result
         self.assert_canaries(sandbox, keep)
 
     @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_absent_scratch_recovery_refuses_a_bind_mounted_parent(self) -> None:
+        sandbox = self.sandbox()
+        source = sandbox.build / "proof/unit/absent"
+        sandbox.host_path(source.parent).mkdir(parents=True)
+        sandbox.bind_source.mkdir()
+        mounted = replace(sandbox, mount=BuildMount.BIND_UNIT)
+        program = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.lib import build_folders, scratch
+
+source = Path(sys.argv[1])
+task = scratch.removal_mark(source)
+cargo = scratch.cargo_removal_mark(source)
+scratch.atomic_record(task, {"task": "gate:absent"})
+scratch.atomic_record(cargo, [])
+try:
+    scratch.finish_removal(source)
+except build_folders.RemovalTreeChanged as error:
+    assert "crosses a mount" in str(error), error
+else:
+    raise AssertionError("scratch finished removal across a mount")
+assert task.is_file() and cargo.is_file()
+"""
+        result = mounted.python("-c", program, str(source), str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
     def test_removal_refuses_a_bind_mount_above_the_reviewed_folder(self) -> None:
         sandbox = self.sandbox()
         candidate = sandbox.build / "proof/unit/short"
@@ -389,7 +558,7 @@ assert result.removed > 0, result
         probe = mounted.python("-c", PROBE_MOUNT, str(candidate.parent))
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         result = self.remove(mounted, plan, hashlib.sha256(data).hexdigest())
-        self.assertIn(f"kept {str(candidate)!r}: {removal_guard.RefusalReason.MOUNT.value}", result.stdout)
+        self.assertIn(f"kept {str(candidate)!r}: {candidate.parent}: the removal crosses a mount", result.stdout)
         self.assertEqual(outside.read_text(), CANARY)
         self.assert_canaries(sandbox, (payload,))
 

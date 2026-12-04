@@ -2577,7 +2577,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.layout_fixture()
         main, _lock = self.real_main_target()
         self.register_process(os.getpid())
-        with patch.dict(os.environ, self.environment, clear=True), redirect_stdout(text := StringIO()):
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.dict(sys.modules, {"scripts.lint.sweep": None}),
+              patch("scripts.lint.sweep", None),
+              redirect_stdout(text := StringIO())):
             status = worktrees.migrate_worktrees(None, scope=worktrees.MigrationScope.REPOSITORY,
                                                  repo="origin", dry_run=False)
         self.assertEqual(status, 0, text.getvalue())
@@ -5409,6 +5412,8 @@ raise SystemExit(2)
 
     def test_end_landed_ends_an_absent_record_of_another_merge_branch_on_main(self) -> None:
         # A unit's merge branch can stop running checkpoints; another production's run still ends it.
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
         tree, branch, path, _saved, _tip = self.landed_on_main_for_another_merge_branch()
         _ = self.git(self.repository, "worktree", "remove", str(tree))
 
@@ -5621,6 +5626,8 @@ raise SystemExit(2)
                     self.assertEqual((tree / f"{reason}-work.txt").read_text(), "unlanded replacement work\n")
 
     def test_landed_cleanup_waits_for_manual_removal_before_finishing_git_records(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
         tree, branch = self.trees / "partial", "partial"
         self.make(tree, branch)
         tip = self.commit(tree, "code.txt", "landed work\n")

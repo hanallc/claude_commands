@@ -32,8 +32,8 @@ def _usage() -> str:
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
   agents remove-stray NAME SESSION
-  agents transfer NAME [--model MODEL --effort EFFORT]
-  agents add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]
+  agents transfer NAME
+  agents add-producer NAME [--job TEXT]
   agents {set_model.COMMAND} {set_model.ARGUMENTS}   (example: {example})
 """
 
@@ -95,10 +95,11 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
+from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
+    code_mode,
     producer_lifecycle,
     producer_transfer,
     restart,
@@ -541,7 +542,8 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
     if not accepted:
-        print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
+        purpose = "pause notice" if text == review_hold.PAUSE_NOTICE else "continuation delivery"
+        print(f"anomaly: {row.name}: {purpose}: {result}", file=sys.stderr)
     return result
 
 
@@ -740,10 +742,12 @@ def _lifecycle(options: CommandLine) -> int:
                     continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
-                    if not _paused_resume_needs_message(row):
+                    takeover_pending = row.kind in ("unit", "showrunner") and isinstance(
+                        stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
+                    if takeover_pending or not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
-                        if not isinstance(result, stop_resume.ClaudeUp):
+                        if row.kind in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
                             continue
                         started = result
                     status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
@@ -828,12 +832,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     _ = command.add_argument("--job", default="")
     example = SET_MODEL_EXAMPLE.format(command=set_model.COMMAND)
     command = commands.add_parser(set_model.COMMAND, description=f"Example: {example}")
@@ -1080,9 +1080,9 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "remove-stray":
             return remove_stray_producer(options.producer, options.session)
         if options.command == "transfer":
-            return producer_transfer.transfer(options.producer, model=options.model, effort=options.effort)
+            return producer_transfer.transfer(options.producer)
         if options.command == "add-producer":
-            return producer_lifecycle.add(options.producer, model=options.model, effort=options.effort, job=options.job)
+            return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
             from scripts.agents import reboot
 
@@ -1947,6 +1947,7 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         return [str(error)]
     if os.path.lexists(unit.worktree):
         raise RetirementDeferred(f"{unit.worktree}: the worktree still exists")
+    finished_output.submit_unused_folder_sweep(unit.production.checkout)
     if not unit.branch:
         return []
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:

@@ -25,6 +25,7 @@ from scripts.aws_target import cloud_gate, config as aws_config, console_help, l
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
+from scripts.lib.file_lock import exclusive
 from scripts.review_links import console_theme, page_frame, record_table, review_link
 
 PAGE_NAME = 'aws_prices.html'
@@ -209,6 +210,7 @@ def classify_launch_row(
 
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
+    reason: str
 
 
 class InvalidCloudGateSetting(TypedDict):
@@ -487,10 +489,12 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
+def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
-    if isinstance(gate_switch, aws_config.AwsOff):
-        return {'kind': 'off'}
+    if isinstance(gate_switch, aws_config.CloudGateDisabled):
+        return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
+    if isinstance(gate_switch, aws_config.CloudGateLaneMissing):
+        return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
     return launch_evidence(records)
@@ -630,7 +634,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
-              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
@@ -777,7 +781,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
         saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=aws_config.aws_switch(values),
+                     gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))
@@ -800,10 +804,13 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
 
 
 def publish_configured() -> int:
-    """Publish the page from the AWS target state folder; the hourly job calls this."""
+    """Publish the page from saved AWS readings and live configuration."""
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    _ = publish(ssh_target_state_directory('aws'), int(time.time()), output_folder(), settings_path=conf.path('aws_target'))
+    folder = output_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    with exclusive(folder / '.aws-page.lock'):
+        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=conf.path('aws_target'))
     return 0
 
 
@@ -818,13 +825,18 @@ def page_url() -> str:
 
 class Arguments(argparse.Namespace):
     command: str = 'link'
+    quiet: bool = False
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Publish the AWS page, or print its link.')
     _ = parser.add_argument('command', choices=('publish', 'link'))
-    if parser.parse_args(argv, namespace=Arguments()).command == 'publish':
-        _ = publish_configured()
+    _ = parser.add_argument('--quiet', action='store_true', help='Publish without printing the link.')
+    args = parser.parse_args(argv, namespace=Arguments())
+    if args.command == 'publish':
+        status = publish_configured()
+        if status or args.quiet:
+            return status
     print(page_url())
     return 0
 

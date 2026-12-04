@@ -33,11 +33,13 @@ import time
 from typing import BinaryIO, Final, Literal, cast, final, get_args
 from uuid import uuid4
 
-from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
+from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
-from scripts.aws_target.config import (AwsOn, account_settings_path, allowed_gate_types, aws_switch, cloud_gate_off_reason,
-    gate_deployment, gate_regions, read_settings)
+from scripts.aws_target.config import (
+    AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch, cloud_gate_off_reason,
+    default_gate_types, gate_deployment, gate_regions, gate_spot_policy, read_settings, trial_spot_policy,
+)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, saved_pin
@@ -197,11 +199,11 @@ class GateQuotaCapacity:
     live: dict[ledger.SpotQuotaPool, int]
     refused: frozenset[ledger.SpotQuotaPool]
 
-    def fit(self, variant: GateLaunchVariant) -> GateQuotaFit:
-        pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
+    def fit(self, variant: GateLaunchVariant, values: conf.ConfigRead | None = None) -> GateQuotaFit:
+        pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type, values))
         quota = self.quotas.get(pool.region)
         limit = quota.limit(pool.quota_class) if quota is not None else ledger.NoSpotQuota()
-        full = isinstance(limit, Decimal) and self.live.get(pool, 0) + ledger.gate_vcpus(variant.instance_type) > limit
+        full = isinstance(limit, Decimal) and self.live.get(pool, 0) + ledger.gate_vcpus(variant.instance_type, values) > limit
         return GateQuotaFit(isinstance(limit, Decimal), full, pool in self.refused)
 
 
@@ -240,9 +242,11 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
     """
     try:
         values = settings()
-        switch = aws_switch(values)
+        switch = cloud_gate_launch_switch()
         if not isinstance(switch, AwsOn):
             return Unavailable(cloud_gate_off_reason(switch))
+        if refusal := pin.off_box_refusal(values):
+            return Unavailable(refusal)
         directory = target_config.ssh_target_state_directory('aws')
         path = directory / 'gate-deployment.json'
         if not path.is_file():
@@ -762,8 +766,9 @@ def cloud_reservation(repo: Path, sidecar: Path, work: gate.SuiteMode | StepJob,
         admission_records.HistoryPeakSizing(0, admission_records.FirstProgramPeak(0), 0.0))
     def refresh() -> wire.AdmitRequest:
         request = admission_client.step_request([step], str(repo), owner, since, str(sidecar), episode,
-            profile, run=wire.RunIdentity(pid, start))
-        return replace(request, place=wire.CloudPlace('aws', group), identity=replace(request.identity, job=job))
+            profile)
+        run = request.run if isinstance(request.plan, admission_records.StepPlan) else wire.RunIdentity(pid, start)
+        return replace(request, place=wire.CloudPlace('aws', group), identity=replace(request.identity, job=job), run=run)
     with ExitStack() as held_slot:
         try:
             held = held_slot.enter_context(queue_place.held_reservation(queue_place.RefreshedRequest(refresh)))
@@ -1224,14 +1229,15 @@ class GateWorker:
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
                       outside_daily_limit: bool = False,
-                      request_expiry: int | None = None) -> list[GateLaunchVariant]:
+                      request_expiry: int | None = None,
+                      live_policy: SpotPolicy | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
         each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
-        types = allowed_gate_types(values)
+        types = default_gate_types(values)
         def type_rank(variant: GateLaunchVariant) -> int:
             return types.index(variant.instance_type) if variant.instance_type in types else len(types)
         policy = conf.read(self.settings_path)
@@ -1256,6 +1262,12 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
+        if live_policy is not None:
+            live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
+            prices = run_cost.deployed_gate_prices(eligibility.variants, live)
+            offers = (variant for variant in prices if not quotas.fit(variant, values).full)
+            return machines.ranked_offers(offers, live_policy.types, live_policy.cap,
+                instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
         min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
         type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
@@ -1281,9 +1293,6 @@ class GateWorker:
         """Read the live switches before a worker sends a launch."""
         if request.get('task') == 'paired':
             return AwsOn()
-        switch = aws_switch(settings())
-        if not isinstance(switch, AwsOn):
-            return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
         if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord):
             from scripts.build_targets.gate_targets import configured_scaler_gate
 
@@ -1295,7 +1304,8 @@ class GateWorker:
             if not isinstance(candidate.eligibility, placement.AllowedHost):
                 # A target switched off in the registry closes AWS for the run, as the main switch does.
                 return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}', 'aws_closed')
-        return switch
+        switch = cloud_gate_launch_switch()
+        return switch if isinstance(switch, AwsOn) else CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')
 
     def _launch_access(self, request: dict[str, object], deployment: dict[str, object]) -> AbstractContextManager[None]:
         if request.get('source_form') == gate_source.SOURCE_FORM:
@@ -1316,7 +1326,7 @@ class GateWorker:
             expired = self.clock() >= ledger.instant(request, 'expires')
             raise AwsUnavailable('The expired launch remains unconfirmed' if expired else 'The launch remains unconfirmed')
         instance = ledger.text(instances[0], 'InstanceId')
-        self.size_vcpus = int(size.split('.')[1].removesuffix('xlarge')) * 4
+        self.size_vcpus = ledger.gate_vcpus(size)
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         self.record_launch(request, size, self.box_zone, 'launched')
         save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
@@ -1343,7 +1353,15 @@ class GateWorker:
             return ledger.text(launch, 'instance') if launch.get('instance') else self._recover_launch(path, launch, request)
         private_source = request.get('source_form') == gate_source.SOURCE_FORM
         pin = saved_pin(request)
-        sizes = pin.gate_types(settings())
+        values = settings()
+        if refusal := pin.off_box_refusal(values):
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            return CloudDeclined(refusal, 'aws_closed')
+        paired = request.get('task') == 'paired'
+        offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
+        sizes = offer_policy.types
+        if paired:
+            deployment = {**deployment, 'instance_types': deployment.get('gpu_instance_types', [])}
         deployed = run_cost.deployed_gate_variants(deployment, sizes)
         if 'instance_types' in deployment:
             if deployed.unsupported_types:
@@ -1357,24 +1375,27 @@ class GateWorker:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
             return CloudDeclined(f'No deployed gate subnet matches {pin.words()}', 'aws_closed')
         expires = ledger.instant(request, 'expires')
-        if not resuming:
-            if 'retry_launch' in request:
-                launch = ledger.mapping(request['retry_launch'])
-            else:
-                readings = self.live_spot_prices(variants)
-                live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, mode, live_prices,
-                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
-                                              request_expiry=expires)
-                if not variants:
-                    self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-                    return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
-                launch = {'variant': 0, 'variants': [asdict(row) for row in variants],
-                    'spot_price_reads': [dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings]}
-            save(path, launch)
+        if not resuming and 'retry_launch' in request:
+            launch = ledger.mapping(request['retry_launch'])
         if 'variants' in launch:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
+        next_variant = ledger.instant(launch, 'variant') if launch else 0
+        current_variants = set(deployed.variants)
+        candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
+        readings = self.live_spot_prices(candidates)
+        live_prices = [price for reading in readings if reading.used for price in reading.prices]
+        eligible = self.rank_variants(candidates, mode, live_prices, request_expiry=expires, live_policy=offer_policy)
+        if not eligible:
+            self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+            if self.clock() >= expires:
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
+        # Preserve sent request indices. Rank the unsent variants with the new live prices.
+        variants = (*variants[:next_variant], *eligible)
+        launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
+                      spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
+        save(path, launch)
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
@@ -1424,7 +1445,7 @@ class GateWorker:
             lifetime = max(1, (ledger.instant(request, 'expires') - int(self.clock()) + 59) // 60)
             prefix = 'artifacts/' + ledger.text(request, 'attempt')
             links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
-            vcpus = int(size.split('.')[1].removesuffix('xlarge')) * 4
+            vcpus = ledger.gate_vcpus(size, values)
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
@@ -1476,6 +1497,9 @@ class GateWorker:
                 'LaunchTemplate': {'LaunchTemplateId': regional['template'], 'Version': regional['version']},
                 'MinCount': 1, 'MaxCount': 1, 'ClientToken': ledger.text(request, 'attempt') + '-' + str(offset),
                 'InstanceType': size,
+                'InstanceMarketOptions': {'MarketType': 'spot', 'SpotOptions': {
+                    'MaxPrice': str(offer_policy.cap), 'SpotInstanceType': 'one-time',
+                    'InstanceInterruptionBehavior': 'terminate'}},
                 'NetworkInterfaces': [{'DeviceIndex': 0, 'SubnetId': subnet['id'],
                                        'Groups': [regional['security_group']], 'AssociatePublicIpAddress': True}],
                 'TagSpecifications': [{'ResourceType': kind, 'Tags': tags} for kind in ('instance', 'volume')],
@@ -1684,7 +1708,10 @@ class GateWorker:
                 if request.get('task') != 'paired':
                     with step('charges'):
                         self.charges()
-                offered = ledger.gate_booking(settings(), attempt, int(self.clock()), ledger.instant(request, 'expires'))
+                values = settings()
+                offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
+                offered = ledger.gate_booking(values, attempt, int(self.clock()), ledger.instant(request, 'expires'),
+                                              policy=offer_policy)
                 with step('reserve_gate'):
                     reservation = self.book.reserve_gate(self.settings_path, replace(offered, placement_claim=str(claim or ''),
                         daily_limit=daily_limit_scope(ledger.text(request, OUTSIDE_DAILY_LIMIT)) if OUTSIDE_DAILY_LIMIT in request
@@ -1717,7 +1744,7 @@ class GateWorker:
                 launch_path = folder / 'launch.json'
                 launch = read(launch_path)
                 arguments = ledger.mapping(launch['arguments'])
-                self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
+                self.size_vcpus = ledger.gate_vcpus(ledger.text(arguments, 'InstanceType'))
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
                     stage='launch', region=self.box_region, zone=self.box_zone))
                 self.publish_use()
@@ -2610,7 +2637,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
               type_dirs: Sequence[str] = ()) -> CloudDeclined | CloudCompleted:
-    switch = aws_switch(settings())
+    switch = cloud_gate_launch_switch()
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
         end_open_gates(attempt.directory, service)
@@ -2735,7 +2762,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                             reservation.status = 0
                             return CloudDeclined(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                         # A retry launches a new box, so it reads the switch again.
-                        switch = aws_switch(settings())
+                        switch = cloud_gate_launch_switch()
                         if not isinstance(switch, AwsOn):
                             reservation.status = 0
                             return CloudDeclined(cloud_gate_off_reason(switch), 'aws_closed')

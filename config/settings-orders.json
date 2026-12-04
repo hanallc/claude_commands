@@ -1,6 +1,6 @@
 {
   "accounts": {
-    "claude_credit_accounts": 45,
+    "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
@@ -27,19 +27,43 @@
     "roots.gate.mac-linux": 67
   },
   "build_targets": {
+    "cap.claude-aws.claude_commands": 49,
+    "cap.hana-gpu.hana": 75,
+    "cap.hana-gpu.hana.gpu_tests": 75,
+    "enabled.claude-aws": 53,
+    "enabled.hana-aws": 34,
+    "enabled.hana-gpu": 3,
+    "enabled.mac": 65,
     "enabled.mac-linux": 72,
+    "lanes.claude-aws.claude_commands": 49,
+    "lanes.hana-gpu.hana": 75,
+    "lanes.hana-gpu.hana.gpu_tests": 75,
+    "lanes.natedev.claude_commands": 52,
+    "lanes.natedev.hana": 51,
+    "lanes.natedev.hana.gpu_tests": 75,
+    "needs.claude-aws.claude_commands": 49,
+    "needs.hana-gpu.hana": 75,
+    "needs.hana-gpu.hana.gpu_tests": 75,
     "notices.mac": 32
   },
   "cloud_gate": {
+    "cap.trial": 80,
     "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
+    "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,
     "gpu_size_trial_spot_max_usd_per_hour": 80,
-    "hana_gpu_instance_types": 83,
+    "hana_gpu_instance_types": 93,
     "hana_gpu_route_enabled": 3,
-    "hana_gpu_spot_max_usd_per_hour": 84,
+    "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
-    "max_gate_minutes": 37
+    "machines": 62,
+    "max_gate_minutes": 37,
+    "region_transfer_usd": 98,
+    "regions": 95,
+    "spot_candidate_regions": 96,
+    "test_machines": 78,
+    "unmeasured_region_extra_seconds": 99
   },
   "console": {
     "page.accounts.owner": 7,

@@ -317,9 +317,9 @@ def save_studio_closed(root: Path, value: str) -> bool:
 def _studio_closed_form(shown: bool, token: str) -> str:
     # The button submits the next state, so the form also works without its script.
     following = StudioClosed.OFF if shown else StudioClosed.ON
-    switch = (f'<button type="submit" name="studio-closed" value="{following.value}" class="mac-switch" role="switch" '
-              + f'aria-checked="{str(shown).lower()}" aria-label="Show closed items in The Studio" '
-              + 'aria-describedby="studio-closed-help"><i></i></button>')
+    switch = setting_controls.switch(
+        "Show closed items in The Studio", on=shown,
+        binding=setting_controls.SwitchSubmit("studio-closed", following.value, "studio-closed-help"))
     control = record_table.labelled_chip_row(
         "Show closed items in The Studio", switch, filter_key="studio-closed",
         label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
@@ -444,22 +444,12 @@ border-bottom:1px solid var(--line);font-size:15px}
 .unlock-note{margin:10px 0 0;color:var(--ink-2);font-size:15px}
 @media(max-width:650px){.unlock-control{grid-template-columns:minmax(0,1fr)}}
 .card [data-filter-row=studio-closed]>div{padding:0;border:0;background:none}
-/* The macOS switch: a capsule track with a round white knob; off is gray with the knob left, on is blue. */
-.card [data-filter-row=studio-closed] button.mac-switch{all:unset;position:relative;display:inline-block;flex:none;
-width:38px;height:22px;border-radius:11px;background:rgba(120,120,128,.36);cursor:pointer;transition:background-color .15s}
-.card [data-filter-row=studio-closed] button.mac-switch i{position:absolute;top:2px;left:2px;width:18px;height:18px;
-border-radius:50%;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.18),0 1.5px 4px rgba(0,0,0,.32);transition:left .15s}
-.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true]{background:#0a84ff}
-.card [data-filter-row=studio-closed] button.mac-switch[aria-checked=true] i{left:18px}
-.card [data-filter-row=studio-closed] button.mac-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-@media(prefers-reduced-motion:reduce){.card [data-filter-row=studio-closed] button.mac-switch,
-.card [data-filter-row=studio-closed] button.mac-switch i{transition:none}}
 '''
 
 STUDIO_CLOSED_SCRIPT = r'''
 (() => {
  const form=document.getElementById('studio-closed'), error=document.getElementById('studio-closed-error');
- const button=form.querySelector('button.mac-switch');
+ const button=form.querySelector('button[name=studio-closed]');
  const select=shown=>{button.setAttribute('aria-checked',String(shown));button.value=shown ? 'off' : 'on';};
  form.addEventListener('submit',async event=>{
   event.preventDefault();
