@@ -56,7 +56,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
-from functools import partial
+from functools import cached_property, partial
 from io import StringIO
 from math import inf
 from zoneinfo import ZoneInfo
@@ -527,19 +527,22 @@ def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
     return True
 
 
+def _log_studio_order_ssh_error(action: str, error: OSError | subprocess.TimeoutExpired) -> None:
+    with suppress(OSError):
+        print(f"Studio order SSH {action}: {error}", file=sys.stderr)
+
+
+class _StudioOrderReplyBuffers(NamedTuple):
+    stdout: bytearray
+    stderr: bytearray
+
+
 class StudioOrderSSH(subprocess.Popen[bytes]):
-    """Keep the group leader available until SSH group cleanup."""
+    """Read the owner report and keep the group leader until cleanup."""
 
-    def _stop_group(self) -> None:
-        with suppress(ProcessLookupError):
-            process_group.send_process_group(self.pid, signal.SIGKILL)
-
-    def _stop_and_reap(self) -> int:
-        try:
-            self._stop_group()
-        except OSError:
-            self.kill()
-        return super().wait()
+    @cached_property
+    def _reply_output(self) -> _StudioOrderReplyBuffers:
+        return _StudioOrderReplyBuffers(stdout=bytearray(), stderr=bytearray())
 
     @override
     def kill(self) -> None:
@@ -549,24 +552,76 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
                 os.kill(self.pid, signal.SIGKILL)
 
     @override
-    def wait(self, timeout: float | None = None) -> int:
-        if self.returncode is None:
-            # Communicate has read the pipes before it waits for the leader.
-            with suppress(OSError):
-                with process_group.watch_group_leader_exit(self) as wait_for_exit:
-                    wait_for_exit(inf if timeout is None else max(0, timeout))
-            return self._stop_and_reap()
-        return super().wait()
+    def communicate(self, input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+        if input is not None:
+            raise ValueError("Write the studio order before reading its report.")
+        assert self.stdout is not None and self.stderr is not None
+        output, errors = self._reply_output
+        pipes = {self.stdout.fileno(): output, self.stderr.fileno(): errors}
+        limit = inf if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        # Send EOF after the complete request.
+        if self.stdin is not None and not self.stdin.closed:
+            try:
+                self.stdin.close()
+            except OSError as error:
+                _log_studio_order_ssh_error("close input", error)
+        try:
+            with selectors.PollSelector() as reader:
+                for fd in pipes:
+                    _ = reader.register(fd, selectors.EVENT_READ)
+                while reader.get_map():
+                    remaining = deadline - time.monotonic()
+                    events = reader.select(None if timeout is None else max(0, remaining))
+                    if not events or remaining <= 0:
+                        raise subprocess.TimeoutExpired(self.args, limit)
+                    for key, _ in events:
+                        data = os.read(key.fd, 65536)
+                        if data:
+                            pipes[key.fd].extend(data)
+                        else:
+                            _ = reader.unregister(key.fd)
+            with process_group.watch_group_leader_exit(self) as wait_for_exit:
+                wait_for_exit(max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired(self.args, limit, bytes(output), bytes(errors)) from error
+        except OSError as error:
+            _log_studio_order_ssh_error("collect report", error)
+        return bytes(output), bytes(errors)
 
     def close(self) -> None:
-        try:
-            if self.returncode is None:
-                _ = self._stop_and_reap()
-        finally:
-            for stream in (self.stdin, self.stdout, self.stderr):
-                if stream is not None:
-                    with suppress(OSError):
-                        stream.close()
+        """Stop SSH and close every pipe without changing the report."""
+        if self.returncode is None:
+            for _ in range(2):
+                try:
+                    process_group.send_process_group(self.pid, signal.SIGKILL)
+                except OSError as error:
+                    _log_studio_order_ssh_error("signal group", error)
+                else:
+                    break
+            stopped = _kill_studio_order_leader(self)
+            for _ in range(2):
+                try:
+                    _ = self.wait(timeout=None if stopped else 0)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    _log_studio_order_ssh_error("reap leader", error)
+                else:
+                    break
+        for name, stream in (("stdin", self.stdin), ("stdout", self.stdout), ("stderr", self.stderr)):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError as error:
+                    _log_studio_order_ssh_error(f"close {name}", error)
+
+
+def _kill_studio_order_leader(child: StudioOrderSSH) -> bool:
+    try:
+        child.kill()
+    except OSError as error:
+        _log_studio_order_ssh_error("kill leader", error)
+        return False
+    return True
 
 
 def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
@@ -601,7 +656,7 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
                 return child.communicate(timeout=started + seconds - time.monotonic())[0]
             except subprocess.TimeoutExpired:
                 # The timeout can omit output when both pipes close before SSH exits.
-                child.kill()
+                _ = _kill_studio_order_leader(child)
                 try:
                     return child.communicate(timeout=reply_seconds)[0]
                 except subprocess.TimeoutExpired as error:
@@ -609,11 +664,10 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
         except OSError as error:
             raise StudioOrderUnconfirmed() from error
     except StudioOrderNotSent:
-        child.kill()
+        _ = _kill_studio_order_leader(child)
         raise
     finally:
-        with suppress(OSError):
-            child.close()
+        child.close()
 
 
 def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,

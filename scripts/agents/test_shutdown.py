@@ -338,30 +338,67 @@ class StudioRoleOrderTests(StaffTestCase):
                    + f"os.write(1, {report!r})\n"
                    + "signal.pause()\n")
         launch = shutdown.StudioOrderSSH
-        for watch_error in (False, True):
+        send_group = process_group.send_process_group
+        wait = subprocess.Popen[bytes].wait
+        for fault in ("none", "exit watch", "group signal", "pipe close", "reap"):
             read_fd, write_fd = os.pipe()
-            with (self.subTest(watch_error=watch_error),
-                  os.fdopen(read_fd, "rb") as lifeline, os.fdopen(write_fd, "wb") as helper_end):
+            with (self.subTest(fault=fault), os.fdopen(read_fd, "rb") as lifeline,
+                  os.fdopen(write_fd, "wb") as helper_end, ExitStack() as faults):
                 def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
                               start_new_session: bool) -> subprocess.Popen[bytes]:
                     self.assertEqual(command[0], "ssh")
                     child = launch([sys.executable, "-c", program, str(write_fd)], stdin=stdin, stdout=stdout,
                                    stderr=stderr, start_new_session=start_new_session, pass_fds=(write_fd,))
                     helper_end.close()
+                    if fault == "pipe close":
+                        assert child.stdout is not None
+                        close = child.stdout.close
+
+                        def fail_close() -> None:
+                            close()
+                            raise OSError(errno.EIO, "Cannot close the SSH output pipe")
+
+                        _ = faults.enter_context(patch.object(child.stdout, "close", side_effect=fail_close))
                     return child
 
-                exit_watch = (patch.object(process_group, "watch_group_leader_exit",
-                                           side_effect=OSError(errno.EMFILE, "Too many open files"))
-                              if watch_error else nullcontext())
-                with (patch.object(staff, "is_owner", return_value=False),
+                group_error = fault == "group signal"
+                reap_error = fault == "reap"
+
+                def signal_group(pid: object, signum: int) -> None:
+                    nonlocal group_error
+                    if group_error:
+                        group_error = False
+                        raise OSError(errno.EIO, "Cannot signal SSH")
+                    send_group(pid, signum)
+
+                def reap(child: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+                    nonlocal reap_error
+                    if reap_error:
+                        reap_error = False
+                        raise OSError(errno.EIO, "Cannot reap SSH")
+                    return wait(child, timeout=timeout)
+
+                if fault == "exit watch":
+                    _ = faults.enter_context(patch.object(process_group, "watch_group_leader_exit",
+                                                          side_effect=OSError(errno.EMFILE, "Too many open files")))
+                if fault == "group signal":
+                    _ = faults.enter_context(patch.object(process_group, "send_process_group", side_effect=signal_group))
+                if fault == "reap":
+                    _ = faults.enter_context(patch.object(subprocess.Popen, "wait", reap))
+                with (redirect_stderr(io.StringIO()) as diagnostics,
+                      patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh), exit_watch):
+                      patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
                     result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
                 self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
                 with selectors.DefaultSelector() as selector:
                     _ = selector.register(lifeline, selectors.EVENT_READ)
                     self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
                     self.assertEqual(lifeline.read(1), b"")
+                if fault != "none":
+                    expected = {"exit watch": "collect report", "group signal": "signal group",
+                                "pipe close": "close stdout", "reap": "reap leader"}
+                    self.assertIn(f"Studio order SSH {expected[fault]}:", diagnostics.getvalue())
 
     def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
         for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
