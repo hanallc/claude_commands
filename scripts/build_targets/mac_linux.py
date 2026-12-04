@@ -417,10 +417,13 @@ def new_run_settings() -> GuestSettings | GuestNotStarted | str:
     """The guest settings for a new run. A guest that is off gives the reason, and a guest in retry backoff
     gives GuestNotStarted."""
     registry = conf.read('build_targets')
-    if not target_config.target_enabled(registry, TARGET):
-        return f'{TARGET} is off (build_targets.conf enabled.{TARGET}=off)'
-    if isinstance(target_config.lane_limit(registry, TARGET, 'claude_commands'), target_config.ClosedLane):
-        return f'{TARGET} has no open lane (build_targets.conf lanes.{TARGET}.claude_commands)'
+    try:
+        if not target_config.target_enabled(registry, TARGET, missing=conf.UseConfiguredValue.CURRENT):
+            return f'{TARGET} is off (build_targets.conf enabled.{TARGET}=off)'
+        if isinstance(target_config.lane_limit(registry, TARGET, 'claude_commands'), target_config.ClosedLane):
+            return f'{TARGET} has no open lane (build_targets.conf lanes.{TARGET}.claude_commands)'
+    except conf.Unusable as error:
+        return str(error)
     settings = read_settings(registry)
     if isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         return GuestNotStarted('guest unreachable during retry backoff')

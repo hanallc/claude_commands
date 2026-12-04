@@ -2,13 +2,21 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
 import unittest
+from unittest.mock import patch
 
 from scripts.build_targets import target_config
 from scripts.lib import conf
 
 
 class LaneConfigurationTests(unittest.TestCase):
+    def test_missing_guest_switch_cannot_recover_an_on_value(self) -> None:
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
+            _ = (Path(folder) / "build_targets.conf").write_text("lanes.mac-linux.claude_commands=1\n")
+            registry = conf.read_or_repository("build_targets", missing_keys_from_repository=True)
+            self.assertFalse(target_config.target_enabled(registry, "mac-linux"))
+
     def test_lane_values(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "build_targets.conf"

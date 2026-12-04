@@ -1667,7 +1667,8 @@ Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
 
 
-`capacity_cooldown_seconds=1800` moves recently refused capacity to the end of the launch order.
+`capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
+The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
 Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
 The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
@@ -1827,7 +1828,7 @@ Local measurement needs about 19 GiB because only one extracted archive remains 
 These estimates cover the trial folder; Nix store use is separate.
 
 The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest GPU type in `test_machines`.
+It checks deployed candidate regions whose applied G and VT Spot quota fits the largest enabled GPU type in `test_machines`.
 The service refuses a type with no configured vCPU count.
 The service uses the cheapest live Spot offer for each comparison type, up to `cap.trial=1.00`.
 If no region fits, the refusal reports the required vCPUs and each region's applied value.

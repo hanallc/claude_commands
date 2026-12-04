@@ -924,7 +924,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                           int(self.now), ledger.instant(self.request, 'expires'))
         self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
 
-    def test_gate_ranks_again_after_the_journal_grows(self) -> None:
+    def test_a_growing_journal_does_not_change_live_price_ties(self) -> None:
         self.reserve_gate_for_ranking()
         override_fixture_settings(self.root / 'cloud_gate.conf', 'machines=m7a.8xlarge cpu 32')
         path = self.book.launch_history_path
@@ -947,9 +947,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with mock.patch.object(os, 'fstat', side_effect=append_before_stat):
             outcome = self.execute()
 
+        self.assertTrue(appended)
         self.assertEqual(outcome['status'], 'complete')
         launch, = self.fake.launches
-        self.assertEqual(launch['NetworkInterfaces'], [{'DeviceIndex': 0, 'SubnetId': 'fixture-b',
+        self.assertEqual(launch['NetworkInterfaces'], [{'DeviceIndex': 0, 'SubnetId': 'fixture-a',
             'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
 
     def test_gate_ranking_refuses_a_replaced_or_shorter_journal(self) -> None:
@@ -1707,6 +1708,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [third, second])
         self.assertEqual(worker.rank_variants(variants, 'gate', prices[:1], live_policy=policy), [])
         self.assertEqual(worker.rank_variants(variants, 'gate', live_policy=policy), [])
+
+    def test_another_launchs_zone_refusal_does_not_change_live_price_order(self) -> None:
+        worker, variants = self.steering_fixture()
+        cheaper, dearer = variants[:2]
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now - 1, 'result': 'refused',
+            'region': cheaper.region, 'instance_type': cheaper.instance_type, 'availability_zone': cheaper.zone,
+            'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+        prices = tuple(ledger.RegionalSpotPrice(row.region, row.zone, row.instance_type, price, int(self.now))
+                       for row, price in ((cheaper, Decimal('0.10')), (dearer, Decimal('0.20'))))
+        policy = SpotPolicy(machines.listed('cpu'), Decimal('0.80'))
+        self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [cheaper, dearer])
 
     def test_variant_prices_prefer_the_cheapest_zone_and_preserve_equal_price_order(self) -> None:
         worker, variants = self.steering_fixture()
@@ -8013,7 +8025,8 @@ print('200', end='')
         target = aws_gate_assignment()
         assignment = target.assignment
         _ = write_config_fixture(conf.path('build_targets'),
-            'targets=aws\nkind.aws=scaler\nenabled.aws=on\nlanes.aws.claude_commands=8\nsettings.aws=cloud_gate.conf\n')
+            'targets=aws\nkind.aws=scaler\nenabled.aws=on\nlanes.aws.claude_commands=8\nsettings.aws=cloud_gate.conf\n'
+            + 'needs.aws.claude_commands=cpu\ncap.aws.claude_commands=0.80\n')
         binding, sidecar = self.route_binding(assignment)
         claim = binding.claim
         journal = gate_dispatch.GateDispatchJournal(binding.journal)

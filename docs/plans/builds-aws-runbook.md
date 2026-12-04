@@ -132,8 +132,8 @@ It does not use Cost Explorer or create resources.
 
 `prices` reads deployed-region configuration and candidate-region configuration without duplicates.
 It prints current Spot prices and applied Standard and G and VT quotas.
-The `prices` command includes the GPU types from `gpu_instance_types`.
-The hourly snapshot includes both `gpu_instance_types` and `hana_gpu_instance_types`.
+The `prices` command and the hourly snapshot include the enabled GPU types from `test_machines`.
+Add `off` after the vCPU count to disable a type for new launches.
 It prints no resource identities.
 
 `quota-request` requests Standard Spot quota in each configured gate region.
@@ -164,7 +164,7 @@ If a request has neither date, the command shows `age unknown`.
 The command keeps unknown status text and counts the request as open.
 A quota with no history prints `No requests.`
 The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The trial and report share the vCPU calculation over the types in `gpu_size_trial_spot_max_usd_per_hour`.
+The trial and report use the largest vCPU count among the enabled GPU types in `test_machines`.
 An approved request does not prove that its value is applied.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -420,7 +420,8 @@ The separate GPU policy permits quota and offering reads.
 
 The second command checks the private scaler credential file and starts a transient service.
 The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest type the trial launches (`gpu_size_trial_spot_max_usd_per_hour`).
+It checks each deployed candidate region whose applied G and VT Spot quota fits the largest enabled type in `test_machines`.
+For each type, it takes the cheapest live Spot offer within `cap.trial` across those regions.
 An unknown type-size vCPU count stops selection before AWS reads.
 If no region fits, the refusal shows the required vCPUs and each region's applied value.
 `gpu_spot_quota_request_vcpus` still controls the separate quota request size.

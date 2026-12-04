@@ -1,7 +1,7 @@
 """Require live, validated settings before permitting AWS spending."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -46,13 +46,17 @@ def aws_switch(*targets: str) -> AwsSwitch:
     return AwsSwitchUnusable('; '.join(unusable)) if unusable else AwsOff()
 
 
-def cloud_gate_launch_switch() -> AwsSwitch:
+def cloud_gate_launch_switch(registry: conf.ConfigRead | None = None, target: str = 'claude-aws') -> AwsSwitch:
     """Check whether the switch and lane permit new cloud gates."""
+    registry = conf.read('build_targets') if registry is None else registry
     try:
-        limit = target_config.enabled_lane_limit(conf.read("build_targets"), "claude-aws", "claude_commands")
+        limit = target_config.enabled_lane_limit(registry, target, 'claude_commands', required=True)
+        if isinstance(limit, target_config.ClosedLane):
+            return AwsOff()
+        _ = lane_spot_limits(registry, f'{target}.claude_commands')
     except conf.Unusable as error:
         return AwsSwitchUnusable(str(error))
-    return AwsOff() if isinstance(limit, target_config.ClosedLane) else AwsOn()
+    return AwsOn()
 
 
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
@@ -75,11 +79,17 @@ class SpotPolicy:
     cap: Decimal
 
 
-def lane_spot_policy(lane: str, values: conf.ConfigRead) -> SpotPolicy:
-    """Read a lane's required kind and hourly cap."""
-    registry = conf.read_or_repository('build_targets')
+def lane_spot_limits(registry: conf.ConfigRead, lane: str) -> tuple[machines.MachineKind, Decimal]:
+    """Read the required kind and hourly cap from the target registry."""
+    registry = replace(registry, repository_allowed=False)
     kind = registry.value(f'needs.{lane}', machines.machine_kind, recover_invalid=False)
     cap = registry.value(f'cap.{lane}', machines.spot_cap, recover_invalid=False)
+    return kind, cap
+
+
+def lane_spot_policy(lane: str, values: conf.ConfigRead) -> SpotPolicy:
+    """Read the types and hourly cap of a lane."""
+    kind, cap = lane_spot_limits(conf.read_or_repository('build_targets'), lane)
     return SpotPolicy(machines.listed(kind, values), cap)
 
 

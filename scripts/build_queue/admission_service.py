@@ -6,7 +6,7 @@ except FileNotFoundError:
     pass
 
 from collections import deque
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -2270,10 +2270,21 @@ def hana_gpu_region_busy_reason(region: Pinned) -> str:
     return f"Hana GPU region {region.value} is busy"
 
 
+def hana_cpu_request(request: wire.PlacementRequest) -> bool:
+    from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command
+
+    kind = request.constraints.command_kind
+    cargo = gpu_cargo_command(kind, request.constraints.command) if isinstance(kind, str) else None
+    return isinstance(cargo, GpuCargoCommand) and cargo.verb != 'nextest'
+
+
 def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
-                      earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
+                      earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
+                      cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
     """Exclude earlier grants and count every provider claim."""
+    from scripts.aws_target.hana_placement_adapter import HanaGpuLaneEvidence, is_hana_gpu_test_claim
+
     claims = dict(grants)
     for grant_id in claims.keys() & earlier_grant_ids:
         del claims[grant_id]
@@ -2283,7 +2294,13 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
             _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
+    jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
+    for claim_id in jobs:
+        _ = claims.setdefault(claim_id, UNPINNED)
     if slots is not None and len(claims) >= slots:
+        return placement.TemporaryExclusion("busy")
+    if test_slots is not None and sum(is_hana_gpu_test_claim(jobs[claim_id]) if claim_id in jobs
+                                     else claim_id not in cpu_grants for claim_id in claims) >= test_slots:
         return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
         return placement.AllowedHost()
@@ -7831,13 +7848,16 @@ done
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
         gpu_grants: dict[str, PinValue] = {}
+        hana_cpu_grants: set[str] = set()
         for episode, attempt_key in self.current_assignments.items():
             saved = self.assignments.get(attempt_key)
             if (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
                     and is_hana_gpu_destination(saved.assignment.destination)):
                 submitted = self.placement_requests.get(episode)
-                gpu_grants[placement.assigned_claim_reference(saved.assignment).claim_id] = (
-                    submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED)
+                claim_id = placement.assigned_claim_reference(saved.assignment).claim_id
+                gpu_grants[claim_id] = submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED
+                if submitted is not None and hana_cpu_request(submitted):
+                    hana_cpu_grants.add(claim_id)
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -7924,14 +7944,23 @@ done
                         for saved in open_mac_assignments):
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
+                hana_cpu = hana_gpu and hana_cpu_request(request)
                 if hana_gpu:
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
                     slots = self.configuration.hana_gpu_slots if isinstance(
                         self.configuration, gate.UsableAdmissionConfiguration) else 0
-                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots,
-                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
+                    try:
+                        test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
+                            _provider_configuration().read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                            required=True)))
+                    except conf.Unusable as error:
+                        capacity = placement.FixedExclusion(str(error))
+                    else:
+                        capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots, evidence,
+                            earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence), test_slots=test_slots,
+                            cpu_grants=hana_cpu_grants)
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -7949,7 +7978,10 @@ done
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
                 if hana_gpu:
-                    gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
+                    claim_id = placement.assigned_claim_reference(assignment).claim_id
+                    gpu_grants[claim_id] = request.constraints.hana_gpu_region
+                    if hana_cpu:
+                        hana_cpu_grants.add(claim_id)
                 taken.append(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)

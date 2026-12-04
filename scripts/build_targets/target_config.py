@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -158,16 +158,8 @@ CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build
 def target_enabled(registry: conf.ConfigRead, target: str, *,
                    missing: bool | conf.UseConfiguredValue = False) -> bool:
     """Read the switch for new work on this target."""
-    key = f"enabled.{target}"
-    if target == "mac-linux" and missing is False and registry.repository_allowed:
-        # Preserve the guest switch's recovery when the live file omits it.
-        try:
-            return registry.value(key, conf.on_off, recover_invalid=False)
-        except conf.Unusable:
-            if registry.effective_key(key) in registry.keys():
-                raise
-            return False
-    return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
+    return replace(registry, repository_allowed=False).value(
+        f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
 
 
 def lane_repository_name(repository: str) -> str:
@@ -205,7 +197,8 @@ def lane_count(limit: LaneLimit) -> int | None:
             return None
 
 
-def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False) -> LaneLimit:
+def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False,
+               required: bool = False) -> LaneLimit:
     """Read the configured lane. A missing lane is closed."""
     key = f"lanes.{target}.{lane_repository_name(repository)}"
     if gpu_tests:
@@ -221,7 +214,8 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
         count = int(raw)
         return CappedLane(count) if count else ClosedLane()
 
-    return registry.value(key, limit, default=ClosedLane(), recover_invalid=False)
+    return replace(registry, repository_allowed=False).value(
+        key, limit, default=conf.UseConfiguredValue.CURRENT if required else ClosedLane(), recover_invalid=False)
 
 
 def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, LaneLimit]:
@@ -233,9 +227,11 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
             for name in names if name.endswith(".gpu_tests") == gpu_tests}
 
 
-def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str) -> LaneLimit:
+def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
     """Return zero when the target switch denies new work."""
-    return lane_limit(registry, target, repository) if target_enabled(registry, target) else ClosedLane()
+    missing = conf.UseConfiguredValue.CURRENT if required else False
+    return (lane_limit(registry, target, repository, required=required)
+            if target_enabled(registry, target, missing=missing) else ClosedLane())
 
 
 class LiveConfiguration(Enum):

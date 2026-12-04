@@ -21,16 +21,15 @@ from scripts.aws_target.hana_placement import (
     HanaClaimRefused, HanaClaimRetained, HanaClaimResourcesHeld, HanaClaimRelease, HanaClaimReleased,
     HanaClaimReleaseRefused, generation_text,
 )
-from scripts.build_queue import execution_identity
+from scripts.build_queue import execution_identity, placement
 if TYPE_CHECKING:
     from collections.abc import Callable
     from scripts.aws_target import gpu_size_trial
     from scripts.aws_target import hana_box as box
     from scripts.aws_target.hana_execution import HanaSettlement
     from scripts.aws_target.hana_placement import HanaEvidenceRequest
-    from scripts.build_queue import admission_records as records, placement
+    from scripts.build_queue import admission_records as records
     from scripts.build_targets.target_config import SshTarget
-    from scripts.build_targets import target_config
     from scripts.lib import conf
     from scripts.mac_test import claim_state
 
@@ -593,19 +592,25 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False
               configuration: conf.ConfigRead | None = None
               ) -> tuple[str, ...] | HanaStepRefused:
     """Read the Hana GPU lane and the saved gate grants without calling AWS."""
-    if not _gpu_lane_open(gpu_tests=not standard_spot):
-        return HanaStepRefused(GPU_SETUP_REQUIRED)
+    if reason := _gpu_lane_refusal(gpu_tests=not standard_spot):
+        return HanaStepRefused(reason)
     return _gpu_granted_sizes(transport, standard_spot=standard_spot, configuration=configuration)
 
 
-def _gpu_lane_open(*, gpu_tests: bool = False) -> bool:
+def _gpu_lane_refusal(*, gpu_tests: bool = False) -> str:
     from scripts.build_targets import target_config
+    from scripts.lib import conf
 
+    registry = conf.read('build_targets')
     try:
-        return (not isinstance(gpu_claim_limit(), target_config.ClosedLane)
-                and (not gpu_tests or not isinstance(gpu_claim_limit(gpu_tests=True), target_config.ClosedLane)))
-    except (OSError, ValueError):
-        return False
+        if isinstance(target_config.enabled_lane_limit(registry, 'hana-gpu', 'hana', required=True), target_config.ClosedLane):
+            return GPU_SETUP_REQUIRED
+        if gpu_tests and isinstance(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True, required=True),
+                                    target_config.ClosedLane):
+            return GPU_SETUP_REQUIRED
+    except conf.Unusable as error:
+        return str(error)
+    return ''
 
 
 def _gpu_granted_sizes(transport: HanaGpuNextestTransport, *, standard_spot: bool,
@@ -637,8 +642,8 @@ def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, 
     policy = fixed_gpu_step(transport, repository, package, kind, command, configuration=configuration)
     cargo = gpu_cargo_command(kind, command) if command else None
     gpu_tests = cargo.verb == 'nextest' if isinstance(cargo, GpuCargoCommand) else kind in ('test', 'final')
-    if isinstance(policy, placement.AllowedHost) and not _gpu_lane_open(gpu_tests=gpu_tests):
-        return placement.FixedExclusion(GPU_SETUP_REQUIRED)
+    if isinstance(policy, placement.AllowedHost) and (reason := _gpu_lane_refusal(gpu_tests=gpu_tests)):
+        return placement.FixedExclusion(reason)
     return policy
 
 
@@ -735,14 +740,9 @@ def gpu_claim_pending(target: str, claim_id: str) -> bool:
     return any(held.record['claim_id'] == claim_id for held in claim_state.read_claims(claim_state.state_paths(target)))
 
 
-def gpu_claim_limit(*, gpu_tests: bool = False) -> target_config.LaneLimit:
-    from scripts.build_targets import target_config
-    from scripts.lib import conf
-
-    registry = conf.read("build_targets")
-    if not target_config.target_enabled(registry, "hana-gpu"):
-        return target_config.ClosedLane()
-    return target_config.lane_limit(registry, "hana-gpu", "hana", gpu_tests=gpu_tests)
+def is_hana_gpu_test_claim(job: str) -> bool:
+    # An old final claim can be either step. Count it until it ends.
+    return job in ('Hana GPU test', 'Hana GPU final')
 
 
 def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
@@ -757,11 +757,17 @@ def hana_claim_refusal(claim_jobs: Sequence[str], *, gpu_tests: bool) -> str:
         return 'All Hana GPU claims are in use'
     if gpu_tests:
         test_limit = target_config.lane_count(target_config.lane_limit(registry, 'hana-gpu', 'hana', gpu_tests=True))
-        # An old final claim can be either step. Count it until it ends.
-        test_claims = sum(job in ('Hana GPU test', 'Hana GPU final') for job in claim_jobs)
+        test_claims = sum(is_hana_gpu_test_claim(job) for job in claim_jobs)
         if test_limit is not None and test_claims >= test_limit:
             return 'All Hana GPU test claims are in use'
     return ''
+
+
+@dataclass(frozen=True)
+class HanaGpuLaneEvidence(placement.HanaGpuHostEvidence):
+    """Retain the job of each provider claim for the lane count."""
+
+    claim_jobs: tuple[tuple[str, str], ...] = ()
 
 
 def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvidenceKey,
@@ -817,8 +823,8 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
             policy = placement.TemporaryExclusion('blocked')
         elif any(held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
             policy = placement.TemporaryExclusion('busy')
-    return placement.HanaGpuHostEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup),
-        claim_regions=tuple(claim_regions))
+    return HanaGpuLaneEvidence(key, time.time(), generation, policy, tuple(adopted), tuple(cleanup),
+        claim_regions=tuple(claim_regions), claim_jobs=tuple((held.record['claim_id'], held.record['what']) for held in claims))
 
 
 def gpu_command_generation(command: tuple[str, ...]) -> str:
@@ -917,8 +923,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         setup = _gpu_step_types(transport, identity.key, package, kind, command, settings)
         if isinstance(setup, HanaStepRefused):
             raise ValueError(setup.reason)
-        if not _gpu_lane_open(gpu_tests=gpu_tests):
-            raise ValueError(GPU_SETUP_REQUIRED)
+        if reason := _gpu_lane_refusal(gpu_tests=gpu_tests):
+            raise ValueError(reason)
         if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
             raise ValueError('The Hana GPU target is held')
         return setup

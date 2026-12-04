@@ -83,6 +83,7 @@ HANA_EXPIRY_MARGIN_SECONDS = (
 )
 SPOT_QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
 HANA_VCPU_LOOKUP_REFUSAL = 'DefaultVCpusUnavailable'
+HANA_OFFER_CHANGED = 'HanaOfferChanged'
 HANA_REGIONAL_REFUSALS = SPOT_QUOTA_REFUSALS | {HANA_VCPU_LOOKUP_REFUSAL}
 CAPACITY_REFUSALS = frozenset({'InsufficientInstanceCapacity'})
 HANA_GPU_OFFER_REFUSALS = SPOT_QUOTA_REFUSALS | CAPACITY_REFUSALS
@@ -271,10 +272,14 @@ def settings() -> TrialLimits:
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
     source = conf.read_or_repository('cloud_gate')
     policy = _hana_spot_placement().hana_spot_policy(source, gpu_tests=isinstance(request.step, NextestStep))
-    unavailable = tuple(size for size in request.instance_types if size not in policy.types)
-    if unavailable:
-        raise ValueError('No eligible Hana type and price cap for ' + ', '.join(unavailable))
+    for size in request.instance_types:
+        if size not in policy.types:
+            machine = machines.spec(size, source)
+            if machine is None or machine.enabled:
+                raise ValueError('No eligible Hana type and price cap for ' + size)
     maximums = {size: policy.cap for size in policy.types if size in request.instance_types}
+    if not maximums:
+        raise ValueError('No eligible Hana type and price cap for ' + ', '.join(request.instance_types))
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'), maximums)
 
@@ -2167,6 +2172,10 @@ class HanaSpotVcpuLookupFailure(ValueError):
     """EC2 did not confirm the default vCPU counts for this region."""
 
 
+class HanaOfferChanged(ValueError):
+    """The selected offer became ineligible before launch."""
+
+
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
@@ -2176,20 +2185,21 @@ class GpuTrialWorker:
         self.launch_times = launch_times
         self.report_pending_end = report_pending_end
 
-    def select_region(self, deployment: dict[str, object], limits: TrialLimits) -> dict[str, object]:
+    def comparison_regions(self, deployment: dict[str, object], limits: TrialLimits) -> list[str]:
         values = conf.read_or_repository('cloud_gate')
         needed = required_vcpus(limits)
         regions = {str(row['region']): row for row in ledger.rows(deployment, 'regions')}
         applied: list[str] = []
+        eligible: list[str] = []
         for region in values.words('spot_candidate_regions'):
             reply = self.gates.regional_api(region).call('get-service-quota', '--service-code', 'ec2',
                 '--quota-code', 'L-3819A6DF', service='service-quotas')
             quota = conf.decimal(str(mapping(reply['Quota'])['Value']))
             applied.append(f'{region}={quota.normalize():f}')
-            if quota >= needed:
-                if region not in regions:
-                    raise ValueError('The granted GPU region has no gate deployment: ' + region)
-                return regions[region]
+            if region in regions and quota >= needed:
+                eligible.append(region)
+        if eligible:
+            return eligible
         raise ValueError(f'No configured region has an applied G and VT Spot quota of at least {needed} vCPUs; '
                          + 'applied vCPUs: ' + ', '.join(applied))
 
@@ -2377,6 +2387,22 @@ class GpuTrialWorker:
                    subnets: Sequence[dict[str, object]]) -> PricedSubnet | str:
         priced = self.priced_subnets(regional, size, maximum, subnets)
         return priced if isinstance(priced, str) else min(priced, key=lambda offer: offer.price)
+
+    def comparison_offer(self, regions: Sequence[dict[str, object]], size: str, maximum: Decimal,
+                         saved_zones: Sequence[str] | None) -> tuple[dict[str, object], PricedSubnet] | str:
+        offers: list[tuple[dict[str, object], PricedSubnet]] = []
+        refusals: set[str] = set()
+        for region in regions:
+            subnets = (self.offered_zones(region, size) if saved_zones is None else
+                       [row for row in ledger.rows(region, 'subnets') if row['zone'] in saved_zones])
+            offer = self.price_zone(region, size, maximum, subnets) if subnets else 'not offered'
+            if isinstance(offer, str):
+                refusals.add(offer)
+            else:
+                offers.append((region, offer))
+        if offers:
+            return min(offers, key=lambda row: row[1].price)
+        return next((reason for reason in ('price above max', 'price unavailable') if reason in refusals), 'not offered')
 
     def priced_subnets(self, regional: dict[str, object], size: str, maximum: Decimal,
                        subnets: Sequence[dict[str, object]]) -> list[PricedSubnet] | str:
@@ -2832,8 +2858,8 @@ class GpuTrialWorker:
                 limits = hana_nextest_limits(mode)
             else:
                 limits = settings()
-                regional = self.select_region(deployment, limits)
-                selection = {'region': regional['region'], 'types': list(limits.spot_max_usd_per_hour)}
+                selection = {'comparison_regions': self.comparison_regions(deployment, limits),
+                             'types': list(limits.spot_max_usd_per_hour)}
             online = {'trial': manifest['trial'],
                       'deployment_id': deployment['deployment_id'],
                       'limit_usd': str(min(limits.limit_usd, conf.decimal(str(mapping(manifest['limits'])['limit_usd'])))),
@@ -2851,9 +2877,13 @@ class GpuTrialWorker:
 
         def rank_trial_offers(request: HanaGpuRequest, excluded_regions: Sequence[str] = ()
                               ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
-            prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
-            if starting_trial and not prices:
+            saved_prices = mapping(online['prices'])
+            if starting_trial and not any(size in allowed_types for size in saved_prices):
                 raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
+            policy = _hana_spot_placement().hana_spot_policy(cloud_gate.settings(),
+                gpu_tests=isinstance(request.step, NextestStep))
+            prices = {size: min(conf.decimal(str(saved_prices[size])), policy.cap)
+                      for size in policy.types if size in allowed_types and size in saved_prices}
             ranked = self.select_nextest_offer(deployment, prices, request=request, excluded_regions=excluded_regions,
                 lifetime_minutes=ledger.instant(online, 'lifetime_minutes'), check_quota=not regional_claim)
             online['ranked_offers'] = [] if isinstance(ranked, NoEligibleHanaGpuOffer) else [offer.fields() for offer in ranked]
@@ -2861,25 +2891,37 @@ class GpuTrialWorker:
 
         ranked_offers: tuple[EligibleHanaGpuOffer, ...] = ()
         if isinstance(mode, HanaGpuRequest):
+            refresh = starting_trial
+            bookings: list[ledger.GateReservation] = []
             if not starting_trial:
-                first_booking = next((
+                bookings = [
                     row for row in self.gates.book.read_snapshot().gate_reservations
                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
-                ), None)
-                if first_booking is None:
+                ]
+                if not bookings:
                     _ = online.pop('stop_at', None)
                 else:
-                    online['stop_at'] = first_booking.expires - HANA_EXPIRY_MARGIN_SECONDS
-            if starting_trial:
-                ranked = rank_trial_offers(mode)
+                    online['stop_at'] = bookings[0].expires - HANA_EXPIRY_MARGIN_SECONDS
+                size, = string_list(online['types'])
+                # Recover an existing booking before reading prices for new work.
+                refresh = all(row.attempt != online_gpu_attempt_id(online, size) for row in bookings)
+            if refresh:
+                excluded = string_list(online.get('quota_refused_regions', []))
+                refused = tuple(RefusedHanaGpuOffer.from_fields(row)
+                                for row in ledger.rows(online, 'refused_offers')) if 'refused_offers' in online else ()
+                ranked = rank_trial_offers(mode, excluded)
                 if isinstance(ranked, NoEligibleHanaGpuOffer):
                     raise ValueError(ranked.reason)
                 ranked_offers = ranked
-                candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers) if regional_claim
-                             else next_hana_gpu_offer(ranked_offers))
+                candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers,
+                    excluded_regions=excluded, refused_offers=refused) if regional_claim else
+                    next_hana_gpu_offer(ranked_offers, excluded_regions=excluded, refused_offers=refused))
                 if isinstance(candidate, NoEligibleHanaGpuOffer):
                     raise ValueError(candidate.reason)
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
+                if bookings or 'selected_attempt' in online:
+                    online['selected_attempt'] = gpu_attempt_id(trial_id, candidate.instance_type,
+                                                                candidate.region, candidate.zone)
                 save_online_trial(path, online)
             elif 'ranked_offers' in online:
                 ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
@@ -2888,15 +2930,17 @@ class GpuTrialWorker:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types,
                                ranked_offers=ranked_offers, regional_claim=regional_claim)
                 return
-            except (cloud_gate.AwsServiceFailure, HanaSpotVcpuLookupFailure) as error:
+            except (cloud_gate.AwsServiceFailure, HanaSpotVcpuLookupFailure, HanaOfferChanged) as error:
                 if not isinstance(mode, HanaGpuRequest):
                     raise
                 if isinstance(error, cloud_gate.AwsServiceFailure):
                     if not error.first_attempt or error.code not in HANA_GPU_OFFER_REFUSALS:
                         raise
                     code = error.code
-                else:
+                elif isinstance(error, HanaSpotVcpuLookupFailure):
                     code = HANA_VCPU_LOOKUP_REFUSAL
+                else:
+                    code = HANA_OFFER_CHANGED
                 refused_rows = ledger.rows(online, 'refused_offers') if 'refused_offers' in online else ()
                 refused_offers = [RefusedHanaGpuOffer.from_fields(row) for row in refused_rows]
                 size, = string_list(online['types'])
@@ -2913,10 +2957,9 @@ class GpuTrialWorker:
                 save_online_trial(path, online)
                 if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
                     raise ValueError('The GPU trial reached its stop time before launch') from error
-                if 'ranked_offers' not in online:
+                if 'ranked_offers' not in online or isinstance(error, HanaOfferChanged):
                     ranked = rank_trial_offers(mode, refused_regions)
-                    if not isinstance(ranked, NoEligibleHanaGpuOffer):
-                        ranked_offers = ranked
+                    ranked_offers = () if isinstance(ranked, NoEligibleHanaGpuOffer) else ranked
                     save_online_trial(path, online)
                 candidate = (self.select_and_claim_gpu_offer(trial_id, mode, ranked_offers,
                     excluded_regions=refused_regions, refused_offers=refused_offers) if regional_claim else
@@ -2936,21 +2979,17 @@ class GpuTrialWorker:
                   mode: HanaGpuRequest | GpuSizeComparison, online: dict[str, object],
                   allowed_types: tuple[str, ...], *, ranked_offers: Sequence[EligibleHanaGpuOffer],
                   regional_claim: bool) -> None:
-        path = folder / 'online.json'
         empty: dict[str, object] = {}
-        regional = next((row for row in ledger.rows(deployment, 'regions') if row['region'] == online['region']), empty)
-        if not regional:
+        deployed = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
+        region_names = (string_list(online['comparison_regions']) if 'comparison_regions' in online else
+                        (ledger.text(online, 'region'),))
+        regions = tuple(deployed[name] for name in region_names if name in deployed)
+        if not regions:
             raise ValueError('The saved GPU trial region has no gate deployment')
-        regional_subnets = ledger.rows(regional, 'subnets')
-        if isinstance(mode, GpuSizeComparison) and 'offerings' not in online:
-            online['offerings'] = {size: [subnet['zone'] for subnet in self.offered_zones(regional, size)]
-                                   for size in cast(list[str], online['types'])}
-            cloud_gate.save(path, online)
         online['bucket'] = deployment['bucket']
         self.gates.charges()
         self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
-        region = ledger.text(regional, 'region')
         sizes = string_list(online['types'])
         for index, size in enumerate(sizes):
             price = mapping(online['prices'])[size]
@@ -2970,11 +3009,13 @@ class GpuTrialWorker:
                     result = read_json(result_path)
                     code = result.get('quota_refusal', result.get('capacity_refusal'))
                     if (isinstance(mode, HanaGpuRequest) and isinstance(code, str)
-                            and code in HANA_GPU_OFFER_REFUSALS | HANA_REGIONAL_REFUSALS):
+                            and code in HANA_GPU_OFFER_REFUSALS | HANA_REGIONAL_REFUSALS | {HANA_OFFER_CHANGED}):
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
                         if code == HANA_VCPU_LOOKUP_REFUSAL:
                             raise HanaSpotVcpuLookupFailure(ledger.text(result, 'reason'))
+                        if code == HANA_OFFER_CHANGED:
+                            raise HanaOfferChanged(ledger.text(result, 'reason'))
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
                 if not self.cleanup(folder):
                     raise ValueError('The previous GPU box termination remains unconfirmed')
@@ -2989,24 +3030,29 @@ class GpuTrialWorker:
                 if comparison and machine is not None and not machine.enabled:
                     cloud_gate.save(box / 'outcome.json', {'status': 'off'})
                     continue
+                if not comparison:
+                    raise HanaOfferChanged(f'{size} is outside the current machine list')
                 raise ValueError(f'{size} is outside the current machine list')
             maximum = min(conf.decimal(str(price)), policy.cap)
             offer: PricedSubnet | str = 'price unavailable'
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
                     raise ValueError('The gate deployment record does not allow the selected Hana GPU type. Update the gate setup.')
+                regional, = regions
+                regional_subnets = ledger.rows(regional, 'subnets')
                 subnet = next((row for row in regional_subnets if row['zone'] == online['selected_zone']), empty)
                 if not subnet:
                     raise ValueError('The selected Hana GPU zone has no gate subnet')
             else:
-                zones = string_list(mapping(online['offerings'])[size])
-                subnets = [row for row in regional_subnets if row['zone'] in zones]
-                offer = self.price_zone(regional, size, maximum, subnets) if subnets else 'not offered'
-                if isinstance(offer, str):
-                    print(size + ': ' + offer, flush=True)
-                    cloud_gate.save(box / 'outcome.json', {'status': offer})
+                zones = string_list(mapping(online['offerings'])[size]) if 'offerings' in online else None
+                selected = self.comparison_offer(regions, size, maximum, zones)
+                if isinstance(selected, str):
+                    print(size + ': ' + selected, flush=True)
+                    cloud_gate.save(box / 'outcome.json', {'status': selected})
                     continue
+                regional, offer = selected
                 subnet = offer.subnet
+            region = ledger.text(regional, 'region')
             self.gates.charges()
             lifetime = int(str(online['lifetime_minutes'])) * 60
             expiry_backstop_s = stop_margin_s = 0
@@ -3086,9 +3132,6 @@ class GpuTrialWorker:
             try:
                 links = self.signed_links(folder, online, request)
                 policy = read_settings(self.gates.settings_path)
-                launch = GpuSpotLaunch(str(online['deployment_id']), trial_id, attempt, size, maximum, tag_expires,
-                    root_gib, gpu_user_data(links, str(manifest['system']), str(manifest['toolchain']), tag_expires, stop_at))
-                arguments = launch.arguments(regional, subnet, account.text('root_device_name'), policy)
                 vcpus = largest_gate_vcpus((size,))
                 bookings = self.open_trial_bookings(trial_id)
                 if any(row.attempt != attempt for row in bookings):
@@ -3098,17 +3141,31 @@ class GpuTrialWorker:
                     raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
                 if isinstance(mode, HanaGpuRequest):
                     try:
+                        current = _hana_spot_placement().hana_spot_policy(cloud_gate.settings(),
+                            gpu_tests=isinstance(mode.step, NextestStep))
+                        if size not in current.types:
+                            raise HanaOfferChanged(f'{size} is outside the current machine list')
+                        maximum = min(maximum, current.cap)
                         eligible = self.hana_spot_types_with_quota(region, (size,), mode.quota_class)
+                        if size not in eligible:
+                            raise HanaOfferChanged('The selected Hana GPU offer no longer fits the available Spot quota')
+                        vcpus = eligible[size]
+                        offer = self.price_zone(regional, size, maximum, (subnet,))
+                        if isinstance(offer, str):
+                            raise HanaOfferChanged('The selected Hana GPU Spot price is unavailable or above the cap')
                     except HanaSpotVcpuLookupFailure as error:
                         cloud_gate.save(result_path, {'quota_refusal': HANA_VCPU_LOOKUP_REFUSAL, 'reason': str(error)})
                         self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
                         raise
-                    if size not in eligible:
-                        raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
-                    vcpus = eligible[size]
-                    offer = self.price_zone(regional, size, maximum, (subnet,))
+                    except HanaOfferChanged as error:
+                        cloud_gate.save(result_path, {'capacity_refusal': HANA_OFFER_CHANGED, 'reason': str(error)})
+                        self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
+                        raise
                 if isinstance(offer, str):
                     raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
+                launch = GpuSpotLaunch(str(online['deployment_id']), trial_id, attempt, size, maximum, tag_expires,
+                    root_gib, gpu_user_data(links, str(manifest['system']), str(manifest['toolchain']), tag_expires, stop_at))
+                arguments = launch.arguments(regional, subnet, account.text('root_device_name'), policy)
                 if self.gates.clock() >= stop_at:
                     raise ValueError('The GPU trial reached its stop time before launch')
                 zone = ledger.text(subnet, 'zone')

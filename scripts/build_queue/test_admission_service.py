@@ -38,7 +38,7 @@ import time
 import types
 import subprocess
 import unittest
-from typing import TYPE_CHECKING, TextIO, cast, override
+from typing import TYPE_CHECKING, Literal, TextIO, cast, override
 from unittest import mock
 
 if TYPE_CHECKING:
@@ -115,6 +115,39 @@ def close_in_thread(server: service.AdmissionServer, closed: threading.Event) ->
 
 
 class PlacementStatusTests(unittest.TestCase):
+    def test_hana_gpu_tests_share_the_total_lane_and_have_their_own_limit(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+        from scripts.build_targets.target_config import PinnedTarget
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+                + "settings.hana-gpu=cloud_gate.conf\nenabled.hana-gpu=on\n"
+                + "lanes.hana-gpu.hana=2\nlanes.hana-gpu.hana.gpu_tests=1\n")
+            _ = (fixture.root / "cloud_gate.conf").write_text(
+                "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n")
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+
+            def submit(kind: Literal["check", "test"], command: tuple[str, ...]) -> wire.Reply:
+                fixture.allow_next_start()
+                request = placement_request(fixture)
+                request = replace(request, route=PinnedTarget("hana-gpu"),
+                    constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
+                        command=command, command_kind=kind, candidates=(placement.PlacementCandidate(destination),)))
+                key = fixture.server.host_evidence_key(request, destination)
+                evidence = placement.HanaGpuHostEvidence(key, fixture.clock.now(), "fixture", placement.AllowedHost())
+                fixture.provider_evidence[key] = evidence
+                fixture.server.publish_host_evidence(evidence)
+                reply, = fixture.connect(request).replies()
+                return reply
+
+            self.assertIsInstance(submit("test", ("cargo", "nextest", "run")), wire.Assignment)
+            self.assertIsInstance(submit("test", ("cargo", "nextest", "run")), wire.PlacementWait)
+            self.assertIsInstance(submit("check", ("cargo", "check")), wire.Assignment)
+            self.assertIsInstance(submit("check", ("cargo", "check")), wire.PlacementWait)
+
     def test_hana_gpu_claims_fill_selected_regions_and_leave_other_regions_free(self) -> None:
         from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request

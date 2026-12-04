@@ -2631,12 +2631,13 @@ gpu_size_trial_lifetime_minutes=60
         select = self.worker.select_and_claim_gpu_offer
 
         def release_then_select(claim: str, request: trial.HanaGpuRequest,
-                               offers: Sequence[trial.EligibleHanaGpuOffer]
+                               offers: Sequence[trial.EligibleHanaGpuOffer], *,
+                               excluded_regions: Sequence[str], refused_offers: Sequence[trial.RefusedHanaGpuOffer]
                                ) -> trial.EligibleHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
             with claim_state.locked(paths.lock):
                 (paths.claims / f'{earlier}.json').unlink()
                 self.fake.used_types[cheap] = ()
-            return select(claim, request, offers)
+            return select(claim, request, offers, excluded_regions=excluded_regions, refused_offers=refused_offers)
 
         with (mock.patch.object(self.worker, 'select_and_claim_gpu_offer', new=release_then_select),
               redirect_stdout(StringIO())):
@@ -2746,6 +2747,36 @@ gpu_size_trial_lifetime_minutes=60
         launch, = self.fake.launches
         tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
         self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
+
+    def test_hana_resume_refreshes_off_types_and_live_prices(self) -> None:
+        first, second = self.fake.types
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, first): Decimal('.15'), (home, second): Decimal('.20'),
+                                 (remote, first): Decimal('.30'), (remote, second): Decimal('.40')}
+        with self.hana_run_fixture((first, second), ('--test', 'shader_variants')):
+            with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+                  self.assertRaises(InterruptedError)):
+                self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+            override_fixture_settings(conf.path('cloud_gate'), f'test_machines={first} gpu 8 off, {second} gpu 8')
+            self.fake.live_prices[home, second] = Decimal('1.01')
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, second)])
+
+    def test_hana_retries_the_next_offer_when_the_price_rises_before_send(self) -> None:
+        first, second = self.fake.types
+        home = self.fake.region
+        self.fake.live_prices = {(home, first): Decimal('.15'), (home, second): Decimal('.20')}
+        artifacts = self.worker.artifacts
+
+        def upload(folder: Path, online: dict[str, object]) -> None:
+            artifacts(folder, online)
+            self.fake.live_prices[home, first] = Decimal('1.01')
+
+        with mock.patch.object(self.worker, 'artifacts', new=upload):
+            code, _, errors = self.nextest_cli((first, second), ('--test', 'shader_variants'))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(home, second)])
 
     def test_legacy_upload_without_bundle_sizes_refuses_a_cross_region_launch(self) -> None:
         _ = self.prepare_assigned_trial()
@@ -4266,6 +4297,16 @@ sys.exit(status)
         regions = conf.read('cloud_gate').words('spot_candidate_regions')
         self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
+    def test_comparison_chooses_the_cheapest_region_for_each_type(self) -> None:
+        home, remote, no_quota = conf.read('cloud_gate').words('spot_candidate_regions')
+        first, second = self.fake.types
+        self.fake.quotas = {home: 8, remote: 8, no_quota: 4}
+        self.fake.live_prices = {(home, first): Decimal('1.01'), (remote, first): Decimal('0.20'),
+                                 (home, second): Decimal('0.10'), (remote, second): Decimal('0.30'),
+                                 (no_quota, first): Decimal('0.01')}
+        self.execute()
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, first), (home, second)])
+
     def selection_fixture(self, types: str) -> tuple[tuple[str, ...], int]:
         override_fixture_settings(conf.path('cloud_gate'),
             'test_machines=' + machine_entries(types.split(), 'gpu') + '\n'
@@ -4278,15 +4319,15 @@ sys.exit(status)
     def test_small_types_accept_a_region_with_room_for_two_boxes(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g4dn.xlarge')
         self.fake.quotas = {regions[0]: 2 * needed}
-        self.assertEqual(self.worker.select_region(self.deployment, trial.settings())['region'], regions[0])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + regions[0]])
+        self.assertEqual(self.worker.comparison_regions(self.deployment, trial.settings()), [regions[0]])
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def test_region_below_the_largest_configured_gpu_type_is_skipped(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
         smaller = largest_gate_vcpus((next(iter(trial.settings().spot_max_usd_per_hour)),))
         self.fake.quotas = {regions[0]: smaller, regions[1]: needed, regions[2]: needed * 2}
-        self.assertEqual(self.worker.select_region(self.deployment, trial.settings())['region'], regions[1])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions[:2]])
+        self.assertEqual(self.worker.comparison_regions(self.deployment, trial.settings()), list(regions[1:]))
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def test_region_selection_uses_captured_limits_after_configuration_changes(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
@@ -4294,14 +4335,14 @@ sys.exit(status)
         _, smaller = self.selection_fixture('g6.xlarge')
         self.assertLess(smaller, needed)
         self.fake.quotas = {regions[0]: smaller, regions[1]: needed}
-        self.assertEqual(self.worker.select_region(self.deployment, limits)['region'], regions[1])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions[:2]])
+        self.assertEqual(self.worker.comparison_regions(self.deployment, limits), [regions[1]])
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def test_quota_refusal_names_the_requirement_and_every_applied_value(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
         self.fake.quotas = {region: needed - index - 1 for index, region in enumerate(regions)}
         with self.assertRaises(ValueError) as refused:
-            _ = self.worker.select_region(self.deployment, trial.settings())
+            _ = self.worker.comparison_regions(self.deployment, trial.settings())
         message = str(refused.exception)
         self.assertIn(f'at least {needed} vCPUs', message)
         for region in regions:
@@ -4314,7 +4355,7 @@ sys.exit(status)
         price = next(iter(limits.spot_max_usd_per_hour.values()))
         unknown = replace(limits, spot_max_usd_per_hour={'fixture.unknown': price})
         with self.assertRaisesRegex(ValueError, 'No vCPU count is available for configured GPU type: fixture.unknown'):
-            _ = self.worker.select_region(self.deployment, unknown)
+            _ = self.worker.comparison_regions(self.deployment, unknown)
         self.assertEqual(self.fake.events, [])
 
     def test_not_offered_type_is_reported_and_next_type_runs(self) -> None:
