@@ -813,10 +813,10 @@ done
 
     def test_mac_off_on_purpose_sends_no_push_and_a_mac_in_use_still_pushes(self) -> None:
         def offload_off() -> None:
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
 
         def offload_on() -> None:
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
 
         def mac_disabled() -> None:
             _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
@@ -865,11 +865,11 @@ done
             self.watch(push_at)
             run.assert_called_once()
             self.assertTrue(pushed())
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
             self.watch(push_at + 60)
             run.assert_called_once()
             self.assertFalse(pushed())
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.watch(push_at + 120)
             self.assertEqual(run.call_count, 2)
             command = cast(list[str], run.call_args.args[0])
@@ -884,7 +884,7 @@ done
                                 return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run):
             self.watch(push_at)
             run.assert_called_once()
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
             for record in (self.root / "steps").glob("*.json"):
                 record.unlink()
             (self.paths.mac_state / "unreachable_until").unlink()
@@ -893,7 +893,7 @@ done
             self.assertEqual((saved["since"], self.pushed()), (1000, False))
             with mock.patch.object(time, "time", return_value=push_at + 60):
                 self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.step()
             next_outage = push_at + 120
             self.begin_outage(next_outage)
@@ -1417,9 +1417,9 @@ done
         with mock.patch.object(time, "time", return_value=1180):
             mac_idle.watch_once(self.paths, 1180)
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
-            _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\n")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
             self.block()
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)

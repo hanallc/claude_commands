@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, queue_place
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_targets.gate_targets import caller_gate_targets
@@ -29,9 +30,11 @@ import sys
 import tempfile
 from textwrap import dedent
 import time
-from collections.abc import Generator, Sequence
+import traceback
+from collections.abc import Callable, Generator, Sequence
 from typing import IO, cast, final, override
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
@@ -40,7 +43,8 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders, waiting_rows
+from scripts.lib import (build_folders, conf, finished_output, process_group, removal_guard, scratch,
+                         session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_supervisor import ManagedProcess, launch
@@ -63,6 +67,28 @@ from scripts.production.gate_test_support import (
 )
 from scripts.production.test_gate_default_placement import placed
 from scripts.test_times.gate_record import GateTimeLimit
+
+
+def literal_config_key(node: ast.expr) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = literal_config_key(node.left), literal_config_key(node.right)
+        if left and right:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                if part.conversion != -1 or part.format_spec is not None:
+                    return ""
+                part = part.value
+            text = literal_config_key(part)
+            if not text:
+                return ""
+            parts.append(text)
+        return "".join(parts)
+    return ""
 
 
 class GateFolderGuardTests(unittest.TestCase):
@@ -165,7 +191,25 @@ class GateFolderGuardTests(unittest.TestCase):
             _ = gate.gate_suite_parent(unmodeled, gate.GateBoxParent(unmodeled))
 
     def test_direct_cleanup_preserves_an_inherited_gate_folder_and_record(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = private / "case"
+        home = private / "home"
+        home.mkdir()
+        config = private / "config"
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", "".join(
+            f"roots.{key}={home / key}\n"
+            for key in ("system", "scratch", "copies", "workspace", "session", "session.natedev")
+        ))
+        environment.update({"HOME": str(home), session_folder.ROOT_ENV: str(home / "session"),
+                            session_folder.FORMER_ROOT_ENV: str(home / "former-session")})
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
+        _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
+        guest_root = ContextVar("guest_removal_root", default=build_folders.NoGuestRemovalRoot.UNSET)
+        _ = self.enterContext(mock.patch.object(build_folders, "_guest_removal_root", guest_root))
         build = root / "build"
         cases = (
             (root / "unmodeled", root / "gate-test-runs", root / "test-runs"),
@@ -192,6 +236,8 @@ class GateFolderGuardTests(unittest.TestCase):
                 with testing_folders.test_run_folder(parent) as outer:
                     self.assertEqual(os.environ["TMPDIR"], str(outer))
                     self.assertEqual(os.environ[testing_folders.RUN_FOLDER_ENV], str(outer))
+                    if not checkout.is_relative_to(build):
+                        self.assertFalse(build_folders.remove_build_folder(stale, wait=False))
                     direct = testing_folders.prepare_test_runs_parent(checkout)
                     self.assertTrue(retained.is_dir())
                     self.assertEqual(recovery.path.read_bytes(), record)
@@ -227,12 +273,18 @@ class GateFolderGuardTests(unittest.TestCase):
         memory = "/dev/" + "shm"
         gate_key = "roots." + "gate"
         root_reader = "configured_" + "gate_root"
+        root_prefix, gate_name = gate_key.split(".")
+        computed_gate_key = re.compile(
+            rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
-            ("scripts/disks/cleanup_old_folders.py", f"gate = build_folders.{root_reader}()"),
+            ("scripts/disks/cleanup_old_folders.py",
+             f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
+            ("scripts/disks/cleanup_old_folders.py",
+             f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
         guest_parent = {
             ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
@@ -330,6 +382,7 @@ class GateFolderGuardTests(unittest.TestCase):
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
                            ".ts", ".yaml", ".yml", ".zsh"}
         found: list[tuple[str, str]] = []
+        readers = {"value", "text", "number", "whole", "whole_upper_bound", "words", "origin", "values"}
         for directory, names, files in os.walk(checkout):
             names[:] = [name for name in names if name not in excluded]
             for name in files:
@@ -339,10 +392,297 @@ class GateFolderGuardTests(unittest.TestCase):
                              or not path.suffix and os.access(path, os.X_OK))
                 if path.is_symlink() or not is_source or relative == order_record:
                     continue
-                for line in path.read_text(errors="replace").splitlines():
+                source = path.read_text(errors="replace")
+                for line in source.splitlines():
                     if memory in line or gate_key in line or root_reader in line:
                         found.append((relative.as_posix(), line.strip()))
+                for match in computed_gate_key.finditer(source):
+                    found.append((relative.as_posix(), " ".join(match.group().split())))
+                if path.suffix == ".py" and root_prefix in source and gate_name in source:
+                    lines = source.splitlines()
+                    for call in ast.walk(ast.parse(source, filename=str(path))):
+                        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in readers:
+                            continue
+                        keys = (call.args if call.func.attr == "values" else call.args[:1])
+                        keys = [*keys, *(argument.value for argument in call.keywords if argument.arg == "key")]
+                        for key in keys:
+                            value = literal_config_key(key)
+                            if (value == gate_key or value.startswith(gate_key + ".")) and gate_key not in lines[key.lineno - 1]:
+                                found.append((relative.as_posix(), ast.unparse(key)))
         self.assertCountEqual(found, allowed)
+
+    def _remove_finished_build_output(self) -> None:
+        from scripts.lib import finished_output
+        from scripts.lint import sweep
+        from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            build = root / "build"
+            worktrees = root / "worktrees"
+            (worktrees / "sample").mkdir(parents=True)
+            output = build / "sample" / "worker" / "done"
+            output.mkdir(parents=True)
+            (output / "artifact").touch()
+            environment = config_environment(root / "settings")
+            key = removal_guard.PATH_TEMPLATES_KEY
+            template = f"{build}/<repo>/<unit>/<short>"
+            _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
+                                     f"roots.workspace={worktrees}\n{key}.{conf.local_host_key_name()}={template}\n")
+            staff_file = root / "staff.json"
+            _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+            names = removal_guard.KnownNames(frozenset(("sample",)), frozenset(("worker",)))
+            with (mock.patch.dict(os.environ, {**environment, "HOME": str(root), "WORKTREES_STATE_DIR": str(root / "state")}),
+                  isolated_staff_file(staff_file, environment),
+                  build_folders.use_build_root(build),
+                  mock.patch.object(sweep, "form_folder_use", return_value=""),
+                  mock.patch.object(sweep, "record_target_deletes"),
+                  mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
+                guard = removal_guard.read(build_top=build, names=names)
+                with guard.check(output) as checked:
+                    row = removal_guard.ListedEntry(
+                        removal_guard.Tool.BUILD, output, output, 0, removal_guard.UnknownMaker.NO_EVIDENCE,
+                        finished_output.FINISHED_REASON, removal_guard.fingerprint(output, checked), time.time_ns(),
+                    )
+                self.assertIsInstance(sweep.remove_listed_output(row, guard), removal_guard.Removed)
+                self.assertFalse(output.exists())
+
+    def _remove_mirror_fetch_output(self) -> None:
+        from scripts.lint.memory_test_support import config_environment
+        from scripts.mac_test import floor_claims
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            tree = root / "mirrors" / "sample"
+            tree.mkdir(parents=True)
+            output = tree / "target"
+            output.mkdir()
+            environment = config_environment(root / "settings")
+            with (floor_claims.mirror_lock_path(tree).open("a+b") as lease,
+                  mock.patch.dict(os.environ, {**environment, "HOME": str(root),
+                                               floor_claims.MIRROR_LEASE_FDS: str(lease.fileno())}),
+                  chdir(tree)):
+                copies.clear_mirror_fetch_folder(output.name)
+            self.assertFalse(output.exists())
+
+    def _remove_verify_temporary_folder(self) -> None:
+        from scripts.direct import verify_temp
+        from scripts.lib.fork_test_support import forked_main
+        from scripts.lint.memory_test_support import config_environment
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            target = root / "verify"
+            target.mkdir()
+            environment = {**os.environ, **config_environment(root / "settings"), "HOME": str(root), "TMPDIR": str(root)}
+
+            def remove() -> int:
+                with target.with_suffix(".lock").open("a+b") as lock:
+                    _ = os.dup2(lock.fileno(), 0)
+                    verify_temp.remove(target)
+                return 0
+
+            result = forked_main(remove, ["verify-temp"], environment, root, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(target.exists())
+
+    def _remove_guest_gate_folder(self) -> None:
+        from scripts.lint.memory_test_support import config_environment
+
+        with tempfile.TemporaryDirectory(prefix="gate-key-probe-") as folder:
+            root = Path(folder).resolve()
+            guest = root / "guest"
+            target = guest / "gate"
+            target.mkdir(parents=True)
+            status = guest.stat()
+            environment = config_environment(root / "settings")
+            with (mock.patch.dict(os.environ, {**environment, "HOME": str(root)}),
+                  build_folders.verified_guest_removal_root(guest, (status.st_dev, status.st_ino))):
+                self.assertTrue(build_folders.remove_build_folder(target))
+            self.assertFalse(target.exists())
+
+    def test_removal_entry_points_do_not_read_the_legacy_gate_key(self) -> None:
+        from scripts.worktree import worktree_records
+
+        review_cases = {
+            "fixed folder protection": "lib.test_build_folders.FolderFormTests.test_rows_198_199_temporary_sweep_keeps_former_fixed_folders",
+            "Linux floor review": "lint.test_sweep.FloorTests.test_floor_keeps_output_changed_after_the_unlocked_scan",
+            "unit lock refusal": "copies.test_copies.GoneUnitLockTests.test_remove_copy_keeps_all_locks_when_a_new_entry_appears",
+            "Mac smoke mount refusal": "mac_test.test_mac_queue_run.QueueRunTests.test_clear_smoke_bundle_keeps_a_directory_with_a_nested_mount",
+            "scratch parent replacement": "lib.test_scratch.ScratchTests.test_removal_keeps_the_sidecars_and_record_in_a_replacement_parent",
+        }
+        cases: dict[str, str | Callable[[], None]] = {
+            "build folder removal": "lib.test_build_folders.BuildFolderTests.test_removal_accepts_a_configured_root_alias",
+            "build folder cleanup": "lib.test_build_folders.BuildFolderTests.test_context_removes_nonempty_read_only_subfolders",
+            "saved build folder removal": "lib.test_build_folders.BuildFolderTests.test_a_sweep_recovers_a_staged_tree_with_a_mode_zero_child",
+            "build folder pairs": "lib.test_build_folders.BuildFolderTests.test_release_removed_folder_only_releases_a_free_pair_for_an_absent_path",
+            "numbered copies": "lib.test_build_copies.BuildCopiesTests.test_remove_numbered_copy_removes_a_free_copy_and_its_worktree_entry",
+            "saved numbered copies": "lib.test_build_copies.BuildCopiesTests.test_saved_copy_removal_finishes_after_the_registration_is_unlinked",
+            "test run and unit parents": "lib.test_build_copies.BuildCopiesTests.test_copies_remove_copy_clears_named_pairs_and_ended_test_runs",
+            "unit locks": "copies.test_copies.GoneUnitLockTests.test_remove_copy_removes_the_gone_units_three_lock_forms",
+            "standing copies and workspaces": "copies.test_copies.StandingTests.test_owner_removal_covers_repositories_and_editable_copies",
+            "scratch checkouts and Git registration": "lib.test_scratch.ScratchTests.test_worktree_registration_cleanup_holds_the_transient_lease",
+            "absent scratch checkout recovery": "lib.test_scratch.ScratchTests.test_absent_sources_finish_cargo_recovery_before_task_evidence",
+            "run scratch cleanup": "direct.test_remove_run_scratch.RemoveRunScratchTests.test_a_worktree_the_source_cannot_remove_is_deleted_and_the_source_pruned",
+            "mirror removal": "copies.test_review_remote_copies.RemoteEntryTests.test_legacy_mirror_removal_respects_the_shared_floor_lease",
+            "mirror receive recovery": "copies.test_review_remote_copies.RemoteEntryTests.test_direct_mac_receive_recovers_a_pending_removal_under_its_own_hold",
+            "saved mirror stage recovery": "copies.test_review_remote_copies.RemoteEntryTests.test_receive_recovers_the_mirror_left_by_sigkill_after_staging",
+            "mirror fetch cleanup": self._remove_mirror_fetch_output,
+            "finished build output": self._remove_finished_build_output,
+            "finished numbered copies": "lint.test_sweep_finished.FinishedNumberedCopyTests.test_remove_mode_finishes_a_saved_removal_with_a_recent_use_stamp",
+            "finished worktrees": "lint.test_sweep_finished.FinishedWorktreeTests.test_remove_mode_removes_only_the_finished_worktree_and_records_it",
+            "Mac floor removal": "lint.test_sweep.MacCullTests.test_floor_removes_the_oldest_idle_output_and_stops_at_the_floor",
+            "Mac post-run trim": "lint.test_sweep.MacCullTests.test_post_run_trim_orders_loose_cargo_files_and_reports_remaining_bytes",
+            "Linux approved removal": "lint.test_sweep.ReclamationTests.test_an_approved_linux_list_removes_an_eligible_output",
+            "style checkout cleanup": "style.test_style_sync.StyleSyncTests.test_lint_cleanup_resumes_after_the_registration_was_removed",
+            "worktree move cleanup": "worktree.test_worktrees.WorktreeLifecycleTests.test_managed_move_clears_the_ended_worktree_pair_and_empty_output",
+            "Mac smoke cleanup": "mac_test.test_mac_queue_run.QueueRunTests.test_clear_smoke_bundle_recovers_an_upload_after_sigkill",
+            "Verify temporary folder cleanup": self._remove_verify_temporary_folder,
+            "guest gate folder cleanup": self._remove_guest_gate_folder,
+            "gate module cleanup": "test_times.test_module_run.ModuleRunnerFolderTests.test_gate_runner_uses_one_directory_after_a_symlink_and_parent_step",
+            "disk cleanup review and apply": "disks.test_cleanup_old_folders.CleanupTests.test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder",
+        }
+        deletions = {
+            "build folder removal": ("lib/build_folders.py", "_remove_build_folder"),
+            "build folder cleanup": ("lib/build_folders.py", "temporary_build_folder"),
+            "saved build folder removal": ("lib/build_folders.py", "sweep_temporary_build_folders"),
+            "build folder pairs": ("lib/build_folders.py", "release_removed_folder"),
+            "numbered copies": ("lib/build_copies.py", "remove_numbered_copy"),
+            "saved numbered copies": ("lib/build_copies.py", "_finish_saved_removal"),
+            "test run and unit parents": ("lib/build_copies.py", "remove_leftover"),
+            "unit locks": ("lib/build_folders.py", "remove_gone_unit_locks"),
+            "standing copies and workspaces": ("copies/copies.py", "remove_trees"),
+            "scratch checkouts and Git registration": ("lib/scratch.py", "_remove_checked"),
+            "absent scratch checkout recovery": ("lib/scratch.py", "finish_removal"),
+            "run scratch cleanup": ("lib/scratch.py", "remove_marked"),
+            "mirror removal": ("copies/copies.py", "remove_leased_mirror"),
+            "mirror receive recovery": ("copies/copies.py", "_remove_mirror_tree"),
+            "saved mirror stage recovery": ("copies/copies.py", "recover_mirror_stage"),
+            "mirror fetch cleanup": ("copies/copies.py", "clear_mirror_fetch_folder"),
+            "finished build output": ("lint/sweep.py", "remove_listed_output"),
+            "finished numbered copies": ("lint/sweep.py", "sweep_unused_folders"),
+            "finished worktrees": ("lint/sweep.py", "remove_finished_worktree"),
+            "Mac floor removal": ("lint/sweep.py", "cull_mac_floor"),
+            "Mac post-run trim": ("lint/sweep.py", "remove_mac_trim_group"),
+            "Linux approved removal": ("lint/sweep.py", "remove_listed_output"),
+            "style checkout cleanup": ("style/style_sync.py", "remove_lint_dir"),
+            "worktree move cleanup": ("worktree/worktrees.py", "_move_old_output"),
+            "Mac smoke cleanup": ("mac_test/mac_queue_worker.py", "_remove_smoke_upload"),
+            "Verify temporary folder cleanup": ("direct/verify_temp.py", "remove"),
+            "guest gate folder cleanup": ("lib/build_folders.py", "remove_build_folder"),
+            "gate module cleanup": ("test_times/module_run.py", "runner_folder"),
+            "disk cleanup review and apply": ("disks/cleanup_old_folders.py", "remove_configured_folder"),
+        }
+        legacy = "roots." + "gate"
+        protection = Path(__file__).resolve().parents[1] / "disks/cleanup_old_folders.py"
+        setting = cast(Callable[[dict[str, conf.Setting], str, conf.HostOverride], conf.Setting], getattr(conf, "_setting"))
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-key-probe-"))) / "reads"
+        readers: set[int] = set()
+        scope = ""
+        directory = Path(__file__).resolve().parents[1]
+        removal_source = ""
+        removal_function = ""
+        removes_files = False
+        rmdir, unlink = os.rmdir, os.unlink
+        git = worktree_records.git
+        self.assertEqual(cases.keys(), deletions.keys())
+
+        def record_deletion() -> None:
+            if not removal_source:
+                return
+            for frame in reversed(traceback.extract_stack()[:-1]):
+                if (frame.filename, frame.name) != (removal_source, removal_function):
+                    continue
+                with evidence.open("a", encoding="utf-8") as report:
+                    _ = report.write(f"deleted {frame.lineno}\n")
+                return
+
+        def record_rmdir(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
+            rmdir(name, dir_fd=dir_fd)
+            if dir_fd is not None and not removes_files:
+                record_deletion()
+
+        def record_unlink(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
+            unlink(name, dir_fd=dir_fd)
+            if dir_fd is not None and removes_files:
+                record_deletion()
+
+        def record_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            result = git(repo, *arguments, check=check)
+            if len(arguments) == 3 and arguments[:2] == ("worktree", "remove") and result.returncode == 0:
+                self.assertFalse(os.path.lexists(arguments[2]))
+                record_deletion()
+            return result
+
+        def observe(settings: dict[str, conf.Setting], key: str,
+                    host_override: conf.HostOverride = conf.HostOverride.APPLIES) -> conf.Setting:
+            pid = os.getpid()
+            legacy_read = key == legacy or key.startswith(legacy + ".")
+            if legacy_read or pid not in readers:
+                stack = traceback.extract_stack()[:-1]
+                if not scope or any(frame.name == scope for frame in stack):
+                    if legacy_read:
+                        caller = next(frame for frame in reversed(stack) if frame.filename != conf.__file__)
+                        if (caller.filename, caller.name) != (str(protection), "gate_protection_root"):
+                            with evidence.open("a", encoding="utf-8") as report:
+                                _ = report.write(f"{key} at {caller.filename}:{caller.lineno}\n")
+                    if pid not in readers:
+                        with evidence.open("a", encoding="utf-8") as report:
+                            _ = report.write("read\n")
+                        readers.add(pid)
+            return setting(settings, key, host_override)
+
+        for entry, case in (*cases.items(), *review_cases.items()):
+            with self.subTest(entry=entry):
+                readers.clear()
+                _ = evidence.write_text("")
+                # The fixed folder fixture first allocates output. Probe its subsequent sweep.
+                scope = "sweep_temporary_build_folders" if entry == "fixed folder protection" else ""
+                target = deletions.get(entry)
+                removal_source = str(directory / target[0]) if target else ""
+                removal_function = target[1] if target else ""
+                removes_files = entry in (
+                    "build folder pairs", "saved numbered copies", "absent scratch checkout recovery", "Mac post-run trim",
+                )
+                result = unittest.TestResult()
+                output = io.StringIO()
+                with (redirect_stdout(output), redirect_stderr(output),
+                      mock.patch.object(conf, "_setting", new=observe),
+                      mock.patch.object(os, "rmdir", new=record_rmdir),
+                      mock.patch.object(os, "unlink", new=record_unlink),
+                      mock.patch.object(worktree_records, "git", new=record_git)):
+                    if isinstance(case, str):
+                        suite = unittest.defaultTestLoader.loadTestsFromName("scripts." + case)
+                    else:
+                        suite = unittest.FunctionTestCase(case)
+                    _ = suite.run(result)
+                self.assertTrue(result.wasSuccessful(), (result.errors, result.failures, output.getvalue()[-2000:]))
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(result.skipped, [])
+                reads = evidence.read_text().splitlines()
+                self.assertIn("read", reads)
+                completed = [line for line in reads if line.startswith("deleted ")]
+                if target:
+                    self.assertTrue(completed, f"no completed deletion in {target}")
+                self.assertEqual([line for line in reads if line != "read" and line not in completed], [])
+
+        scope = ""
+        values = conf.settings(f"# range: 0..2\n{legacy}=1\n")
+        settings = conf.ConfigRead(evidence, evidence, values, repository_allowed=False)
+        checks: dict[str, Callable[[], object]] = {
+            "value": lambda: settings.value(legacy, str),
+            "text": lambda: settings.text(legacy),
+            "number": lambda: settings.number(legacy),
+            "origin": lambda: settings.origin(legacy, str),
+            "values": lambda: settings.values(legacy),
+            "bulk": settings.values,
+        }
+        with mock.patch.object(conf, "_setting", new=observe):
+            for reader, check in checks.items():
+                with self.subTest(reader=reader):
+                    _ = evidence.write_text("")
+                    _ = check()
+                    self.assertIn(legacy + " at ", evidence.read_text())
 
 
 class GateModuleOwnerTests(unittest.TestCase):

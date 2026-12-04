@@ -9,19 +9,19 @@ from collections.abc import Callable
 import json
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target import machines
 from scripts.lib import conf
-from scripts.build_queue.placement import CLOUD_GATE_OFF_REASON
 from scripts.build_targets import target_config
 
 
 @dataclass(frozen=True)
 class AwsOn:
-    """A named machine has enabled=on."""
+    """At least one named target has an on switch."""
 
 
 @dataclass(frozen=True)
 class AwsOff:
-    """Each named machine has enabled=off."""
+    """A named target has an off switch."""
 
 
 @dataclass(frozen=True)
@@ -33,24 +33,61 @@ class AwsSwitchUnusable:
 type AwsSwitch = AwsOn | AwsOff | AwsSwitchUnusable
 
 
-def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
-    """Answer whether this process may call AWS for any machine whose settings it names.
+@dataclass(frozen=True)
+class CloudGateDisabled(AwsOff):
+    """A switch or a zero lane prevents new cloud gates."""
+    setting: str
 
-    The enabled key of cloud_gate.conf switches the cloud gate box, and that of hana_aws.conf switches the Hana box.
-    An invalid live value counts as off, and a missing key or a missing live file takes the committed value."""
+
+@dataclass(frozen=True)
+class CloudGateLaneMissing(AwsSwitchUnusable):
+    """The live registry has no lane for cloud gates."""
+    key: str
+
+
+type CloudGateSwitch = AwsOn | CloudGateDisabled | AwsSwitchUnusable
+
+
+def aws_switch(*targets: str) -> AwsSwitch:
+    """Check the current switch of each named AWS target."""
+    registry = conf.read("build_targets")
     unusable: list[str] = []
-    for settings in machines:
+    for target in targets:
         try:
-            if settings.value('enabled', conf.on_off, recover_invalid=False):
+            if target_config.target_enabled(registry, target):
                 return AwsOn()
         except conf.Unusable as error:
             unusable.append(str(error))
     return AwsSwitchUnusable('; '.join(unusable)) if unusable else AwsOff()
 
 
+def cloud_gate_launch_switch(registry: conf.ConfigRead | None = None,
+                             target: str = 'claude-aws') -> CloudGateSwitch:
+    """Check whether the switch and lane permit new cloud gates."""
+    registry = conf.read('build_targets') if registry is None else registry
+    repository = 'claude_commands'
+    lane_key = target_config.lane_key(target, repository)
+    try:
+        if not target_config.target_enabled(registry, target, missing=conf.UseConfiguredValue.CURRENT):
+            key = registry.effective_key(f'enabled.{target}')
+            return CloudGateDisabled(f'{key}=off')
+    except conf.Unusable as error:
+        return AwsSwitchUnusable(str(error))
+    try:
+        limit = target_config.lane_limit(registry, target, repository, required=True)
+        if isinstance(limit, target_config.ClosedLane):
+            return CloudGateDisabled(f'{registry.effective_key(lane_key)}=0')
+        _ = lane_spot_limits(registry, f'{target}.{repository}')
+    except conf.Unusable as error:
+        if target_config.lane_key_is_missing(registry, lane_key):
+            return CloudGateLaneMissing(str(error), lane_key)
+        return AwsSwitchUnusable(str(error))
+    return AwsOn()
+
+
 def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
     """Name why the cloud gate routes make no AWS call."""
-    return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
+    return switch.reason if isinstance(switch, AwsSwitchUnusable) else target_config.CLOUD_GATE_OFF_REASON
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:
@@ -62,27 +99,37 @@ def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tup
     return regions
 
 
-# The cloud_gate keys of the gate types (List 1051). Only a --box-type run takes a type of the second list.
-DEFAULT_GATE_TYPES = 'instance_types.default'
-TESTING_GATE_TYPES = 'instance_types.allowed_for_testing'
+@dataclass(frozen=True)
+class SpotPolicy:
+    types: tuple[str, ...]
+    cap: Decimal
+
+
+def lane_spot_limits(registry: conf.ConfigRead, lane: str) -> tuple[machines.MachineKind, Decimal]:
+    """Read the required kind and hourly cap from the target registry."""
+    kind = registry.value(f'needs.{lane}', machines.machine_kind, recover_invalid=False)
+    cap = registry.value(f'cap.{lane}', machines.spot_cap, recover_invalid=False)
+    return kind, cap
+
+
+def lane_spot_policy(lane: str, values: conf.ConfigRead) -> SpotPolicy:
+    """Read the types and hourly cap of a lane."""
+    kind, cap = lane_spot_limits(conf.read_or_repository('build_targets'), lane)
+    return SpotPolicy(machines.listed(kind, values), cap)
+
+
+def gate_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
+    return lane_spot_policy('claude-aws.claude_commands', values)
+
+
+def trial_spot_policy(values: conf.ConfigRead) -> SpotPolicy:
+    cap = values.value('cap.trial', machines.spot_cap, recover_invalid=False)
+    return SpotPolicy(machines.listed('gpu', values, list_name='test_machines'), cap)
 
 
 def default_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read the types a run takes when no --box-type names one, in tie-break order."""
-    return values.words(DEFAULT_GATE_TYPES)
-
-
-def testing_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read the types that only a --box-type run can name. An empty value names none."""
-    found = values.values(TESTING_GATE_TYPES)
-    if TESTING_GATE_TYPES not in found:
-        raise conf.Unusable(f'{TESTING_GATE_TYPES}: key is missing')
-    return tuple(found[TESTING_GATE_TYPES].split())
-
-
-def allowed_gate_types(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Read every type a --box-type run can name: the default types, then the types allowed for testing."""
-    return tuple(dict.fromkeys((*default_gate_types(values), *testing_gate_types(values))))
+    """Read the CPU types for gate history and page reports."""
+    return machines.listed('cpu', values)
 
 
 def gate_deployment(path: Path, home: str) -> dict[str, object]:

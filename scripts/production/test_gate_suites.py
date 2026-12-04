@@ -1011,7 +1011,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         repository = "claude_commands"
         machine = "nixos"
         _ = self.git(checkout, "remote", "set-url", "origin", str(self.root / f"{repository}.git"))
-        self.configure_gate(f"# whole: 1..\nmax_runs.{machine}.{repository}=2\nmax_runs.exempt_unit=natemerge\n")
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_targets.conf",
+                                 f"lanes.natedev.{repository}=2\nlanes.exempt_unit=natemerge\n")
         holder = Path(self.environment["BUILD_HOLD_DIR"]) / "fixture-holder"
         self.write(holder, "Fixture build hold\n")
 

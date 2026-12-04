@@ -73,12 +73,12 @@ def removal_mark(path: Path) -> Path:
     return path.parent / f"{REMOVAL_RECORD_PREFIX}{path.name}{REMOVAL_RECORD_SUFFIX}"
 
 
-def open_busy_mark(mark: Path, *, create: bool, exclusive: bool = False) -> int:
+def open_busy_mark(mark: Path, *, create: bool, exclusive: bool = False, dir_fd: int | None = None) -> int:
     """Return a descriptor for a regular busy mark. The caller closes it."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT | (os.O_EXCL if exclusive else 0)
-    descriptor = os.open(mark, flags, 0o600)
+    descriptor = os.open(mark, flags, 0o600) if dir_fd is None else os.open(mark, flags, 0o600, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError(errno.EINVAL, "busy mark must be a regular file", str(mark))
@@ -222,14 +222,17 @@ def checkout_snapshot_lock(git_dir: Path, *, moving: bool = False, wait: bool = 
 
 
 @contextmanager
-def git_directory_lock(folder: Path, *, exclusive: bool) -> Generator[int]:
+def git_directory_lock(folder: Path, *, exclusive: bool,
+                       checked: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Hold the busy mark in this Git directory."""
     mark = folder / BUSY
-    descriptor = open_busy_mark(mark, create=True)
+    descriptor = (open_busy_mark(mark, create=True) if checked is None else
+                  open_busy_mark(Path(BUSY), create=True, dir_fd=checked.directory))
     try:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
-        if not os.path.samestat(os.fstat(descriptor), mark.lstat()):
+        status = mark.lstat() if checked is None else checked.check_entry(BUSY)
+        if not os.path.samestat(os.fstat(descriptor), status):
             raise BlockingIOError(errno.EWOULDBLOCK, "source busy mark changed", str(mark))
         yield descriptor
     finally:
@@ -1172,7 +1175,8 @@ def _parent_lease_lock(path: Path, root: Path, *, publish: bool, create: bool) -
 
 
 @contextmanager
-def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: bool = True) -> Generator[int | None]:
+def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: bool = True,
+                            checked_parent: AuthorizedRemovalParent | None = None) -> Generator[int | None]:
     """Lock the name outside the folder so removal cannot release the lock."""
     relative = path.relative_to(root)
     lock = root / _CLAIM_LOCKS / relative
@@ -1182,13 +1186,45 @@ def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: 
         if len(parts) > 2 and parts[0] != TEST_RUNS_NAME and not excluded_build_root_child(parts[0]):
             unit = root.joinpath(*parts[:2])
             if unit not in _shared_folder_claims.get():
-                _ = locks.enter_context(build_folder_claim_lock(unit, root, exclusive=False, create=create))
+                _ = locks.enter_context(build_folder_claim_lock(unit, root, exclusive=False, create=create,
+                                                               checked_parent=checked_parent))
         if (exclusive and path.parent.parent == root and is_temporary_build_folder(path, require_lease=False)
                 and is_temporary_build_folder(path.parent, require_lease=False)):
             _ = locks.enter_context(_parent_lease_lock(path.parent, root, publish=False, create=create))
-        yield locks.enter_context(build_folder_lock.hold_named_lock(lock, root, mode=mode, create=create,
-            busy=BuildFolderClaimHeld(path, "the build folder claim lock is held"),
-            changed=BuildFolderClaimHeld(path, "the build folder claim lock changed")))
+        if checked_parent is None:
+            yield locks.enter_context(build_folder_lock.hold_named_lock(lock, root, mode=mode, create=create,
+                busy=BuildFolderClaimHeld(path, "the build folder claim lock is held"),
+                changed=BuildFolderClaimHeld(path, "the build folder claim lock changed")))
+        else:
+            yield locks.enter_context(_hold_checked_build_claim(path, lock, checked_parent, mode, create=create))
+
+
+@contextmanager
+def _hold_checked_build_claim(path: Path, lock: Path, authority: AuthorizedRemovalParent, mode: int, *,
+                              create: bool) -> Generator[int | None]:
+    """Open the claim from the held build root."""
+    if authority.root != authority.build_root:
+        raise RemovalTreeChanged(f"{path}: the build claim root is not held")
+    with ExitStack() as opened:
+        parent = replace(authority, path=authority.root, directory=authority.root_descriptor)
+        try:
+            for component in lock.parent.relative_to(parent.path).parts:
+                if create:
+                    with suppress(FileExistsError):
+                        os.mkdir(component, dir_fd=parent.directory)
+                parent = opened.enter_context(parent.open_child(component, parent.check_entry(component)))
+            descriptor = build_folder_lock.open_lock(lock, parent.directory, create=create)
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        _ = opened.callback(os.close, descriptor)
+        if not build_folder_lock.take_lock(descriptor, mode, build_folder_lock.NO_WAIT):
+            raise BuildFolderClaimHeld(path, "the build folder claim lock is held")
+        if not os.path.samestat(os.fstat(descriptor), parent.check_entry(lock.name + ".lock")):
+            raise BuildFolderClaimHeld(path, "the build folder claim lock changed")
+        yield descriptor
 
 
 def _claim_locations(path: Path, root: Path) -> set[Path]:
@@ -1216,7 +1252,8 @@ def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
 
 
 @contextmanager
-def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]:
+def _shared_claims(folders: set[Path], root: Path, *,
+                   checked_parent: AuthorizedRemovalParent | None = None) -> Generator[tuple[int, ...]]:
     if not folders:
         yield ()
         return
@@ -1225,7 +1262,8 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
         token = _shared_folder_claims.set(claims)
         try:
             for folder in sorted(folders.difference(claims)):
-                descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False))
+                descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False,
+                                                                         checked_parent=checked_parent))
                 assert descriptor is not None
                 claims[folder] = descriptor
             yield tuple(claims[folder] for folder in sorted(folders))
@@ -1235,21 +1273,29 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
 
 @contextmanager
 def build_folder_creation(path: Path, *, publish_lease: bool = False,
-                          reserve_repository: bool = False) -> Generator[tuple[int, ...]]:
+                          reserve_repository: bool = False,
+                          checked_parent: AuthorizedRemovalParent | None = None) -> Generator[tuple[int, ...]]:
     """Hold claim locks before creation. Reserve a repository during a mirror transfer."""
-    root = _root_for_paths(path)
-    locations = _claim_locations(path, root)
+    locations: set[Path]
+    if checked_parent is None:
+        root = _root_for_paths(path)
+        locations = _claim_locations(path, root)
+        repository = path.resolve()
+    else:
+        root = checked_parent.build_root
+        repository = checked_parent.canonical(path)
+        locations = {repository} if repository.is_relative_to(root) and repository != root else set()
     folders = {folder for location in locations for folder in (location, *location.parents)
                if folder.is_relative_to(root) and folder != root}
     with ExitStack() as locks:
         reserved: tuple[int, ...] = ()
-        repository = path.resolve()
         if reserve_repository and repository.parent == root:
-            descriptor = locks.enter_context(build_folder_claim_lock(repository, root, exclusive=True))
+            descriptor = locks.enter_context(build_folder_claim_lock(repository, root, exclusive=True,
+                                                                     checked_parent=checked_parent))
             assert descriptor is not None
             reserved = (descriptor,)
             folders.remove(repository)
-        claims = locks.enter_context(_shared_claims(folders, root))
+        claims = locks.enter_context(_shared_claims(folders, root, checked_parent=checked_parent))
         if publish_lease:
             for location in sorted(locations):
                 if location.parent == root and is_temporary_build_folder(location, require_lease=False):
@@ -1345,10 +1391,7 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     from scripts.lib import session_folder, unit_runs
 
     inherited = inherited_temporary_parent().resolve()
-    temporary_root = inherited
-    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
-            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
-        temporary_root = inherited.parent.parent
+    temporary_root = _test_run_temporary_root(inherited)
     parent = temporary_root / (GATE_TEST_RUNS_NAME if placement is TestRunPlacement.GATE else TEST_RUNS_NAME)
     build = build_root().resolve()
     protected = (
@@ -1362,6 +1405,14 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     if inherited == build or any(folder.is_relative_to(root) for root in protected for folder in (inherited, resolved)):
         raise InvalidFolderForm(f"{checkout}: test runs from {inherited} require an assigned build output")
     return parent
+
+
+def _test_run_temporary_root(inherited: Path) -> Path:
+    """Find the shared temporary root of the direct and gate test parents."""
+    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
+            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
+        return inherited.parent.parent
+    return inherited
 
 
 def _is_fixed_test_checkout(checkout: Path, base: Path) -> bool:
@@ -1594,14 +1645,22 @@ def _mac_floor_lease_path(mirror: Path, kind: MacFloorLeaseFile) -> Path:
 
 
 @contextmanager
-def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile) -> Generator[int]:
+def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile, *,
+                          parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Open the existing repository lease or its waiter file."""
-    mirror.parent.mkdir(parents=True, exist_ok=True)
     path = _mac_floor_lease_path(mirror, kind)
-    descriptor = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if parent is None:
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, flags, 0o600)
+    else:
+        if mirror.parent != parent.path:
+            raise RemovalTreeChanged(f"{mirror}: the floor lease is outside the checked root")
+        descriptor = os.open(path.name, flags, 0o600, dir_fd=parent.directory)
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, path.lstat()):
+        current = path.lstat() if parent is None else parent.check_entry(path.name)
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, current):
             raise OSError(f"the Mac floor lease changed: {path}")
         yield descriptor
     finally:
@@ -1612,12 +1671,14 @@ class NoInheritedMacFloorLease(Enum):
     MISSING = "no inherited Mac floor lease"
 
 
-def _inherited_mac_floor_lease(mirror: Path) -> int | NoInheritedMacFloorLease:
+def _inherited_mac_floor_lease(mirror: Path, *, parent: AuthorizedRemovalParent | None = None
+                               ) -> int | NoInheritedMacFloorLease:
     """Find the inherited descriptor for this mirror's floor lease."""
     from scripts.mac_test import floor_claims
 
     try:
-        identity = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).lstat()
+        path = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP)
+        identity = path.lstat() if parent is None else parent.check_entry(path.name)
     except FileNotFoundError:
         return NoInheritedMacFloorLease.MISSING
     if stat.S_ISREG(identity.st_mode):
@@ -1629,23 +1690,30 @@ def _inherited_mac_floor_lease(mirror: Path) -> int | NoInheritedMacFloorLease:
 
 
 @contextmanager
-def _mac_floor_removal_lease(mirror: Path) -> Generator[int]:
+def _mac_floor_removal_lease(mirror: Path, *, parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Take the mirror lease exclusive when no run is waiting."""
-    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP) as group:
+    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP, parent=parent) as group:
         fcntl.flock(group, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS) as waiters:
+        with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
             fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if parent is not None:
+            name = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).name
+            if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
+                raise RemovalTreeChanged(f"{mirror}: the floor lease changed")
         yield group
 
 
 @contextmanager
-def _upgrade_mac_floor_lease(mirror: Path, descriptor: int) -> Generator[int]:
+def _upgrade_mac_floor_lease(mirror: Path, descriptor: int, *,
+                             parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Hold the run's floor lease exclusive during removal."""
-    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS) as waiters:
+    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
         fcntl.flock(waiters, fcntl.LOCK_SH)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not os.path.samestat(os.fstat(descriptor), _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).lstat()):
+            path = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP)
+            identity = path.lstat() if parent is None else parent.check_entry(path.name)
+            if not os.path.samestat(os.fstat(descriptor), identity):
                 raise OSError(f"the Mac floor lease changed: {mirror}")
             yield descriptor
         finally:
@@ -1662,11 +1730,12 @@ MAC_FLOOR_WAIT_TIMEOUT = "mac_test: timed out waiting for the Mac floor sweep"
 
 
 @contextmanager
-def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseConfiguredValue) -> Generator[int]:
+def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseConfiguredValue, *,
+                            parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
     """Hold the repository lease shared through the work."""
     from scripts.lib import conf
 
-    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP) as group:
+    with _mac_floor_lease_file(mirror, MacFloorLeaseFile.GROUP, parent=parent) as group:
         if not build_folder_lock.take_lock(group, fcntl.LOCK_SH, build_folder_lock.NO_WAIT):
             if isinstance(deadline, UseConfiguredValue):
                 deadline = MacFloorWaitDeadline(time.monotonic() + conf.read("mac_test").number("floor_sweep_timeout_s"))
@@ -1675,11 +1744,15 @@ def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseCo
             print("mac_test: waiting for the Mac floor sweep to finish one removal group",
                   file=sys.stderr, flush=True)
             retry = _probe_timing().retry_seconds
-            with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS) as waiters:
+            with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
                 for descriptor in (waiters, group):
                     timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
                     if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing):
                         raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+        if parent is not None:
+            name = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).name
+            if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
+                raise RemovalTreeChanged(f"{mirror}: the floor lease changed")
         yield group
 
 
@@ -1702,21 +1775,28 @@ class NotInMacMirror:
     path: Path
 
 
-def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path | NotInMacMirror:
-    """Return the resolved mirror folder that holds this path.
-
-    A caller that received the mirror root from natedev passes it; others use the configured root.
-    """
+def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                      removal_parent: AuthorizedRemovalParent | None = None) -> Path | NotInMacMirror:
+    """Return the mirror folder that holds this path."""
     from scripts.lib import conf
     from scripts.mac_test.mirror_root import MacMirrorRoot
 
     if isinstance(root, UseConfiguredValue):
         root = MacMirrorRoot.read(conf.read_or_repository("mac_test")).local_path()
-    root = root.expanduser().resolve()
-    resolved = path.expanduser().resolve()
-    if resolved == root or not resolved.is_relative_to(root):
+    root = root.expanduser().absolute()
+    if removal_parent is None:
+        root = root.resolve()
+        target = path.expanduser().resolve()
+    else:
+        target = removal_parent.canonical(path)
+        if not target.is_relative_to(root):
+            resolved = root.resolve()
+            if path.is_relative_to(root) and not target.is_relative_to(resolved):
+                raise RemovalTreeChanged(f"{path}: the Mac mirror root changed")
+            root = resolved
+    if target == root or not target.is_relative_to(root):
         return NotInMacMirror(path)
-    return root / resolved.relative_to(root).parts[0]
+    return root / target.relative_to(root).parts[0]
 
 
 def has_mac_mirror_mark(checkout: Path | int) -> bool:
@@ -1737,31 +1817,42 @@ def mac_mirror_hold(
     path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
     root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
     shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
+    removal_parent: AuthorizedRemovalParent | None = None,
 ) -> Generator[int | NotInMacMirror]:
-    """Hold the one lease of the mirror folder that holds this path.
-
-    Every mirror user and every remover goes through here. A user holds it shared
-    for the whole use. A remover reads its checks and removes inside one exclusive hold.
-    UPGRADE converts the caller's shared hold: `shared`, or the one its parent passed down.
-    """
-    mirror = mac_mirror_folder(path, root=root)
+    """Hold the lease for the mirror that contains the path."""
+    mirror = mac_mirror_folder(path, root=root, removal_parent=removal_parent)
     if isinstance(mirror, NotInMacMirror):
         yield mirror
         return
-    inherited = _inherited_mac_floor_lease(mirror)
+    if removal_parent is not None:
+        with ExitStack() as opened:
+            while removal_parent.path != mirror.parent:
+                removal_parent = opened.enter_context(removal_parent.enclosing_parent())
+            yield opened.enter_context(_hold_mac_floor_lease(mirror, hold, deadline, shared, parent=removal_parent))
+        return
+    with _hold_mac_floor_lease(mirror, hold, deadline, shared) as group:
+        yield group
+
+
+@contextmanager
+def _hold_mac_floor_lease(mirror: Path, hold: MacMirrorHold, deadline: MacFloorWaitDeadline | UseConfiguredValue,
+                          shared: int | CallerSharedHold, *, parent: AuthorizedRemovalParent | None = None
+                          ) -> Generator[int]:
     if hold is MacMirrorHold.EXCLUSIVE:
-        with _mac_floor_removal_lease(mirror) as group:
+        with _mac_floor_removal_lease(mirror, parent=parent) as group:
             yield group
-    elif hold is MacMirrorHold.UPGRADE:
+        return
+    inherited = _inherited_mac_floor_lease(mirror, parent=parent)
+    if hold is MacMirrorHold.UPGRADE:
         held = shared if isinstance(shared, int) else inherited
         if isinstance(held, NoInheritedMacFloorLease):
             raise OSError(f"{held.value}: {mirror}")
-        with _upgrade_mac_floor_lease(mirror, held) as group:
+        with _upgrade_mac_floor_lease(mirror, held, parent=parent) as group:
             yield group
     elif isinstance(inherited, int):
         yield inherited
     else:
-        with _mac_floor_shared_lease(mirror, deadline) as group:
+        with _mac_floor_shared_lease(mirror, deadline, parent=parent) as group:
             yield group
 
 
@@ -1885,19 +1976,12 @@ def _linux_mount_points() -> tuple[Path, ...]:
 
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
-    return _may_remove_build_path(path, owner_finished=False)
-
-
-def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
     physical = path.resolve()
     if _guard_live_root_in_test() and path_within(live_build_root(), physical):
         return False
     root = _root_for_paths(physical)
     if path_within(root, physical):
-        # The run owner can remove its run folder after the lease ends.
-        if not (owner_finished and physical == active_test_run_folder() and root == physical / "build"
-                and root != _configured_build_root(UseConfiguredValue.CURRENT).resolve()):
-            return False
+        return False
     if (physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
@@ -1907,13 +1991,6 @@ def _may_remove_build_path(path: Path, *, owner_finished: bool) -> bool:
         except FileNotFoundError:
             return False
     return True
-
-
-def _may_remove_after_release(path: Path, *, owner_finished: bool) -> bool:
-    """Use the owner exception only when the marked run ends."""
-    if owner_finished and "CONF_DIR" in os.environ and path.resolve() == active_test_run_folder():
-        return _may_remove_build_path(path, owner_finished=True)
-    return may_remove_build_path(path)
 
 
 def may_remove_folder_tree(*paths: Path) -> bool:
@@ -1971,16 +2048,8 @@ def is_temporary_build_folder(path: Path, *, require_lease: bool = True,
     return lease.name in directory_entries if directory_entries is not None else os.path.lexists(lease)
 
 
-def _temporary_claim_location(path: Path, root: Path | None = None) -> Path | None:
-    if is_temporary_build_folder(path):
-        canonical = path.parent.resolve() / path.name
-        root = _root_for_paths(canonical) if root is None else root
-        if root in (canonical.parent, canonical.parent.parent):
-            return canonical
-    return None
-
-
-def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False) -> dict[str, object]:
+def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False,
+                       authorized: AuthorizedRemovalParent | None = None) -> dict[str, object]:
     import json
 
     sidecar = lease_path(path)
@@ -1989,6 +2058,8 @@ def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False)
         info = os.fstat(record.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise ValueError(f"{sidecar}: invalid lease file")
+        if authorized is not None:
+            _check_removal_mount(authorized.canonical(sidecar), record.fileno(), authorized.mount, authorized.mounts)
         if allow_empty and info.st_size == 0:
             return {}
         fields = cast(object, json.load(record))
@@ -1997,8 +2068,10 @@ def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False)
     return cast(dict[str, object], fields)
 
 
-def folder_lease_fields(path: Path) -> dict[str, object]:
-    """Read lease fields for a status display."""
+def folder_lease_fields(path: Path, *, parent: AuthorizedRemovalParent | None = None) -> dict[str, object]:
+    """Read lease fields for a status display or a checked removal."""
+    if parent is not None:
+        return _read_folder_lease(path, parent.directory, authorized=parent)
     with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
         return _read_folder_lease(path, directory)
 
@@ -2032,15 +2105,20 @@ def _has_fixed_build_lease(path: Path, parent: int, *, layout: Path, configured:
             and fields.get("repository") == layout.parent.name)
 
 
-def is_fixed_build_folder(path: Path) -> bool:
+def is_fixed_build_folder(path: Path, *, parent: AuthorizedRemovalParent | None = None) -> bool:
     """Check whether the path names a fixed repository build folder."""
+    if parent is not None:
+        layout = FixedFolderRemovalLayout.checked(path, parent)
+        _check_removal_sidecars(path, parent)
+        return layout.rules.configured(layout.source) or _has_fixed_build_lease(
+            path, parent.directory, layout=layout.source, configured=False)
     folder = path.resolve()
     build = build_root().resolve()
     if _is_configured_fixed_build_folder(folder, build):
         return True
     try:
-        with build_folder_lock.folder_parent(folder, folder.parent, create=False) as parent:
-            return _has_fixed_build_lease(folder, parent, layout=folder, configured=False)
+        with build_folder_lock.folder_parent(folder, folder.parent, create=False) as directory:
+            return _has_fixed_build_lease(folder, directory, layout=folder, configured=False)
     except FileNotFoundError:
         return False
 
@@ -2110,12 +2188,16 @@ class FixedFolderRemovalRules:
         cls, *, effective_root: Path | Literal["resolve-effective-root"] = "resolve-effective-root",
     ) -> FixedFolderRemovalRules:
         """Read the rules and verify the root with an open directory."""
+        if not isinstance(effective_root, Path):
+            effective_root = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT))
+        return cls.read_for_root(_build_root_path(effective_root))
+
+    @classmethod
+    def read_for_root(cls, build: Path) -> FixedFolderRemovalRules:
+        """Read the rules for a root the caller has checked."""
         settings = _settings()
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
-        if not isinstance(effective_root, Path):
-            effective_root = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT))
-        build = _build_root_path(effective_root)
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:
@@ -2143,6 +2225,11 @@ class FixedFolderRemovalLayout:
         directory = _open_directory_path(parent, source.parent)
         return cls(directory / source.name, rules)
 
+    @classmethod
+    def checked(cls, source: Path, parent: AuthorizedRemovalParent) -> CheckedFolderRemovalLayout:
+        rules = FixedFolderRemovalRules.read_for_root(parent.build_root)
+        return CheckedFolderRemovalLayout(parent.canonical(source), rules, parent)
+
     def check_leases(self, folder: Path, parent: int, entries: Iterable[str], *, original: Path) -> None:
         for name in entries:
             if name.endswith(".lease.json"):
@@ -2157,6 +2244,13 @@ class FixedFolderRemovalLayout:
             raise FixedBuildFolderRemovalRefused(self.source)
         if legacy_stage and _HIDDEN_REMOVAL.fullmatch(tree.name) is not None:
             self.check_leases(tree.parent, parent, os.listdir(parent), original=self.source.parent)
+
+
+@dataclass(frozen=True)
+class CheckedFolderRemovalLayout(FixedFolderRemovalLayout):
+    """Use the held parent for mount and lease checks during the scan."""
+
+    authority: AuthorizedRemovalParent
 
 
 def require_no_fixed_build_folders(path: Path, *, include_root: bool = True, dir_fd: int | None = None,
@@ -2175,8 +2269,26 @@ def require_no_fixed_build_folders(path: Path, *, include_root: bool = True, dir
                                           legacy_stage=original_path is None, repair_access=repair_access)
 
 
+@dataclass(frozen=True)
+class UnrecordedRemovalSource:
+    """The original name of the removal tree is unavailable."""
+
+
+UNRECORDED_REMOVAL_SOURCE = UnrecordedRemovalSource()
+
+
+def check_fixed_removal(path: Path, parent: AuthorizedRemovalParent, *, include_root: bool = True,
+                        source: Path | UnrecordedRemovalSource = UNRECORDED_REMOVAL_SOURCE,
+                        repair_access: bool = False) -> None:
+    layout = FixedFolderRemovalLayout.checked(source if isinstance(source, Path) else path, parent)
+    _require_no_fixed_build_folders_at(path, parent.directory, layout, include_root=include_root,
+                                      legacy_stage=isinstance(source, UnrecordedRemovalSource),
+                                      repair_access=repair_access, mounts=parent.mounts)
+
+
 def _require_no_fixed_build_folders_at(tree: Path, parent: int, layout: FixedFolderRemovalLayout, *,
-                                       include_root: bool, legacy_stage: bool, repair_access: bool) -> None:
+                                       include_root: bool, legacy_stage: bool, repair_access: bool,
+                                       mounts: RemovalMountSnapshot | None = None) -> None:
     def visit(folder: Path, parent: int, original: Path, *, check_form: bool) -> None:
         try:
             info = os.stat(folder.name, dir_fd=parent, follow_symlinks=False)
@@ -2187,7 +2299,7 @@ def _require_no_fixed_build_folders_at(tree: Path, parent: int, layout: FixedFol
         if check_form and layout.rules.configured(original):
             raise FixedBuildFolderRemovalRefused(original)
         with ExitStack() as opened:
-            directory = _open_removal_directory(folder, parent, info, opened, repair_access=repair_access)
+            directory = _open_removal_directory(folder, parent, info, opened, repair_access=repair_access, mounts=mounts)
             with os.scandir(directory) as entries:
                 children: list[str] = []
                 leases: list[str] = []
@@ -2249,11 +2361,31 @@ class NumberedCopySource:
 
 
 @dataclass(frozen=True)
+class SavedRegistrationRemoval:
+    """Identify the registration stage and its original worktrees directory."""
+
+    stage: StagedRemoval
+    worktrees: CopyDirectoryIdentity
+    phase: RegistrationRemovalPhase
+
+
+class RegistrationRemovalPhase(Enum):
+    AWAITING_RENAME = auto()
+    READY_TO_UNLINK = auto()
+
+
+class NumberedRegistrationRemoval(Enum):
+    UNSTAGED = auto()
+    REMOVED = auto()
+
+
+@dataclass(frozen=True)
 class NumberedCopyRemovalPending:
     """The copy owner has started deleting this exact copy."""
 
     copy: NumberedCopySource
-    stage: StagedRemoval | None = None
+    registration: NumberedRegistrationRemoval | SavedRegistrationRemoval = NumberedRegistrationRemoval.UNSTAGED
+    checkout_stage: StagedRemoval | None = None
 
 
 @dataclass(frozen=True)
@@ -2327,6 +2459,102 @@ def _copy_git_checkout(path: Path, common: Path, common_identity: CopyDirectoryI
     return checkout
 
 
+def _hold_copy_common(path: Path, identity: CopyDirectoryIdentity, opened: ExitStack) -> AuthorizedRemovalParent:
+    parent = opened.enter_context(authorized_removal_parent(path, root=path.parent))
+    common = opened.enter_context(parent.open_child(path.name, parent.check_entry(path.name)))
+    if CopyDirectoryIdentity.from_stat(os.fstat(common.directory)) != identity:
+        raise RemovalTreeChanged(f"{path}: the saved common Git directory changed")
+    return common
+
+
+def _hold_copy_worktrees(path: Path, common: AuthorizedRemovalParent, opened: ExitStack) -> AuthorizedRemovalParent:
+    if path.parent != common.path / "worktrees":
+        raise ValueError("copy Git directory is outside the source repository")
+    return opened.enter_context(common.open_child("worktrees", common.check_entry("worktrees")))
+
+
+def _hold_copy_registration(path: Path, common: AuthorizedRemovalParent, opened: ExitStack) -> AuthorizedRemovalParent:
+    worktrees = _hold_copy_worktrees(path, common, opened)
+    return opened.enter_context(worktrees.open_child(path.name, worktrees.check_entry(path.name)))
+
+
+def check_copy_back_pointer(registration: AuthorizedRemovalParent, checkout: Path) -> None:
+    target = registration.read_file("gitdir").strip()
+    if not target or Path(os.path.normpath(registration.path / target)) != checkout / ".git":
+        raise ValueError("copy Git back-pointer names a different checkout")
+
+
+def _check_copy_git_links(tree: AuthorizedRemovalParent, registration: AuthorizedRemovalParent,
+                          common: AuthorizedRemovalParent) -> None:
+    location = registration.read_file("commondir").strip()
+    if (not location or Path(os.path.normpath(registration.path / location)) != common.path
+            or common.path.is_relative_to(tree.path)):
+        raise ValueError("copy Git common directory changed")
+    check_copy_back_pointer(registration, tree.path)
+
+
+@dataclass(frozen=True)
+class HeldNumberedCopyGit:
+    """Keep the saved registration and its common directory open during removal."""
+
+    common: AuthorizedRemovalParent
+    registration: AuthorizedRemovalParent
+
+
+@contextmanager
+def hold_numbered_copy_worktrees(copy: NumberedCopySource) -> Generator[AuthorizedRemovalParent]:
+    """Hold the saved common Git directory and its worktrees directory."""
+    with ExitStack() as opened:
+        common = _hold_copy_common(copy.common_directory, copy.common_identity, opened)
+        worktrees = _hold_copy_worktrees(copy.git_directory, common, opened)
+        worktrees.check_current(copy.git_directory)
+        yield worktrees
+
+
+@contextmanager
+def hold_numbered_copy_git(copy: NumberedCopySource) -> Generator[HeldNumberedCopyGit]:
+    with ExitStack() as opened:
+        common = _hold_copy_common(copy.common_directory, copy.common_identity, opened)
+        registration = _hold_copy_registration(copy.git_directory, common, opened)
+        if CopyDirectoryIdentity.from_stat(os.fstat(registration.directory)) != copy.git_identity:
+            raise RemovalTreeChanged(f"{copy.git_directory}: the saved Git registration changed")
+        yield HeldNumberedCopyGit(common, registration)
+
+
+def check_numbered_copy_git(copy: NumberedCopySource, parent: AuthorizedRemovalParent,
+                            held: HeldNumberedCopyGit) -> None:
+    status = parent.check_entry(copy.path.name)
+    if CopyDirectoryIdentity.from_stat(status) != copy.checkout_identity:
+        raise RemovalTreeChanged(f"{copy.path}: the numbered copy changed")
+    with parent.scan_child(copy.path.name, status) as tree:
+        if git_files.linked_registration_path(tree.path, tree.read_file(".git")) != held.registration.path:
+            raise RemovalTreeChanged(f"{copy.path}: the Git registration changed")
+        _check_copy_git_links(tree, held.registration, held.common)
+
+
+def _registration_identity_fields(identity: CopyDirectoryIdentity) -> dict[str, int]:
+    return {"device": identity.device, "inode": identity.inode}
+
+
+def _numbered_registration_removal(copy: NumberedCopySource, fields: Mapping[str, object]) -> (
+        NumberedRegistrationRemoval | SavedRegistrationRemoval):
+    if fields.get("registration_removed") == _registration_identity_fields(copy.git_identity):
+        return NumberedRegistrationRemoval.REMOVED
+    if "registration_removal" not in fields:
+        return NumberedRegistrationRemoval.UNSTAGED
+    raw = fields["registration_removal"]
+    if not isinstance(raw, dict):
+        raise ValueError("invalid Git registration removal record")
+    saved = cast(dict[str, object], raw)
+    stage = StagedRemoval.read(saved)
+    ready = saved.get("ready_to_unlink")
+    if (stage is None or CopyDirectoryIdentity(stage.device, stage.inode) != copy.git_identity
+            or type(ready) is not bool):
+        raise ValueError("invalid Git registration removal record")
+    phase = RegistrationRemovalPhase.READY_TO_UNLINK if ready else RegistrationRemovalPhase.AWAITING_RENAME
+    return SavedRegistrationRemoval(stage, _recorded_directory(saved, "worktrees"), phase)
+
+
 def _copy_identity_fields(fields: dict[str, object], copy: NumberedCopySource) -> None:
     fields.update(copy_path=str(copy.path.absolute()), source_path=str(copy.source),
                   copy_device=copy.checkout_identity.device, copy_inode=copy.checkout_identity.inode,
@@ -2335,16 +2563,18 @@ def _copy_identity_fields(fields: dict[str, object], copy: NumberedCopySource) -
                   common_device=copy.common_identity.device, common_inode=copy.common_identity.inode)
 
 
-def _numbered_copy_record(path: Path, form: BuildCopy, directory: int) -> NumberedCopyRecord:
+def _numbered_copy_record(path: Path, form: BuildCopy, directory: int, *,
+                          parent: AuthorizedRemovalParent | None = None) -> NumberedCopyRecord:
     try:
-        fields = _read_folder_lease(path, directory)
+        fields = _read_folder_lease(path, directory, authorized=parent)
     except FileNotFoundError:
         return NoNumberedCopySource()
-    return _validate_numbered_copy_record(path, form, directory, fields)
+    return _validate_numbered_copy_record(path, form, directory, fields, parent=parent)
 
 
 def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
-                                   fields: dict[str, object]) -> NumberedCopyRecord:
+                                   fields: dict[str, object], *,
+                                   parent: AuthorizedRemovalParent | None = None) -> NumberedCopyRecord:
     if "source_path" not in fields and "removing" not in fields:
         return NoNumberedCopySource()
     commit = fields.get("commit")
@@ -2363,24 +2593,43 @@ def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
             raise ValueError("copy Git directory is outside the source repository")
         record = NumberedCopySource(path, source, commit, identity, git_directory,
                                     _recorded_directory(fields, "git"), common, common_identity)
-        return NumberedCopyRemovalPending(record, StagedRemoval.read(fields))
-    if identity != CopyDirectoryIdentity.from_stat(os.stat(path.name, dir_fd=directory, follow_symlinks=False)):
+        stage = StagedRemoval.read(fields)
+        return NumberedCopyRemovalPending(record, _numbered_registration_removal(record, fields), stage)
+    current = (os.stat(path.name, dir_fd=directory, follow_symlinks=False) if parent is None
+               else parent.check_entry(path.name))
+    if identity != CopyDirectoryIdentity.from_stat(current):
         raise ValueError("copy directory identity changed")
-    checkout = _copy_git_checkout(path, common, common_identity)
-    if git_files.at(source).common_dir != common:
-        raise ValueError("copy source changed")
-    git_identity = CopyDirectoryIdentity.from_stat(checkout.git_dir_status)
+    if parent is None:
+        checkout = _copy_git_checkout(path, common, common_identity)
+        if git_files.at(source).common_dir != common:
+            raise ValueError("copy source changed")
+        git_directory = checkout.git_dir
+        git_identity = CopyDirectoryIdentity.from_stat(checkout.git_dir_status)
+    else:
+        with ExitStack() as opened:
+            child = opened.enter_context(parent.scan_child(path.name, current))
+            git_directory = git_files.linked_registration_path(child.path, child.read_file(".git"))
+            common_folder = _hold_copy_common(common, common_identity, opened)
+            registration = _hold_copy_registration(git_directory, common_folder, opened)
+            _check_copy_git_links(child, registration, common_folder)
+            git_identity = CopyDirectoryIdentity.from_stat(os.fstat(registration.directory))
     if fields.get("ready") is not False or "git_directory" in fields:
-        if (checkout.git_dir != _recorded_path(fields, "git_directory")
+        if (git_directory != _recorded_path(fields, "git_directory")
                 or git_identity != _recorded_directory(fields, "git")):
             raise ValueError("copy Git directory identity changed")
-    return NumberedCopySource(path, source, commit, identity, checkout.git_dir, git_identity, common, common_identity)
+    return NumberedCopySource(path, source, commit, identity, git_directory, git_identity, common, common_identity)
 
 
-def numbered_copy_record(path: Path) -> NumberedCopyRecord:
+def numbered_copy_record(path: Path, *, parent: AuthorizedRemovalParent | None = None) -> NumberedCopyRecord:
     """Read the source or removal record for an exact numbered copy path."""
     try:
         form = _record_numbered_copy_path(path)
+        if parent is not None:
+            _check_removal_sidecars(path, parent)
+            parent.check_current(path)
+            result = _numbered_copy_record(path, form, parent.directory, parent=parent)
+            parent.check_current(path)
+            return result
         with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
             return _numbered_copy_record(path, form, directory)
     except FileNotFoundError as error:
@@ -2502,7 +2751,7 @@ def _prepare_copy_reuse(path: Path, directory: int, spec: BuildFolderSpec, field
         if (not isinstance(record, NumberedCopySource) or record.source != spec.copy_checkout.source
                 or not may_remove_folder_tree(path, record.git_directory)):
             raise ValueError("copy has no matching source record")
-        _recover_copy_cargo(path, directory, lease)
+        _recover_copy_cargo(path, lease)
         _copy_identity_fields(fields, record)
         fields["commit"] = record.commit
         return True
@@ -2533,25 +2782,22 @@ def _current_copy_lock(path: Path, directory: int) -> None:
         raise ValueError(f"{path}: the numbered copy lock changed")
 
 
-def _recover_copy_cargo(path: Path, directory: int, fields: Mapping[str, object]) -> None:
+def _recover_copy_cargo(path: Path, fields: Mapping[str, object]) -> None:
     if _CARGO_REMOVAL not in fields:
         return
     raw = fields[_CARGO_REMOVAL]
     if not isinstance(raw, dict) or (stage := StagedRemoval.read(cast(dict[str, object], raw))) is None:
         raise ValueError(f"{path}: invalid Cargo removal record")
     target = path / "target"
-    copy_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-    try:
-        identity = CopyDirectoryIdentity.from_stat(os.fstat(copy_fd))
-        if identity != _recorded_directory(fields, "copy") or not build_folder_lock.parent_current(target, copy_fd):
+    with authorized_removal_parent(target) as parent:
+        identity = CopyDirectoryIdentity.from_stat(os.fstat(parent.directory))
+        if identity != _recorded_directory(fields, "copy"):
             raise ValueError(f"{target}: the numbered copy changed")
-        if not stage.recover(target, dir_fd=copy_fd):
+        if not stage.recover(target, parent=parent):
             raise FileExistsError(f"{target}: the staged Cargo output could not be removed")
-        released = _release_removed_folder_at(target, copy_fd, reject_parent_links=False)
+        released = release_removed_folder(parent.canonical(target), parent=parent)
         if released not in (FolderPairRelease.RELEASED, FolderPairRelease.PAIR_ABSENT, FolderPairRelease.FOLDER_PRESENT):
             raise FileExistsError(f"{target}: the Cargo removal lock could not be released")
-    finally:
-        os.close(copy_fd)
 
 
 def reset_numbered_copy_cargo(path: Path) -> bool:
@@ -2562,7 +2808,7 @@ def reset_numbered_copy_cargo(path: Path) -> bool:
         fields = _read_folder_lease(path, directory)
         identity = _recorded_directory(fields, "copy")
         target = path / "target"
-        _recover_copy_cargo(path, directory, fields)
+        _recover_copy_cargo(path, fields)
 
         def record_stage(tree: CheckedRemovalTree) -> None:
             if (CopyDirectoryIdentity.from_stat(os.fstat(tree.parent)) != identity
@@ -2595,18 +2841,24 @@ def record_numbered_copy_source(path: Path, source: Path, commit: str) -> None:
         fields.update(commit=commit, ready=True)
         _publish_lease(path, directory, fields)
 
-def mark_numbered_copy_removal(copy: NumberedCopySource, *, stage: StagedRemoval | None = None) -> None:
+def mark_numbered_copy_removal(copy: NumberedCopySource, *, parent: AuthorizedRemovalParent | None = None,
+                               stage: StagedRemoval | None = None) -> None:
     """Record removal intent while the remover holds the numbered copy lock."""
     path = copy.path
     form = _record_numbered_copy_path(path)
-    with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
+    with ExitStack() as opened:
+        if parent is None:
+            parent = opened.enter_context(authorized_removal_parent(path))
+        parent.check_current(path)
+        _check_removal_sidecars(path, parent)
+        directory = parent.directory
         _current_copy_lock(path, directory)
-        current = _numbered_copy_record(path, form, directory)
+        current = _numbered_copy_record(path, form, directory, parent=parent)
         if isinstance(current, NumberedCopyRemovalPending) and stage is not None:
             current = current.copy
         if current != copy:
             raise ValueError(f"{path}: the numbered copy source changed")
-        fields = _read_folder_lease(path, directory)
+        fields = _read_folder_lease(path, directory, authorized=parent)
         _copy_identity_fields(fields, copy)
         if stage is not None:
             if (stage.device, stage.inode) != (copy.checkout_identity.device, copy.checkout_identity.inode):
@@ -2614,6 +2866,31 @@ def mark_numbered_copy_removal(copy: NumberedCopySource, *, stage: StagedRemoval
             fields.update(stage.fields())
         fields["removing"] = True
         _publish_lease(path, directory, fields)
+
+
+def save_numbered_registration_removal(copy: NumberedCopySource, parent: AuthorizedRemovalParent,
+                                      removal: SavedRegistrationRemoval | Literal[NumberedRegistrationRemoval.REMOVED]) -> None:
+    """Sync the registration removal state while the copy lock is held."""
+    import json
+
+    path = copy.path
+    parent.check_current(path)
+    _current_copy_lock(path, parent.directory)
+    fields = _read_folder_lease(path, parent.directory, authorized=parent)
+    form = _record_numbered_copy_path(path)
+    record = _validate_numbered_copy_record(path, form, parent.directory, fields, parent=parent)
+    if not isinstance(record, NumberedCopyRemovalPending) or record.copy != copy:
+        raise RemovalTreeChanged(f"{path}: the saved removal changed")
+    if isinstance(removal, SavedRegistrationRemoval):
+        fields["registration_removal"] = {
+            **removal.stage.fields(), "worktrees_device": removal.worktrees.device,
+            "worktrees_inode": removal.worktrees.inode,
+            "ready_to_unlink": removal.phase is RegistrationRemovalPhase.READY_TO_UNLINK,
+        }
+    else:
+        _ = fields.pop("registration_removal", None)
+        fields["registration_removed"] = _registration_identity_fields(copy.git_identity)
+    write_checked_removal_text(parent, lease_path(path).name, json.dumps(fields) + "\n")
 
 
 NUMBERED_COPY_LOCK_ENV = "NUMBERED_COPY_LOCK_FD"
@@ -3002,16 +3279,20 @@ def removed_copy_pair(path: Path) -> bool:
         return False
 
 
-def remove_copy_pair(path: Path) -> bool:
-    """Remove the lock and lease pair of a numbered copy whose folder is gone, under its free lock.
-
-    The removal keeps a folder that a maker created after the check. Return True when the pair is gone.
-    """
+def remove_copy_pair(path: Path, *, parent: AuthorizedRemovalParent,
+                     before_release: Callable[[Path], None] | None = None) -> bool:
+    """Remove the pair of an absent copy without discarding a saved removal."""
     _ = _record_numbered_copy_path(path)
-    if not removed_copy_pair(path):
-        return False
-    _ = _remove_build_folder(path, wait=False, prepare=lambda: False)
-    return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
+
+    def check_pending(path: Path) -> None:
+        fields = leftover_lease_fields(path, parent=parent)
+        if fields.get("removing") is True:
+            raise RemovalTreeChanged(f"{path}: a numbered copy removal is pending")
+        if before_release is not None:
+            before_release(path)
+
+    return release_removed_folder(path, parent=parent, before_release=check_pending) in (
+        FolderPairRelease.RELEASED, FolderPairRelease.PAIR_ABSENT)
 
 
 def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
@@ -3190,7 +3471,7 @@ def _create_build_folder(request: _AllocationRequest,
     try:
         with ExitStack() as allocation_scope, ExitStack() as folder_use:
             parents = request.cleanup if isinstance(request, _TemporaryFolderRequest) else allocation_scope
-            directories: dict[Path, int] = {}
+            directories: dict[Path, AuthorizedRemovalParent] = {}
             retry_parent = False
             allocation = spec
             while True:
@@ -3204,11 +3485,13 @@ def _create_build_folder(request: _AllocationRequest,
                 _reject_staged_allocation(path)
                 folder_use.close()
                 claims = folder_use.enter_context(build_folder_creation(path, publish_lease=True))
-                directory = directories.get(path.parent)
-                if directory is None:
-                    directory = parents.enter_context(build_folder_lock.open_folder_parent(path, spec.parent,
+                parent = directories.get(path.parent)
+                if parent is None:
+                    parent = parents.enter_context(authorized_removal_parent(path, root=spec.parent,
                         create=stable or not isinstance(original, UniqueBuildFolder)))
-                    directories[path.parent] = directory
+                    directories[path.parent] = parent
+                directory = parent.directory
+                _check_removal_sidecars(path, parent)
                 try:
                     descriptor = build_folder_lock.open_lock(path, directory, create=True)
                 except FileNotFoundError:
@@ -3362,7 +3645,7 @@ def _create_build_folder(request: _AllocationRequest,
                     _register_build_lock(descriptor, path)
                     if isinstance(request, _TemporaryFolderRequest):
                         test_run_owner = os.getpid() if isinstance(original, TestRunFolder) else "not-test-run"
-                        _ = request.cleanup.callback(_finish_temporary, path, directory, allocated,
+                        _ = request.cleanup.callback(_finish_temporary, path, parent, allocated,
                                                      descriptor=descriptor, temporary=not stable,
                                                      test_run_owner=test_run_owner,
                                                      keep_on_exit=request.keep_on_exit)
@@ -3375,7 +3658,7 @@ def _create_build_folder(request: _AllocationRequest,
                                   file=sys.stderr)
                     elif ((made_inode is not None or (new_folder and not stable))
                           and _take_lock(descriptor, fcntl.LOCK_EX)):
-                        _remove_failed_allocation(path, directory, made_inode)
+                        _remove_failed_allocation(path, parent, made_inode)
                     raise
                 finally:
                     if descriptor not in _locks:
@@ -3399,15 +3682,437 @@ def _empty_editable_destination(path: Path, parent: int, expected: os.stat_resul
         os.close(descriptor)
 
 
-def _remove_failed_allocation(path: Path, directory: int, allocated: os.stat_result | None) -> None:
+def _remove_failed_allocation(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result | None) -> None:
     if allocated is not None:
-        _ = _remove_folder(path, directory, allocated, repair_access=True)
-    if not _folder_exists(path, directory):
-        _unlink_metadata(path, directory)
+        _ = _remove_folder(path, parent, allocated, repair_access=True)
+    if not _folder_exists(path, parent.directory):
+        _unlink_metadata(path, parent.directory, mount=parent.mount)
 
 
 class RemovalTreeChanged(OSError):
     """The removal name no longer identifies the checked folder."""
+
+
+@dataclass(frozen=True)
+class AuthorizedRemovalParent:
+    """Hold the root and the parent reached through it without crossing a mount."""
+
+    root: Path
+    root_descriptor: int
+    path: Path
+    directory: int
+    mount: str
+    build_root: Path
+    protected_roots: tuple[int, ...]
+    mounts: RemovalMountSnapshot
+
+    def canonical(self, path: Path) -> Path:
+        return self.path / path.name
+
+    def for_target(self, path: Path) -> AuthorizedRemovalParent:
+        """Use the held parent and scope its mount probes to this target."""
+        target = self.canonical(path)
+        mounts = replace(self.mounts, probe_regular_entries=any(
+            point.is_relative_to(target) for point in self.mounts.linux_points))
+        return replace(self, mounts=mounts)
+
+    def protects(self, info: os.stat_result) -> bool:
+        """Keep the build root, its ancestors and protected entries."""
+        return ((info.st_dev, info.st_ino) in _directory_ancestors(self.protected_roots)
+                or self.path in (self.build_root, Path("/build")) and info.st_uid != os.geteuid())
+
+    def form(self, path: Path, *, scan_root: Path | None = None) -> ParsedFolder:
+        """Read the checked layout without resolving the current pathname."""
+        location = self.canonical(path) if scan_root is None else self.canonical(scan_root) / path.relative_to(scan_root)
+        return parse_resolved_form(location, self.build_root)
+
+    def check_current(self, path: Path) -> None:
+        """Refuse a change to the selected parent name."""
+        if not build_folder_lock.parent_current(self.canonical(path), self.directory):
+            raise BuildFolderParentChanged(str(self.path))
+
+    def check_linked_parent(self, enclosing: AuthorizedRemovalParent) -> None:
+        """Check this parent from the directory that holds its outer lease."""
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
+        descriptor = os.open(self.path.name, flags, dir_fd=enclosing.directory)
+        try:
+            if (not os.path.samestat(os.fstat(self.directory), os.fstat(descriptor))
+                    or self.mount != _removal_mount(descriptor)):
+                raise RemovalTreeChanged(f"{self.path}: the mirror parent changed before the lease")
+        finally:
+            os.close(descriptor)
+
+    def check_entry(self, name: str, *, probe_regular: bool = True) -> os.stat_result:
+        """Read an entry without following links or crossing a mount."""
+        _check_name(name)
+        return _removal_entry(self.path / name, self.directory, self.mount, self.mounts, probe_regular=probe_regular)
+
+    @contextmanager
+    def open_child(self, name: str, expected: os.stat_result) -> Generator[AuthorizedRemovalParent]:
+        """Hold a checked directory as the parent of its entries."""
+        _check_name(name)
+        path = self.path / name
+        with ExitStack() as opened:
+            descriptor = _open_removal_directory(path, self.directory, expected, opened, repair_access=False, mounts=self.mounts)
+            yield replace(self, path=path, directory=descriptor)
+
+    @contextmanager
+    def scan_child(self, name: str, expected: os.stat_result) -> Generator[AuthorizedRemovalParent]:
+        """Refuse a child directory that changes during inspection."""
+        with self.open_child(name, expected) as child:
+            yield child
+            status = os.stat(name, dir_fd=self.directory, follow_symlinks=False)
+            if not os.path.samestat(expected, status):
+                raise RemovalTreeChanged(f"{self.path / name}: directory changed during inspection")
+
+    @contextmanager
+    def enclosing_parent(self) -> Generator[AuthorizedRemovalParent]:
+        """Hold the parent of this directory through the current descriptor."""
+        if self.path == self.root:
+            raise RemovalTreeChanged(f"{self.path}: the removal root is protected")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open("..", flags, dir_fd=self.directory)
+        try:
+            _check_removal_mount(self.path.parent, descriptor, self.mount, self.mounts)
+            original = os.stat(self.path.name, dir_fd=descriptor, follow_symlinks=False)
+            if not os.path.samestat(original, os.fstat(self.directory)):
+                raise RemovalTreeChanged(f"{self.path}: the enclosing directory changed")
+            mounts = replace(self.mounts, probe_regular_entries=any(
+                point.is_relative_to(self.path) for point in self.mounts.linux_points))
+            yield replace(self, path=self.path.parent, directory=descriptor, mounts=mounts)
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def open_file(self, name: str) -> Generator[int]:
+        """Hold a regular file through the checked parent."""
+        _check_name(name)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.directory)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise RemovalTreeChanged(f"{self.path / name}: expected a regular file")
+            _check_removal_mount(self.path / name, descriptor, self.mount, self.mounts)
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    def read_file(self, name: str) -> str:
+        """Read a regular file through the checked parent."""
+        with self.open_file(name) as descriptor, os.fdopen(descriptor, encoding="utf-8", closefd=False) as source:
+            return source.read()
+
+    def contains(self, name: str) -> bool:
+        """Check for an entry through the held parent."""
+        try:
+            _ = self.check_entry(name)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def unlink(self, name: str) -> None:
+        """Remove an entry through the held parent. Ignore an absent entry."""
+        _check_name(name)
+        with suppress(FileNotFoundError):
+            _ = self.check_entry(name)
+            os.unlink(name, dir_fd=self.directory)
+
+
+def _removal_mount(descriptor: int) -> str:
+    from scripts.lib.removal_guard import Refused, mount_id
+
+    try:
+        return mount_id(descriptor)
+    except (OSError, Refused) as error:
+        raise RemovalTreeChanged("cannot verify the removal mount") from error
+
+
+@dataclass(frozen=True)
+class RemovalMountSnapshot:
+    probe_regular_entries: bool
+    linux_points: frozenset[Path]
+    mac_points: frozenset[tuple[int, int]]
+
+
+def _check_removal_mount(path: Path, descriptor: int, mount: str,
+                         snapshot: RemovalMountSnapshot | None = None) -> None:
+    if sys.platform == "linux":
+        if _removal_mount(descriptor) != mount:
+            raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+    elif sys.platform == "darwin":
+        info = os.fstat(descriptor)
+        points = _removal_mount_points() if snapshot is None else snapshot.mac_points
+        if (info.st_dev, info.st_ino) in points:
+            raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+    else:
+        raise RemovalTreeChanged(f"{path}: cannot verify the removal mount")
+
+
+def _removal_mount_points() -> frozenset[tuple[int, int]]:
+    try:
+        points = _mac_mount_points()
+        if Path("/") not in points or any(not point.is_absolute() for point in points):
+            raise ValueError("invalid mount table")
+        return frozenset((info.st_dev, info.st_ino) for info in (point.stat() for point in points))
+    except (OSError, ValueError) as error:
+        raise RemovalTreeChanged("cannot verify the macOS mount table") from error
+
+
+def _removal_entry(path: Path, directory: int, mount: str, snapshot: RemovalMountSnapshot | None = None, *,
+                   probe_regular: bool = False) -> os.stat_result:
+    info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    device = os.fstat(directory).st_dev
+    if sys.platform == "linux":
+        if (snapshot is not None and not probe_regular and not snapshot.probe_regular_entries
+                and not stat.S_ISDIR(info.st_mode) and info.st_dev == device):
+            return info
+        descriptor = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            _check_removal_mount(path, descriptor, mount, snapshot)
+            return os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+    points = _removal_mount_points() if snapshot is None else snapshot.mac_points
+    if info.st_dev != device or (info.st_dev, info.st_ino) in points:
+        raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+    return info
+
+
+@dataclass(frozen=True)
+class GuestRemovalRoot:
+    path: Path
+    identity: tuple[int, int]
+    mount: str
+
+    def environment(self) -> dict[str, str]:
+        device, inode = self.identity
+        return {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
+
+    @classmethod
+    def from_environment(cls) -> GuestRemovalRoot | NoGuestRemovalRoot:
+        path = os.environ.get("GUEST_REMOVAL_ROOT")
+        if path is None:
+            return NoGuestRemovalRoot.UNSET
+        device, inode, mount = os.environ["GUEST_REMOVAL_IDENTITY"].split(":")
+        return cls(Path(path), (int(device), int(inode)), mount)
+
+
+class NoGuestRemovalRoot(Enum):
+    UNSET = auto()
+
+
+_guest_removal_root: ContextVar[GuestRemovalRoot | NoGuestRemovalRoot] = ContextVar(
+    "guest_removal_root", default=NoGuestRemovalRoot.UNSET)
+
+
+@contextmanager
+def use_guest_removal_root(root: GuestRemovalRoot) -> Generator[None]:
+    """Allow the gate parent whose identity the guest launcher saved."""
+    token = _guest_removal_root.set(root)
+    try:
+        yield
+    finally:
+        _guest_removal_root.reset(token)
+
+
+@contextmanager
+def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Generator[None]:
+    """Verify the guest bind and publish its mount ID to module subprocesses."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino) != identity:
+            raise RemovalTreeChanged(f"{path}: the guest gate parent changed")
+        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor))
+        fields = root.environment()
+        previous = {name: os.environ[name] for name in fields if name in os.environ}
+        os.environ.update(fields)
+        try:
+            with use_guest_removal_root(root):
+                yield
+        finally:
+            for name in fields:
+                _ = os.environ.pop(name, None)
+            os.environ.update(previous)
+    finally:
+        os.close(descriptor)
+
+
+def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Path, Path, Path]:
+    """Choose a root from the path spelling before walking any target component."""
+    configured = _configured_build_root(UseConfiguredValue.CURRENT).absolute()
+    effective = _build_root_for_run(configured)
+    build = effective.resolve()
+    guest = _guest_removal_root.get()
+    if isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path):
+        return guest.path, guest.path, build
+    _ = _root_for_paths(path)
+    for alias in dict.fromkeys((effective, build)):
+        if path.is_relative_to(alias):
+            return alias, build, build
+    configured_root = configured.resolve()
+    for alias in dict.fromkeys((configured, configured_root)):
+        if path.is_relative_to(alias):
+            return alias, configured_root, build
+    if isinstance(requested, Path):
+        root = requested.absolute()
+        return root, root.resolve(), build
+    settings = _settings()
+    configured_roots = (settings.value(f"roots.{key}", str, default="")
+                        for key in ("system", "scratch", "copies", "workspace", "session"))
+    roots = (inherited_temporary_parent(), Path.home(),
+             *(Path(value).expanduser() for value in configured_roots if value))
+    for alias in sorted(set(roots), key=lambda root: -len(root.parts)):
+        alias = alias.absolute()
+        if path.is_relative_to(alias) and path != alias:
+            return alias, alias.resolve(), build
+        real = alias.resolve()
+        if path.is_relative_to(real) and path != real:
+            return real, real, build
+    raise RemovalTreeChanged(f"{path}: declare an authorized removal root")
+
+
+def _open_protected_root(root: Path, opened: ExitStack) -> int:
+    for existing in (root, *root.parents):
+        try:
+            descriptor = os.open(existing, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        _ = opened.callback(os.close, descriptor)
+        return descriptor
+    raise RemovalTreeChanged(f"{root}: cannot open an ancestor of the build root")
+
+
+def _directory_ancestors(roots: tuple[int, ...]) -> set[tuple[int, int]]:
+    """Read the current ancestry of the held directories."""
+    identities: set[tuple[int, int]] = set()
+    for root in roots:
+        descriptor = os.dup(root)
+        try:
+            while True:
+                info = os.fstat(descriptor)
+                identity = info.st_dev, info.st_ino
+                if identity in identities:
+                    break
+                identities.add(identity)
+                upper = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = upper
+        finally:
+            os.close(descriptor)
+    return identities
+
+
+class RemovalArea(Enum):
+    FOLDERS = auto()
+    UNIT_LOCKS = auto()
+
+
+@contextmanager
+def _walk_removal_parent(root: Path, parent: Path, *, create: bool,
+                        check: Callable[[int, int], None]) -> Generator[tuple[int, int]]:
+    """Keep the root and the parent open. Check each child before it can open another."""
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+
+    def open_component(location: Path, directory: int) -> int:
+        mode = flags | (os.O_RDONLY if location == parent else search)
+        try:
+            return os.open(location.name, mode, dir_fd=directory)
+        except FileNotFoundError as error:
+            if not create:
+                raise FileNotFoundError(error.errno, error.strerror, str(location)) from error
+        try:
+            os.mkdir(location.name, dir_fd=directory)
+        except FileExistsError:
+            pass
+        return os.open(location.name, mode, dir_fd=directory)
+
+    location = Path(root.anchor)
+    directory = os.open(location, flags | (os.O_RDONLY if location == parent else search))
+    try:
+        for name in root.parts[1:]:
+            location /= name
+            previous = directory
+            directory = open_component(location, previous)
+            os.close(previous)
+        root_descriptor = directory
+        try:
+            check(root_descriptor, root_descriptor)
+            for name in parent.relative_to(root).parts:
+                location /= name
+                previous = directory
+                directory = open_component(location, previous)
+                if previous != root_descriptor:
+                    os.close(previous)
+                check(root_descriptor, directory)
+            yield root_descriptor, directory
+        finally:
+            if directory != root_descriptor:
+                os.close(root_descriptor)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                              create: bool = False, area: RemovalArea = RemovalArea.FOLDERS) -> Generator[AuthorizedRemovalParent]:
+    """Open the removal root and walk to the parent without following links."""
+    path = path.absolute()
+    if ".." in path.parts:
+        raise RemovalTreeChanged(f"{path}: a removal path cannot contain '..'")
+    alias, real, build = _removal_roots(path, root)
+    canonical = real / path.relative_to(alias)
+    in_lock_tree = any(canonical.is_relative_to(build / name) for name in (_UNIT_LOCKS, _CLAIM_LOCKS))
+    if (canonical in (real, build, Path("/build")) or not canonical.name
+            or in_lock_tree != (area is RemovalArea.UNIT_LOCKS)):
+        raise RemovalTreeChanged(f"{path}: the removal path is protected")
+    mount = ""
+    device = -1
+    try:
+        if sys.platform == "linux":
+            points = _linux_mount_points()
+            if Path("/") not in points:
+                raise ValueError("invalid mount table")
+            snapshot = RemovalMountSnapshot(
+                any(point.is_relative_to(canonical) for point in points), frozenset(points), frozenset())
+        else:
+            snapshot = RemovalMountSnapshot(False, frozenset(), _removal_mount_points())
+    except (OSError, ValueError) as error:
+        raise RemovalTreeChanged("cannot verify the removal mount table") from error
+
+    def check(root_descriptor: int, child: int) -> None:
+        nonlocal mount, device
+        info = os.fstat(child)
+        if child == root_descriptor:
+            guest = _guest_removal_root.get()
+            mount = _removal_mount(root_descriptor)
+            if (isinstance(guest, GuestRemovalRoot) and real == guest.path
+                    and ((info.st_dev, info.st_ino) != guest.identity or mount != guest.mount)):
+                raise RemovalTreeChanged(f"{real}: the guest gate parent changed")
+            device = info.st_dev
+            return
+        _check_removal_mount(path.parent, child, mount, snapshot)
+        if info.st_dev != device:
+            raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+
+    with ExitStack() as opened:
+        protected = tuple(_open_protected_root(root, opened) for root in (build, Path("/build").resolve()))
+        base, parent = opened.enter_context(
+            _walk_removal_parent(real, canonical.parent, create=create, check=check))
+        authority = AuthorizedRemovalParent(real, base, canonical.parent, parent, mount, build, protected, snapshot)
+        with suppress(FileNotFoundError):
+            if authority.protects(authority.check_entry(canonical.name)):
+                raise RemovalTreeChanged(f"{path}: the removal path contains the build root")
+        yield authority
+        if sys.platform == "darwin" and snapshot.mac_points != _removal_mount_points():
+            raise RemovalTreeChanged(f"{path}: the removal mount table changed")
+
+
+def _check_removal_sidecars(path: Path, parent: AuthorizedRemovalParent) -> None:
+    for sidecar in (path.name + ".lock", path.name + ".lease.json", path.name + ".keep"):
+        with suppress(FileNotFoundError):
+            _ = parent.check_entry(sidecar)
 
 
 def _same_removal_tree(path: Path, directory: int, expected: os.stat_result) -> bool:
@@ -3417,26 +4122,48 @@ def _same_removal_tree(path: Path, directory: int, expected: os.stat_result) -> 
         return False
 
 
+def _check_preparation_mounts(path: Path, parent: AuthorizedRemovalParent, *, repair_access: bool) -> None:
+    """Check mounts before preparation can delete a child."""
+    if sys.platform == "linux" and not parent.mounts.probe_regular_entries:
+        return
+
+    def inspect(path: Path, directory: int) -> None:
+        try:
+            status = _removal_entry(path, directory, parent.mount, parent.mounts)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(status.st_mode):
+            return
+        with ExitStack() as opened:
+            child = _open_removal_directory(path, directory, status, opened, repair_access=repair_access,
+                                            mounts=parent.mounts)
+            for name in os.listdir(child):
+                inspect(path / name, child)
+
+    inspect(path, parent.directory)
+
+
 def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result, *,
-                           repair_access: bool, metadata_last: Collection[str] = ()) -> None:
+                           repair_access: bool, mounts: RemovalMountSnapshot, metadata_last: Collection[str] = ()) -> None:
     """Delete contents through the checked directory descriptor."""
     with ExitStack() as opened:
-        descriptor = _open_removal_directory(path, directory, expected, opened, repair_access=repair_access)
+        descriptor = _open_removal_directory(path, directory, expected, opened, repair_access=repair_access, mounts=mounts)
         inode = os.fstat(descriptor)
         permissions = stat.S_IMODE(inode.st_mode)
         if repair_access and inode.st_uid == os.geteuid() and permissions & 0o300 != 0o300:
             _ = opened.callback(os.fchmod, descriptor, permissions)
             os.fchmod(descriptor, permissions | 0o300)
         entries = os.listdir(descriptor)
+        mount = _removal_mount(descriptor)
         if metadata_last:
             entries.sort(key=lambda name: name in metadata_last)
         for name in entries:
             try:
-                child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                child = _removal_entry(path / name, descriptor, mount, mounts)
             except FileNotFoundError:
                 continue
             if stat.S_ISDIR(child.st_mode):
-                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access)
+                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access, mounts=mounts)
             else:
                 with suppress(FileNotFoundError):
                     os.unlink(name, dir_fd=descriptor)
@@ -3477,25 +4204,60 @@ def _restore_removal(path: Path, hidden: Path, directory: int) -> None:
 
 
 @dataclass(frozen=True)
-class UnrecordedRemovalSource:
-    """The original name of the removal tree is unavailable."""
-
-
-@dataclass(frozen=True)
 class CheckedRemovalTree:
     """Keep the parent descriptor and the checked identity for deletion."""
 
     path: Path
-    parent: int
+    authority: AuthorizedRemovalParent
     info: os.stat_result
     source: Path | UnrecordedRemovalSource = UnrecordedRemovalSource()
     child_lease_fds: tuple[int, ...] = ()
 
+    @property
+    def parent(self) -> int:
+        return self.authority.directory
+
+    def write_intent(self, name: str, record: Mapping[str, object]) -> None:
+        """Sync the saved intent beside the checked tree."""
+        import json
+
+        write_checked_removal_text(self.authority, name, json.dumps(record) + "\n")
+
     def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = ()) -> None:
-        require_no_fixed_build_folders(self.path, dir_fd=self.parent, repair_access=repair_access,
-                                       original_path=self.source if isinstance(self.source, Path) else None)
+        check_fixed_removal(self.path, self.authority, source=self.source, repair_access=repair_access)
         _delete_renamed_folder(self.path, self.parent, self.info,
-                               repair_access=repair_access, metadata_last=metadata_last)
+                               repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last)
+
+
+def write_checked_removal_text(parent: AuthorizedRemovalParent, name: str, text: str) -> None:
+    """Publish a regular file through the held parent."""
+    import secrets
+
+    _check_name(name)
+    mode = 0o600
+    try:
+        current = parent.check_entry(name)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+            raise RemovalTreeChanged(f"{name}: invalid removal record file")
+        mode = stat.S_IMODE(current.st_mode)
+    temporary = f".{name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    directory = parent.directory
+    descriptor = os.open(temporary, flags, mode, dir_fd=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            os.fchmod(output.fileno(), mode)
+            _ = output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
 
 
 RemovalTreeAction = Callable[[CheckedRemovalTree], None]
@@ -3531,9 +4293,10 @@ class StagedRemoval:
     def fields(self) -> dict[str, object]:
         return {"removal_stage": self.name, "copy_device": self.device, "copy_inode": self.inode}
 
-    def recover(self, source: Path, *, dir_fd: int | None = None, delete: RemovalTreeAction | None = None,
+    def recover(self, source: Path, *, parent: AuthorizedRemovalParent | None = None,
+                delete: RemovalTreeAction | None = None,
                 check_absent: Callable[[], None] | None = None) -> bool:
-        return recover_staged_folder(source, self.name, self.device, self.inode, dir_fd=dir_fd, delete=delete,
+        return recover_staged_folder(source, self.name, self.device, self.inode, parent=parent, delete=delete,
                                      check_absent=check_absent)
 
 
@@ -3541,34 +4304,16 @@ def _staging_identity(info: os.stat_result) -> dict[str, object]:
     return {"device": info.st_dev, "inode": info.st_ino}
 
 
-class FolderRemovalResult(Enum):
-    REMOVED = "removed the folder"
-    PROTECTED = "the folder is protected"
-    LOCK_HELD = "the folder lock is held"
-    LOCK_CHANGED = "the folder lock file changed"
-    KEPT = "the folder has a keep file"
-    REVIEW_ONLY = "the folder requires review"
-    CLEANUP_KEPT = "the cleanup kept the folder"
-    FOLDER_PRESENT = "the folder still exists after cleanup"
-
-
-def _removal_lease_refusal(lease: FolderRemovalLease) -> FolderRemovalResult:
-    if isinstance(lease, RemovalLockHeld):
-        return FolderRemovalResult.LOCK_HELD
-    if isinstance(lease, KeptCopyRemovalLease):
-        return FolderRemovalResult.KEPT
-    return FolderRemovalResult.LOCK_CHANGED
-
-
-def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
+def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result, *,
                    wait: bool = True, repair_access: bool = False,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                    before_stage: RemovalTreeAction | None = None,
-                   review_temporary: bool = False, owner_finished: bool = False) -> FolderRemovalResult:
+                   review_temporary: bool = False) -> FolderRemovalResult:
     """Rename the checked tree, check for new leases, and delete it."""
     import secrets
 
-    if not stat.S_ISDIR(allocated.st_mode) or not may_remove_folder_tree(path):
+    directory = parent.directory
+    if not stat.S_ISDIR(allocated.st_mode) or parent.protects(allocated):
         return FolderRemovalResult.PROTECTED
     hidden = path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")
     held = {(inode.st_dev, inode.st_ino) for inode in map(os.fstat, child_locks)}
@@ -3576,13 +4321,13 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
     with ExitStack() as leases:
         child_lease_fds: list[int] = []
         try:
-            rules = FixedFolderRemovalRules.read()
-            layout = FixedFolderRemovalLayout.from_open_parent(path, directory, rules)
-            refusal = hold_child_leases_at(path, directory, leases, layout,
-                                           wait=wait, held=held, repair_access=repair_access, review_root=review_root,
+            layout = FixedFolderRemovalLayout.checked(path, parent)
+            refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, held=held,
+                                           repair_access=repair_access, review_root=review_root,
                                            probe_fds=child_lease_fds)
-            current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-        except FixedBuildFolderRemovalRefused:
+            current = parent.check_entry(path.name)
+            _check_removal_sidecars(hidden, parent)
+        except (FixedBuildFolderRemovalRefused, RemovalTreeChanged):
             return FolderRemovalResult.PROTECTED
         except (OSError, ValueError):
             return FolderRemovalResult.CLEANUP_KEPT
@@ -3590,45 +4335,47 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
             return _removal_lease_refusal(refusal)
         if not os.path.samestat(current, allocated):
             return FolderRemovalResult.CLEANUP_KEPT
-        if not stat.S_ISDIR(current.st_mode) or not _may_remove_after_release(path, owner_finished=owner_finished):
-            return FolderRemovalResult.PROTECTED
-        stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True)
+        stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True,
+                                 authorized=parent)
         if not isinstance(stage, HeldFolderRemovalLease):
             return _removal_lease_refusal(stage)
         moved = False
         removed = False
         keep_staging_record = False
         try:
-            tree = CheckedRemovalTree(hidden, directory, allocated, source=path,
+            tree = CheckedRemovalTree(hidden, parent, allocated, source=path,
                                       child_lease_fds=(*child_locks, *child_lease_fds))
+            _check_removal_sidecars(hidden, parent)
             _publish_lease(hidden, directory, _staging_identity(allocated))
             if before_stage is not None:
                 before_stage(tree)
+            if parent.protects(allocated):
+                return FolderRemovalResult.PROTECTED
             try:
                 _rename_without_replacing(directory, path.name, hidden.name)
             except (FileExistsError, FileNotFoundError):
                 return FolderRemovalResult.CLEANUP_KEPT
             moved = True
             try:
-                renamed = os.stat(hidden.name, dir_fd=directory, follow_symlinks=False)
+                renamed = parent.check_entry(hidden.name)
                 if not os.path.samestat(renamed, allocated):
                     return FolderRemovalResult.CLEANUP_KEPT
-                if not may_remove_folder_tree(hidden):
-                    return FolderRemovalResult.PROTECTED
                 refusal = hold_child_leases_at(
-                    hidden, directory, leases, layout, wait=False, held=held,
-                    repair_access=repair_access, review_root=review_root, legacy_stage=False)
-            except FixedBuildFolderRemovalRefused:
+                    hidden, directory, leases, layout, wait=False, held=held, repair_access=repair_access,
+                    review_root=review_root, legacy_stage=False, probe_fds=child_lease_fds)
+            except (FixedBuildFolderRemovalRefused, RemovalTreeChanged):
                 return FolderRemovalResult.PROTECTED
             except (OSError, ValueError):
                 return FolderRemovalResult.CLEANUP_KEPT
             if isinstance(refusal, RefusedRemovalLease):
                 return _removal_lease_refusal(refusal)
+            if parent.protects(renamed):
+                return FolderRemovalResult.PROTECTED
             try:
                 if delete is None:
                     tree.remove(repair_access=repair_access)
                 else:
-                    delete(tree)
+                    delete(replace(tree, child_lease_fds=(*child_locks, *child_lease_fds)))
             except OSError:
                 keep_staging_record = True
                 raise
@@ -3640,7 +4387,7 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                 keep_staging_record = False
             if (not keep_staging_record and not _folder_exists(hidden, directory)
                     and build_folder_lock.lock_current(hidden, directory, stage.descriptor)):
-                _unlink_metadata(hidden, directory)
+                _unlink_metadata(hidden, directory, mount=parent.mount)
 
 
 def _folder_exists(path: Path, directory: int) -> bool:
@@ -3651,19 +4398,15 @@ def _folder_exists(path: Path, directory: int) -> bool:
     return True
 
 
-def _unlink_metadata(path: Path, directory: int) -> None:
+def _unlink_metadata(path: Path, directory: int, *, mount: str | None = None) -> None:
     temporary = re.compile(re.escape(path.name) + r"\.lease\.json\.[0-9a-f]{16}\.tmp")
-    for name in os.listdir(directory):
-        if temporary.fullmatch(name):
-            try:
-                os.unlink(name, dir_fd=directory)
-            except FileNotFoundError:
-                pass
-    for suffix in (".lease.json", ".lock"):
-        try:
-            os.unlink(path.name + suffix, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+    names = [name for name in os.listdir(directory) if temporary.fullmatch(name)]
+    names.extend((path.name + ".lease.json", path.name + ".lock"))
+    for name in names:
+        with suppress(FileNotFoundError):
+            if mount is not None:
+                _ = _removal_entry(path.with_name(name), directory, mount)
+            os.unlink(name, dir_fd=directory)
 
 
 def temporary_allocation_entries(folder: Path) -> tuple[Path, ...]:
@@ -3699,25 +4442,9 @@ class RemovalLockHeld(RefusedRemovalLease):
 
 @dataclass(frozen=True, kw_only=True)
 class FreeFolderRemovalLease:
-    """Hold any child locks found during the lease scan."""
+    """Retain locks for a folder that is free for inspection."""
 
     child_locks: tuple[int, ...] = field(default=(), repr=False, compare=False)
-
-    def remove_tree(self, path: Path, expected: os.stat_result, *, wait: bool = True,
-                    repair_access: bool = False, delete: RemovalTreeAction | None = None,
-                    before_stage: RemovalTreeAction | None = None) -> bool:
-        """Remove the same tree while retaining the child locks."""
-        if isinstance(self, HeldFolderRemovalLease):
-            if (self.folder != path or _locks.get(self.descriptor) != path
-                    or not build_folder_lock.lock_current(path, self.directory, self.descriptor)
-                    or not build_folder_lock.parent_current(path, self.directory)):
-                return False
-            return _remove_folder(path, self.directory, expected, wait=wait, repair_access=repair_access,
-                                  child_locks=self.child_locks, delete=delete,
-                                  before_stage=before_stage) is FolderRemovalResult.REMOVED
-        return remove_build_folder(path, wait=wait, expected=expected, repair_access=repair_access,
-                                   child_locks=self.child_locks, delete=delete, transient_lock=True,
-                                   before_stage=before_stage)
 
 
 @dataclass(frozen=True)
@@ -3786,9 +4513,9 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
                        for suffix in (".lease.json", ".lock"))):
             raise ValueError(f"{self.folder}: the build folder lock is held. Rerun when idle")
 
-    def _source_removed(self) -> bool:
+    def _source_removed(self, *, checked_parent: bool) -> bool:
         try:
-            return (os.path.samestat(os.fstat(self.directory), self.folder.parent.stat())
+            return ((checked_parent or os.path.samestat(os.fstat(self.directory), self.folder.parent.stat()))
                     and not _folder_exists(self.folder, self.directory))
         except OSError:
             return False
@@ -3798,7 +4525,8 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         _ = self.unlink_matching_sidecars(expected)
 
     def unlink_matching_sidecars(self, expected: dict[str, SidecarIdentity], *,
-                                 reject_parent_links: bool = False, keep_lock_with_lease: bool = False) -> set[str]:
+                                 reject_parent_links: bool = False, keep_lock_with_lease: bool = False,
+                                 checked_parent: bool = False) -> set[str]:
         """Remove sidecars with matching identities and return their names."""
         removed: set[str] = set()
         lock_name = self.folder.name + ".lock"
@@ -3811,7 +4539,7 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
             with suppress(OSError):
                 if name == lock_name and keep_lock_with_lease and _folder_exists(lease, self.directory):
                     break
-                if (identity is not None and self._source_removed()
+                if (identity is not None and self._source_removed(checked_parent=checked_parent)
                         and (not reject_parent_links or not _parent_has_symlink(self.folder.parent))
                         and self._sidecar_identity(name) == identity
                         and (name == lock_name or self._sidecar_identity(lock_name) == lock_identity)):
@@ -3820,7 +4548,47 @@ class HeldFolderRemovalLease(FreeFolderRemovalLease):
         return removed
 
 
-FolderRemovalLease = RefusedRemovalLease | UnreservedRemovalFolder | HeldFolderRemovalLease
+@dataclass(frozen=True, kw_only=True)
+class _HeldCheckedFolderLease(HeldFolderRemovalLease):
+    """Read the lease owner through the checked parent."""
+
+    owner_parent: AuthorizedRemovalParent = field(repr=False, compare=False)
+
+    @override
+    def owner_state(self, *, allow_released: bool = False) -> LeaseOwnerState:
+        return _lease_owner_state(self.folder, self.directory, allow_released=allow_released,
+                                  authorized=self.owner_parent)
+
+
+@dataclass(frozen=True)
+class AuthorizedFolderRemovalLease(FreeFolderRemovalLease):
+    """Permit removal from the checked parent while retaining the folder locks."""
+
+    folder: Path
+    authorized: AuthorizedRemovalParent
+    reservation: UnreservedRemovalFolder | HeldFolderRemovalLease
+
+    def remove_tree(self, path: Path, expected: os.stat_result, *, wait: bool = True,
+                    repair_access: bool = False, delete: RemovalTreeAction | None = None,
+                    before_stage: RemovalTreeAction | None = None) -> bool:
+        if path != self.folder:
+            return False
+        parent, lease = self.authorized, self.reservation
+        if isinstance(lease, HeldFolderRemovalLease):
+            if (lease.folder != path or _locks.get(lease.descriptor) != path
+                    or not build_folder_lock.lock_current(path, lease.directory, lease.descriptor)):
+                return False
+            _check_removal_sidecars(path, parent)
+            return _remove_folder(path, parent, expected, wait=wait, repair_access=repair_access,
+                                  child_locks=lease.child_locks, delete=delete,
+                                  before_stage=before_stage) is FolderRemovalResult.REMOVED
+        return remove_build_folder(path, parent=parent, wait=wait, expected=expected, repair_access=repair_access,
+                                   child_locks=lease.child_locks, delete=delete, transient_lock=True,
+                                   before_stage=before_stage)
+
+
+FolderLeaseProbe = RefusedRemovalLease | UnreservedRemovalFolder | HeldFolderRemovalLease
+FolderRemovalLease = FolderLeaseProbe | AuthorizedFolderRemovalLease
 
 
 class BuildFolderParentChanged(FileNotFoundError):
@@ -3830,8 +4598,8 @@ class BuildFolderParentChanged(FileNotFoundError):
 def _hold_free_lease(path: Path, directory: int, stack: ExitStack, *, wait: bool = True,
                      create: bool = False, check_parent: bool = True,
                      transient_lock: bool = False, mark: bool = False,
-                     layout: FixedFolderRemovalLayout | UseConfiguredValue = UseConfiguredValue.CURRENT
-                     ) -> FolderRemovalLease:
+                     authorized: AuthorizedRemovalParent | None = None,
+                     layout: FixedFolderRemovalLayout | UseConfiguredValue = UseConfiguredValue.CURRENT) -> FolderLeaseProbe:
     """Hold the lock if it is free. The stack owns the descriptor."""
     if create and check_parent and mark:
         _reject_staged_allocation(path)
@@ -3853,6 +4621,8 @@ def _hold_free_lease(path: Path, directory: int, stack: ExitStack, *, wait: bool
         return UnreservedRemovalFolder()
     with ExitStack() as opened:
         _ = opened.callback(os.close, descriptor)
+        if authorized is not None:
+            _check_removal_mount(path, descriptor, authorized.mount, authorized.mounts)
         if isinstance(layout, UseConfiguredValue):
             acquired = _take_lock(descriptor, fcntl.LOCK_EX, wait=wait)
         else:
@@ -3868,7 +4638,8 @@ def _hold_free_lease(path: Path, directory: int, stack: ExitStack, *, wait: bool
             return RefusedRemovalLease()
         if not acquired:
             return RemovalLockHeld(path.with_name(path.name + ".lock"))
-        lease = HeldFolderRemovalLease(path, directory, descriptor, created=created)
+        lease = (HeldFolderRemovalLease(path, directory, descriptor, created=created) if authorized is None
+                 else _HeldCheckedFolderLease(path, directory, descriptor, created=created, owner_parent=authorized))
         if _folder_is_kept(path, directory, layout=layout):
             if created:
                 _unlink_transient_lock(lease)
@@ -3906,36 +4677,31 @@ def _link_can_leave_folder(root: Path, folder: Path, target: Path) -> bool:
     return False
 
 
-def _check_removal_directory(path: Path, parent: int, directory: int, expected: os.stat_result) -> None:
-    from scripts.lib.removal_guard import Refused, mount_id
-
+def _check_removal_directory(path: Path, parent: int, directory: int, expected: os.stat_result,
+                             mounts: RemovalMountSnapshot | None) -> None:
     if not os.path.samestat(os.fstat(directory), expected):
         raise RemovalTreeChanged(f"{path}: the removal folder changed before open")
-    try:
-        same_mount = (expected.st_dev == os.fstat(parent).st_dev
-                      and mount_id(directory) == mount_id(parent))
-    except Refused as error:
-        raise RemovalTreeChanged(f"{path}: cannot check the removal mount") from error
-    if not same_mount:
+    if expected.st_dev != os.fstat(parent).st_dev:
         raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+    _check_removal_mount(path, directory, _removal_mount(parent), mounts)
 
 
 def _open_removal_directory(path: Path, parent: int, expected: os.stat_result, opened: ExitStack, *,
-                            repair_access: bool) -> int:
+                            repair_access: bool, mounts: RemovalMountSnapshot | None = None) -> int:
     permissions = stat.S_IMODE(expected.st_mode)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
     if repair_access and expected.st_uid == os.geteuid() and permissions & 0o500 != 0o500:
         if sys.platform == "linux":
             # Check and repair the same directory, even if its name changes.
             handle = os.open(path.name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             _ = opened.callback(os.close, handle)
-            _check_removal_directory(path, parent, handle, expected)
+            _check_removal_directory(path, parent, handle, expected, mounts)
             entry = Path(f"/proc/self/fd/{handle}")
             _ = opened.callback(entry.chmod, permissions)
             entry.chmod(permissions | 0o500)
         else:
-            if (expected.st_dev != os.fstat(parent).st_dev or not _same_removal_tree(path, parent, expected)
-                    or not may_remove_folder_tree(path)):
+            current = _removal_entry(path, parent, _removal_mount(parent), mounts)
+            if not os.path.samestat(expected, current):
                 raise RemovalTreeChanged(f"{path}: cannot check the removal folder before access repair")
 
             def restore() -> None:
@@ -3946,15 +4712,21 @@ def _open_removal_directory(path: Path, parent: int, expected: os.stat_result, o
             os.chmod(path.name, permissions | 0o500, dir_fd=parent, follow_symlinks=False)
     directory = os.open(path.name, flags, dir_fd=parent)
     _ = opened.callback(os.close, directory)
-    _check_removal_directory(path, parent, directory, expected)
+    _check_removal_directory(path, parent, directory, expected, mounts)
     return directory
 
 
 def hold_child_leases(path: Path, stack: ExitStack, *, rules: FixedFolderRemovalRules,
                       wait: bool = True, check_owners: bool = False,
-                      review_temporary: bool = False,
+                      review_temporary: bool = False, authorized: AuthorizedRemovalParent | None = None,
                       inspect: Callable[[Path, set[str], set[str]], None] | None = None) -> RefusedRemovalLease | None:
     """Check child leases and inspect a folder before a claim."""
+    if authorized is not None:
+        layout = CheckedFolderRemovalLayout(authorized.canonical(path), replace(rules, build=authorized.build_root),
+                                            authorized)
+        return hold_child_leases_at(path, authorized.directory, stack, layout,
+                                    wait=wait, check_owners=check_owners,
+                                    review_root=path.absolute() if review_temporary else None, inspect=inspect)
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         return hold_child_leases_at(path, parent, stack, FixedFolderRemovalLayout.from_open_parent(path, parent, rules),
@@ -3972,6 +4744,7 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
                         legacy_stage: bool = True) -> RefusedRemovalLease | None:
     """Hold child leases through the open parent. Skip inodes already held."""
     scan_root = path
+    authorized = layout.authority if isinstance(layout, CheckedFolderRemovalLayout) else None
     layout.check_root(path, parent, legacy_stage=legacy_stage)
 
     def visit(path: Path, parent: int, original: Path, *, check_form: bool) -> RefusedRemovalLease | None:
@@ -3984,22 +4757,30 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
         if check_form and layout.rules.configured(original):
             raise FixedBuildFolderRemovalRefused(original)
         with ExitStack() as opened:
-            directory = _open_removal_directory(path, parent, expected, opened, repair_access=repair_access)
+            try:
+                directory = _open_removal_directory(
+                    path, parent, expected, opened, repair_access=repair_access,
+                    mounts=None if authorized is None else authorized.mounts)
+            except FileNotFoundError:
+                return None
             folders: set[str] = set()
             files: set[str] = set()
             links: set[str] = set()
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.add(entry.name)
+                        continue
+                    if authorized is not None:
+                        try:
+                            _ = _removal_entry(path / entry.name, directory, authorized.mount, authorized.mounts)
+                        except FileNotFoundError:
+                            continue
                     if entry.name.endswith(".keep") and _folder_is_kept(
                             path / entry.name.removesuffix(".keep"), directory,
                             layout=replace(layout, source=original / entry.name.removesuffix(".keep"))):
                         return KeptCopyRemovalLease()
-                    if entry.is_dir(follow_symlinks=False):
-                        folders.add(entry.name)
-                    elif entry.is_symlink():
-                        links.add(entry.name)
-                    else:
-                        files.add(entry.name)
+                    (links if entry.is_symlink() else files).add(entry.name)
             entries = files | links
             children = folders | links
             layout.check_leases(path, directory, entries | folders, original=original)
@@ -4031,7 +4812,9 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
                 key = (lock.st_dev, lock.st_ino)
                 if held is not None and key in held:
                     continue
-                lease = _hold_free_lease(path / stem, directory, stack, wait=wait,
+                child_parent = (None if authorized is None else replace(
+                    authorized, path=authorized.canonical(scan_root) / path.relative_to(scan_root), directory=directory))
+                lease = _hold_free_lease(path / stem, directory, stack, wait=wait, authorized=child_parent,
                                          layout=replace(layout, source=original / stem))
                 if isinstance(lease, RefusedRemovalLease):
                     return lease
@@ -4044,7 +4827,8 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
             if check_owners:
                 for name in children:
                     child = path / name
-                    if name + ".lease.json" in entries and _lease_owner_state(child, directory) is not LeaseOwnerState.ENDED:
+                    if (name + ".lease.json" in entries
+                            and _lease_owner_state(child, directory, authorized=authorized) is not LeaseOwnerState.ENDED):
                         return RemovalLockHeld(lease_path(child))
             for child in folders:
                 refusal = visit(path / child, directory, original / child, check_form=True)
@@ -4057,26 +4841,65 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
     except TemporaryFolderReview:
         # Check the full tree for fixed folders before publishing a review reason.
         _require_no_fixed_build_folders_at(path, parent, layout, include_root=True,
-                                          legacy_stage=legacy_stage, repair_access=repair_access)
+                                          legacy_stage=legacy_stage, repair_access=repair_access,
+                                          mounts=None if authorized is None else authorized.mounts)
         raise
+
+
+@dataclass(frozen=True)
+class SelectedRemovalParent:
+    """Reuse the parent of one selected removal in its helper calls."""
+
+    target: Path
+    parent: AuthorizedRemovalParent
+
+
+_selected_removal_parent: ContextVar[SelectedRemovalParent | None] = ContextVar(
+    "selected_removal_parent", default=None)
+
+
+@contextmanager
+def use_selected_removal_parent(path: Path, parent: AuthorizedRemovalParent) -> Generator[None]:
+    token = _selected_removal_parent.set(SelectedRemovalParent(path.absolute(), parent))
+    try:
+        yield
+    finally:
+        _selected_removal_parent.reset(token)
+
+
+def selected_removal_parent(path: Path) -> AuthorizedRemovalParent | None:
+    selected = _selected_removal_parent.get()
+    if selected is not None and selected.target == path.absolute():
+        return selected.parent
+    return None
 
 
 @contextmanager
 def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = True,
                          create: bool = False, root: Path | None = None,
                          probe_fds: list[int] | None = None,
-                         transient_lock: bool = False) -> Generator[FolderRemovalLease]:
+                         transient_lock: bool = False, authorize_removal: bool = False,
+                         parent: AuthorizedRemovalParent | None = None) -> Generator[FolderRemovalLease]:
     """Hold the collector's locks and return the reservation for a folder."""
     metadata = _METADATA.fullmatch(path.name)
     folder = path.with_name(metadata[1]) if metadata else path
     with ExitStack() as stack:
+        authorized = None
         try:
             for attempt in range(2):
-                directory = stack.enter_context(build_folder_lock.folder_parent(
-                    folder, root or folder.parent, create=create and root is not None))
+                authorized = None
+                if parent is not None or authorize_removal:
+                    authorized = parent if parent is not None else stack.enter_context(authorized_removal_parent(
+                        folder, root=root if root is not None else UseConfiguredValue.CURRENT))
+                    directory = authorized.directory
+                    _check_removal_sidecars(folder, authorized)
+                else:
+                    directory = stack.enter_context(build_folder_lock.folder_parent(
+                        folder, root or folder.parent, create=create and root is not None))
                 try:
                     lease = _hold_free_lease(folder, directory, stack, wait=wait, create=create,
-                                             mark=create and not transient_lock, transient_lock=transient_lock)
+                                             mark=create and not transient_lock, transient_lock=transient_lock,
+                                             check_parent=authorized is None, authorized=authorized)
                 except BuildFolderParentChanged:
                     if attempt == 1:
                         raise
@@ -4093,25 +4916,28 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
             if not isinstance(lease, RefusedRemovalLease):
                 if metadata is not None:
                     lease = UnreservedRemovalFolder()
-                elif children and not build_folder_lock.parent_current(folder, directory):
+                elif children and authorized is None and not build_folder_lock.parent_current(folder, directory):
                     lease = RefusedRemovalLease()
                 elif children:
                     child_locks: list[int] = []
-                    rules = FixedFolderRemovalRules.read()
-                    layout = FixedFolderRemovalLayout.from_open_parent(folder, directory, rules)
+                    layout = (FixedFolderRemovalLayout.from_open_parent(folder, directory, FixedFolderRemovalRules.read())
+                              if authorized is None else FixedFolderRemovalLayout.checked(folder, authorized))
                     with suppress(FileNotFoundError):
-                        refusal = hold_child_leases_at(folder, directory, stack, layout,
-                                                       wait=wait, probe_fds=child_locks)
+                        refusal = hold_child_leases_at(folder, directory, stack, layout, wait=wait,
+                                                       probe_fds=child_locks)
                         lease = refusal if refusal is not None else replace(lease, child_locks=tuple(child_locks))
                     if probe_fds is not None:
                         probe_fds.extend(child_locks)
         except BuildFolderParentChanged:
             lease = RefusedRemovalLease()
         except FileNotFoundError:
-            lease = UnreservedRemovalFolder()
+            lease = RefusedRemovalLease() if authorize_removal or parent is not None else UnreservedRemovalFolder()
         except (OSError, ValueError):
             lease = RefusedRemovalLease()
-        yield lease
+        if authorized is not None and metadata is None and not isinstance(lease, RefusedRemovalLease):
+            yield AuthorizedFolderRemovalLease(folder, authorized, lease, child_locks=lease.child_locks)
+        else:
+            yield lease
 
 
 @contextmanager
@@ -4467,98 +5293,143 @@ def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
             _release_build_folder(path)
 
 
-def _unlink_transient_lock(lease: HeldFolderRemovalLease) -> None:
+def _unlink_transient_lock(lease: HeldFolderRemovalLease, *, require_current_parent: bool = False) -> None:
+    if require_current_parent and (not build_folder_lock.parent_current(lease.folder, lease.directory)
+                                   or _parent_has_symlink(lease.folder.parent)):
+        return
     if build_folder_lock.lock_current(lease.folder, lease.directory, lease.descriptor):
         os.unlink(lease.folder.name + ".lock", dir_fd=lease.directory)
 
 
-def remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
+class FolderRemovalResult(Enum):
+    REMOVED = "removed the folder"
+    PROTECTED = "the folder is protected"
+    LOCK_HELD = "the folder lock is held"
+    LOCK_CHANGED = "the folder lock file changed"
+    KEPT = "the folder has a keep file"
+    REVIEW_ONLY = "the folder requires review"
+    CLEANUP_KEPT = "the cleanup kept the folder"
+    FOLDER_PRESENT = "the folder still exists after cleanup"
+
+
+def _removal_lease_refusal(lease: FolderRemovalLease) -> FolderRemovalResult:
+    if isinstance(lease, RemovalLockHeld):
+        return FolderRemovalResult.LOCK_HELD
+    if isinstance(lease, KeptCopyRemovalLease):
+        return FolderRemovalResult.KEPT
+    return FolderRemovalResult.LOCK_CHANGED
+
+
+def remove_build_folder(path: Path, *, temporary: bool = True, parent: AuthorizedRemovalParent | None = None,
                         wait: bool = True, expected: os.stat_result | None = None,
                         repair_access: bool = False, prepare: Callable[[], bool] | None = None,
                         child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
-                        transient_lock: bool = False, before_stage: RemovalTreeAction | None = None) -> bool:
-    """Remove a free folder. Run optional preparation at its original path."""
-    return _remove_build_folder(path, temporary=temporary, dir_fd=dir_fd, wait=wait, expected=expected,
+                        transient_lock: bool = False, before_stage: RemovalTreeAction | None = None,
+                        prepare_locked: Callable[[HeldFolderRemovalLease], bool] | None = None,
+                        before_release: Callable[[Path], None] | None = None) -> bool:
+    """Remove a free folder through its checked parent."""
+    return _remove_build_folder(path, temporary=temporary, parent=parent, wait=wait, expected=expected,
                                 repair_access=repair_access, prepare=prepare, child_locks=child_locks,
-                                delete=delete, transient_lock=transient_lock, before_stage=before_stage) is FolderRemovalResult.REMOVED
+                                delete=delete, transient_lock=transient_lock, before_stage=before_stage,
+                                prepare_locked=prepare_locked, before_release=before_release) is FolderRemovalResult.REMOVED
 
 
 def remove_build_folder_result(path: Path, *, wait: bool, temporary: bool = True,
+                               parent: AuthorizedRemovalParent | None = None, expected: os.stat_result | None = None,
                                delete: RemovalTreeAction | None = None,
                                before_stage: RemovalTreeAction | None = None,
-                               expected: os.stat_result | None = None) -> FolderRemovalResult:
-    """Remove a build folder and report why it stays if removal fails."""
-    return _remove_build_folder(path, wait=wait, temporary=temporary, delete=delete,
-                                before_stage=before_stage, expected=expected, detailed_refusal=True)
+                               prepare_locked: Callable[[HeldFolderRemovalLease], bool] | None = None,
+                               before_release: Callable[[Path], None] | None = None) -> FolderRemovalResult:
+    """Remove a folder through its checked parent and report the result."""
+    return _remove_build_folder(path, wait=wait, temporary=temporary, parent=parent, expected=expected,
+                                delete=delete, before_stage=before_stage, prepare_locked=prepare_locked,
+                                before_release=before_release, detailed_refusal=True)
 
 
-def _remove_build_folder(path: Path, *, temporary: bool = True, dir_fd: int | None = None,
+def _remove_build_folder(path: Path, *, temporary: bool = True, parent: AuthorizedRemovalParent | None = None,
                          wait: bool = True, expected: os.stat_result | None = None,
                          repair_access: bool = False, prepare: Callable[[], bool] | None = None,
                          child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
-                         transient_lock: bool = False,
-                         before_stage: RemovalTreeAction | None = None,
-                         owner_finished: bool = False, detailed_refusal: bool = False) -> FolderRemovalResult:
-    if not _may_remove_after_release(path, owner_finished=owner_finished):
-        return FolderRemovalResult.PROTECTED
-    for _attempt in range(2):
-        with ExitStack() as parents:
+                         transient_lock: bool = False, before_stage: RemovalTreeAction | None = None,
+                         owner_finished: bool = False,
+                         prepare_locked: Callable[[HeldFolderRemovalLease], bool] | None = None,
+                         before_release: Callable[[Path], None] | None = None,
+                         detailed_refusal: bool = False) -> FolderRemovalResult:
+    with ExitStack() as parents:
+        if parent is None:
             try:
-                directory = dir_fd if dir_fd is not None else parents.enter_context(
-                    build_folder_lock.folder_parent(path, path.parent, create=False))
+                parent = parents.enter_context(authorized_removal_parent(path))
             except FileNotFoundError:
-                if expected is None and (prepare is None or prepare() is not False):
+                if expected is None and prepare_locked is None and (prepare is None or prepare() is not False):
                     return FolderRemovalResult.REMOVED
                 return FolderRemovalResult.CLEANUP_KEPT
-            try:
-                lease = _hold_free_lease(path, directory, parents, wait=wait, create=True,
-                                         check_parent=dir_fd is None, transient_lock=transient_lock)
-            except BuildFolderParentChanged:
-                continue
-            if not isinstance(lease, HeldFolderRemovalLease):
-                refusal = _removal_lease_refusal(lease)
-                if refusal is FolderRemovalResult.KEPT and not detailed_refusal:
+            except (RemovalTreeChanged, NotADirectoryError):
+                return FolderRemovalResult.PROTECTED
+        directory = parent.directory
+        try:
+            _check_removal_sidecars(path, parent)
+            layout = FixedFolderRemovalLayout.checked(path, parent)
+            layout.check_root(path, directory, legacy_stage=False)
+            with suppress(FileNotFoundError):
+                if parent.protects(parent.check_entry(path.name)):
                     return FolderRemovalResult.PROTECTED
-                return refusal
-            if lease.created:
-                _ = parents.callback(_unlink_transient_lock, lease)
+            lease = _hold_free_lease(path, directory, parents, wait=wait, create=True,
+                                     check_parent=False, transient_lock=transient_lock, authorized=parent, layout=layout)
+        except (OSError, ValueError):
+            return FolderRemovalResult.PROTECTED
+        if not isinstance(lease, HeldFolderRemovalLease):
+            refusal = _removal_lease_refusal(lease)
+            if refusal is FolderRemovalResult.KEPT and not detailed_refusal:
+                return FolderRemovalResult.PROTECTED
+            return refusal
+        if lease.created:
+            _ = parents.callback(_unlink_transient_lock, lease)
+        if prepare is not None or prepare_locked is not None:
             try:
-                allocated = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                try:
-                    require_no_fixed_build_folders(path, dir_fd=directory)
-                except (OSError, ValueError):
-                    return FolderRemovalResult.PROTECTED
-                if temporary:
-                    _unlink_metadata(path, directory)
-                if expected is None and (prepare is None or prepare() is not False):
-                    return FolderRemovalResult.REMOVED
+                _check_preparation_mounts(path, parent, repair_access=repair_access)
+                check_fixed_removal(path, parent, repair_access=repair_access)
+            except (RemovalTreeChanged, FixedBuildFolderRemovalRefused):
+                return FolderRemovalResult.PROTECTED
+        if prepare_locked is not None and not prepare_locked(lease):
+            return FolderRemovalResult.CLEANUP_KEPT
+        try:
+            allocated = parent.check_entry(path.name)
+        except RemovalTreeChanged:
+            return FolderRemovalResult.PROTECTED
+        except FileNotFoundError:
+            if expected is not None:
                 return FolderRemovalResult.CLEANUP_KEPT
-            if expected is not None and not os.path.samestat(expected, allocated):
-                return FolderRemovalResult.CLEANUP_KEPT
-            if prepare is not None:
-                try:
-                    require_no_fixed_build_folders(path, dir_fd=directory, repair_access=repair_access)
-                except (OSError, ValueError):
-                    return FolderRemovalResult.PROTECTED
-                if not may_remove_folder_tree(path) or not prepare():
-                    return FolderRemovalResult.CLEANUP_KEPT
-            review_temporary = (_temporary_claim_location(path) is not None
-                                and (owner_finished or _lease_owner_state(path, directory) is LeaseOwnerState.ENDED))
-            try:
-                result = _remove_folder(path, directory, allocated, wait=wait, repair_access=repair_access,
-                                        child_locks=child_locks, delete=delete, before_stage=before_stage,
-                                        review_temporary=review_temporary, owner_finished=owner_finished)
-                if result is not FolderRemovalResult.REMOVED:
-                    return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
-            except TemporaryFolderReview:
-                return FolderRemovalResult.REVIEW_ONLY
-            if _folder_exists(path, directory):
-                return FolderRemovalResult.FOLDER_PRESENT
             if temporary:
-                _unlink_metadata(path, directory)
-            return FolderRemovalResult.REMOVED
-    return FolderRemovalResult.LOCK_CHANGED
+                if before_release is not None:
+                    before_release(path)
+                _unlink_metadata(path, directory, mount=parent.mount)
+            if prepare is None or prepare() is not False:
+                return FolderRemovalResult.REMOVED
+            return FolderRemovalResult.CLEANUP_KEPT
+        if expected is not None and not os.path.samestat(expected, allocated):
+            return FolderRemovalResult.CLEANUP_KEPT
+        if prepare is not None and not prepare():
+            return FolderRemovalResult.CLEANUP_KEPT
+        canonical = parent.canonical(path)
+        review_temporary = (_TEMPORARY_BUILD_NAME.fullmatch(path.name) is not None
+                            and parent.build_root in (canonical.parent, canonical.parent.parent)
+                            and _folder_exists(lease_path(path), directory)
+                            and (owner_finished or lease.owner_state() is LeaseOwnerState.ENDED))
+        try:
+            result = _remove_folder(path, parent, allocated, wait=wait, repair_access=repair_access,
+                                    child_locks=child_locks, delete=delete, before_stage=before_stage,
+                                    review_temporary=review_temporary)
+            if result is not FolderRemovalResult.REMOVED:
+                return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
+        except TemporaryFolderReview:
+            return FolderRemovalResult.REVIEW_ONLY
+        if _folder_exists(path, directory):
+            return FolderRemovalResult.FOLDER_PRESENT
+        if temporary:
+            if before_release is not None:
+                before_release(path)
+            _unlink_metadata(path, directory, mount=parent.mount)
+        return FolderRemovalResult.REMOVED
 
 
 def remove_folder(path: Path) -> None:
@@ -4598,11 +5469,20 @@ def repository_folder_forms(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
                 print(f"build folders: {path}: {form.error}", file=sys.stderr)
 
 
-def expired_folder(path: Path, *, cutoff: float) -> bool:
+def expired_folder(path: Path, *, cutoff: float, parent: AuthorizedRemovalParent | None = None) -> bool:
     """Check the folder's age, lease, staff home and process use."""
-    if not _folder_has_old_use(path, cutoff):
-        return False
-    return bool(_output_folder_protection().unprotected_output_folders((path,), build_root().resolve()))
+    with ExitStack() as selected:
+        if parent is not None:
+            _ = selected.enter_context(use_selected_removal_parent(path, parent))
+        if not _folder_has_old_use(path, cutoff):
+            return False
+    location = path if parent is None else parent.canonical(path)
+    root = build_root().resolve() if parent is None else parent.build_root
+    return bool(_output_folder_protection().unprotected_output_folders((location,), root))
+
+
+def staff_home_output_use(path: Path, root: Path) -> str:
+    return _output_folder_protection().staff_home_output_use(path, root)
 
 
 def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
@@ -4612,6 +5492,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
 
 class _OutputFolderProtection(Protocol):
     def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
+    def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
     def copy_removal_use(self, paths: tuple[Path, ...], root: Path, held: ExitStack,
                          ignored_fds: frozenset[int], /) -> str: ...
 
@@ -4626,9 +5507,14 @@ def folders_with_old_use(paths: Iterable[Path], *, cutoff: float) -> tuple[Path,
 
 
 def _folder_has_old_use(path: Path, cutoff: float) -> bool:
-    form = parse_form(path)
+    parent = selected_removal_parent(path)
+    form = parse_form(path) if parent is None else parent.form(path)
     if not isinstance(form, (WorktreeOutput, MainOutput, BuildCopy)):
         return False
+    if parent is not None:
+        with folder_removal_lease(path, wait=False, parent=parent) as lease:
+            return (isinstance(lease, AuthorizedFolderRemovalLease)
+                    and _folder_has_expired(path, parent.directory, cutoff, form, parent=parent))
     with ExitStack() as stack:
         try:
             directory = stack.enter_context(build_folder_lock.folder_parent(path, build_root(), create=False))
@@ -4639,23 +5525,26 @@ def _folder_has_old_use(path: Path, cutoff: float) -> bool:
             return False
 
 
-def _folder_has_expired(path: Path, directory: int, cutoff: float, form: FolderForm) -> bool:
+def _folder_has_expired(path: Path, directory: int, cutoff: float, form: FolderForm, *,
+                        parent: AuthorizedRemovalParent | None = None) -> bool:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     folder = os.open(path.name, flags, dir_fd=directory)
     try:
         info = os.fstat(folder)
         if info.st_dev != os.fstat(directory).st_dev:
             return False
+        if parent is not None:
+            _check_removal_mount(path, folder, parent.mount, parent.mounts)
         try:
             stamp = os.stat(COPY_USE_STAMP, dir_fd=folder, follow_symlinks=False)
         except FileNotFoundError:
             if not isinstance(form, BuildCopy):
                 return False
             try:
-                fields = _read_folder_lease(path, directory)
+                fields = _read_folder_lease(path, directory, authorized=parent)
                 return (fields.get("ready") is False
                         and _lease_time(fields.get("last_use")).timestamp() <= cutoff
-                        and isinstance(_numbered_copy_record(path, form, directory), NumberedCopySource))
+                        and isinstance(_numbered_copy_record(path, form, directory, parent=parent), NumberedCopySource))
             except (OSError, ValueError, RuntimeError):
                 return False
         return stat.S_ISREG(stamp.st_mode) and stamp.st_mtime <= cutoff
@@ -4674,27 +5563,13 @@ class FolderPairRelease(Enum):
     PARENT_LINK = "the parent path contains a symbolic link"
 
 
-def release_removed_folder(path: Path) -> FolderPairRelease:
-    """Release the lease and lock after another operation removes the folder."""
+def release_removed_folder(path: Path, *, parent: AuthorizedRemovalParent,
+                           before_release: Callable[[Path], None] | None = None) -> FolderPairRelease:
+    """Release the lease and lock through the checked parent."""
     path = path.absolute()
-    if _parent_has_symlink(path.parent):
-        return FolderPairRelease.PARENT_LINK
-    for _attempt in range(2):
-        with ExitStack() as parents:
-            try:
-                directory = parents.enter_context(build_folder_lock.folder_parent(path, Path(path.anchor), create=False))
-            except FileNotFoundError:
-                return FolderPairRelease.PARENT_ABSENT
-            try:
-                return _release_removed_folder_at(path, directory, reject_parent_links=True)
-            except BuildFolderParentChanged:
-                continue
-    return FolderPairRelease.LOCK_HELD
-
-
-def _release_removed_folder_at(path: Path, directory: int, *, reject_parent_links: bool) -> FolderPairRelease:
-    if not build_folder_lock.parent_current(path, directory):
-        raise BuildFolderParentChanged(str(path.parent))
+    _check_removal_sidecars(path, parent)
+    check_fixed_removal(path, parent)
+    directory = parent.directory
     if _folder_exists(path, directory):
         return FolderPairRelease.FOLDER_PRESENT
     lock_name = path.name + ".lock"
@@ -4703,10 +5578,19 @@ def _release_removed_folder_at(path: Path, directory: int, *, reject_parent_link
     if not present:
         return FolderPairRelease.PAIR_ABSENT
     with ExitStack() as locks:
-        lease = _hold_free_lease(path, directory, locks, wait=False, create=True)
+        lease = _hold_free_lease(path, directory, locks, wait=False, create=True,
+                                 check_parent=False, authorized=parent, transient_lock=True)
         if not isinstance(lease, HeldFolderRemovalLease):
             return FolderPairRelease.LOCK_HELD
-        removed = lease.unlink_matching_sidecars(lease.sidecar_identities(), reject_parent_links=reject_parent_links)
+        if lease.created:
+            _ = locks.callback(_unlink_transient_lock, lease, require_current_parent=True)
+        if not build_folder_lock.parent_current(path, directory) or _parent_has_symlink(path.parent):
+            return FolderPairRelease.PAIR_KEPT
+        identities = lease.sidecar_identities()
+        if before_release is not None:
+            before_release(path)
+        _check_removal_sidecars(path, parent)
+        removed = lease.unlink_matching_sidecars(identities, reject_parent_links=True)
         if present <= removed and lock_name in removed:
             return FolderPairRelease.RELEASED
         if removed:
@@ -4833,21 +5717,43 @@ class PrunedTestRunsParents:
     paths: tuple[Path, ...]
 
 
-def _rmdir_with_current_parent(path: Path, directory: int) -> None:
-    """Remove an empty folder through its current parent without following links."""
-    if not build_folder_lock.parent_current(path, directory) or _parent_has_symlink(path.parent):
+class EmptyParentPrune(Enum):
+    """The record before an empty parent removal or after its failure."""
+
+    INTENT = "intent"
+    FAILED = "failed"
+
+
+def _rmdir_with_current_parent(path: Path, parent: AuthorizedRemovalParent,
+                               record_prune: Callable[[Path, EmptyParentPrune], None] | None, *,
+                               expected: os.stat_result | None = None) -> None:
+    """Remove an empty folder through its checked parent."""
+    if not build_folder_lock.parent_current(parent.canonical(path), parent.directory):
         raise BuildFolderParentChanged(str(path.parent))
-    os.rmdir(path.name, dir_fd=directory)
+    info = parent.check_entry(path.name)
+    if expected is not None and not os.path.samestat(expected, info):
+        raise BuildFolderParentChanged(str(path))
+    with parent.open_child(path.name, info) as child:
+        if os.listdir(child.directory):
+            raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path)
+        if record_prune is not None:
+            record_prune(path, EmptyParentPrune.INTENT)
+        try:
+            if not os.path.samestat(info, parent.check_entry(path.name)):
+                raise BuildFolderParentChanged(str(path))
+            os.rmdir(path.name, dir_fd=parent.directory)
+        except OSError:
+            if record_prune is not None:
+                record_prune(path, EmptyParentPrune.FAILED)
+            raise
 
 
-def _prune_test_runs_unit(unit: Path, unit_directory: int) -> bool:
+def _prune_test_runs_unit(unit: Path, directory: AuthorizedRemovalParent,
+                          record_prune: Callable[[Path, EmptyParentPrune], None] | None) -> bool:
     """Remove the same unit directory if it is still empty."""
     try:
-        with build_folder_lock.folder_parent(unit, Path(unit.anchor), create=False) as repository:
-            current = os.stat(unit.name, dir_fd=repository, follow_symlinks=False)
-            if not os.path.samestat(current, os.fstat(unit_directory)):
-                return False
-            _rmdir_with_current_parent(unit, repository)
+        with directory.enclosing_parent() as repository:
+            _rmdir_with_current_parent(unit, repository, record_prune, expected=os.fstat(directory.directory))
     except BuildFolderParentChanged:
         return False
     except OSError as error:
@@ -4857,13 +5763,15 @@ def _prune_test_runs_unit(unit: Path, unit_directory: int) -> bool:
     return True
 
 
-def prune_test_runs_parents(parent: GateTestRunsParent) -> PrunedTestRunsParents | TestRunsParentPrune:
+def prune_test_runs_parents(parent: GateTestRunsParent, *,
+                            record_prune: Callable[[Path, EmptyParentPrune], None] | None = None
+                            ) -> PrunedTestRunsParents | TestRunsParentPrune:
     """Prune empty gate parents while the copy or worktree output is absent."""
     path = parent.path
     root = build_root().resolve()
     pruned: list[Path] = []
     try:
-        with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory, ExitStack() as claims:
+        with authorized_removal_parent(path) as directory, ExitStack() as claims:
             if isinstance(parent, CopyTestRunsParent):
                 _ = claims.enter_context(build_folder_claim_lock(parent.copy, root, exclusive=True))
                 try:
@@ -4880,14 +5788,14 @@ def prune_test_runs_parents(parent: GateTestRunsParent) -> PrunedTestRunsParents
                     if _folder_exists(parent.output, output_directory):
                         return TestRunsParentPrune.WORKTREE_OUTPUT_PRESENT
             try:
-                _rmdir_with_current_parent(path, directory)
+                _rmdir_with_current_parent(path, directory, record_prune)
             except BuildFolderParentChanged:
                 raise
             except FileNotFoundError:
                 pass
             else:
                 pruned.append(path)
-            if _prune_test_runs_unit(path.parent, directory):
+            if _prune_test_runs_unit(path.parent, directory, record_prune):
                 pruned.append(path.parent)
     except BuildFolderClaimHeld:
         if isinstance(parent, CopyTestRunsParent):
@@ -4904,50 +5812,48 @@ def prune_test_runs_parents(parent: GateTestRunsParent) -> PrunedTestRunsParents
     return PrunedTestRunsParents(tuple(pruned)) if pruned else TestRunsParentPrune.ABSENT
 
 
-def prune_build_unit(parent: BuildUnitParent) -> None:
+def prune_build_unit(parent: BuildUnitParent, *, record_prune: Callable[[Path, EmptyParentPrune], None] | None = None) -> None:
     """Remove an empty unit folder while the allocation lock prevents new copies."""
     path = parent.path
-    with (build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory,
+    with (authorized_removal_parent(path) as directory,
           unit_allocation_lock(path, root=build_root().resolve(), exclusive=True)):
-        _rmdir_with_current_parent(path, directory)
+        _rmdir_with_current_parent(path, directory, record_prune)
 
 
 @dataclass(frozen=True)
 class _OpenUnitLockEntry:
     path: Path
-    parent: int
+    parent: AuthorizedRemovalParent
     descriptor: int
     created: bool = False
 
     def recheck(self) -> os.stat_result:
-        if not build_folder_lock.parent_current(self.path, self.parent) or _parent_has_symlink(self.path.parent):
-            raise ValueError(f"{self.path}: the unit lock tree changed")
+        self.parent.check_current(self.path)
         held = os.fstat(self.descriptor)
-        if stat.S_ISDIR(held.st_mode):
-            current = os.path.samestat(held, os.stat(self.path.name, dir_fd=self.parent, follow_symlinks=False))
-        else:
-            current = held.st_nlink == 1 and build_folder_lock.lock_current(
-                self.path.with_suffix(""), self.parent, self.descriptor)
-        if not current:
+        current = self.parent.check_entry(self.path.name)
+        if not os.path.samestat(held, current) or (not stat.S_ISDIR(held.st_mode) and held.st_nlink != 1):
             raise ValueError(f"{self.path}: the unit lock tree changed")
         return held
 
     def unlink(self) -> None:
         _ = self.recheck()
-        os.unlink(self.path.name, dir_fd=self.parent)
+        os.unlink(self.path.name, dir_fd=self.parent.directory)
 
 
 @contextmanager
-def _hold_unit_removal_lock(path: Path, parent: int, *, create: bool = False) -> Generator[_OpenUnitLockEntry]:
+def _hold_unit_removal_lock(path: Path, parent: AuthorizedRemovalParent, *,
+                            create: bool = False) -> Generator[_OpenUnitLockEntry]:
     lock = path.with_suffix("")
+    directory = parent.directory
     try:
-        descriptor = build_folder_lock.open_lock(lock, parent, create=create, exclusive=True)
+        descriptor = build_folder_lock.open_lock(lock, directory, create=create, exclusive=True)
     except FileExistsError:
-        descriptor = build_folder_lock.open_lock(lock, parent, create=False)
+        descriptor = build_folder_lock.open_lock(lock, directory, create=False)
         created = False
     else:
         created = create
     try:
+        _check_removal_mount(path, descriptor, parent.mount, parent.mounts)
         if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, build_folder_lock.NO_WAIT):
             raise BlockingIOError(f"{path}: the lock is held")
         entry = _OpenUnitLockEntry(path, parent, descriptor, created)
@@ -4963,29 +5869,27 @@ def _hold_unit_removal_lock(path: Path, parent: int, *, create: bool = False) ->
         os.close(descriptor)
 
 
-def _hold_unit_claim_tree(path: Path, parent: int, held: ExitStack) -> Iterator[_OpenUnitLockEntry]:
-    directory = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
-    _ = held.callback(os.close, directory)
-    folder = _OpenUnitLockEntry(path, parent, directory)
-    _ = folder.recheck()
-    for name in sorted(os.listdir(directory)):
+def _hold_unit_claim_tree(path: Path, parent: AuthorizedRemovalParent, held: ExitStack) -> Iterator[_OpenUnitLockEntry]:
+    folder = held.enter_context(parent.open_child(path.name, parent.check_entry(path.name)))
+    for name in sorted(os.listdir(folder.directory)):
         child = path / name
-        inode = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        inode = folder.check_entry(name)
         if stat.S_ISDIR(inode.st_mode):
-            yield from _hold_unit_claim_tree(child, directory, held)
+            yield from _hold_unit_claim_tree(child, folder, held)
         elif stat.S_ISREG(inode.st_mode) and child.suffix == ".lock":
-            yield held.enter_context(_hold_unit_removal_lock(child, directory))
+            yield held.enter_context(_hold_unit_removal_lock(child, folder))
         else:
             raise ValueError(f"{child}: expected a regular lock file or directory")
-    yield folder
+    yield _OpenUnitLockEntry(path, parent, folder.directory)
 
 
-def _recheck_unit_claim_tree(claim_tree: Path, parent: int, entries: Sequence[_OpenUnitLockEntry]) -> None:
+def _recheck_unit_claim_tree(claim_tree: Path, parent: AuthorizedRemovalParent,
+                            entries: Sequence[_OpenUnitLockEntry]) -> None:
     """Check every opened inode and directory before any unlink."""
     children: dict[Path, set[str]] = {}
     for entry in entries:
         children.setdefault(entry.path.parent, set()).add(entry.path.name)
-    if _folder_exists(claim_tree, parent) != bool(entries):
+    if parent.contains(claim_tree.name) != bool(entries):
         raise ValueError(f"{claim_tree}: the unit lock tree changed")
     for entry in entries:
         if stat.S_ISDIR(entry.recheck().st_mode) and set(os.listdir(entry.descriptor)) != children.get(entry.path, set()):
@@ -5007,21 +5911,18 @@ def remove_gone_unit_locks(parent: BuildUnitParent, *, require_authority: Callab
     allocation_file = root / _UNIT_LOCKS / relative.with_name(relative.name + ".lock")
     _ = require_authority()
     with ExitStack() as held:
+        # Check both parent walks before creating either coordination lock.
         allocation_parent = held.enter_context(
-            build_folder_lock.open_folder_parent(allocation_file, root, create=True))
+            authorized_removal_parent(allocation_file, create=True, area=RemovalArea.UNIT_LOCKS))
+        claims_parent = held.enter_context(
+            authorized_removal_parent(claim_tree, create=True, area=RemovalArea.UNIT_LOCKS))
         allocation = held.enter_context(_hold_unit_removal_lock(allocation_file, allocation_parent, create=True))
-        claims_parent = held.enter_context(build_folder_lock.open_folder_parent(claim_file, root, create=True))
         claim = held.enter_context(_hold_unit_removal_lock(claim_file, claims_parent, create=True))
-        if not may_remove_folder_tree(claim_tree, claim_file, allocation_file):
-            raise ValueError(f"{path}: a mount protects its lock tree")
-        entries = list(_hold_unit_claim_tree(claim_tree, claims_parent, held)) if _folder_exists(claim_tree, claims_parent) else []
+        entries = list(_hold_unit_claim_tree(claim_tree, claims_parent, held)) if claims_parent.contains(claim_tree.name) else []
         caller = require_authority()
-        try:
-            _ = path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise ValueError(f"{path}: the unit folder exists")
+        with suppress(FileNotFoundError), authorized_removal_parent(path) as unit_parent:
+            if unit_parent.contains(path.name):
+                raise ValueError(f"{path}: the unit folder exists")
         _recheck_unit_claim_tree(claim_tree, claims_parent, entries)
         _ = claim.recheck()
         _ = allocation.recheck()
@@ -5029,7 +5930,7 @@ def remove_gone_unit_locks(parent: BuildUnitParent, *, require_authority: Callab
         # Remove the allocation lock last. A new copy can start after that unlink.
         for entry in (*entries, claim, allocation):
             if stat.S_ISDIR(entry.recheck().st_mode):
-                os.rmdir(entry.path.name, dir_fd=entry.parent)
+                os.rmdir(entry.path.name, dir_fd=entry.parent.directory)
             else:
                 if not entry.created:
                     record_removal(entry.path, caller)
@@ -5038,29 +5939,22 @@ def remove_gone_unit_locks(parent: BuildUnitParent, *, require_authority: Callab
         return removed_lock
 
 
-def leftover_lease_fields(path: Path) -> dict[str, object]:
+def leftover_lease_fields(path: Path, *, parent: AuthorizedRemovalParent | None = None) -> dict[str, object]:
     """Read the lease of a leftover pair; a lone lock has no lease, so it has no fields."""
     try:
+        if parent is not None:
+            return folder_lease_fields(path, parent=parent)
         with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory:
             return _read_folder_lease(path, directory)
     except FileNotFoundError:
         return {}
 
 
-def test_run_owner_ended(path: Path) -> bool:
-    """Check that the lease of a test run folder names a process that has ended."""
-    try:
-        with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory:
-            return _lease_owner_state(path, directory) is LeaseOwnerState.ENDED
-    except (OSError, ValueError):
-        return False
-
-
 class _ScratchBorrowerCheck(Protocol):
     def build_folder_has_borrowers(self, path: Path) -> bool: ...
 
 
-def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
+def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result, *,
                       descriptor: int, temporary: bool,
                       test_run_owner: int | Literal["not-test-run"],
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove") -> None:
@@ -5068,14 +5962,19 @@ def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
         return
     try:
         if test_run_owner == os.getpid():
-            _publish_lease(path, directory, {**_read_folder_lease(path, directory), "released": True})
+            directory = parent.directory
+            fields = _read_folder_lease(path, directory, authorized=parent)
+            _publish_lease(path, directory, {**fields, "released": True})
     finally:
         _release_build_folder(path, descriptor=descriptor)
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:
-        root = _root_for_paths(path)
-        canonical = _temporary_claim_location(path, root)
+        root = parent.build_root
+        location = parent.canonical(path)
+        canonical = (location if _TEMPORARY_BUILD_NAME.fullmatch(path.name) is not None
+                     and root in (location.parent, location.parent.parent)
+                     and _folder_exists(lease_path(path), parent.directory) else None)
         if canonical is not None:
             try:
                 _ = claim.enter_context(build_folder_claim_lock(canonical, root, exclusive=True))
@@ -5088,44 +5987,43 @@ def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
             scratch = cast(_ScratchBorrowerCheck, cast(object, import_module("scripts.lib.scratch")))
             return not scratch.build_folder_has_borrowers(canonical)
 
-        _ = _remove_build_folder(path, temporary=temporary, dir_fd=directory, expected=allocated,
+        _ = _remove_build_folder(path, temporary=temporary, parent=parent, expected=allocated,
                                  repair_access=True, prepare=prepare, owner_finished=True)
 
 
-def _remove_free(path: Path, directory: int, *, wait: bool) -> bool:
-    """Remove a folder and its records when the folder and its children are free."""
-    return remove_build_folder(path, dir_fd=directory, wait=wait)
-
-
 def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
-                          dir_fd: int | None = None, delete: RemovalTreeAction | None = None,
+                          parent: AuthorizedRemovalParent | None = None,
+                          delete: RemovalTreeAction | None = None,
                           check_absent: Callable[[], None] | None = None) -> bool:
     """Resolve the staging folder recorded in the source removal intent."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
-    if dir_fd is not None:
-        return _recover_staged_folder(path, dir_fd, wait=False, identity=(device, inode), source=source, delete=delete,
+    if parent is not None:
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
     with ExitStack() as parents:
         try:
-            directory = parents.enter_context(build_folder_lock.folder_parent(path, source.parent, create=False))
-        except FileNotFoundError:
+            parent = parents.enter_context(authorized_removal_parent(path))
+        except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
             return False
-        return _recover_staged_folder(path, directory, wait=False, identity=(device, inode), source=source, delete=delete,
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
 
 
-def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
+def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait: bool,
                            identity: tuple[int, int] | None = None, source: Path | None = None,
                            delete: RemovalTreeAction | None = None,
                            check_absent: Callable[[], None] | None = None) -> bool:
     """Hold the staging lock through deletion of the matching folder."""
+    parent = parent.for_target(path)
+    directory = parent.directory
     with ExitStack() as leases:
         original: os.stat_result | None = None
         child_lease_fds: list[int] = []
         try:
-            stage = _hold_free_lease(path, directory, leases, wait=wait)
+            _check_removal_sidecars(path, parent)
+            stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
             if isinstance(stage, UnreservedRemovalFolder):
                 if _folder_exists(path, directory) or _folder_exists(lease_path(path), directory):
                     return False
@@ -5136,28 +6034,26 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
                 return False
             lock_name = path.name + ".lock"
             lock = os.fstat(stage.descriptor)
-            if (lock.st_uid != os.geteuid() or not build_folder_lock.is_marked_lock(lock_name, directory, lock)
-                    or not build_folder_lock.parent_current(path, directory) or not may_remove_build_path(path)):
+            if lock.st_uid != os.geteuid() or not build_folder_lock.is_marked_lock(lock_name, directory, lock):
                 return False
             if _folder_exists(path, directory):
-                original = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                if not stat.S_ISDIR(original.st_mode) or not may_remove_folder_tree(path):
+                original = parent.check_entry(path.name)
+                if not stat.S_ISDIR(original.st_mode) or parent.protects(original):
                     return False
                 if identity is not None and identity != (original.st_dev, original.st_ino):
                     return False
+                _check_preparation_mounts(path, parent, repair_access=True)
                 try:
-                    recorded = _read_folder_lease(path, directory, allow_empty=True)
+                    recorded = _read_folder_lease(path, directory, allow_empty=True, authorized=parent)
                 except FileNotFoundError:
                     recorded = {}
                 if not recorded and identity is None:
                     _publish_lease(path, directory, _staging_identity(original))
                 elif recorded != _staging_identity(original):
                     return False
-                rules = FixedFolderRemovalRules.read()
-                layout = FixedFolderRemovalLayout.from_open_parent(source or path, directory, rules)
-                refusal = hold_child_leases_at(path, directory, leases, layout,
-                                               wait=wait, repair_access=True, legacy_stage=source is None,
-                                               probe_fds=child_lease_fds)
+                layout = FixedFolderRemovalLayout.checked(source or path, parent)
+                refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, repair_access=True,
+                                               legacy_stage=source is None, probe_fds=child_lease_fds)
                 if isinstance(refusal, RefusedRemovalLease):
                     return False
         except (OSError, ValueError):
@@ -5165,7 +6061,7 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
         if original is not None:
             try:
                 source_record = source if source is not None else UnrecordedRemovalSource()
-                tree = CheckedRemovalTree(path, directory, original, source=source_record,
+                tree = CheckedRemovalTree(path, parent, original, source=source_record,
                                           child_lease_fds=tuple(child_lease_fds))
                 if delete is None:
                     tree.remove(repair_access=True)
@@ -5178,7 +6074,7 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
             return False
         if original is None and check_absent is not None:
             check_absent()
-        _unlink_metadata(path, directory)
+        _unlink_metadata(path, directory, mount=parent.mount)
         return True
 
 
@@ -5186,7 +6082,15 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
     """Remove free allocations in a parent reserved for temporary maker folders.
     With wait False, a held folder costs one lock try, not the probe wait."""
     try:
-        with build_folder_lock.folder_parent(parent / "entry", parent, create=False) as directory:
+        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT
+        if parent.name == TEST_RUNS_NAME:
+            inherited = inherited_temporary_parent().resolve()
+            test_root = _test_run_temporary_root(inherited)
+            if test_root != inherited and parent.absolute() == test_root / TEST_RUNS_NAME:
+                # Open the direct test parent through the shared root to check for mounts.
+                root = test_root
+        with authorized_removal_parent(parent / "entry", root=root) as authorized:
+            directory = authorized.directory
             names: set[str] = set()
             for entry in os.listdir(directory):
                 match = _METADATA.fullmatch(entry)
@@ -5198,10 +6102,10 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
             for name in sorted(names):
                 path = parent / name
                 if _HIDDEN_REMOVAL.fullmatch(name) is not None:
-                    _ = _recover_staged_folder(path, directory, wait=wait)
+                    _ = _recover_staged_folder(path, authorized, wait=wait)
                 else:
-                    _ = _remove_free(path, directory, wait=wait)
-    except FileNotFoundError:
+                    _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+    except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
         pass
 
 
@@ -5233,9 +6137,8 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
             number += 1
         except FileExistsError:
             path = build_folder_path(spec)
-            with build_folder_lock.folder_parent(path, root, create=False) as directory:
-                leftover = remove_build_folder(path, dir_fd=directory, wait=False,
-                                               prepare=lambda: _lease_owner_state(path, directory) is LeaseOwnerState.ENDED)
+            leftover = remove_build_folder(path, wait=False,
+                                           prepare_locked=lambda lease: lease.owner_state() is LeaseOwnerState.ENDED)
             if not leftover:
                 number += 1
 
@@ -5246,10 +6149,11 @@ class LeaseOwnerState(Enum):
     UNKNOWN = "unknown"
 
 
-def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = False) -> LeaseOwnerState:
+def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = False,
+                       authorized: AuthorizedRemovalParent | None = None) -> LeaseOwnerState:
     """Check the recorded owner PID. Accept a release only when the caller permits it."""
     try:
-        fields = _read_folder_lease(path, directory)
+        fields = _read_folder_lease(path, directory, authorized=authorized)
     except (OSError, ValueError):
         return LeaseOwnerState.UNKNOWN
     if allow_released and fields.get("released") is True:
@@ -5407,6 +6311,7 @@ def _command(argv: Sequence[str]) -> int:
     _ = tool.add_argument("--owner-pid", type=int, required=True)
     remove = commands.add_parser("remove")
     _ = remove.add_argument("path", type=Path)
+    _ = remove.add_argument("--root", type=Path)
     run_temp = commands.add_parser("run-temp-path")
     _ = run_temp.add_argument("run", type=Path)
     per_unit = commands.add_parser("require-per-unit")
@@ -5467,10 +6372,13 @@ def _command(argv: Sequence[str]) -> int:
             return 0
         if command == "remove":
             path = cast(Path, args.path)
-            if not may_remove_build_path(path):
-                raise PermissionError(f"{path}: retain the protected build folder")
+            root = cast(Path | None, args.root)
             _release_build_folder(path)
-            removal = _remove_build_folder(path)
+            if root is None:
+                removal = _remove_build_folder(path)
+            else:
+                with authorized_removal_parent(path, root=root) as authorized:
+                    removal = _remove_build_folder(path, parent=authorized)
             if removal is not FolderRemovalResult.REMOVED:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1

@@ -2083,7 +2083,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int
+    cloud_slots: int | None
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str
@@ -3566,7 +3566,7 @@ def tool_group_children(path: Path) -> list[Path]:
 
 def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
     """Reuse the cell map until the live file changes."""
-    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.ConfigurationStamp):
         try:
@@ -5451,7 +5451,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
             facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
-            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
             settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
@@ -5526,7 +5526,7 @@ def main(argv: Sequence[str]) -> int:
     last_refresh_request = ""
     next_report_at = 0.0
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
-    mac_refresh = limits_view.MacRefresh(configuration.report_refresh_seconds, configuration.interval_seconds)
+    mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
     def limit_source(reading: admission_records.QueueRead) -> limits_view.Background:
         wall = time.time()
@@ -5535,7 +5535,7 @@ def main(argv: Sequence[str]) -> int:
         return limit_refresh.current(reading, time.monotonic(), wall)
 
     def mac_source(snapshots: target_availability.Snapshots) -> limits_view.MacReading | None:
-        return mac_refresh.current(snapshots, time.monotonic(), time.time(), once=args.once)
+        return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
 
     next_mac_at = 0.0
     holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET

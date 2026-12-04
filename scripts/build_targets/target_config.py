@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -155,16 +155,46 @@ SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux", "hana-aws"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
+class MacSwitchCheck(Enum):
+    """Select when to check the switch for new Mac work."""
+
+    BEFORE_CLAIM = auto()
+    AT_LAUNCH_PERMISSION = auto()
+
+
+def live_target_value[T](registry: conf.ConfigRead, key: str, convert: Callable[[str], T]) -> T:
+    """Read a required value from the live target registry."""
+    if not isinstance(registry.settings, dict):
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': cannot read the live registry")
+    if registry.effective_key(key) not in registry.settings:
+        raise conf.Unusable(f"{registry.source}: {key}='<missing>': key is missing")
+    return registry.value(key, convert, recover_invalid=False)
+
+
 def target_enabled(registry: conf.ConfigRead, target: str, *,
-                   missing: bool | conf.UseConfiguredValue = False) -> bool:
+                   missing: bool | conf.UseConfiguredValue = False, recover_missing: bool = False) -> bool:
     """Read the switch for new work on this target."""
-    return registry.value(f"enabled.{target}", conf.on_off, default=missing, recover_invalid=False)
+    key = f"enabled.{target}"
+    if isinstance(missing, conf.UseConfiguredValue) and not recover_missing:
+        return live_target_value(registry, key, conf.on_off)
+    if not recover_missing:
+        registry = replace(registry, repository_allowed=False)
+    return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
 
 
 def lane_repository_name(repository: str) -> str:
     """Use the same lane name for the Claude checkout and both aliases."""
     name = repository.lower()
     return "claude_commands" if name in {"claude", ".claude"} else name
+
+
+@dataclass(frozen=True)
+class MissingLane:
+    key: str
+
+    def reason(self, *, local: bool = False) -> str:
+        lane = "local lane" if local else "lane"
+        return f"The {lane} is missing. Set {self.key} in build_targets.conf."
 
 
 @dataclass(frozen=True)
@@ -196,11 +226,21 @@ def lane_count(limit: LaneLimit) -> int | None:
             return None
 
 
-def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False) -> LaneLimit:
-    """Read the configured lane. A missing lane is closed."""
+def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
+    """Name the lane for the target and repository."""
     key = f"lanes.{target}.{lane_repository_name(repository)}"
-    if gpu_tests:
-        key += ".gpu_tests"
+    return f"{key}.gpu_tests" if gpu_tests else key
+
+
+def lane_key_is_missing(registry: conf.ConfigRead, key: str) -> bool:
+    """Check for an absent key in the readable live registry."""
+    return isinstance(registry.settings, dict) and registry.effective_key(key) not in registry.settings
+
+
+def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False,
+               required: bool = False) -> LaneLimit:
+    """Read the configured lane. A missing lane is closed."""
+    key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
         if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
@@ -212,7 +252,9 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
         count = int(raw)
         return CappedLane(count) if count else ClosedLane()
 
-    return registry.value(key, limit, default=ClosedLane(), recover_invalid=False)
+    if required:
+        return live_target_value(registry, key, limit)
+    return replace(registry, repository_allowed=False).value(key, limit, default=ClosedLane(), recover_invalid=False)
 
 
 def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool = False) -> dict[str, LaneLimit]:
@@ -224,9 +266,12 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
             for name in names if name.endswith(".gpu_tests") == gpu_tests}
 
 
-def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str) -> LaneLimit:
-    """Return the configured lane or ClosedLane() if the target is off."""
-    return lane_limit(registry, target, repository) if target_enabled(registry, target) else ClosedLane()
+def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
+    """Return zero when the target switch denies new work."""
+    recover_switch = target == "mac-linux" and not required and registry.repository_allowed
+    missing = conf.UseConfiguredValue.CURRENT if required or recover_switch else False
+    return (lane_limit(registry, target, repository, required=required)
+            if target_enabled(registry, target, missing=missing, recover_missing=recover_switch) else ClosedLane())
 
 
 class LiveConfiguration(Enum):
@@ -252,6 +297,21 @@ def command_configuration() -> Generator[None]:
         yield
     finally:
         COMMAND_CONFIGURATION.reset(token)
+
+
+def read_registry(path: Path | None = None, *, repository_if_fixture_missing: bool = False) -> conf.ConfigRead:
+    """Read the registry once during a command with shared configuration."""
+    current = COMMAND_CONFIGURATION.get()
+    if not isinstance(current, CommandConfiguration):
+        if path is None and repository_if_fixture_missing:
+            return conf.read_or_repository("build_targets")
+        return conf.read("build_targets" if path is None else path)
+    registry = conf.path("build_targets") if path is None else path
+    if path is None and repository_if_fixture_missing and "CONF_DIR" in os.environ and not registry.exists():
+        return conf.read_or_repository("build_targets")
+    if registry not in current.configurations:
+        current.configurations[registry] = conf.read(registry)
+    return current.configurations[registry]
 
 
 def require_target_name(target: str) -> None:
@@ -388,14 +448,7 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
         raise ConfigError("expected one selected target")
     selected = selected or target_name
     if isinstance(configuration, conf.UseConfiguredValue):
-        registry = conf.path("build_targets") if path is None else path
-        current = COMMAND_CONFIGURATION.get()
-        if isinstance(current, CommandConfiguration):
-            if registry not in current.configurations:
-                current.configurations[registry] = conf.read(registry)
-            configuration = current.configurations[registry]
-        else:
-            configuration = conf.read(registry)
+        configuration = read_registry(path)
     names = _registry_value(configuration, "targets", _target_names, purpose)
     pinned = bool(selected and selected not in names and selected in pinned_target_names(configuration))
     targets: list[RegisteredTarget] = []

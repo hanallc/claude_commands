@@ -6,7 +6,7 @@ except FileNotFoundError:
     pass
 
 from collections import deque
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -74,7 +74,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -147,24 +147,23 @@ class ProviderConfiguration:
         return self.snapshot(path).data
 
     @cached_property
-    def scaler_switches(self) -> dict[str, bool]:
-        """Read each configured scaler switch once for the current pass."""
-        from scripts.build_targets.gate_targets import scaler_gate_exclusion
-
-        switches: dict[str, bool] = {}
+    def scaler_lanes_open(self) -> dict[str, bool]:
+        """Read each scaler's effective lane state once per pass."""
+        lanes: dict[str, bool] = {}
         registry = self.read("build_targets")
         try:
             targets = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
                                                             configuration=registry)
         except conf.Unusable:
-            return switches
+            return lanes
         for target in targets:
             if isinstance(target, target_config.ScalerTarget):
                 try:
-                    switches[target.name] = not scaler_gate_exclusion(registry, target, read_settings=self.read)
+                    limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
+                    lanes[target.name] = not isinstance(limit, target_config.ClosedLane)
                 except conf.Unusable:
                     continue
-        return switches
+        return lanes
 
     def generation(self, name: str, settings: placement.ProviderSettings) -> str:
         key = name, settings
@@ -1145,7 +1144,14 @@ def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
 def profile_repository_name(profile: records.StepProfile | records.ProgramProfile) -> str:
     """Get the repository name used by the run limits."""
     if isinstance(profile.repository, records.RepositoryIdentity):
-        return profile.repository.name or profile.repo
+        identity = profile.repository
+        if identity.key.startswith(repository.MANIFEST_IDENTITY_PREFIX):
+            return ""
+        if Path(identity.key).is_absolute():
+            named = gate_worktree_repository_name(identity.key)
+            if isinstance(named, str):
+                return target_config.lane_repository_name(named)
+        return target_config.lane_repository_name(identity.name or profile.repo)
     if isinstance(profile, records.ProgramProfile):
         return gate_repository_name(profile.step, profile.repo, profile.worktree)
     return profile.repo
@@ -2349,10 +2355,21 @@ def hana_gpu_region_busy_reason(region: Pinned) -> str:
     return f"Hana GPU region {region.value} is busy"
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
+def hana_cpu_request(request: wire.PlacementRequest) -> bool:
+    from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command
+
+    kind = request.constraints.command_kind
+    cargo = gpu_cargo_command(kind, request.constraints.command) if isinstance(kind, str) else None
+    return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
+
+
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
-                      earlier_grant_ids: Iterable[str] = ()) -> placement.HostEligibility:
+                      earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
+                      cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
     """Exclude earlier grants and count every provider claim."""
+    from scripts.aws_target.hana_placement_adapter import HanaGpuLaneEvidence, count_hana_gpu_test_claims
+
     claims = dict(grants)
     for grant_id in claims.keys() & earlier_grant_ids:
         del claims[grant_id]
@@ -2362,8 +2379,16 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
             _ = claims.setdefault(claim_id, grants.get(claim_id, UNPINNED))
     if isinstance(evidence, placement.HanaGpuHostEvidence):
         claims.update(evidence.claim_regions)
-    if len(claims) >= slots:
+    jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
+    for claim_id in jobs:
+        _ = claims.setdefault(claim_id, UNPINNED)
+    if slots is not None and len(claims) >= slots:
         return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
+    if test_slots is not None:
+        test_claims = count_hana_gpu_test_claims(jobs.values())
+        tests_without_job = sum(claim_id not in cpu_grants for claim_id in claims if claim_id not in jobs)
+        if test_claims + tests_without_job >= test_slots:
+            return placement.TemporaryExclusion("busy")
     if not isinstance(region, Pinned):
         return placement.AllowedHost()
 
@@ -3352,7 +3377,7 @@ class AdmissionServer:
         self.config_watch: int = -1
         self.config_parent: Path = self.config_path.parent
         self.config_parent_identity: tuple[int, int] = (-1, -1)
-        self.config_event_name: str = ""
+        self.config_event_names: frozenset[str] = frozenset()
         self.next_config_watch_retry: float = float("inf")
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
@@ -4249,9 +4274,7 @@ class AdmissionServer:
         return holders
 
     def _mark_gpu_claims(self) -> None:
-        """Mark each step whose own process holds a live Hana GPU claim; the mark ends with the claim (List 1142)."""
-        from scripts.aws_target.config import AwsOn, aws_switch, cloud_gate_off_reason
-
+        """Mark each step whose process holds a live Hana GPU claim."""
         owners = {waiting.request.owner for waiting in self.waiters.values()
                   if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.LocalPlace)}
         holders = self._gpu_claim_holders(owners) if owners else {}
@@ -4262,11 +4285,14 @@ class AdmissionServer:
             if transport is None:
                 _ = waiting.row.pop("gpu_claim", None)
                 continue
-            switch = aws_switch(_provider_configuration().read(transport.settings))
-            if isinstance(switch, AwsOn):
-                waiting.row["gpu_claim"] = "hana-gpu"
-                continue
-            refusal = wire.Refused(cloud_gate_off_reason(switch))
+            try:
+                registry = _provider_configuration().read("build_targets")
+                if target_config.target_enabled(registry, "hana-gpu"):
+                    waiting.row["gpu_claim"] = "hana-gpu"
+                    continue
+                refusal = wire.Refused(placement.CLOUD_GATE_OFF_REASON)
+            except conf.Unusable as error:
+                refusal = wire.Refused(str(error))
             self.ledger[request.episode] = ReplayEntry(refusal, self.clock.now())
             self._end_move(waiting)
             self._remove_waiter(waiting, refusal, claim_disposition=WaiterClaimDisposition.RETURN)
@@ -5185,6 +5211,7 @@ class AdmissionServer:
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
         self.last_diagnostics = config.diagnostics
+        self._refuse_missing_lanes(self.configuration)
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
@@ -5411,7 +5438,8 @@ class AdmissionServer:
             ordered.append((order, waiting))
         return sorted(ordered, key=lambda entry: entry[0]), group_orders
 
-    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission], slots: int
+    def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission],
+                      lane: target_config.LaneLimit | target_config.MissingLane
                       ) -> dict[str, list[WaitingAdmission]]:
         groups: dict[str, list[WaitingAdmission]] = {}
         for waiting in waiting_cloud:
@@ -5431,8 +5459,8 @@ class AdmissionServer:
             reason = ""
             if not owner_may_be_live(self.proc.owner_start(coordinator.pid), coordinator.start_time):
                 reason = "cloud group coordinator no longer exists"
-            elif group.size > slots:
-                reason = f"cloud group needs {group.size} slots but only {slots} are configured"
+            elif isinstance(lane, target_config.CappedLane) and group.size > lane.count:
+                reason = f"cloud group needs {group.size} slots but only {lane.count} are configured"
             elif len(members) > group.size:
                 reason = "cloud group has more members than slots"
             if reason:
@@ -5464,7 +5492,7 @@ class AdmissionServer:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
             limit = configuration.cloud_gate_slots
-            if slots_used >= limit:
+            if limit is not None and slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
@@ -5476,14 +5504,14 @@ class AdmissionServer:
         off = ("off", placement.CLOUD_GATE_OFF_REASON)
         eligible = {item.destination.target for item in candidates
                     if not isinstance(item.eligibility, placement.FixedExclusion) or item.eligibility.reason in off}
-        # A saved switch refusal explains the original route. Read the current switch for reporting.
+        # A saved refusal explains the original route. Report the current lane state.
         omitted = not candidates and targets is not None and dict(targets.exclusions).get("aws") in off
         if not eligible and not omitted:
             return records.NoAwsGateRefusal()
-        switches = {name: enabled for name, enabled in providers.scaler_switches.items() if omitted or name in eligible}
-        if switches and not any(switches.values()):
+        lanes = {name: open_lane for name, open_lane in providers.scaler_lanes_open.items() if omitted or name in eligible}
+        if lanes and not any(lanes.values()):
             return records.AwsGateOff()
-        if any(switches.get(item.destination.target, False) and item.eligibility == CLOUD_SLOTS_FULL
+        if any(lanes.get(item.destination.target, False) and item.eligibility == CLOUD_SLOTS_FULL
                for item in candidates):
             return self._cloud_gate_limit_refusal(slots_used)
         return records.NoAwsGateRefusal()
@@ -5495,7 +5523,7 @@ class AdmissionServer:
             return False
         config = configuration.config
         slots = configuration.cloud_gate_slots
-        groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), slots)
+        groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), configuration.cloud_gate_lane)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
         used = self._cloud_slots_used()
         started = False
@@ -5510,7 +5538,8 @@ class AdmissionServer:
             members = groups[group.key] if isinstance(group, status_wire.CloudGroup) else [waiting]
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
-                if (disconnected is None or order < disconnected) and len(members) == size and used + size <= slots:
+                if ((disconnected is None or order < disconnected) and len(members) == size
+                        and (slots is None or used + size <= slots)):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
@@ -6439,11 +6468,14 @@ class AdmissionServer:
         settings = self._placement_settings(request, destination)
         with conf.report_key_changes():
             generation = _provider_configuration().generation(destination.target, settings)
+        switch_check = (target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                        if self._replaces_lost_mac_attempt(request, destination)
+                        else target_config.MacSwitchCheck.BEFORE_CLAIM)
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind)
+            request.constraints.command_kind, mac_switch_check=switch_check)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -6783,13 +6815,20 @@ class AdmissionServer:
         from scripts.mac_test import eligibility
 
         policies: dict[placement.HostEvidenceKey, _MacStepPolicy] = {}
+        name = target.name if isinstance(target, target_config.SshTarget) else "mac"
         for key in cycle.keys:
             sent = key.command_kind
             kind = eligibility.recorded_step_kind(key.step) if isinstance(sent, placement.CommandKindNotSent) else sent
             if kind in placement.STEP_COMMAND_KINDS:
                 try:
-                    policies[key] = build_targets.step_policy(target, Path(key.repository), key.package, kind,
-                        backoff=eligibility.NO_BACKOFF, configuration=configuration)
+                    for step in eligibility.remote_step_kinds(kind):
+                        result = eligibility.mac_step_eligibility(configuration, Path(key.repository), key.package,
+                            build_targets.remote_verb(cast(placement.StepCommandKind, step)), name,
+                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check)
+                        if isinstance(result, eligibility.IneligibleMacStep):
+                            policies[key] = target_config.ExcludedTarget(target, result.reason)
+                            break
+                        policies[key] = result
                 except (OSError, UnicodeError, ValueError) as error:
                     policies[key] = placement.HostEvidenceUnavailable(key, cycle.observed_at, str(error))
         return policies
@@ -6820,7 +6859,9 @@ class AdmissionServer:
                 probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, origin))
         scans = sorted((scan for _, scan in probed_claims.values()), key=lambda scan: (scan.mirror, scan.folder.path))
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, scans)
+        recovering_run = any(key.mac_switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                             for key in cycle.keys)
+        probe = self._probe_mac_host(name, settings, scans, recovering_run=recovering_run)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -6834,15 +6875,16 @@ class AdmissionServer:
                     self.mac_disk_shortages[settings.host] = replace(shortage, reading=reading)
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
-    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, claims: list[offload.MacClaimProbe],
-                        ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
+    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, claims: list[offload.MacClaimProbe], *,
+                        recovering_run: bool) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
 
         configuration = settings.configuration
         outage = self.mac_outages.get(name)
         awaiting_answer = outage is not None and not outage.recovery_observed
-        if not configuration.value("offload", conf.on_off) and not claims and not awaiting_answer:
+        if (not target_config.target_enabled(_provider_configuration().read("build_targets"), name)
+                and not claims and not awaiting_answer and not recovering_run):
             return _MacHostExcluded("off")
         recover = self._begin_mac_backoff_probe(name)
         try:
@@ -6896,7 +6938,8 @@ class AdmissionServer:
         settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
         capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
                                     configuration=reading.settings.configuration,
-                                    mac_scope=key.destination.scope, recover_mac_backoff=True)
+                                    mac_scope=key.destination.scope, recover_mac_backoff=True,
+                                    switch_check=key.mac_switch_check)
         if capacity == "blocked":
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
@@ -7054,9 +7097,11 @@ class AdmissionServer:
                 and target.platform == "macos"):
             mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
                                            session=key.session, configuration=configuration,
-                                           mac_scope=destination.scope)
+                                           mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
+        if paths.platform == "macos":
+            held = tuple(claim for claim in held if mac_test.claim_uses_mac_lane(claim, mac_test.MacClaimKind.MIRROR))
         adopted: list[placement.AdoptedProviderClaim] = []
         cleanup: list[placement.RetainedCleanupClaim] = []
         executions: list[tuple[placement.ProviderClaimReference, execution_identity.ExecutionEvidence]] = []
@@ -7797,6 +7842,17 @@ done
                     elif (after_outage is None and isinstance(permitted, placement.AllowedHost)
                           and isinstance(evidence, placement.FreshHostEvidence)):
                         permitted = self._wait_for_new_host_evidence(evidence.key, "the target reading predates the outage")
+                    elif (isinstance(permitted, placement.AllowedHost)
+                          and isinstance(evidence, placement.FreshHostEvidence)
+                          and evidence.key.mac_switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                          and not evidence.probe_answered):
+                        permitted = placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT)
+                try:
+                    lane = self._lane_eligibility(request, destination)
+                    if not isinstance(lane, placement.AllowedHost):
+                        permitted = lane
+                except conf.Unusable as error:
+                    permitted = placement.EvidenceNeeded(str(error))
             if is_mac_linux_guest(destination):
                 pair = (request.episode, destination)
                 if isinstance(permitted, placement.EvidenceNeeded):
@@ -7817,6 +7873,68 @@ done
                          if candidate.destination.provider == "local"),
                         placement.FixedExclusion("no local candidate"))
         return placement.FixedExclusion("local admission is unavailable")
+
+    def _replaces_lost_mac_attempt(self, request: wire.PlacementRequest,
+                                   destination: placement.PlacementDestination) -> bool:
+        """Match a Mac retry to an authorized attempt that its coordinator reported lost."""
+        if destination.provider != "mac":
+            return False
+        return any(saved.state == placement.ClosedAssignment("lost")
+            and isinstance(saved.permission, placement.PermissionConsumed)
+            and isinstance(report := saved.terminal_report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, placement.AttemptLost)
+            and report.outcome.evidence is placement.MacOutage.MAC_STATUS_MISSING
+            and (saved.assignment.episode, saved.assignment.owner, saved.assignment.since,
+                 saved.assignment.source_key, saved.assignment.destination)
+            == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
+            for saved in self.assignments.values())
+
+    def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
+                          ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
+        """Check the current lane and the switch for new work."""
+        from scripts.mac_test.eligibility import KnownRepository
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        registry = _provider_configuration().read("build_targets")
+        guest = is_mac_linux_guest(destination)
+        off = "mac_linux_off" if guest else "off"
+        recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
+        if destination.provider == "local":
+            name = profile_repository_name(request.profile)
+        elif destination.provider == "scaler" or guest:
+            name = "claude_commands"
+        elif isinstance(destination.scope, RepositoryScope):
+            name = KnownRepository(destination.scope.name, destination.scope.key).policy_name
+        else:
+            name = ""
+        known = bool(name) and name != "unknown" and not Path(name).is_absolute()
+        if known:
+            key = target_config.lane_key(destination.target, name)
+            if target_config.lane_key_is_missing(registry, key):
+                return placement.FixedExclusion(target_config.MissingLane(key).reason())
+        try:
+            if (not target_config.target_enabled(registry, destination.target,
+                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch)
+                    and not self._replaces_lost_mac_attempt(request, destination)):
+                return placement.TemporaryExclusion(off)
+        except conf.Unusable as error:
+            return placement.TemporaryExclusion(f"{off}. {error}")
+        if known:
+            closed = off if guest else placement.LANE_CLOSED
+            try:
+                if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
+                              target_config.ClosedLane):
+                    return placement.TemporaryExclusion(closed)
+            except conf.Unusable as error:
+                return placement.TemporaryExclusion(f"{closed}. {error}")
+        if destination.provider == "scaler":
+            from scripts.aws_target.config import lane_spot_limits
+
+            try:
+                _ = lane_spot_limits(registry, f"{destination.target}.claude_commands")
+            except conf.Unusable as error:
+                return placement.TemporaryExclusion(f"AWS prelaunch evidence is unavailable. {error}")
+        return placement.AllowedHost()
 
     def _can_hold_local_place(self, request: wire.PlacementRequest) -> bool:
         selection, route = request.constraints.selection, request.route
@@ -8250,7 +8368,8 @@ done
             refusal = next((candidate.eligibility.reason for candidate in candidates
                 if candidate.destination.target == "mac"
                 and isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT)), "")
+                and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT)
+                and not candidate.eligibility.reason.startswith(placement.LANE_CLOSED)), "")
             if refusal:
                 return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                     placement.ClosedAssignment(refusal), placement.NoLaunchPermission(refusal),
@@ -8258,6 +8377,8 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
+                    and not (isinstance(candidate.eligibility, placement.TemporaryExclusion)
+                             and candidate.eligibility.reason.startswith(placement.LANE_CLOSED))
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),
@@ -8490,13 +8611,16 @@ done
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
         gpu_grants: dict[str, PinValue] = {}
+        hana_cpu_grants: set[str] = set()
         for episode, attempt_key in self.current_assignments.items():
             saved = self.assignments.get(attempt_key)
             if (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
                     and is_hana_gpu_destination(saved.assignment.destination)):
                 submitted = self.placement_requests.get(episode)
-                gpu_grants[placement.assigned_claim_reference(saved.assignment).claim_id] = (
-                    submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED)
+                claim_id = placement.assigned_claim_reference(saved.assignment).claim_id
+                gpu_grants[claim_id] = submitted.constraints.hana_gpu_region if submitted is not None else UNPINNED
+                if submitted is not None and hana_cpu_request(submitted):
+                    hana_cpu_grants.add(claim_id)
         removed: set[str] = set()
         pending_remote_starts = set(inputs.pending_remote_starts)
         cargo_folders = dict(inputs.cargo_folders)
@@ -8608,12 +8732,23 @@ done
                     candidate_waits[destination] = PlacementAssignmentWait(blocker.assignment)
                     continue
                 hana_gpu = is_hana_gpu_destination(destination)
+                hana_cpu = hana_gpu and hana_cpu_request(request)
                 if hana_gpu:
                     gpu_key = self.placement_host_keys.get((request.episode, destination))
                     evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
                         placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, policy.gpu_tests.slots,
-                        evidence, earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence))
+                    slots = self.configuration.hana_gpu_slots if isinstance(
+                        self.configuration, gate.UsableAdmissionConfiguration) else 0
+                    try:
+                        test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
+                            _provider_configuration().read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                            required=True)))
+                    except conf.Unusable as error:
+                        capacity = placement.FixedExclusion(str(error))
+                    else:
+                        capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots, evidence,
+                            earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence), test_slots=test_slots,
+                            cpu_grants=hana_cpu_grants)
                     if not isinstance(capacity, placement.AllowedHost):
                         self.placement_eligibility[request.episode] = tuple(
                             replace(item, eligibility=capacity) if item.destination == destination else item
@@ -8631,7 +8766,10 @@ done
                         continue
                     assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
                 if hana_gpu:
-                    gpu_grants[placement.assigned_claim_reference(assignment).claim_id] = request.constraints.hana_gpu_region
+                    claim_id = placement.assigned_claim_reference(assignment).claim_id
+                    gpu_grants[claim_id] = request.constraints.hana_gpu_region
+                    if hana_cpu:
+                        hana_cpu_grants.add(claim_id)
                 taken.append(assignment)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copies.append(assignment)
@@ -8874,6 +9012,18 @@ done
             return self._placement_status(assignment, "assignment owner or source is no longer valid")
         reference = request.claim
         destination = assignment.destination
+        try:
+            lane = self._lane_eligibility(submitted, destination)
+            if not isinstance(lane, placement.AllowedHost):
+                lane_reason = lane.reason
+                if destination.provider == "scaler" and lane_reason == "off":
+                    lane_reason = "The AWS scaler is off"
+                refused = self._placement_status(assignment, lane_reason)
+                if destination.provider == "mac":
+                    return replace(refused, permission=placement.NoLaunchPermission(lane_reason))
+                return refused
+        except conf.Unusable as error:
+            return self._placement_status(assignment, str(error))
         if (not reference.claim_id or reference.episode != assignment.episode or reference.attempt != assignment.attempt
                 or reference.provider != destination.provider or reference.target != destination.target
                 or reference.scope != destination.scope):
@@ -10709,15 +10859,44 @@ done
         if connection.parent_gate is not None:
             self._schedule_pass()
 
+    def _refuse_missing_lanes(self, configuration: gate.UsableAdmissionConfiguration) -> None:
+        """End waits for lanes that the registry does not name."""
+        limits = configuration.config.policy.repository_runs
+        cloud_lane = configuration.cloud_gate_lane
+        refused = False
+        for episode, waiting in tuple(self.waiters.items()):
+            if episode in self.placement_requests:
+                continue
+            cloud = isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace)
+            repository_name = waiting.row.get("repository_name", "")
+            if cloud:
+                if not isinstance(cloud_lane, target_config.MissingLane):
+                    continue
+                missing = cloud_lane
+            elif gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
+                missing = target_config.MissingLane(target_config.lane_key("natedev", repository_name))
+            else:
+                continue
+            self._end_admission_wait(waiting, wire.Refused(missing.reason(local=not cloud)))
+            refused = True
+        if isinstance(cloud_lane, target_config.MissingLane) and self.pending_cloud_groups:
+            self.pending_cloud_groups.clear()
+            refused = True
+        if refused:
+            self._prune_watches()
+
+    def _end_admission_wait(self, waiting: WaitingAdmission, reply: wire.Refused | NoWaitReply) -> None:
+        self._record_left(waiting.request.episode, gate.queue_life_identity(waiting.row), "cancelled")
+        self._end_move(waiting)
+        _ = self.places.pop(_place_key(waiting.request.owner, waiting.row["since"]), None)
+        self._remove_waiter(waiting, reply, claim_disposition=WaiterClaimDisposition.RETURN)
+
     def _detach_admission(self, connection: Connection, reply: wire.Refused | NoWaitReply = NO_WAIT_REPLY) -> bool:
         """End this connection's eligibility before a later pass can grant it."""
         changed = False
-        for episode, waiting in list(self.waiters.items()):
+        for waiting in tuple(self.waiters.values()):
             if waiting.connection is connection:
-                self._record_left(episode, gate.queue_life_identity(waiting.row), "cancelled")
-                self._end_move(waiting)
-                _ = self.places.pop(_place_key(waiting.request.owner, waiting.row["since"]), None)
-                self._remove_waiter(waiting, reply, claim_disposition=WaiterClaimDisposition.RETURN)
+                self._end_admission_wait(waiting, reply)
                 changed = True
         if changed:
             self._schedule_pass()
@@ -10949,7 +11128,8 @@ done
             self.config_watch = watch
             self.config_parent = parent
             self.config_parent_identity = identity.st_dev, identity.st_ino
-            self.config_event_name = self.config_path.relative_to(parent).parts[0]
+            paths = (self.config_path, self.config_path.with_name("build_targets.conf"))
+            self.config_event_names = frozenset(path.relative_to(parent).parts[0] for path in paths)
             self.next_config_watch_retry = float("inf")
             if old >= 0 and old != watch:
                 inotify.remove_watch(self.config_events, old)
@@ -10976,7 +11156,8 @@ done
             if event.mask & inotify.IN_Q_OVERFLOW:
                 changed = True
             elif event.watch == self.config_watch:
-                changed |= bool(event.mask & inotify.WATCH_REMOVED) or not event.name or event.name == self.config_event_name
+                changed |= (bool(event.mask & inotify.WATCH_REMOVED) or not event.name
+                            or event.name in self.config_event_names)
                 if event.mask & inotify.WATCH_REMOVED:
                     inotify.remove_watch(self.config_events, self.config_watch)
                     self.config_watch = -1

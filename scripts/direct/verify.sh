@@ -3849,6 +3849,9 @@ try_reserved_target() {
 pinned_target_refuse() {
     local reason=$1
     [[ "$reason" != command ]] || reason="the target cannot run this command"
+    if [[ "$PINNED_TARGET" == hana-gpu && "$reason" == off ]]; then
+        reason='cloud gates are off (enabled.hana-gpu=off in build_targets.conf)'
+    fi
     printf 'verify.sh: target %s refused: %s\n' "$PINNED_TARGET" "$reason" >&2
     note_event failed "$SECONDS" 0 "" 0 2
     finish_hana_gpu_cost
