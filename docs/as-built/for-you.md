@@ -10,20 +10,29 @@ Each action uses `~/.local/state/for-you/actions/<uuid>.json` on the console hos
 One lock covers deduplication and each atomic file replacement.
 Done and withdrawn records remain on disk.
 
-File an action with the following command:
+File an action with this command.
 
 ```sh
 scripts/lib/py -m scripts.for_you.action add \
-  --title "Restore GitHub access" --command github-warmup \
+  --title "The release needs your go" --command Go --tab Release \
+  --you-approve "The team can publish the approved image changes." \
+  --after-go "The team runs the release checks and publishes the changes if the checks pass." \
+  --if-nothing "The release waits while other work continues." \
   --machine natedev --cwd /home/natepiano --requested-by sdlc \
-  --reason "The login requires your browser." --waits "The release check" \
-  --concerns admin-console --dedupe-key github-access
+  --reason "Only you can give the release the go." --waits "The release" \
+  --concerns admin-console --dedupe-key release-go
 ```
 
-The filer prints the action key and its Review URL.
-The URL selects `type=for-you`, `show=open`, and `item=<key>`.
+The add refuses tab directions in the command and sentences that fail the text check.
+The For you page shows the three sentences above Clear.
+When the action names a tab, the page shows its name above the command.
+Older actions without the three sentences show their reason.
+
+The filer prints the action key and the For you page URL.
 The filer never executes the stored command.
-A repeated requester and dedupe key returns the existing open action.
+An open action with the same requester and dedupe key keeps its key and creation time.
+The filer saves any changes to its card and records the update time.
+An identical request keeps the existing record.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
@@ -74,13 +83,8 @@ The desktop button uses the approved amber style.
 The collapsed rail keeps the icon and badge.
 The phone header keeps the button visible.
 
-The button opens a nonmodal panel with machine names, copy buttons, and card links.
-Each entry line names the machine and its requester; an entry with no requester names the machine alone.
-Each card link selects Review with `type=for-you`, `show=open`, and the action key.
-The footer opens Review with the reserved parameters and no action key.
-Both links keep other pages’ saved locations.
-The foryou-page phase adds the For you filter and card expansion.
-Escape closes the panel and focuses the visible For you button.
+The navigation link and the response entries open the For you page with `?page=for-you`.
+The navigation link keeps the saved locations of other pages.
 Copy writes the command to the clipboard.
 Copy does not complete the action.
 

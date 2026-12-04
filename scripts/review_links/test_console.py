@@ -652,8 +652,7 @@ class ForYouNotifierTests(unittest.TestCase):
         self.assertEqual(result["count"], 3)
         self.assertEqual(len(result["entries"]), 2)
         self.assertEqual(result["entries"][1]["machine"], "mac")
-        self.assertEqual(result["entries"][0]["href"],
-                         "?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Ffixture")
+        self.assertEqual([entry["href"] for entry in result["entries"]], ["?page=for-you", "?page=for-you"])
 
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
@@ -817,6 +816,7 @@ try{
  await flush();
  const entry=document.querySelector('[data-page=for-you]'),shell=document.querySelector('.shell');
  const badge=entry.querySelector('b');
+ check(entry.getAttribute('href')==='?page=for-you','The navigation link points to For you.');
  check(entry.hidden,'A failed first read leaves For you hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
  check(!entry.hidden && badge.textContent==='2','The entry shows two actions.');

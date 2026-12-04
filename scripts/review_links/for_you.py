@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, cast
 
-from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, UserAction, action_id
+from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, UserAction, WordDecision, action_id
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.production import staff
@@ -86,6 +86,8 @@ class ForYouRow:
     running_revision: str = ""
     card_kind: CardKind = MANUAL_CARD
     occurrence: str = ""
+    decision: WordDecision | None = None
+    tab: str = ""
 
     @property
     def clear_id(self) -> str:
@@ -286,11 +288,14 @@ def _watch_completed_requests(watch: need.SourceWatch) -> None:
 
 
 def action_row(record: UserAction, requester: str) -> ForYouRow:
-    """Project one stored action for Review and the notifier."""
+    """Show the stored action with the close line for its kind."""
+    kind = action_card_kind(record)
+    service = bool(kind.check)
     return ForYouRow(record.key, "action", record.title, record.command, record.machine, record.cwd,
                      requester, record.reason, record.waits, record.created_at, record.status, record.completion,
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
-                     requester_reference=record.requested_by, card_kind=action_card_kind(record))
+                     requester_reference=record.requested_by, card_kind=kind,
+                     decision=None if service else record.decision, tab="" if service else record.tab)
 
 
 def action_card_kind(record: UserAction) -> CardKind:

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,10 +18,20 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you import action
+from scripts.lib import models_registry, nix_env, session_folder
+from scripts.notify import review
+from scripts.notify.test_review import FakeReviewer
 from scripts.production import staff
+from scripts.review_links.for_you import action_row
 
 PRODUCE = Path(__file__).resolve().parents[2] / "commands" / "showrunner" / "produce.md"
+APPROVES = "The team can resume the release."
+AFTER_GO = "The team runs the release checks."
+IF_NOTHING = "The release waits."
+WORD_CARD_OPTIONS = ("--you-approve", APPROVES, "--after-go", AFTER_GO, "--if-nothing", IF_NOTHING)
+DECISION = action.WordDecision(APPROVES, AFTER_GO, IF_NOTHING)
 
 
 class ActionTests(unittest.TestCase):
@@ -41,7 +52,8 @@ class ActionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.folder = Path(temporary.name) / "actions"
         self.store = action.ActionStore(self.folder)
-        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.folder)}))
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.folder),
+                                                  "NOTIFY_STATE_DIR": str(self.folder.parent / "notify")}))
         self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot(())))
 
     def add(self, requester: str = "staff-a", dedupe: str = "access") -> action.UserAction:
@@ -49,17 +61,24 @@ class ActionTests(unittest.TestCase):
                               cwd="/fixture/repo", requested_by=requester, reason="The login requires the user.",
                               waits="The release check", concerns="admin-console", dedupe_key=dedupe)
 
-    def cli(self, *arguments: str) -> tuple[int, str]:
+    def cli(self, *arguments: str, runner: review.ProcessRunner | None = None) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output):
-            result = action.main(list(arguments))
+            if runner is None:
+                with accepting_console_text():
+                    result = action.main(list(arguments))
+            else:
+                result = action.main(list(arguments), runner=runner)
         return result, output.getvalue()
 
-    def cli_add(self, reference: str, dedupe: str = "access") -> tuple[int, str]:
+    def cli_add(self, reference: str, dedupe: str = "access", *, command: str = "github-warmup",
+                runner: review.ProcessRunner | None = None, tab: str = "") -> tuple[int, str]:
+        tab_option = ("--tab", tab) if tab else ()
         with patch.object(action, "card_url", return_value="http://fixture/review"):
-            return self.cli("add", "--title", "Restore access", "--command", "github-warmup",
+            return self.cli("add", "--title", "Restore access", "--command", command,
                 "--machine", "natedev", "--cwd", "/fixture/repo", "--requested-by", reference,
-                "--reason", "User access", "--waits", "Release", "--concerns", "console", "--dedupe-key", dedupe)
+                "--reason", "User access", "--waits", "Release", "--concerns", "console", "--dedupe-key", dedupe,
+                *WORD_CARD_OPTIONS, *tab_option, runner=runner)
 
     def test_cli_add_resolves_staff_references_and_preserves_service_keys(self) -> None:
         service = action.PRICE_READ_REQUESTER
@@ -193,15 +212,26 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.get(old.key).status, "withdrawn")
 
     def test_cli_add_deduplicates_a_legacy_action_by_staff_id(self) -> None:
-        old = self.add(self.requester.name)
+        old = self.store.add(title="Restore access", command="go (type in the fusion tab)", machine="natedev",
+                             cwd="/fixture/repo", requested_by=self.requester.name, reason="Wait for access.",
+                             waits="Release check", concerns="console", dedupe_key="access")
         path = self.folder / (action.action_id(old.key) + ".json")
-        before = path.read_bytes()
+        legacy = {name: value for name, value in cast(dict[str, object], asdict(old)).items()
+                  if name not in ("decision", "tab")}
+        _ = path.write_text(json.dumps(legacy), encoding="utf-8")
         with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))):
-            status, output = self.cli_add(self.requester.id)
-        self.assertEqual(status, 0)
-        self.assertEqual(output.splitlines()[0], old.key)
-        self.assertEqual(self.store.list(), (old,))
-        self.assertEqual(path.read_bytes(), before)
+            status, output = self.cli_add(self.requester.id, command="go", tab="fusion")
+            self.assertEqual(status, 0)
+            self.assertEqual(output.splitlines()[0], old.key)
+            saved = self.store.get(old.key)
+            self.assertEqual(self.store.list(), (saved,))
+            self.assertEqual((saved.created_at, saved.requested_by), (old.created_at, old.requested_by))
+            self.assertGreater(saved.updated_at, old.updated_at)
+            row = action_row(saved, self.requester.name)
+            self.assertEqual((row.command, row.decision, row.tab), ("go", DECISION, "fusion"))
+            before = path.read_bytes(), path.stat().st_mtime_ns
+            self.assertEqual(self.cli_add(self.requester.id, command="go", tab="fusion"), (status, output))
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_add_and_list_retained_records(self) -> None:
         self.assertEqual(self.store.list(), ())
@@ -214,6 +244,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(first.completion, "manual")
         self.assertEqual(first.created_at, first.updated_at)
         self.assertEqual((self.folder / (action.action_id(first.key) + ".json")).stat().st_mode & 0o777, 0o600)
+        path = self.folder / f"{action.action_id(first.key)}.json"
+        legacy = {field: value for field, value in cast(dict[str, object], asdict(first)).items()
+                  if field not in ("decision", "tab")}
+        _ = path.write_text(json.dumps(legacy), encoding="utf-8")
+        saved = self.store.get(first.key)
+        self.assertEqual((saved.decision, saved.tab), (None, ""))
+        self.assertEqual(self.store.list(), (first, second))
 
     def test_add_and_read_an_automatic_action(self) -> None:
         opened = self.store.add(title="Restore access", command="github-warmup", machine="natedev",
@@ -237,6 +274,14 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(self.add(), first)
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertNotEqual(self.add("staff-b").key, first.key)
+        changed = self.store.add(title="Finish the release", command="go", machine="mac", cwd="/fixture/new",
+                                 requested_by=first.requested_by, reason="Only you can approve.", waits="Release",
+                                 concerns="release", dedupe_key=first.dedupe_key, key=first.key, decision=DECISION, tab="fusion")
+        self.assertEqual(self.store.get(first.key), changed)
+        self.assertEqual(changed, replace(first, title="Finish the release", command="go", machine="mac",
+                                          cwd="/fixture/new", reason="Only you can approve.", waits="Release",
+                                          concerns="release", decision=DECISION, tab="fusion", updated_at=changed.updated_at))
+        self.assertGreater(changed.updated_at, first.updated_at)
 
     def test_concurrent_adds_share_one_open_action(self) -> None:
         def add_one(_: int) -> action.UserAction:
@@ -325,8 +370,13 @@ class ActionTests(unittest.TestCase):
         first = self.add()
         path = self.folder / (action.action_id(first.key) + ".json")
         for field, value in (("version", 2), ("title", 3), ("status", "bad"), ("completed_at", "bad"),
-                             ("created_at", "2026-11-17T00:00:00"), ("cwd", "relative")):
-            with self.subTest(field=field):
+                             ("created_at", "2026-11-17T00:00:00"), ("cwd", "relative"),
+                             ("decision", 3), ("decision", {"approves": APPROVES}),
+                             ("decision", {"approves": 3, "after_go": AFTER_GO, "if_nothing": IF_NOTHING}),
+                             ("decision", {"approves": APPROVES, "after_go": 3, "if_nothing": IF_NOTHING}),
+                             ("decision", {"approves": APPROVES, "after_go": AFTER_GO, "if_nothing": 3}),
+                             ("decision", {"approves": APPROVES, "after_go": AFTER_GO, "if_nothing": " "}), ("tab", 3)):
+            with self.subTest(field=field, value=value):
                 _ = path.write_text(json.dumps({**asdict(first), field: value}))
                 with self.assertRaises(action.ActionStoreError):
                     _ = self.store.list()
@@ -345,22 +395,32 @@ class ActionTests(unittest.TestCase):
             _ = self.store.mark_done("../other", evidence="Confirmed.")
 
     def test_cli_add_list_and_withdraw_never_execute_command(self) -> None:
-        def card_url(key: str) -> str:
-            return "http://fixture/review?item=" + key
-
-        with patch.object(action, "card_url", side_effect=card_url), \
+        destination = "http://fixture/console/?page=for-you"
+        with patch.object(action, "card_url", return_value=destination), \
                 patch("subprocess.run", side_effect=AssertionError("The filer executed a command.")):
             result, output = self.cli("add", "--title", "Restore access", "--command", "never-run-this",
                                       "--machine", "mac", "--cwd", "/fixture/repo", "--requested-by", "staff-a",
                                       "--reason", "User access", "--waits", "Release", "--concerns", "console",
-                                      "--dedupe-key", "access")
+                                      "--dedupe-key", "access", *WORD_CARD_OPTIONS)
             self.assertEqual(result, 0)
             key, url = output.splitlines()
-            self.assertIn(key, url)
+            self.assertEqual(url, destination)
             result, output = self.cli("list", "--json")
             self.assertEqual(result, 0)
             records = cast(list[dict[str, object]], json.loads(output))
             self.assertEqual(records[0]["command"], "never-run-this")
+            self.assertEqual((records[0]["decision"], records[0]["tab"]), (asdict(DECISION), ""))
+            for index, (command, tab, expected_tab) in enumerate((
+                ("yes", "fusion", "fusion"),
+                ("go", " fusion TAB ", "fusion"),
+                ("printf '%s' 'run in unit tests for tab completion'", "hana", "hana"),
+                ("git log --oneline", "release", "release"),
+            )):
+                with self.subTest(command=command, tab=tab):
+                    code, receipt = self.cli_add("staff-a", dedupe=f"command-{index}", command=command, tab=tab)
+                    self.assertEqual(code, 0)
+                    saved = self.store.get(receipt.splitlines()[0])
+                    self.assertEqual((saved.command, saved.decision, saved.tab), (command, DECISION, expected_tab))
             self.assertEqual(self.cli("withdraw", "--id", key, "--requested-by", "staff-a", "--reason", "Cancel."),
                              (0, key + "\n"))
         errors = io.StringIO()
@@ -369,11 +429,59 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertIn("Another requester", errors.getvalue())
 
+    def test_cli_add_refuses_tab_directions_and_reports_text_check_failures(self) -> None:
+        for command in ("yes (type in the hana tab)", "yes (type this in the fusion tab)",
+                        "go (type the command in the fusion tab)", "paste into the sdlc tab: go",
+                        "go in the admin-console tab", "go INTO the Release Control TAB"):
+            with self.subTest(command=command), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.cli_add("staff-a", command=command, tab="fusion"), (2, ""))
+                self.assertEqual(errors.getvalue().splitlines(), ["for-you: Put the tab in --tab, not in the command."])
+                self.assertEqual(self.store.list(), ())
+
+        root = self.folder.parent
+        environment = {session_folder.ROOT_ENV: str(root / "sessions")}
+        with (patch.object(review, "GUIDE", root),
+              patch.object(review, "review_timeout_seconds", return_value=10.0),
+              patch.object(review, "reviewer_environment", return_value=(environment, "fixture")),
+              patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(root / "claude")),
+              patch.object(nix_env, "ensure", return_value=nix_env.NoEnvrc(environment)),
+              patch.object(models_registry, "claude_model", return_value="opus")):
+            for unavailable in (False, True):
+                reviewed: list[str] = []
+
+                def runner(argv: list[str], *, timeout: float,
+                           env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                    text = ""
+                    if Path(argv[0]).name == "claude":
+                        text = argv[-1].split("\nDraft:\n", 1)[1].rsplit("\nRevision:", 1)[0]
+                        reviewed.append(text)
+                    failed = text in (APPROVES, IF_NOTHING)
+                    response = FakeReviewer({
+                        "verdict": "rewrite" if failed else "send", "title": "", "action": None,
+                        "body": "The release needs your approval." if failed else text, "questions": [],
+                        "failed_rules": [{"rule": "console-standard-5", "quote": text}] if failed else [],
+                    }, failure="missing" if unavailable else "none")
+                    return response(argv, timeout=timeout, env=env)
+
+                with self.subTest(unavailable=unavailable), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.cli_add("staff-a", command="go", runner=runner, tab="fusion"), (2, ""))
+                    self.assertEqual(reviewed, [APPROVES, AFTER_GO, IF_NOTHING])
+                    if unavailable:
+                        for option in ("--you-approve", "--after-go", "--if-nothing"):
+                            self.assertIn(f"{option}: text check unavailable:", errors.getvalue())
+                        self.assertIn("claude unavailable", errors.getvalue())
+                    else:
+                        self.assertIn(f"--you-approve: console-standard-5: {APPROVES}", errors.getvalue())
+                        self.assertIn(f"--if-nothing: console-standard-5: {IF_NOTHING}", errors.getvalue())
+                        self.assertNotIn("--after-go:", errors.getvalue())
+                    self.assertEqual(self.store.list(), ())
+
     def test_the_showrunner_word_wait_in_produce_md_files_and_withdraws_an_action(self) -> None:
         words = {"name": "hana", "exact words": "yes", "host": "natedev", "cwd": "/fixture/repo",
                  "staff id": self.requester.id, "why only the user": "Auto mode refused the resume.",
                  "what waits": "13 hana units paused", "production": "hana", "topic": "resume",
-                 "why": "The word arrived."}
+                 "why": "The word arrived.", "what you approve": APPROVES, "what happens after go": AFTER_GO,
+                 "what happens if you do nothing": IF_NOTHING}
 
         def documented(operation: str) -> list[str]:
             found = re.search(rf"`~/\.claude/scripts/lib/py -m scripts\.for_you\.action ({operation} [^`]*)`",
@@ -387,22 +495,21 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(result, 0)
             key, _ = output.splitlines()
             record = self.store.get(key)
-            self.assertEqual((record.status, record.command, record.waits),
-                             ("open", "yes (type in the hana tab)", "13 hana units paused"))
+            self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
+            self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
             arguments = documented("withdraw")
             self.assertIn("<key>", arguments)
             result, _ = self.cli(*(key if argument == "<key>" else argument for argument in arguments))
             self.assertEqual(result, 0)
             self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_review_path_and_encoded_key(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
         from scripts.review_links import review_link
 
-        key = "action/00000000-0000-0000-0000-000000000001"
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
-            url = action.card_url(key)
-        self.assertIn("/console/review.html?type=for-you&show=open&item=action%2F", url)
+            url = action.card_url()
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
         self.assertFalse(self.folder.exists())
 
 

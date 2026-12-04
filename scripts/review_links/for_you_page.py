@@ -15,13 +15,21 @@ PARTIAL_READ = "At least one record could not be read."
 
 
 def card(row: for_you.ForYouRow) -> str:
-    """Show the reason and the command in two columns."""
-    reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
-    reason = "\n".join(reasons) or row.reason
-    where = row.card_kind.direction or ("Run " + for_you.machine_location(row.machine)
-                                        + (f" in {row.cwd}." if row.cwd else "."))
+    """Show the action details and the command in two columns."""
+    if (decision := row.decision) is not None:
+        sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
+                     ("If you do nothing:", decision.if_nothing))
+        lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
+                        for label, sentence in sentences)
+        details = f'<div class="for-you-facts">{lines}</div>'
+    else:
+        reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
+        reason = "\n".join(reasons) or row.reason
+        details = f'<p>{html.escape(reason)}</p>'
+    where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+             or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
     close_line = html.escape(row.card_kind.close_line(row.machine))
-    body = (f'<div><h2>{html.escape(row.title)}</h2><p>{html.escape(reason)}</p>'
+    body = (f'<div><h2>{html.escape(row.title)}</h2>{details}'
             + f'<div class="for-you-close"><span>{close_line}</span>'
             + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
             + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
@@ -95,6 +103,8 @@ main{max-width:none}
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-facts{display:grid;gap:5px}
+.for-you-facts strong{color:var(--ink)}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;

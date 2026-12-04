@@ -23,7 +23,7 @@ from scripts.review_links import (
     review_legacy, review_submissions,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
-from scripts.for_you.action import review_place
+from scripts.for_you.action import FOR_YOU_QUERY
 
 PHONE_QUERY = "(max-width:680px)"
 
@@ -368,9 +368,8 @@ def for_you_payload() -> ForYouPayload:
         return {"available": False}
     entries: list[ForYouEntry] = []
     for row in snapshot.open_rows[:2]:
-        place = review_place(row.key)
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": place_query("review", place)})
+                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
     payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
     if isinstance(count, for_you.PartialOpenCount):
         payload = {"available": True, "count": count.value, "stale": True, "partial": True,
@@ -461,7 +460,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
                        + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
     position = next((index for index, page in enumerate(pages) if page.identity == "placement_disk"), len(pages))
-    entries.insert(position, '<a class="nav-entry" href="?page=for-you" data-page="for-you" '
+    entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
                    + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
                    + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))

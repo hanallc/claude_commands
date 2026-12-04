@@ -21,7 +21,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
@@ -217,17 +217,30 @@ class ForYouTests(unittest.TestCase):
 
     def test_agent_actions_preserve_status_evidence_and_display_name(self) -> None:
         first = self.add_action()
-        second = self.add_action("release")
+        decision = WordDecision("The team can publish the release.", "The team runs the release checks.",
+                                "The release waits.")
+        second = self.store.add(title="Release waits for your word", command="go", machine="mac", cwd="/fixture/repo",
+                                requested_by="staff-a", reason="Only you can approve the release.", waits="Release",
+                                concerns="console", dedupe_key="release", decision=decision, tab="release").key
         third = self.add_action("another")
+        service = self.store.add(title="Allow AWS price reads", command="allow", machine="natedev", cwd="/fixture/repo",
+                                 requested_by=PRICE_READ_REQUESTER, reason="AWS refused price reads.", waits="Price reads",
+                                 concerns="aws", dedupe_key="aws-price-read", completion="automatic",
+                                 decision=decision, tab="release")
         _ = self.store.mark_done(second, evidence="Confirmed by the user.")
         _ = self.store.withdraw(third, requested_by="staff-a", reason="The release was cancelled.")
+        _ = self.store.mark_done(service.key, evidence="Price reads work.")
         rows = {row.key: row for row in self.read().rows}
         self.assertEqual(rows[first].requested_by, "Alice")
         self.assertEqual(rows[first].command, "github-warmup")
+        self.assertEqual((rows[first].decision, rows[first].tab), (None, ""))
         self.assertEqual(rows[second].status, "done")
         self.assertEqual(rows[second].evidence, "Confirmed by the user.")
+        self.assertEqual((rows[second].decision, rows[second].tab), (decision, "release"))
         self.assertEqual(rows[third].status, "withdrawn")
         self.assertIn("cancelled", rows[third].evidence)
+        self.assertEqual((rows[service.key].decision, rows[service.key].tab), (None, ""))
+        self.assertEqual(rows[service.key].reason, service.reason)
         self.assertEqual(self.read().open_count, for_you.KnownOpenCount(1))
 
     def test_rebuild_needs_group_by_machine_and_include_every_request(self) -> None:
@@ -245,6 +258,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("console", local.waits)
         self.assertEqual(local.command, "rebuild")
         self.assertEqual(local.cwd, str(self.root / "nixos"))
+        self.assertEqual((local.decision, local.tab), (None, ""))
         self.assertEqual(rows["rebuild/mac"].waits, "Not recorded")
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
 
