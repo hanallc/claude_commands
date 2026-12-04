@@ -767,7 +767,8 @@ class HanaGpuPlacementTests(CostFixture):
         _ = self.gpu_settings.write_text(settings.replace('hana_gpu_route_enabled=on', 'hana_gpu_route_enabled=off'))
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
-    def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
+    def run_fake_gpu(self, code: int | str | TypeError, *, error_after_service: bool = False,
+                     confirm_cleanup: bool = True, refuse_start: bool = False,
                      report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,
                      daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT, requests: list[object] | None = None,
                      kind: str = 'test', command: tuple[str, ...] = command
@@ -811,12 +812,15 @@ class HanaGpuPlacementTests(CostFixture):
                     return real_run(repo, commit, request, launch=launch)
             launch.before_service()
             self.assertFalse(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
-            gpu_size_trial.confirm_assigned_gpu_service(claim_id)
-            self.assertTrue(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
-            if confirm_cleanup:
-                receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
-                receipt.parent.mkdir(parents=True)
-                _ = receipt.write_text(json.dumps({'trial': claim_id}))
+            if not isinstance(code, TypeError) or error_after_service:
+                gpu_size_trial.confirm_assigned_gpu_service(claim_id)
+                self.assertTrue(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
+                if confirm_cleanup:
+                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
+                    receipt.parent.mkdir(parents=True)
+                    _ = receipt.write_text(json.dumps({'trial': claim_id}))
+            if isinstance(code, TypeError):
+                raise code
             if isinstance(code, str):
                 raise ValueError(code)
             return gpu_size_trial.HanaGpuNextestResult('cloud-attempt', commit, 'tree', code, 'output\n', 'diagnostics\n')
@@ -1103,11 +1107,13 @@ class HanaGpuPlacementTests(CostFixture):
                         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
 
     def test_refused_service_start_releases_its_slot(self) -> None:
+        from scripts.aws_target import gpu_size_trial
         from scripts.direct.runner_result import UsableRunnerResult, read_result
 
         for refuse_release, expected in (
             (False, placement.DispatchPathSettled()),
-            (True, placement.DispatchPathPending('The Hana GPU claim release remains pending')),
+            (True, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim')),
         ):
             with self.subTest(refuse_release=refuse_release):
                 self.assignment = replace(self.assignment, attempt=f'refusal-{refuse_release}')
@@ -1122,12 +1128,64 @@ class HanaGpuPlacementTests(CostFixture):
                 result = read_result(self.root / 'gpu-result', status, False)
                 assert isinstance(result, UsableRunnerResult)
                 self.assertEqual((result.word, result.reason), ('hana_command_admission_refused', reason))
+                if refuse_release:
+                    mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
+
+        with self.subTest(case='unexpected error'), mock.patch.object(adapter, 'gpu_claim_limit', return_value=1):
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            self.assignment = replace(self.assignment, attempt='unexpected-error')
+            error = TypeError('fixture nextest error')
+            with self.assertRaises(TypeError) as raised:
+                _ = self.run_fake_gpu(error)
+            self.assertIs(raised.exception, error)
+            self.assertFalse(path.exists())
+
+            self.assignment = replace(self.assignment, attempt='after-unexpected-error')
+            status, _, _, report = self.run_fake_gpu(0)
+            self.assertEqual(status, 0)
+            self.assertEqual(report.path, placement.DispatchPathSettled())
+
+        with (self.subTest(case='unexpected error with failed cleanup check'),
+                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                    side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
+            self.assignment = replace(self.assignment, attempt='failed-cleanup-check')
+            claim_id = placement.assigned_claim_reference(self.assignment).claim_id
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            error = TypeError('fixture nextest error after service start')
+            with self.assertRaises(TypeError) as raised:
+                _ = self.run_fake_gpu(error, error_after_service=True, confirm_cleanup=False)
+            self.assertIs(raised.exception, error)
+            check_cleanup.assert_called_once_with(claim_id)
+            self.assertTrue(path.is_file())
+            self.assertTrue(adapter.gpu_claim_pending('hana-gpu', claim_id))
+            path.unlink()
+
+        with (self.subTest(case='completed step with failed cleanup check'),
+                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                    side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
+            self.assignment = replace(self.assignment, attempt='completed-with-failed-cleanup-check')
+            claim_id = placement.assigned_claim_reference(self.assignment).claim_id
+            path = mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope)
+            status, _, _, report = self.run_fake_gpu(0, confirm_cleanup=False)
+            self.assertEqual(status, 0)
+            check_cleanup.assert_called_once_with(claim_id)
+            self.assertTrue(path.is_file())
+            self.assertEqual(report.path, placement.DispatchPathPending(
+                'The Hana GPU claim release remains pending: RecursionError: fixture cleanup check error'))
 
     def test_pending_claim_release_preserves_the_test_verdict_and_output(self) -> None:
-        status, stdout, stderr, report = self.run_fake_gpu(100, refuse_release=True)
-        self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
-        self.assertEqual(report.outcome, placement.AttemptCompleted(100))
-        self.assertEqual(report.path, placement.DispatchPathPending('The Hana GPU claim release remains pending'))
+        for refuse_release, reason in (
+            (False, 'The Hana GPU claim release remains pending'),
+            (True, 'The Hana GPU claim release remains pending: PermissionError: The fixture cannot remove the GPU claim'),
+        ):
+            with self.subTest(refuse_release=refuse_release):
+                self.assignment = replace(self.assignment, attempt=f'pending-release-{refuse_release}')
+                status, stdout, stderr, report = self.run_fake_gpu(100,
+                    refuse_release=refuse_release, confirm_cleanup=refuse_release)
+                self.assertEqual((status, stdout, stderr), (100, 'output\n', 'diagnostics\n'))
+                self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+                self.assertEqual(report.path, placement.DispatchPathPending(reason))
+                mac_test.claim_path(claim_state.state_paths('hana-gpu'), self.assignment.destination.scope).unlink()
 
     def test_queue_outage_preserves_the_test_verdict_and_output(self) -> None:
         status, stdout, stderr, report = self.run_fake_gpu(100, report_unavailable=True)
