@@ -1075,6 +1075,8 @@ conf_reads.record('disabled')
                 _ = source.write_text(lanes + f"{lane}.remote=2\n", encoding="utf-8")
                 with self.assertRaisesRegex(conf.Unusable, rf"has host override {re.escape(lane)}\.remote"):
                     _ = conf.editable_line(source, lane)
+                if lane == gpu_key:
+                    self.assertEqual(conf.editable_line(source, key), (0, "1"))
 
     def test_editable_line_keeps_each_dotted_model_key_independent(self) -> None:
         source = self.directory / "statusline.conf"

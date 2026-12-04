@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from urllib.parse import urlsplit
 
-from scripts.aws_target import config as aws_config, hana_box, hana_placement, hana_placement_adapter, spend
+from scripts.aws_target import config as aws_config, gpu_size_trial, hana_box, hana_placement, hana_placement_adapter, spend
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -460,7 +460,7 @@ class CloudGateDisabled:
     """The AWS target switch closes the shared gate lane."""
 
 
-type CloudGateLimit = int | None | CloudGateDisabled
+type CloudGateLimit = target_config.LaneLimit | CloudGateDisabled
 
 
 @dataclass(frozen=True)
@@ -560,7 +560,8 @@ def aws_routes() -> AwsRoutes | ReadingState:
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    claims = claim_state.read_claims(paths)
+                    claims = tuple(claim for claim in claim_state.read_claims(paths)
+                                   if gpu_size_trial.gpu_claim_needs_slot(claim.record))
                 except (OSError, claim_state.StateReadError):
                     occupancy = ReadingState.UNAVAILABLE
                 else:
@@ -601,7 +602,7 @@ def read_cloud_slots() -> CloudGateLimit:
     registry = conf.read("build_targets")
     if not target_config.target_enabled(registry, "claude-aws"):
         return CloudGateDisabled()
-    return target_config.lane_count(target_config.lane_limit(registry, "claude-aws", "claude_commands"))
+    return target_config.lane_limit(registry, "claude-aws", "claude_commands")
 
 
 def read_guest_lanes() -> int:
@@ -1239,7 +1240,13 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         record_wait(destination, waiting.reason, waiting.name)
 
     cloud_gate_disabled = isinstance(saved.cloud_slots, CloudGateDisabled)
-    cloud_slots = 0 if isinstance(saved.cloud_slots, CloudGateDisabled) else saved.cloud_slots
+    match saved.cloud_slots:
+        case CloudGateDisabled():
+            cloud_slots = 0
+        case ReadingState() as state:
+            cloud_slots = state
+        case lane:
+            cloud_slots = target_config.lane_count(lane)
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
 

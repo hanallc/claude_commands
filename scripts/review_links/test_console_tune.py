@@ -22,7 +22,8 @@ class BuildLimitSaveTests(unittest.TestCase):
         local_key = "lanes.natedev.hana.gpu_tests"
         aws_key = "lanes.hana-gpu.hana.gpu_tests"
         hana_key = "lanes.natedev.hana"
-        _ = (directory / "build_targets.conf").write_text(
+        configuration = directory / "build_targets.conf"
+        _ = configuration.write_text(
             f"{hana_key}=1\n{local_key}=2\n{aws_key}=4\n", encoding="utf-8")
         legacy = directory / "build_admission.conf"
         _ = legacy.write_text("# whole: 1..\ngpu_test_slots=7\n", encoding="utf-8")
@@ -58,6 +59,13 @@ class BuildLimitSaveTests(unittest.TestCase):
                              target_config.ClosedLane())
             self.assertIsInstance(console_tune.save("builds", "gpu_test_slots", "8", shown_value="7").result,
                                   console_tune.Refused)
+            with configuration.open("a", encoding="utf-8") as file:
+                _ = file.write(f"{local_key}.remote=2\n")
+            outcome = console_tune.save("builds", hana_key, "6", shown_value="5")
+            self.assertIsInstance(outcome.result, console_tune.Saved)
+            self.assertIsInstance(console_tune.save("builds", local_key, "4", shown_value="3").result,
+                                  console_tune.Refused)
+            self.assertIn(f"{local_key}.remote=2", configuration.read_text(encoding="utf-8"))
         self.assertIn("gpu_test_slots=7", legacy.read_text(encoding="utf-8"))
 
     def test_save_checks_the_shown_limit_with_the_journal_lock(self) -> None:

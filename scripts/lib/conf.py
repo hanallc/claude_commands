@@ -798,8 +798,9 @@ def host_override(file: str | Path, settings: dict[str, Setting], key: str) -> s
     candidates = [candidate for candidate in settings if candidate.startswith(prefix)]
     is_build_targets = file.name == "build_targets.conf" if isinstance(file, Path) else file == "build_targets"
     if is_build_targets and key == "lanes.natedev.hana":
-        # The GPU test lane has its own key.
-        candidates = [candidate for candidate in candidates if candidate != f"{prefix}gpu_tests"]
+        gpu_key = f"{prefix}gpu_tests"
+        candidates = [candidate for candidate in candidates
+                      if candidate != gpu_key and not candidate.startswith(f"{gpu_key}.")]
     if not candidates:
         return None
     if not full_model_color_key(file, key):

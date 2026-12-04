@@ -18,7 +18,7 @@ from typing import cast
 from unittest import mock
 from xml.etree import ElementTree
 
-from scripts.aws_target import hana_box, hana_placement
+from scripts.aws_target import gpu_size_trial, hana_box, hana_placement
 from scripts.build_queue import admission_protocol as wire, admission_records as records, limits_view, placement, queue_view
 from scripts.build_queue import snapshot_codec, test_memory_hover
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
@@ -83,7 +83,8 @@ class BuildLimitsTests(unittest.TestCase):
         guest = placement.PlacementDestination("mac", "mac-linux", "mac", claim_state.WHOLE_MAC)
         step = replace(base.view.waiting[0], route=target_config.PinnedTarget("mac-linux"),
             project="cargo-liner", reason=records.MachineChoiceWait(), placement_targets=("mac-linux", "claude-aws"))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), cloud_slots=8, hana=())
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None),
+                                       cloud_slots=target_config.CappedLane(8), hana=())
         for eligibility, expected in ((placement.TemporaryExclusion("busy"), True),
                                       (placement.FixedExclusion("not configured"), False)):
             with self.subTest(eligibility=eligibility):
@@ -107,7 +108,8 @@ class BuildLimitsTests(unittest.TestCase):
             placement_candidates=(placement.CandidateEligibility(destination, placement.AllowedHost()),))
         running = records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0, owner="liner")
         base = replace(base, explanation=replace(base.explanation, running=(running, running)))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), cloud_slots=8,
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None),
+            cloud_slots=target_config.CappedLane(8),
             hana=(), origins=limits_view.Origins(resolved={step.folder: "https://example.invalid/team/cargo-liner"}))
         shown = limits_view.build_limits(base, (), (), {}, {}, saved, UTC)
         row = next(row for row in shown.repositories if row.name == "cargo-liner")
@@ -130,7 +132,8 @@ class BuildLimitsTests(unittest.TestCase):
                         f"lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests={value}\n")
                     with mock.patch.object(claim_state, "read_claims", return_value=()):
                         routes = limits_view.aws_routes()
-                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None), 0,
+                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                        target_config.ClosedLane(),
                         routes, {}, limits_view.Origins())
                     shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
                     gpu = shown.aws_hana_gpu
@@ -153,14 +156,78 @@ class BuildLimitsTests(unittest.TestCase):
                     "proc_start": "start", "what": job, "since": "", "worktree": directory}
                 claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, root / f"{index}.json", record))
             for current, expected in ((claims, 2), (claims[:2], 0)):
-                with self.subTest(expected=expected), mock.patch.object(claim_state, "read_claims", return_value=current):
+                with (self.subTest(expected=expected), mock.patch.object(claim_state, "read_claims", return_value=current),
+                      mock.patch.object(process_start, "process_start", return_value=process_start.Started("start"))):
                     routes = limits_view.aws_routes()
-                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None), 0,
+                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                        target_config.ClosedLane(),
                         routes, {}, limits_view.Origins())
                     shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
                     assert shown.aws_hana_gpu is not None
                     self.assertEqual(shown.aws_hana_gpu.used, expected)
                     self.assertEqual(shown.aws.state, limits_view.PAGE_WORDS["in_use"])
+
+    def test_aws_gpu_lane_counts_claims_that_still_need_a_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            root = Path(directory)
+            _ = write_config_fixture(root / "cloud_gate.conf")
+            _ = write_config_fixture(root / "build_targets.conf",
+                "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n"
+                + "lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests=4\n")
+            owners: dict[int, process_start.ProcessStart] = {
+                1: process_start.Started("start"), 2: process_start.Gone(), 3: process_start.Gone(),
+                4: process_start.Gone(), 5: process_start.Unreadable("fixture read failed"),
+            }
+            claims: list[claim_state.HeldClaim] = []
+            for pid in owners:
+                claim_id = f"{pid:032x}"
+                record: claim_state.RemoteJobClaim = {"claim_id": claim_id, "episode": claim_id,
+                    "attempt": claim_id, "remote_host": "fixture-host", "submitting_session": "", "pid": pid,
+                    "proc_start": "start", "what": "Hana GPU test", "since": "", "worktree": directory,
+                    "cleanup_pending": pid in (3, 4, 5)}
+                path = root / f"{pid}.json"
+                path.touch()
+                claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, path, record))
+            with (mock.patch.object(claim_state, "read_claims", return_value=tuple(claims)),
+                  mock.patch.object(process_start, "process_start", side_effect=owners.__getitem__),
+                  mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed",
+                                    side_effect=[True, False, True, False]) as cleanup):
+                routes = limits_view.aws_routes()
+                self.assertTrue(all(claim.path.exists() for claim in claims))
+                paths = claim_state.StatePaths(root, "hana-gpu", platform="linux")
+                with claim_state.locked(paths.lock):
+                    kept = gpu_size_trial.live_gpu_claims(paths)
+            self.assertEqual(cleanup.call_args_list,
+                             [mock.call(f"{pid:032x}", holder_ended=True) for pid in (3, 4, 3, 4)])
+            self.assertEqual([claim.record["pid"] for claim in kept], [1, 4, 5])
+            assert isinstance(routes, limits_view.AwsRoutes)
+            assert isinstance(routes.gpu, limits_view.HanaGpuCapacity)
+            self.assertEqual(routes.gpu.claims, limits_view.HanaGpuClaims(len(kept), len(kept)))
+
+    def test_cloud_lane_limit_keeps_its_state_through_the_cache(self) -> None:
+        cases = (
+            ("on", "0", target_config.ClosedLane(), 0, ""),
+            ("on", "4", target_config.CappedLane(4), 4, ""),
+            ("on", "unlimited", target_config.UnlimitedLane(), None, limits_view.PAGE_WORDS["no_limit"]),
+            ("off", "4", limits_view.CloudGateDisabled(), 0, ""),
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            path = Path(directory) / "build_targets.conf"
+            reading = head_reading()
+            for enabled, value, expected, count, qualifier in cases:
+                with self.subTest(enabled=enabled, value=value):
+                    _ = write_config_fixture(path,
+                        f"enabled.claude-aws={enabled}\nlanes.claude-aws.claude_commands={value}\n")
+                    refresh = limits_view.LimitsRefresh(10, 10)
+                    result: Future[limits_view.SourceSample[limits_view.CloudGateLimit]] = Future()
+                    refresh.cloud_slots.refresh(result, limits_view.read_cloud_slots, 1, None)
+                    refresh.cloud_slots.pending = result
+                    with mock.patch.object(Thread, "start"):
+                        saved = refresh.current(reading, 1, 1)
+                    self.assertEqual(saved.cloud_slots, expected)
+                    shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+                    metric = next(metric for metric in shown.aws.shared if metric.label == "cloud")
+                    self.assertEqual((metric.limit, metric.qualifier), (count, qualifier))
 
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
@@ -676,7 +743,8 @@ class BuildLimitsTests(unittest.TestCase):
         cloud_names = {cloud[0].owner: "Cloud wait", cloud[1].owner: "Starting wait"}
 
         saved = limits_view.Background(history, limits_view.Metric("money", 2, 5, "USD", "estimate"),
-            cloud_slots=9, hana=(limits_view.HanaCapacity(hana, 1, limits_view.ReadingState.OMITTED),),
+            cloud_slots=target_config.CappedLane(9),
+            hana=(limits_view.HanaCapacity(hana, 1, limits_view.ReadingState.OMITTED),),
             aws_targets=frozenset({"fixture-aws"}), origins=replace(origins, mac_scopes={str(copied): "project"}))
 
         def show(current: wire.CloudQueueRead, background: limits_view.Background = saved) -> limits_view.BuildLimits:
@@ -1152,7 +1220,8 @@ class BuildLimitsTests(unittest.TestCase):
                          occupancy: Mapping[limits_view.HanaRoute, int | limits_view.ReadingState]
                          | limits_view.ReadingState, *,
                          current: wire.CloudQueueRead = cloud_queue) -> limits_view.BuildLimits:
-            saved = limits_view.background(frozenset[str](), shown.aws_money, 1, routes, occupancy, origins)
+            saved = limits_view.background(frozenset[str](), shown.aws_money, target_config.CappedLane(1),
+                                           routes, occupancy, origins)
             return limits_view.build_limits(current, (), (), {}, {}, saved, UTC)
 
         def hana_cell(limits: limits_view.BuildLimits) -> limits_view.Cell:
