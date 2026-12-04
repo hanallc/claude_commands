@@ -45,6 +45,7 @@ from scripts.review_links import answer_sources, change_browser, change_page, im
 from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
@@ -184,14 +185,16 @@ class ListPageTests(ListPageFixture):
             past, future, the_list.EtaDescription(text.strip()),
             the_list.EtaRange(past, future), the_list.EtaRange(past - timedelta(hours=1), past),
             the_list.EtaDescription("After build " + "0123456789abcdef" * 10),
-            datetime(2026, 11, 20, 8, 30, tzinfo=UTC), the_list.EtaStatus.PAUSED,
+            datetime(2026, 11, 20, 8, 30, tzinfo=UTC), future,
             datetime(2026, 12, 3, 8, 30, tzinfo=UTC),
-            date(2026, 11, 20), NOW.date(), NOW.date() - timedelta(days=1),
+            date(2026, 11, 20), NOW.date(), NOW.date() - timedelta(days=1), the_list.EtaStatus.NO_ETA_YET,
         ), start=1):
             item = self.add(f"ETA example {number}", number=number, next_check=future if number == 3 else past)
             _ = the_list.update(MORTY.id, item.id, {"eta": eta}, source="morty")
             if number == 8:
                 _ = the_list.park(MORTY.id, item.id, datetime(2026, 11, 20, 14, tzinfo=UTC), source="nate")
+            if number == 9:
+                _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({the_list.ItemMark.PAUSED})}, source="morty")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
 const failures=[];
@@ -213,7 +216,13 @@ check(checkLine(2).textContent==='Check overdue Nov 16 12:00 EST' && checkLine(2
 check(row(8).querySelector('[data-parked-note]').textContent==='Parked until Nov 20 09:00 EST',
  'The parked time uses the ETA date form.');
 check(!checkLine(8),'A date park omits the overdue check.');
-check(etaLine(9).textContent==='—','A stored ETA status shows a dash.');
+check(etaLine(9).textContent==='—','A Paused item shows a dash even with a dated ETA.');
+const pausedPills=[...row(9).querySelectorAll('[data-label="State"] .list-state')].filter(pill=>pill.getClientRects().length);
+check(pausedPills.map(pill=>pill.textContent).join(',')==='Paused','Paused is the only state pill.');
+const noEta=etaLine(14),noEtaRange=document.createRange();
+noEtaRange.selectNodeContents(noEta);
+check(noEta.textContent==='No ETA yet' && noEta.scrollWidth<=noEta.clientWidth &&
+ noEtaRange.getClientRects().length===1,'No ETA yet fits on one line.');
 check(etaLine(10).textContent==='Dec 3 03:30 EST','The cell omits the leading zero from the day.');
 check(etaLine(11).textContent==='Nov 20' && eta(11).title==='2026-11-20',
  'The cell shows the date without a time or zone.');
@@ -6832,6 +6841,23 @@ document.body.append(result);
         self.assertIn('<span class="list-eta-text">', cell(row(page, working.number), "ETA"))
         self.assertNotIn('>—</span>', cell(row(page, working.number), "ETA"))
         self.assertIn('<span class="list-eta-text">—</span>', cell(row(page, 2), "ETA"))
+        for eta, paused, expected in (
+            (the_list.EtaStatus.NOT_ASKED, False, "No ETA yet"),
+            (the_list.EtaStatus.PENDING, False, "No ETA yet"),
+            (the_list.EtaStatus.DELIVERED, False, "No ETA yet"),
+            (NOW + timedelta(days=1), True, "—"),
+        ):
+            with self.subTest(eta=eta, paused=paused):
+                marks = frozenset({the_list.ItemMark.PAUSED}) if paused else the_list.NO_ITEM_MARKS
+                item = the_list.update(MORTY.id, working.id, {"eta": eta, "marks": marks}, source="morty")
+                markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+                self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
+                band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
+                                               staff_names.StaffNames(staff.snapshot()))
+                self.assertIn(f'<small>ETA {expected}</small>', band)
+                if paused:
+                    self.assertIn('>Paused</span>', band)
+                    self.assertNotIn('>Working</span>', band)
         note = '<small class="list-state-note state-blocked" data-state-note="Blocked">Waits for items 1 and 2</small>'
         blocked_state = cell(row(page, 3), "State")
         self.assertIn('data-item-mark>Blocked</span>', blocked_state)
@@ -6986,8 +7012,9 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         items = self.fixture_items()
         _ = the_list.update(MORTY.id, items[0].id, {"related_to": (106,),
             "blocked_by": (the_list.ItemDependency(105, "The status page reaches main"),)}, source="morty")
-        markup = self.render_card_fixture(self.root / "reviews").decode()
-        body = without_role_colors(markup)
+        markup = self.render_card_fixture(self.root / "reviews")
+        assert_shared_switches(self, markup, has_switches=False)
+        body = without_role_colors(markup.decode())
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertEqual(body.count('<tbody data-list-item'), 5)
         for label in list_page.HEADERS:
@@ -8095,6 +8122,67 @@ window.fetch=(url,options)=>{
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             send.assert_called_once()
             self.assertEqual(send.call_args.args[2], message)
+
+    def test_studio_unpause_resets_the_eta_and_sends_one_producer_notice(self) -> None:
+        root = self.root / "reviews"
+        for unread in (True, False):
+            with self.subTest(unread=unread):
+                item = self.add("Resume the work")
+                paused = the_list.update(MORTY.id, item.id, {"eta": NOW + timedelta(days=1),
+                                         "marks": frozenset({the_list.ItemMark.PAUSED})}, source="morty")
+                if not unread:
+                    paused = the_list.mark_read(MORTY.id, item.id, source="nate")
+                self.assertEqual(isinstance(paused.unread_since, datetime), unread)
+                body = self.render_card_fixture(root, include_counts=False).decode()
+                self.assertIn('<button name="action" value="unpause">Unpause</button>', body)
+                request = urlencode(self.fields(paused, "unpause"))
+                with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+                    submission, state = list_page.save_action(root, request, include_detail=True,
+                                                              review_records={})
+                self.assertIsInstance(submission, review_actions.StudioNoticeDelivery)
+                assert state is not None
+                self.assertEqual(state.get("eta_short"), "No ETA yet")
+                self.assertEqual(state["item_state"], "Working")
+                self.assertEqual(state.get("item_marks"), "[]")
+                self.assertNotIn('value="unpause"', state.get("detail_html", ""))
+                self.assertEqual(list_page.submit(root, request), submission)
+                with patch.object(change_page, "send_with_retries", return_value=[]) as send:
+                    list_page.deliver(submission)
+                    list_page.deliver(list_page.submit(root, request))
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[1], (item.producer,))
+                saved = the_list.load(MORTY.id, item.id)
+                [notice] = the_list.feedback_requests(saved).values()
+                self.assertEqual(notice.state, "sent")
+                self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
+                self.assertEqual(saved.unread_since, paused.unread_since)
+                self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead)
+                                     for entry in saved.log[len(paused.log):]))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
+        item = self.add("Resume the work", number=1, marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
+        with (patch.object(change_page, "send_with_retries", return_value=[]) as send,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1), detail=await openRow(item);
+ const form=detail.querySelector('[data-feedback-form]');
+ form.elements.words.value='Check the new layout.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="unpause"]').click();
+ await until(()=>item.dataset.marks==='[]' && item.querySelector('.list-eta-text').textContent==='No ETA yet');
+ const band=document.querySelector('[data-top-band^="staff:"] .list-top-meta');
+ check(band.querySelector('.list-state').textContent==='Working','The top band shows the current state.');
+ check(band.querySelector('small').textContent==='ETA No ETA yet','The top band shows the current ETA.');
+""")
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], (item.producer,))
+        self.assertIn("Nate's words:\nCheck the new layout.", cast(str, send.call_args.args[2]))
+        saved = the_list.load(MORTY.id, item.id)
+        [notice] = the_list.feedback_requests(saved).values()
+        self.assertEqual((notice.form_words, notice.state), ("Check the new layout.", "sent"))
 
     def test_mark_read_notice_goes_to_its_saved_producer_after_a_producer_move(self) -> None:
         root = self.root / "reviews"
