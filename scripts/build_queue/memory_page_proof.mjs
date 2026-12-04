@@ -526,6 +526,31 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         assert.ok(row, `Missing ${key} at ${width} px.`);
         assert.equal(row.hover.split(reason).length - 1, 1, `${key} at ${width} px: ${row.hover}`);
       }
+      const missingLane = await evaluate(`(() => {
+        const sample = latest.waiters.find(row => row.key === 'gate-proof-aws-off');
+        const row = {...sample, runs_on:'natedev only', targets:['natedev'],
+          why:'1 of 1 claude_commands runs on natedev',
+          because:'mac-linux: busy · aws: The lane is missing. Set lanes.claude-aws.claude_commands in build_targets.conf.'};
+        const probe = document.createElement('div');
+        probe.style.position = 'absolute';
+        probe.innerHTML = tooltipHtml('wait:' + row.key, {...latest, waiters:[row]});
+        document.body.append(probe);
+        const field = label => {
+          const name = [...probe.querySelectorAll('dt')].find(node => node.textContent === label);
+          const value = name.nextElementSibling.textContent ? name.nextElementSibling
+            : name.nextElementSibling.nextElementSibling;
+          const style = getComputedStyle(value);
+          return [value.textContent, style.gridColumnStart, style.gridColumnEnd];
+        };
+        const result = ['Waits for', 'Because', 'Details'].map(field);
+        probe.remove();
+        return result;
+      })()`);
+      assert.deepEqual(missingLane, [
+        ['1 of 1 claude_commands runs on natedev', '1', '-1'],
+        ['mac-linux: busy · AWS: no lane set', '1', '-1'],
+        ['lanes.claude-aws.claude_commands in build_targets.conf', '1', '-1'],
+      ], `The missing AWS lane hover differs at ${width} px.`);
     }
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.includes('wait-note')),

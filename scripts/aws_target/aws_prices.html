@@ -433,7 +433,7 @@ function drawLaunchState() {
   if (section.hidden) return;
   if (state.kind === "off") {
     section.querySelector("p").replaceChildren(
-      element("strong", "Cloud gates are off"), " (check the switch and lane in build_targets.conf). Gates run on natedev.");
+      element("strong", "Cloud gates are off"), ` (${state.reason}). Gates run on natedev.`);
     return;
   }
   if (state.kind === "invalid") {

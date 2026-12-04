@@ -258,7 +258,9 @@ class AwsPageLaunchStateTests(PageCostFixture):
 
     def test_a_closed_gate_lane_shows_the_launch_alert_with_the_switch_on(self) -> None:
         self.configure_targets('enabled.claude-aws=on\nlanes.claude-aws.claude_commands=0')
-        self.assertEqual(self.published_launch_state()['kind'], 'off')
+        state = self.published_launch_state()
+        self.assertEqual(state['kind'], 'off')
+        self.assertEqual(state['reason'], 'lanes.claude-aws.claude_commands=0 in build_targets.conf')
 
     def test_publisher_settings_have_fixed_fixture_values(self) -> None:
         settings = conf.read(self.settings)
@@ -592,13 +594,22 @@ class AwsCombinedTableTests(PageCostFixture):
 """)
 
     def test_disabled_cloud_gates_replace_the_launch_status(self) -> None:
-        self.configure_targets('enabled.claude-aws=off')
-        self.run_browser_checks('', """
+        config = self.root / 'build_targets.conf'
+        for switch, lane, reason in (
+            ('off', '', 'enabled.claude-aws=off in build_targets.conf'),
+            ('on', '0', 'lanes.claude-aws.claude_commands=0 in build_targets.conf'),
+            ('on', '', 'no lane set for lanes.claude-aws.claude_commands in build_targets.conf'),
+        ):
+            with self.subTest(switch=switch, lane=lane):
+                self.configure_targets(f'enabled.claude-aws={switch}\nlanes.claude-aws.claude_commands=0')
+                if not lane:
+                    _ = config.write_text(re.sub(r'(?m)^lanes\.claude-aws\.claude_commands=.*\n', '', config.read_text()))
+                expected = json.dumps(f'Cloud gates are off ({reason}). Gates run on natedev.')
+                self.run_browser_checks('', """
     const block = document.getElementById("launch-state");
     check(block.dataset.kind === "off" && !block.hidden, "Disabled cloud gate state shows");
     check(getComputedStyle(block).borderInlineStartWidth === "3px", "The off alert has the red edge");
-    check(block.innerText === "Cloud gates are off (check the switch and lane in build_targets.conf). Gates run on natedev.",
-          "The disabled state explains where gates run");
+    check(block.innerText === """ + expected + """, "The notice gives the cause and says where gates run");
 """, blocked=True)
 
     def test_invalid_cloud_gate_switch_keeps_the_other_page_blocks(self) -> None:

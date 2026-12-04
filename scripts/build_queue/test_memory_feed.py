@@ -1640,6 +1640,18 @@ document.getElementById("result").textContent =
                 tips, _table = self.render_assignment_table(payload)
                 self.assertIn(because, "\n".join(tips["waiters"][0]))
 
+    def test_a_missing_aws_lane_keeps_its_setting_in_the_hover_details(self) -> None:
+        local, _, aws = gate_candidates(placement.AllowedHost())
+        missing = target_config.MissingLane("lanes.claude-aws.claude_commands")
+        for reason in (missing.reason(), f"/fixture/build_targets.conf: {missing.key}='<missing>': key is missing"):
+            with self.subTest(reason=reason):
+                excluded = replace(aws, eligibility=placement.FixedExclusion(reason))
+                page = self.placement_wait_page("/fixture/claude_commands", (local, excluded))
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                tips, _ = self.render_assignment_table(payload)
+                hover = "\n".join(tips["waiters"][0])
+                self.assertIn(f"AWS: no lane set\nDetails\n{missing.key} in build_targets.conf", hover)
+
     def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
         reason = "held by submitting-session hana run (cleanup)"
         candidate = placement.CandidateEligibility(

@@ -2222,19 +2222,31 @@ function stepTitle(row, value) {
   }
   return unit ? staffTitle(unit, value, ' · ' + step) : field(step, value, 'title');
 }
+function valueRows(label, value, valueParts) {
+  return value.length <= 30 ? [{...field(label, value), valueParts}]
+    : [field(label, ''), {...field('', value, 'long'), valueParts}];
+}
 function detailRows(label, value, parts) {
   const phrase = value?.trim().replace(/[.!?]+$/, '');
-  if (!phrase) return [];
-  const valueParts = phrase === value ? parts : undefined;
-  return phrase.length <= 30 ? [{...field(label, phrase), valueParts}]
-    : [field(label, ''), {...field('', phrase, 'long'), valueParts}];
+  return phrase ? valueRows(label, phrase, phrase === value ? parts : undefined) : [];
+}
+function routeReasonFields(row) {
+  const aws = row.because?.match(/(^| · )aws: (.+?)(?= · |$)/);
+  if (aws) {
+    const reason = aws[2];
+    const missing = reason.match(/^The lane is missing\. Set (lanes\.[\w-]+\.claude_commands) in build_targets\.conf\.?$/)
+      || reason.match(/build_targets\.conf: (lanes\.[\w-]+\.claude_commands)='<missing>': key is missing$/);
+    if (missing) return [...detailRows('Because', row.because.replace(aws[0], `${aws[1]}AWS: no lane set`)),
+      ...detailRows('Details', `${missing[1]} in build_targets.conf`)];
+  }
+  return detailRows('Because', row.because, row.because_parts);
 }
 function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : detailRows('Because', row.because, row.because_parts))];
+    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2286,7 +2298,7 @@ function stepTooltip(key, data, machineWaits = []) {
   const targetNames = row.runs_on || row.targets?.join(' or ');
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
-    ? detailRows('Because', row.because, row.because_parts) : [];
+    ? routeReasonFields(row) : [];
   const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits, machineKinds:row.target_machine_kinds,
     placesPending:data.machinePlacesPending && row.kind !== "cloud"}] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
@@ -2330,7 +2342,7 @@ function stepTooltip(key, data, machineWaits = []) {
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
       rows.push(...(candidateReasons.length ? candidateReasons
-        : [field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')]), ...routeFields(row));
+        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
       if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));

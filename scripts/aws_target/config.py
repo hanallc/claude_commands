@@ -33,6 +33,21 @@ class AwsSwitchUnusable:
 type AwsSwitch = AwsOn | AwsOff | AwsSwitchUnusable
 
 
+@dataclass(frozen=True)
+class CloudGateDisabled(AwsOff):
+    """A switch or a zero lane prevents new cloud gates."""
+    setting: str
+
+
+@dataclass(frozen=True)
+class CloudGateLaneMissing(AwsSwitchUnusable):
+    """The live registry has no lane for cloud gates."""
+    key: str
+
+
+type CloudGateSwitch = AwsOn | CloudGateDisabled | AwsSwitchUnusable
+
+
 def aws_switch(*targets: str) -> AwsSwitch:
     """Check the current switch of each named AWS target."""
     registry = conf.read("build_targets")
@@ -46,15 +61,26 @@ def aws_switch(*targets: str) -> AwsSwitch:
     return AwsSwitchUnusable('; '.join(unusable)) if unusable else AwsOff()
 
 
-def cloud_gate_launch_switch(registry: conf.ConfigRead | None = None, target: str = 'claude-aws') -> AwsSwitch:
+def cloud_gate_launch_switch(registry: conf.ConfigRead | None = None,
+                             target: str = 'claude-aws') -> CloudGateSwitch:
     """Check whether the switch and lane permit new cloud gates."""
     registry = conf.read('build_targets') if registry is None else registry
+    repository = 'claude_commands'
+    lane_key = target_config.lane_key(target, repository)
     try:
-        limit = target_config.enabled_lane_limit(registry, target, 'claude_commands', required=True)
-        if isinstance(limit, target_config.ClosedLane):
-            return AwsOff()
-        _ = lane_spot_limits(registry, f'{target}.claude_commands')
+        if not target_config.target_enabled(registry, target, missing=conf.UseConfiguredValue.CURRENT):
+            key = registry.effective_key(f'enabled.{target}')
+            return CloudGateDisabled(f'{key}=off')
     except conf.Unusable as error:
+        return AwsSwitchUnusable(str(error))
+    try:
+        limit = target_config.lane_limit(registry, target, repository, required=True)
+        if isinstance(limit, target_config.ClosedLane):
+            return CloudGateDisabled(f'{registry.effective_key(lane_key)}=0')
+        _ = lane_spot_limits(registry, f'{target}.{repository}')
+    except conf.Unusable as error:
+        if target_config.lane_key_is_missing(registry, lane_key):
+            return CloudGateLaneMissing(str(error), lane_key)
         return AwsSwitchUnusable(str(error))
     return AwsOn()
 
