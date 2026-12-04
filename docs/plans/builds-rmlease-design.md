@@ -335,7 +335,7 @@ Keep the legacy Mac group order on paths that start to take prefix holds in this
 
 The audit found seven gaps. Each is decided here. The showrunner can overrule any of them.
 
-1. The checkout sweep is in P2. Fence `sweep.py` and `finished_worktrees.py` with the same reservation as the output sweep. Test adoption between the final read and `git worktree remove`.
+1. The checkout sweep is in P2. Fence `sweep.py` and `finished_worktrees.py` with the same reservation as the output sweep. Test adoption between the final read and `git worktree remove`. The fence adds no automatic deletion (nate, Nov 19): found folders still go to the manual removal lists. The showrunner accepted decisions 1–7 on Dec 4.
 2. P2 changes each publisher at its caller, before the caller changes a checkout or link: Cargo repair, Verify restore, producer adoption and clone, director role changes, shutdown retirement and production wrap. A check only in `write_record` or `_staff_transaction` is too late.
 3. Every staff-published location protects its managed output: unit homes, producer worktrees and root-session launch folders. Publication and removal use the same rule. Reason: fail closed; a kept folder costs disk, a removed one costs work.
 4. A `set-worktree` across two hosts needs a verified reservation on both hosts. Without both, it refuses.
