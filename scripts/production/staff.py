@@ -2674,8 +2674,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         atomic_file.write_text_atomic(_file(), content)
     else:
         atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
-    studio_changed = any(document.get(key) != retained.get(key) for key in ("studio_role_order", "studio_announcement"))
-    _ = _copy_to_mac(retry_studio_order=studio_changed)
+    _ = _copy_to_mac()
 
 
 def sync_mac_staff_copy() -> bool:
@@ -2683,16 +2682,8 @@ def sync_mac_staff_copy() -> bool:
     return _copy_to_mac(detached=False)
 
 
-def retry_studio_staff_copy() -> None:
-    from scripts.lib.file_lock import exclusive
-
-    with exclusive(_default_file().with_name("mac-copy-retry.lock")):
-        while not _copy_to_mac(detached=False):
-            time.sleep(15)
-
-
-def _copy_to_mac(*, detached: bool = True, retry_studio_order: bool = False) -> bool:
-    """Send the latest default record under one lock, outside the writing process."""
+def _copy_to_mac(*, detached: bool = True) -> bool:
+    """Send the latest default record to the Mac under the copy lock."""
     import subprocess
     from scripts.agents import remote
 
@@ -2700,8 +2691,7 @@ def _copy_to_mac(*, detached: bool = True, retry_studio_order: bool = False) -> 
         if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
             return True
         if detached:
-            action = "retry_studio_staff_copy()" if retry_studio_order else "_copy_to_mac(detached=False)"
-            code = f"from scripts.production import staff; staff.{action}"
+            code = "from scripts.production import staff; staff._copy_to_mac(detached=False)"
             # A retained stderr pipe would make captured CLI callers wait for SSH.
             with _default_file().with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
                 _ = subprocess.Popen(

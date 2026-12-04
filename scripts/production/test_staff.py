@@ -872,14 +872,23 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(record.studio_announcement, notice)
         self.assertFalse(self.staff_file.with_name("studio-role-order.json").exists())
 
-    def test_studio_staff_copy_retries_after_a_failed_send(self) -> None:
-        self.staff_file.parent.mkdir(parents=True, exist_ok=True)
-        with (mock.patch.object(staff, "_default_file", return_value=self.staff_file),
-              mock.patch.object(staff, "_copy_to_mac", side_effect=[False, True]) as copy,
-              mock.patch.object(time, "sleep") as retry_delay):
-            staff.retry_studio_staff_copy()
-        self.assertEqual(copy.call_args_list, [mock.call(detached=False), mock.call(detached=False)])
-        retry_delay.assert_called_once()
+    def test_studio_staff_copy_stops_after_a_failed_send(self) -> None:
+        def run_detached_copy(arguments: list[str], **_options: object) -> None:
+            exec(arguments[-1], {})
+
+        order = staff.StudioRoleOrder("pause", "workers", "fixture-order", "2026-12-04T06:00:00+00:00")
+        failure = subprocess.CompletedProcess([], 255, "", "Mac unavailable")
+        success = subprocess.CompletedProcess([], 0, "", "")
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(staff, "_default_file", return_value=self.staff_file),
+              mock.patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE),
+              mock.patch.object(remote, "other_machine", return_value="mac"),
+              mock.patch.object(subprocess, "Popen", side_effect=run_detached_copy),
+              mock.patch.object(subprocess, "run", side_effect=[failure, success]) as copy,
+              mock.patch.object(time, "sleep")):
+            del os.environ["STAFF_FILE"]
+            staff.publish_studio_order(order)
+        copy.assert_called_once()
 
     def retirement_document(self, runner: staff.StaffRow, filename: str) -> staff.StaffRow:
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",

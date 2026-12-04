@@ -1012,7 +1012,9 @@ The staff copy holds a notice for each member with no known machine before eithe
 Those members can read the notice when they start on either machine.
 Codex reads the queue at startup. Claude reads the queue through its message checks.
 The Mac sends the order to the staff owner through the shared SSH command.
-The staff owner includes the current order in every staff copy it sends to the Mac.
+The staff owner starts one copy to the Mac after each staff write.
+The copy includes the current order.
+If the copy fails, the next staff write sends the current order.
 Mac workers read their local staff copy when they check for a studio pause.
 After rollout, set `CODEX_HOME` to each affected home.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
