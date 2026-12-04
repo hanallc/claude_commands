@@ -659,9 +659,15 @@ class RunningLaunch(TypedDict):
     elapsed_seconds: NotRequired[float]
 
 
+class TrialWaitDetail(TypedDict):
+    kind: Literal["text", "path"]
+    text: str
+
+
 class RunningTrialWait(TypedDict):
     text: str
-    details: str
+    hover_text: str
+    details: list[TrialWaitDetail]
 
 
 @dataclass(frozen=True)
@@ -1101,11 +1107,19 @@ class RunningAwsPrices:
             case GpuInputLockWait():
                 fields["trial_wait"] = {
                     "text": f"waits for {wait.holder_text}",
-                    "details": f"{wait.region} · {wait.key} · {wait.waiter_path} · {wait.holder_path}",
+                    "hover_text": wait.holder_text,
+                    "details": [
+                        {"kind": "text", "text": wait.region},
+                        {"kind": "text", "text": wait.key},
+                        {"kind": "path", "text": str(wait.waiter_path)},
+                        {"kind": "path", "text": str(wait.holder_path)},
+                    ],
                 }
             case GpuCapacityWait():
+                text = f"GPU capacity round {wait.round_number}: {wait.outcome}"
                 fields["trial_wait"] = {
-                    "text": f"GPU capacity round {wait.round_number}: {wait.outcome}", "details": str(wait.receipt),
+                    "text": text, "hover_text": text,
+                    "details": [{"kind": "path", "text": str(wait.receipt)}],
                 }
             case NoGpuTrialWait():
                 pass

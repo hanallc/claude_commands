@@ -2797,8 +2797,13 @@ document.getElementById("result").textContent =
                         value = row.get("trial_wait")
                         actual.append(value["text"] if value else "")
                         if text and value:
-                            self.assertIn(str(waiter), value["details"])
-                            self.assertIn(str(holder), value["details"])
+                            self.assertEqual(value["hover_text"], text.removeprefix("waits for "))
+                            self.assertEqual(value["details"], [
+                                {"kind": "text", "text": region},
+                                {"kind": "text", "text": key},
+                                {"kind": "path", "text": str(waiter)},
+                                {"kind": "path", "text": str(holder)},
+                            ])
                     self.assertEqual(actual, list(states))
 
     def test_running_gpu_trial_names_the_latest_capacity_round_until_launch(self) -> None:
@@ -2841,7 +2846,8 @@ document.getElementById("result").textContent =
                 value = row.get("trial_wait")
                 actual.append(value["text"] if value else "")
                 if value:
-                    self.assertIn(str(latest), value["details"])
+                    self.assertEqual(value["hover_text"], text)
+                    self.assertEqual(value["details"], [{"kind": "path", "text": str(latest)}])
         self.assertEqual(actual, [text, "", text, "", "", "", "", ""])
 
     def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
