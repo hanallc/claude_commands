@@ -481,9 +481,11 @@ if(frame?.getAttribute('src')!==expected)
  failures.push('The Studio frame opens at the expected place.');
 void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 </script>"""
+        card_place = "/console/studio/card?body=page-owner%2FC1"
         cases = (
             ("/console/list.html" + list_suffix, studio_place, studio_home + list_suffix),
             ("", studio_place, studio_place),
+            ("", card_place, card_place),
             ("/console/review.html#item=C1", studio_place, studio_place),
             ("/console/review.html", "https://elsewhere.invalid/console/studio.html", studio_home),
         )
@@ -494,6 +496,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 page = source.replace(b"</body>", script + b"</body>")
                 self.assertEqual(window_probe_results({
                     "/console/": page, studio_home: b"<title>Studio fixture</title>",
+                    "/console/studio/card": b"<title>Studio card fixture</title>",
                 }, "/console/?" + query, "firefox"), [[]])
 
         with self.subTest(open_studio=True):

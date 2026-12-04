@@ -2130,8 +2130,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
-        waiting = ('<span class="review-waiting-why">' + html.escape(item.waiting_why) + '</span>'
-                   if state is ReviewState.WAITING and item.waiting_why else '')
+        waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
                 + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
@@ -2657,7 +2656,16 @@ color:var(--ink);border:1px solid var(--line);border-radius:8px;resize:vertical}
 background:var(--card);color:var(--ink)}.review-actions .primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
 '''
 
-STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + '''
+WAITING_REASON_START = '<span class="review-waiting-why">Waiting reason: '
+WAITING_REASON_END = '</span>'
+WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}'
+
+
+def waiting_reason_html(reason: str) -> str:
+    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+
+
+STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + WAITING_REASON_STYLE + '''
 main:has(>[data-review]){max-width:1124px}
 [data-review]{display:flex;flex-wrap:wrap;align-items:center}
 [data-review]>:is(.page-title,.page-heading,.review-queue){flex:0 0 100%;min-width:0}
@@ -2665,7 +2673,6 @@ main:has(>[data-review]){max-width:1124px}
 [data-review]>.page-top>.page-status{margin:0;min-width:0}
 [data-review]>.page-top>.record-filter-words{margin:0}
 .review-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}
 [data-review] .record-filter-row{margin-bottom:12px}
 [data-review] .list-filters:has(>[data-clear-linked-reviews][hidden]){display:none}
 [data-review] .record-filter-row>div{gap:8px}
@@ -2919,7 +2926,8 @@ function updateHandoffAges(root=document){
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
- ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
+ ? ''' + json.dumps(WAITING_REASON_START) + r'''+escapeText(entry.waitingWhy)
+  +''' + json.dumps(WAITING_REASON_END) + r''' : '';
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
  Object.assign(node.dataset,{listItem:'',key:entry.key,cardId:entry.id,number:entry.id.toLowerCase(),title:entry.title.toLowerCase(),

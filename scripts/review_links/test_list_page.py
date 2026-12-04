@@ -4933,20 +4933,26 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
  check(detail.querySelector('[data-list-review-links] .review-waiting-why')?.textContent===
-  'The owner must check the log.','Studio shows the saved Waiting reason.');
+  'Waiting reason: The owner must check the log.','Studio labels the saved Waiting reason.');
  const evidence=[...detail.querySelectorAll('.item-links a')];
  check(evidence.length===4,'The item shows four Evidence links.');
  const note=evidence[0].closest('li');
  check(note.querySelector('.item-link-field').textContent==='Note',
   'The older Note supplies the link shared with Evidence.');
  const saved=note.querySelector('.item-link-address').textContent;
+ const reviewPlace=link=>{
+  const address=new URL(link.href);
+  if(address.pathname!=='/console/' || address.searchParams.get('page')!=='studio') return null;
+  const place=address.searchParams.get('at.studio');
+  return place && new URL(place,address);
+ };
  const log=[...detail.querySelectorAll('.list-log a.item-url')].filter(link=>link.textContent===saved);
  check(log.length===2 && log.every(link=>link.href===evidence[0].href &&
-  new URL(link.href).pathname==='/console/studio/card' && link.target==='_blank'),
+  reviewPlace(link)?.pathname==='/console/studio/card' && link.target==='_blank'),
   'The Note and Evidence links in the Log open the Studio card in a new tab.');
  for(const [index,link] of evidence.slice(0,2).entries()){
-  const address=new URL(link.href);
-  check(address.pathname==='/console/studio/card' && address.searchParams.get('body')===KEY,
+  const address=reviewPlace(link);
+  check(address?.pathname==='/console/studio/card' && address.searchParams.get('body')===KEY,
    'Evidence row '+index+' has a Studio href for a new tab.');
   const card=await open(link);
   check(card.querySelector('.review-box')?.dataset.key===KEY,'Evidence opens the linked review card.');

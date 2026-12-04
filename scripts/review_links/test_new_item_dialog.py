@@ -1847,7 +1847,10 @@ const type = text => {
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
    const link = undoToast.querySelector('a');
-   check(saved.list_url ? link?.getAttribute('href') === saved.list_url && link.target === '_top' &&
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
           link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');

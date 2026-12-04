@@ -12,7 +12,7 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.production import staff
@@ -31,7 +31,7 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 # The console script's placeKey uses the same prefix for the place it keeps for each page.
-PLACE_PREFIX = "at."
+PLACE_PREFIX = new_item_dialog.CONSOLE_PLACE_PREFIX
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -117,7 +117,12 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
 
 def place_query(identity: str, place: str) -> str:
     """Return the console query that opens a page at a place in it, such as one image."""
-    return "?" + urlencode({"page": identity, PLACE_PREFIX + identity: place})
+    return new_item_dialog.console_place_query(identity, place)
+
+
+def place_url(identity: str, place: str) -> str:
+    """Open a place inside the console."""
+    return new_item_dialog.console_place_url(identity, place)
 
 
 def read_rebuilds() -> AvailablePage | UnavailablePage:
@@ -496,6 +501,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
     content = content.replace('<script>', '<script>'+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
@@ -902,10 +908,14 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (!base || !stored?.trim()) return;
     try {
       const target = new URL(stored, location.href);
-      // A recorded place stays on the page's own path, so a link cannot frame another page.
+      // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
         return path + target.search + target.hash;
+      }
+      if (target.origin === location.origin && entry.dataset.page === 'studio' &&
+          target.pathname === __STUDIO_CARD_PATH__) {
+        return target.pathname + target.search;
       }
     } catch (_) {}
   }
@@ -1124,10 +1134,17 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     event.preventDefault();
     openConsolePlace(entry, url);
   }
+  document.addEventListener('click', openFrameLink);
   collapse(collapsed);
   pages.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault(); select(entry.dataset.page, true);
+    event.preventDefault();
+    const current = new URL(location.href);
+    const place = current.searchParams.get(placeKey(entry.dataset.page));
+    if (entry === studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
+      current.searchParams.set(placeKey('studio'), entry.dataset.url);
+      openConsolePlace(entry, current);
+    } else select(entry.dataset.page, true);
   }));
   toggle.addEventListener('click', () => collapse(!collapsed, true));
   mobileToggle.addEventListener('click', () => {

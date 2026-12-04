@@ -14,7 +14,7 @@ from datetime import UTC, datetime, tzinfo
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
@@ -772,11 +772,16 @@ def submission_report_row(saved: review_submissions.SavedSubmission) -> the_list
     raise OSError(f"Cannot read the List filing for {saved.id}.")
 
 
-STUDIO_CARD_PATH = '/console/studio/card'
+STUDIO_CARD_PATH = new_item_dialog.STUDIO_CARD_PATH
 
 
 def studio_card_url(key: str) -> str:
     return STUDIO_CARD_PATH + '?' + urlencode({'body': key})
+
+
+def studio_card_place(key: str) -> str:
+    """Open the native card inside Studio."""
+    return new_item_dialog.console_place_url("studio", studio_card_url(key))
 
 
 def submission_list_receipt(saved: review_submissions.SavedSubmission,
@@ -876,7 +881,7 @@ SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: the_list.ItemType.BUG,
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
                              reservation: Path) -> investigation.ListDestination:
     key = review_items.submission_review_key(saved)
-    evidence = studio_card_url(key)
+    evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
     title = review_submissions.submission_title(words)
@@ -1048,7 +1053,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             evidence = ""
             if evidence_page:
                 key = review_items.submission_review_key(saved)
-                evidence = "\n\nEvidence in Review\n" + evidence_page + '#' + urlencode({'item': key})
+                evidence = "\n\nEvidence in Studio\n" + urljoin(evidence_page, studio_card_place(key))
             notice = saved.details.notice
             label = saved.kind.value
             source = " from Review"

@@ -3144,7 +3144,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                       or (main_request is not None and main_request.page_state is not None)
                                       or isinstance(details.evidence, new_item_dialog.PageDataEvidence)
                                       or isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent))
-                evidence_page = site + review_page.PAGE_PATH if has_saved_evidence else ""
+                evidence_page = site if has_saved_evidence else ""
                 status = server.delivery_status
                 with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
                     try:
@@ -3556,7 +3556,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if isinstance(key, list_page.ListActionRequest):
                 page, card = studio_page.PAGE_PATH, f"{key.keeper}/{key.identity}"
             else:
-                page, card = review_page.PAGE_PATH, server.review_cache.failure_card_label(key)
+                source = urlsplit(self.path).path
+                if source in (review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH):
+                    try:
+                        source = urlsplit(self.headers.get("Referer", "")).path
+                    except ValueError:
+                        source = ""
+                page = (studio_page.PAGE_PATH if source in (studio_page.PAGE_PATH, list_page.STUDIO_CARD_PATH)
+                        else review_page.PAGE_PATH)
+                card = server.review_cache.failure_card_label(key)
             failure = review_submissions.ReviewSaveFailure(page, card, reason, words, attempt)
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()

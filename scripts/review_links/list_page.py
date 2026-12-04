@@ -66,7 +66,7 @@ SORTED_HEADERS = HEADERS[:-1]
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
-RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?)[^\s<>]+)[ \t]*$")
+RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
 
 
 class ItemUrlMatch(NamedTuple):
@@ -133,7 +133,8 @@ def studio_review_href(match: ItemUrlMatch) -> str:
         if route.netloc and (route.scheme, route.netloc) != (saved.scheme, saved.netloc):
             return match.text
         if route.path == STUDIO_CARD_PATH:
-            return saved._replace(path=route.path, query=route.query, fragment=route.fragment).geturl()
+            card = urlsplit(console.place_url("studio", route.path + "?" + route.query))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
     if route.path.removesuffix(".html") != "/console/review":
         return match.text
     query = parse_qs(route.query)
@@ -142,7 +143,7 @@ def studio_review_href(match: ItemUrlMatch) -> str:
            or fragment.get("jump") or fragment.get("item"))
     if not key or len(key) != 1:
         return match.text
-    card = urlsplit(review_actions.studio_card_url(key[0]))
+    card = urlsplit(review_actions.studio_card_place(key[0]))
     return saved._replace(path=card.path, query=card.query, fragment="").geturl()
 
 
@@ -2490,7 +2491,7 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
         reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
                                 if (review := reviews.get(key)) is not None
                                 and review.state is review_items.ReviewState.WAITING and review.waiting_why)
-        links += ''.join('<p class="review-waiting-why">' + html.escape(reason) + '</p>' for reason in reasons)
+        links += ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
         links += _report_review_details(item, reviews, change_keys=change_keys)
     return '<div data-list-review-links>' + links + '</div>'
 
@@ -4088,7 +4089,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
 
 def count_link(page: str, place: str, text: str) -> str:
     """Open the count's page through the console navigation."""
-    path = f"/{change_page.CONSOLE_FOLDER}/" + console.place_query(page, place)
+    path = console.place_url(page, place)
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
@@ -4815,7 +4816,8 @@ line-height:1.5;resize:vertical;background:var(--card);color:var(--ink);border:1
 DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:#3fb950;--done-bg:rgb(63 185 80 / 0.12)",
                                     "--done:#b9f8cf;--done-bg:transparent")
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + TAG_STYLE + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE
+         + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -9436,9 +9438,10 @@ function studioReviewCard(link,row){
  if((!marked && !row.dataset.listReviewKeys) || !URL.canParse(link.href)) return;
  let url=new URL(link.href);
  if(url.origin!==location.origin) return;
- if(!marked && url.searchParams.get('page')==='review' &&
+ const page=url.searchParams.get('page');
+ if(!marked && (page==='review' || page==='studio') &&
     /^\/console(?:\/(?:console\.html|index\.html)?)?$/.test(url.pathname)){
-  const place=url.searchParams.get('at.review');
+  const place=url.searchParams.get('at.'+page);
   if(!place || !URL.canParse(place,url)) return;
   url=new URL(place,url);
  }

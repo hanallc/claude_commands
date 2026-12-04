@@ -903,8 +903,12 @@ class ReviewLinksServerTests(unittest.TestCase):
                              (row.number, unit.name, producer.name))
 
             with self.subTest("New evidence"):
-                self.assertEqual(row.evidence, review_actions.studio_card_url(str(saved["key"])))
-                self.assertIn(b'href="' + row.evidence.encode() + b'"', self.studio_detail(keeper.id, row).body)
+                target = urlsplit(row.evidence)
+                self.assertEqual(target.path, "/console/")
+                self.assertEqual(parse_qs(target.query), {
+                    "page": ["studio"], "at.studio": ["/console/studio/card?" + urlencode({"body": saved["key"]})],
+                })
+                self.assertIn(b'href="' + html.escape(row.evidence, quote=True).encode() + b'"', self.studio_detail(keeper.id, row).body)
             with self.subTest("Native Waiting reason"):
                 output = StringIO()
                 with redirect_stdout(output):
@@ -915,7 +919,9 @@ class ReviewLinksServerTests(unittest.TestCase):
                 self.assertEqual(output.getvalue(), "")
                 detail = self.studio_detail(keeper.id, row)
                 self.assertEqual(detail.status, 200)
-                self.assertIn(b'class="review-waiting-why">The owner checks the new build.</p>', detail.body)
+                self.assertIn(b'class="review-waiting-why">Waiting reason: The owner checks the new build.</span>', detail.body)
+                studio = self.request(studio_page.PAGE_PATH)
+                self.assertRegex(studio.body, rb'\.review-waiting-why\{[^}]*color:var\(--ink-3\);font-size:\.85em')
 
             _ = the_list.update(keeper.id, row.id, {"owner": owner.id, "producer": keeper.id}, source="morty")
             retry = self.new_item_http(body, finished=True)
@@ -931,7 +937,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 _ = path.write_text(path.read_text().replace("## Log\n\n",
                     f"## Log\n\n- 2020-01-01 12:00:00+00:00 {legacy} — morty\n", 1))
                 detail = self.studio_detail(keeper.id, row).body
-                href = b'https://example.invalid' + row.evidence.encode()
+                href = html.escape("https://example.invalid" + row.evidence, quote=True).encode()
                 links = detail.split(b'<section class="item-links">', 1)[1].split(b"</section>", 1)[0]
                 self.assertIn(b'href="' + href + b'" target="_blank" rel="noopener">Review item</a>'
                               + b'<span class="item-link-field">Note</span>', links)
@@ -4818,7 +4824,7 @@ addEventListener('DOMContentLoaded', async () => {
         image = base64.b64decode(PNG)
         report_folder = case.root / "page-states"
         with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
-              patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff"),
+              patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff") as send,
               patch.object(review_submissions, "this_machine", return_value="natedev"),
               patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "page_screenshot", return_value=image) as capture):
@@ -4840,6 +4846,17 @@ addEventListener('DOMContentLoaded', async () => {
                     response = self.new_item_http(json.dumps(fields).encode(), finished=True)
                     self.assertEqual(response.status, 200, response.body)
                     saved = cast(dict[str, str], json.loads(response.body))
+                    with self.subTest("The report delivery opens its List item in the console"):
+                        message = cast(str, send.call_args.args[2])
+                        self.assertIn("Evidence on the List", message)
+                        target = urlsplit(next(line for line in message.splitlines() if line.startswith("http://")))
+                        self.assertEqual(target.path, "/console/")
+                        query = parse_qs(target.query)
+                        self.assertEqual(query["page"], ["studio"])
+                        studio_place = urlsplit(query["at.studio"][0])
+                        self.assertEqual(studio_place.path, studio_page.PAGE_PATH)
+                        self.assertEqual(parse_qs(studio_place.fragment),
+                                         parse_qs(urlsplit(saved["list_url"]).fragment))
                     item = cache.get().records[saved["key"]]
                     origin = review_items.submission_origin(item)
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
@@ -5598,18 +5615,13 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  const key=__ITEM__;
  const open=()=>{
-  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-  return row && recordIsOpen(row) && !row.hidden && recordDetails(row).querySelector('.list-panel');
+  const studio=document.querySelector('iframe[data-console-page="studio"]')?.contentWindow || window;
+  const row=studio.document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  return row && studio.recordIsOpen?.(row) && !row.hidden && studio.recordDetails(row).querySelector('.list-panel');
  };
- if (!open()) await new Promise((resolve,reject)=>{
-  const observer=new MutationObserver(()=>{
-   if(open()){observer.disconnect();clearTimeout(timeout);resolve();}
-  });
-  const timeout=setTimeout(()=>{
-   observer.disconnect();reject(new Error('The receipt did not open '+key));
-  },5000);
-  observer.observe(document.body,{subtree:true,childList:true,attributes:true});
- });
+ for (let count=0; count<300 && !open(); count++)
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ if (!open()) throw new Error('The receipt did not open '+key);
 })();
 """.replace("__ITEM__", json.dumps(key))}, browser.session)
         self.assertNotIn("exceptionDetails", result, result)
@@ -6403,6 +6415,17 @@ addEventListener('DOMContentLoaded', async () => {
                     response = self.new_item_http(json.dumps({**fields, "capture_key": second}).encode(), finished=True)
                     self.assertEqual(response.status, 200, response.body)
                     key = cast(dict[str, str], json.loads(response.body))["key"]
+                    if kind is new_item_dialog.SubmissionKind.QUESTION:
+                        with self.subTest("The Question delivery opens its saved Studio card"):
+                            message = cast(str, send.call_args.args[2])
+                            heading, separator, evidence = message.partition("\n\nEvidence in Studio\n")
+                            self.assertTrue(heading and separator)
+                            target = urlsplit(evidence.splitlines()[0])
+                            self.assertEqual(target.path, "/console/")
+                            self.assertEqual(parse_qs(target.query), {
+                                "page": ["studio"],
+                                "at.studio": ["/console/studio/card?" + urlencode({"body": key})],
+                            })
                     origin = review_items.submission_origin(cache.get().records[key])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     self.assertEqual(origin.images, (review_submissions.PAGE_SCREENSHOT,))
@@ -6878,7 +6901,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        _ = self.review_fixture()
+        _ = self.review_fixture(changes=1)
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
@@ -6887,11 +6910,34 @@ addEventListener('DOMContentLoaded', async () => {
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
-            browser.navigate(f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}")
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
 (async () => {
- document.querySelector('[data-owner-new]').click();
- const dialog = document.querySelector('#review-new-item');
+ const until = async (test, message) => {
+  for (let count = 0; count < 300; count++) {
+   const value = test();
+   if (value) return value;
+   await new Promise(resolve => requestAnimationFrame(resolve));
+  }
+  throw new Error(message);
+ };
+ const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
+ const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
+  '[data-key="page-owner/C1"] .list-toggle'), 'The console did not load the Review card.');
+ reviewToggle.click();
+ const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
+                           'The Review card did not show its draft field.');
+ draft.value = 'Keep this unsent Review draft.';
+ draft.dispatchEvent(new InputEvent('input', {bubbles:true}));
+ const reviewDocument = draft.ownerDocument;
+ const nav = document.querySelector('[data-page="studio"]');
+ nav.click();
+ const dialog = await until(() => {
+  const doc = frame('studio')?.contentDocument;
+  return doc?.defaultView?.reviewNewItem && doc.querySelector('#review-new-item');
+ }, 'The console did not load the Studio dialog.');
+ const studio = dialog.ownerDocument.querySelector('[data-owner-new]');
+ studio.click();
  const recipients = dialog.querySelector('[data-recipients]');
  const producer = () => [...recipients.querySelectorAll('input')].find(input => input.value === __PRODUCER__);
  if (!producer()) await new Promise(resolve => {
@@ -6919,9 +6965,34 @@ addEventListener('DOMContentLoaded', async () => {
  const confirmation = dialog.querySelector('[data-saved-confirmation]');
  if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
   throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
- const link = new URL(confirmation.querySelector('a').href);
- if (link.pathname !== '/console/studio.html' || new URLSearchParams(link.hash.slice(1)).get('item') !== __ITEM__)
-  throw new Error('The receipt must open the saved Studio item.');
+ const receipt = confirmation.querySelector('a');
+ const link = new URL(receipt.href);
+ const place = new URL(link.searchParams.get('at.studio'), link);
+ for (const host of [studio.ownerDocument, document]) {
+  // The confirmation lives in the frame. Shared receipt toasts live in the console.
+  const anchor = host === document ? host.body.appendChild(receipt.cloneNode(true)) : receipt;
+  let leavesConsole = false;
+  host.addEventListener('click', event => {
+   if (!event.defaultPrevented) { leavesConsole = true; event.preventDefault(); }
+  }, {once:true});
+  anchor.click();
+  if (anchor !== receipt) anchor.remove();
+  if (leavesConsole || !nav.isConnected || location.pathname !== '/console/')
+   throw new Error('The receipt leaves the console.');
+  if (place.pathname !== '/console/studio.html' ||
+      new URLSearchParams(place.hash.slice(1)).get('item') !== __ITEM__)
+   throw new Error('The receipt must open the saved Studio item.');
+  await until(() => {
+   const doc = frame('studio').contentDocument;
+   const row = doc?.querySelector('[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]');
+   return row && !row.hidden && row.querySelector('.list-toggle[aria-expanded="true"]') &&
+    row.querySelector('[data-detail]:not([hidden]) .list-panel');
+  }, 'The Studio frame did not show the saved item.');
+  if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
+      draft.value !== 'Keep this unsent Review draft.')
+   throw new Error('The receipt lost the Review draft.');
+  if (host === studio.ownerDocument) document.querySelector('[data-page="review"]').click();
+ }
  return link.pathname + link.search + link.hash;
 })();
 """.replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1"))}, browser.session)
@@ -10773,35 +10844,55 @@ addEventListener('DOMContentLoaded', async () => {
     def test_a_refused_review_save_files_a_bug_for_morty(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
         _ = the_list.add(morty.id, 'An unrelated item', owner=morty.id, source='nate', changes={}, number=555)
-        key = 'page-owner/C1'
-        words = 'Keep the title.\nMove the button.'
-        form = case.card_body(cache.get(), key, 'works', words)
-        attempt, reason = secrets.token_hex(16), review_page.REVIEW_REVISION_CHANGED
-        status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=stale', form),
-                                 headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-        self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
-        bug, = investigation.records(morty.id)
-        status, result = self.review_save_report(form, attempt, reason)
-        self.assertEqual(status, 200)
-        self.assertEqual((bug.kind, bug.owner, bug.state),
-                         (investigation.InvestigationKind.BUG, morty.id, investigation.InvestigationState.OPEN))
-        link = cast(serve.FiledReviewSaveBug, result['bug'])
-        target = urlsplit(link['href'])
-        self.assertEqual((link['label'], target.path), ('Bug 556', studio_page.PAGE_PATH))
-        list_key = f'{morty.id}/L556'
-        self.assertEqual(parse_qs(target.fragment), {'item': [list_key], 'key': [list_key]})
-        self.assertNotEqual(bug.id, 'I556')
-        item = the_list.load(morty.id, 'L556')
-        self.assertEqual((item.title, item.owner, item.producer, item.reviews),
-                         (bug.title, morty.id, morty.id, (review_items.investigation_record_key(bug),)))
-        self.assertEqual(item.latest_status, bug.question)
-        listing = self.request(target.path)
-        self.assertEqual(listing.status, 200)
-        self.assertIn(b'aria-label="Show item 556"', listing.body)
-        self.assertIn(f'Page: {review_page.PAGE_PATH}\n', bug.question)
-        self.assertIn(f'Card: {key} · Numbered moves\n', bug.question)
-        self.assertIn(f'Refusal: "{result["reason"]}"\n', bug.question)
-        self.assertTrue(bug.question.endswith(words))
+        cases = (
+            (review_page.PAGE_PATH, review_page.PAGE_PATH, 556),
+            (list_page.STUDIO_CARD_PATH, studio_page.PAGE_PATH, 557),
+        )
+        for path, page, number in cases:
+            with self.subTest(path=path):
+                before = {bug.id for bug in investigation.records(morty.id)}
+                key = 'page-owner/C1'
+                words = 'Keep the title.\nMove the button.'
+                form = case.card_body(cache.get(), key, 'works', words)
+                attempt, reason = secrets.token_hex(16), review_page.REVIEW_REVISION_CHANGED
+                status, body = self.post(path, re.sub(r'revision=[^&]+', 'revision=stale', form),
+                                         headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
+                bug, = (bug for bug in investigation.records(morty.id) if bug.id not in before)
+                fields = review_page.review_fields(form)
+                report = urlencode({**{field: fields[field][0] for field in ('row', 'token', 'feedback')},
+                                    'reason': reason, 'failure_attempt': attempt})
+                origin = f'http://127.0.0.1:{self.port}'
+                status, report_body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=origin,
+                                                headers={'Referer': origin + page})
+                result = cast(dict[str, object], json.loads(report_body))
+                self.assertEqual(status, 200)
+                self.assertEqual((bug.kind, bug.owner, bug.state),
+                                 (investigation.InvestigationKind.BUG, morty.id, investigation.InvestigationState.OPEN))
+                link = cast(serve.FiledReviewSaveBug, result['bug'])
+                target = urlsplit(link['href'])
+                self.assertEqual((link['label'], target.path), (f'Bug {number}', studio_page.PAGE_PATH))
+                list_key = f'{morty.id}/L{number}'
+                self.assertEqual(parse_qs(target.fragment), {'item': [list_key], 'key': [list_key]})
+                self.assertNotEqual(bug.id, 'I556')
+                item = the_list.load(morty.id, f'L{number}')
+                self.assertEqual((item.title, item.owner, item.producer, item.reviews),
+                                 (bug.title, morty.id, morty.id, (review_items.investigation_record_key(bug),)))
+                self.assertEqual(item.latest_status, bug.question)
+                listing = self.request(target.path)
+                self.assertEqual(listing.status, 200)
+                self.assertIn(f'aria-label="Show item {number}"'.encode(), listing.body)
+                self.assertIn(f'Page: {page}\n', bug.question)
+                self.assertIn(f'Card: {key} · Numbered moves\n', bug.question)
+                self.assertIn(f'Refusal: "{result["reason"]}"\n', bug.question)
+                self.assertTrue(bug.question.endswith(words))
+                with self.subTest("The filed Bug links to its Studio card"):
+                    evidence = urlsplit(item.evidence)
+                    self.assertEqual(evidence.path, "/console/")
+                    self.assertEqual(parse_qs(evidence.query), {
+                        "page": ["studio"],
+                        "at.studio": ["/console/studio/card?" + urlencode({"body": item.reviews[0]})],
+                    })
 
     def test_review_save_report_completes_the_list_row_after_a_failed_write(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()

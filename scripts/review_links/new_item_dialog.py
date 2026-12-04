@@ -14,6 +14,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import Literal, cast
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from scripts.lib import conf
@@ -1119,6 +1120,16 @@ KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
 
 NEW_ITEM_PATH = '/console/review/new-item'
 STUDIO_NEW_ITEM_PATH = '/console/studio/new-item'
+STUDIO_CARD_PATH = '/console/studio/card'
+CONSOLE_PLACE_PREFIX = 'at.'
+
+
+def console_place_query(identity: str, place: str) -> str:
+    return "?" + urlencode({"page": identity, CONSOLE_PLACE_PREFIX + identity: place})
+
+
+def console_place_url(identity: str, place: str) -> str:
+    return "/console/" + console_place_query(identity, place)
 
 
 def render() -> str:
@@ -1233,7 +1244,8 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
     script = (SCRIPT.replace("__LIMITS__", limits).replace("__NEW_ITEM_ENDPOINT__", json.dumps(endpoint))
-              .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint)))
+              .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint))
+              .replace("__STUDIO_PLACE__", json.dumps(console_place_url("studio", ""))))
     return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
             f'<script>{page_frame.HELD_SEND_SCRIPT}{script}</script>')
 
@@ -2023,7 +2035,8 @@ function bindDraft(dialog, fresh = false) {
 
  function studioReceiptUrl(item) {
   return typeof item?.list_url === 'string' &&
-   item.list_url.startsWith(''' + json.dumps(page_frame.STUDIO_PAGE_PATH + "#") + r''') ? item.list_url : '';
+   item.list_url.startsWith(''' + json.dumps(page_frame.STUDIO_PAGE_PATH + "#") + r''')
+   ? __STUDIO_PLACE__ + encodeURIComponent(item.list_url) : '';
  }
 
  function listFilingReceipt(item) {
