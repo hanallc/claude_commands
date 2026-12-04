@@ -1431,6 +1431,8 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields)
     tokens: NotRequired[int]
     age: NotRequired[str]
     between_steps: NotRequired[bool]
+    next_step: NotRequired[int]
+    step_count: NotRequired[int]
     showrunner: str
     unit: str
     progress: RowProgress | TokenWaitProgress | NoProgress
@@ -4463,6 +4465,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     step_rows: dict[str, RunRow] = {}
     for hold in captured.runs:
         preparation_target = ""
+        plan: admission_records.StepPlan | admission_records.NoStepPlan = admission_records.NoStepPlan()
         running = by_owner.get(hold.memory.owner)
         if running is None:
             step = None
@@ -4472,6 +4475,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if slot is None or isinstance(slot.identity, admission_records.HoldPredatesStepFacts):
                 # Older holds contribute to the RAM totals without a separate row.
                 continue
+            plan = slot.plan
             if isinstance(slot.identity.job, StepJob):
                 job = slot.identity.job
             labels_for_slot = members.ended_step_labels(slot.identity)
@@ -4524,6 +4528,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                      **(local_call_notes(step) if step is not None else CallNotes()),
                      **(job_notes(job, names, step=step.step, verify=step.verify, ci=bool(ci_label))
                         if step is not None else job_notes(job, names, kind="between-steps"))})
+        if isinstance(plan, admission_records.StepPlan):
+            walk[-1]["next_step"] = min(plan.number + 1, plan.count)
+            walk[-1]["step_count"] = plan.count
         if preparation_target:
             walk[-1]["preparation_target"] = preparation_target
         if (cpu_records is not None and step is not None and step_host == machine

@@ -535,7 +535,10 @@ The service retains the run's process watch between steps.
 If a run starts with a local gate request, the grant saves its queue row ID and repository name in `RunPlace`.
 Each later step receives its own queue row ID.
 The service uses the rank to sort queued steps of the run.
-The run holds memory for a 10-second gap between steps. It holds no CPU token during that gap.
+A planned run keeps its memory hold until the next grant, even when another target grants the step.
+The last step releases the hold when it ends.
+A caller can end its plan early. The caller's exit also releases the hold.
+Requests from older callers use the 10-second gap. The run holds no CPU token during the gap.
 A younger run that fits in memory can start during the gap.
 The service logs each such grant once with both run IDs, the earlier gate's repository, and the machine.
 When the run ends, waiting steps use their own arrival times for order again.
@@ -620,12 +623,13 @@ The first run can start despite insufficient room when no admitted run or held s
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
 
-An ended step retains its slot for `slot_gap_seconds`, currently ten seconds.
+An ended step with another planned step retains its slot until the next grant.
+A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.
 That extra requires sufficient room and clear readable pressure.
-The gap deadline or the run's process end releases an unused slot.
-A closed connection ends its wait and releases its claim.
+The run's process exit releases an unused slot. The deadline also releases an unused slot with no plan.
+A closed connection ends its wait and releases its claim. A planned slot remains available to the run.
 
 Every pass reads one `MemoryConfig` from the `memory` group in `config/build_admission.conf`.
 `read_admission_configuration()` returns `UsableAdmissionConfiguration` or `UnusableAdmissionConfiguration`.
@@ -2890,7 +2894,9 @@ CI and ownerless scopes do not count as admitted runs for this exception.
 
 Each new start sets the next start time through `start_spacing_after`.
 The interval is `recovery_start_seconds`, currently 5 seconds, for launches and build steps alike.
-A completed step leaves its run a slot for `slot_gap_seconds`, currently 10 seconds.
+A completed step leaves a slot when the run has more planned steps.
+The Stage column shows the next step and the count, such as `step 2 of 4`.
+With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
 The snapshot decoder restores a missing caller name from the matching reservation.
 If the reservation has no usable name, the decoder looks up the fixed staff ID in the supplied staff snapshot.

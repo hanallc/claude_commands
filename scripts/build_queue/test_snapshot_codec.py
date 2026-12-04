@@ -522,6 +522,24 @@ class SnapshotCodecTests(unittest.TestCase):
                     self.assertEqual(wire.parse_request(older_line),
                                      replace(request, constraints=replace(constraints, command_kind=placement.CommandKindNotSent())))
 
+    def test_older_service_accepts_step_plans_and_older_clients_use_the_timed_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            local = fixture.request(run=fixture.run_owner())
+            owner = placement.SubmittingOwner("natedev", local.owner.pid, local.owner.start_time)
+            destination = placement.PlacementDestination("ssh", "mac", "fixture-mac", RepositoryScope("hana"))
+            constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"),
+                local.argv, local.cwd, "hana", NoOwningSession(), (placement.PlacementCandidate(destination),))
+            placed = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints, run=local.run)
+            with pinned_snapshot_reader("7bcad06250"):
+                older_wire = sys.modules["_pinned_admission_wire"]
+                parse = cast(Callable[[str], object], getattr(older_wire, "parse_request"))
+                encode = cast(Callable[[object], str], getattr(older_wire, "encode_request"))
+                for request in (local, placed):
+                    planned = replace(request, plan=records.StepPlan(1, 2))
+                    line = wire.encode_request(planned)
+                    self.assertEqual(wire.parse_request(line), planned)
+                    self.assertEqual(wire.parse_request(encode(parse(line))), request)
+
     def test_acquisition_defaults_unused_variants_and_restores_strict_reads(self) -> None:
         for field in ("job_state", "service_job_state"):
             with self.subTest(field=field):

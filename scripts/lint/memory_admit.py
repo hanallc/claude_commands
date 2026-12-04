@@ -1945,10 +1945,13 @@ class NoEndedStepSlot:
 
 
 def ended_step_slot(row: Reservation, ended_at: float,
-                    policy: AdmissionPolicy) -> BetweenStepsSlot | NoEndedStepSlot:
+                    policy: AdmissionPolicy, *, retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
     """Keep a live caller's accepted need during the gap after its step ends."""
     origin = row.get("run_origin", FoundRun(row.get("build_run", NoLiveBuildRun())))
     if not isinstance(origin, CallerRun) or not isinstance(origin.run, LiveBuildRun):
+        return NoEndedStepSlot()
+    plan = row.get("step_plan", records.NoStepPlan())
+    if isinstance(plan, records.StepPlan) and plan.number == plan.count and not retry:
         return NoEndedStepSlot()
     waiter = row.get("queue_waiter", {})
     identity = reservation_identity(row)
@@ -1962,7 +1965,7 @@ def ended_step_slot(row: Reservation, ended_at: float,
     finalization = row.get("finalization")
     return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
                             ended_at + policy.timing.slot_gap_seconds, facts,
-                            ended_peak=finalization["peak"] if finalization is not None else 0)
+                            ended_peak=finalization["peak"] if finalization is not None else 0, plan=plan)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -1972,7 +1975,18 @@ def between_steps(slot: RunSlot) -> BetweenStepsSlot:
 
 def slot_in_force(slot: RunSlot, now: float) -> bool:
     """Keep a claimed slot until its waiter leaves or its run ends."""
-    return isinstance(slot, ContinuationSlot) or now < slot.expires_at
+    return isinstance(slot, ContinuationSlot) or isinstance(slot.plan, records.StepPlan) or now < slot.expires_at
+
+
+def return_slot_claims(slots: tuple[RunSlot, ...], returned: set[str] | frozenset[str]) -> tuple[RunSlot, ...]:
+    remaining: list[RunSlot] = []
+    for state in slots:
+        slot = between_steps(state)
+        if slot.reservation not in returned:
+            remaining.append(state)
+        elif isinstance(slot.plan, records.StepPlan):
+            remaining.append(slot)
+    return tuple(remaining)
 
 
 def test_phase_charge(phase: TestPhaseStarted) -> int:
@@ -2185,8 +2199,7 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         # Return the claim before checking the earlier row's room again.
         returned_claims.update(slot.slot.reservation for slot in inputs.slots
                                if isinstance(slot, ContinuationSlot) and slot.owner in held_owners)
-        inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
-            if not isinstance(slot, ContinuationSlot) or slot.owner not in held_owners))
+        inputs = replace(inputs, slots=return_slot_claims(inputs.slots, returned_claims))
     clear = (isinstance(room, MemoryRoom) and isinstance(inputs.pressure, NoPressureHold)
              and isinstance(inputs.build_space, records.NoBuildSpaceHold))
     totals = AdmissionDecision("admit" if clear else "hold",

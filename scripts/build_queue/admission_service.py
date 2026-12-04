@@ -1014,6 +1014,7 @@ class ReservationRecord:
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     cloud_launch_seen: bool = False
     trace_sampling: wire.TraceSampling = wire.ScopeTraceSampling()
+    plan: records.StepPlan | records.NoStepPlan = records.NoStepPlan()
 
 
 def admitted_gate_job(request: wire.AdmitRequest, proc: Path) -> StepJob | GateJobNotRecorded:
@@ -1059,6 +1060,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["slot_staff"] = record.slot_staff
     if isinstance(record.gate_job, StepJob):
         row["job"] = record.gate_job
+    if isinstance(record.plan, records.StepPlan):
+        row["step_plan"] = record.plan
     if record.repo_identity:
         row["repo_identity"] = record.repo_identity
     if record.shape:
@@ -1408,6 +1411,7 @@ class ServiceState:
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
+    planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -2716,8 +2720,7 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
             if head in inputs.waiter_orders and positions[head] < positions[owner]:
                 returned.add(claims[owner])
     if returned:
-        inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
-                                             if gate.between_steps(slot).reservation not in returned))
+        inputs = replace(inputs, slots=gate.return_slot_claims(inputs.slots, returned))
     return inputs, frozenset(returned)
 
 
@@ -3198,6 +3201,7 @@ class AdmissionServer:
             self.bumps = state.bumps
             self.build_history_generation = state.build_history_generation
             self.run_places = state.run_places
+            self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
@@ -3302,7 +3306,7 @@ class AdmissionServer:
         if occupied:
             for key, slot in list(self.slots.items()):
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
-                    del self.slots[key]
+                    self._return_slot(key)
         return replace(remaining, slots=tuple(self.slots.values()), cargo_folders=folders,
                        occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners())
 
@@ -3312,6 +3316,11 @@ class AdmissionServer:
         local_paths = {path for path, row in inputs.ordered if records.waiter_owner(row) in waiting_owners}
         inputs = replace(inputs, ordered=[(path, row) for path, row in ordered if path in local_paths])
         return self._inputs_with_current_slots(inputs, ordered)
+
+    @property
+    def planned_slots(self) -> dict[str, records.BetweenStepsSlot]:
+        return {key: slot for key, state in self.slots.items()
+                if isinstance((slot := gate.between_steps(state)).plan, records.StepPlan)}
 
     def persist(self) -> None:
         if self.stopped:
@@ -3356,7 +3365,7 @@ class AdmissionServer:
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
-            mac_outages=self.mac_outages)
+            mac_outages=self.mac_outages, planned_slots=self.planned_slots)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -3381,9 +3390,9 @@ class AdmissionServer:
                 encodings[member.name, ""] = previous
                 encoded_value = previous.encoded
             elif isinstance(value, dict):
-                records = (encoded_record(member.name, key, item)
+                entries = (encoded_record(member.name, key, item)
                            for key, item in cast(dict[str, object], value).items())
-                encoded_value = "{" + ",".join(record.key + ":" + record.encoded for record in records) + "}"
+                encoded_value = "{" + ",".join(record.key + ":" + record.encoded for record in entries) + "}"
             else:
                 encoded_value = encoded_record(member.name, "", value).encoded
             parts.append((member.name, encoded_value))
@@ -3759,6 +3768,13 @@ class AdmissionServer:
                 else:
                     del self.slots[key]
 
+    def _return_slot(self, key: str) -> None:
+        slot = gate.between_steps(self.slots[key])
+        if isinstance(slot.plan, records.StepPlan):
+            self.slots[key] = slot
+        else:
+            del self.slots[key]
+
     def _prune_verify_run_slots(self) -> None:
         for key, slot in list(self.verify_run_slots.items()):
             if owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time):
@@ -3850,13 +3866,15 @@ class AdmissionServer:
                                                                 (placement.AllowedHost, placement.EvidenceNeeded)):
                 continue
             if (not isinstance(request, wire.AdmitRequest) or not isinstance(request.run, wire.RunIdentity)
-                    or request.profile.step == "doc"):
+                    or (request.profile.step == "doc" and isinstance(request.plan, records.NoStepPlan))):
                 continue
             if owner in claimed or isinstance(gate.waiter_state(waiting.row), records.TokenWaitingWaiter):
                 continue
             candidates = [(key, slot) for key, slot in self.slots.items()
                           if isinstance(slot, records.BetweenStepsSlot) and slot.run.pid == request.run.pid
-                          and slot.run.start_time == request.run.start_time]
+                          and slot.run.start_time == request.run.start_time
+                          and (isinstance(slot.plan, records.NoStepPlan) or isinstance(request.plan, records.StepPlan)
+                               and request.plan.number >= slot.plan.number)]
             if not candidates:
                 continue
             key, slot = min(candidates, key=lambda item: (item[1].expires_at, item[0]))
@@ -4827,7 +4845,7 @@ class AdmissionServer:
         if returned:
             result = replace(result, policy=replace(result.policy, returned_claims=result.policy.returned_claims | returned))
         for reservation in result.policy.returned_claims:
-            del self.slots[reservation]
+            self._return_slot(reservation)
         self._check_reading_alert(inputs, result, config)
         self._check_no_client(inputs, policy)
         self.last_inputs, self.last_result, self.last_policy = inputs, result, policy
@@ -4864,7 +4882,7 @@ class AdmissionServer:
                 if isinstance(cargo_folder, placement.CargoFolder):
                     for slot_key, slot in list(self.slots.items()):
                         if isinstance(slot, records.ContinuationSlot) and inputs.cargo_folders.get(slot.owner) == cargo_folder:
-                            del self.slots[slot_key]
+                            self._return_slot(slot_key)
             proposed = cast(gate.ProposedAdmission, decision.admission)
             self.spacing = proposed.spacing
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
@@ -4914,8 +4932,7 @@ class AdmissionServer:
         try:
             queue_snapshot.write_queue_snapshot(self.state_dir,
                 replace(inputs, ordered=ordered, spacing=self.spacing,
-                        slots=tuple(slot for slot in inputs.slots
-                            if gate.between_steps(slot).reservation not in result.policy.returned_claims)), policy)
+                        slots=gate.return_slot_claims(inputs.slots, result.policy.returned_claims)), policy)
         except OSError:
             # An old snapshot expires without changing the admission result.
             pass
@@ -5606,7 +5623,8 @@ class AdmissionServer:
             profile.repository.key if isinstance(profile.repository, records.RepositoryIdentity) else "",
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
-            gate_job=admitted_gate_job(request, self.proc.path), trace_sampling=request.trace_sampling)
+            gate_job=admitted_gate_job(request, self.proc.path), trace_sampling=request.trace_sampling,
+            plan=request.plan)
         self.writes.register(record)
         if cloud:
             return record
@@ -5658,7 +5676,7 @@ class AdmissionServer:
         older: wire.RunPlace | None = None
         for slot in self.slots.values():
             gap = gate.between_steps(slot)
-            if gap.expires_at <= now:
+            if not gate.slot_in_force(gap, now):
                 continue
             rank = self.run_places.get(records.run_owner(gap.run.pid, gap.run.start_time))
             if rank is None or not rank.move_id or not rank.repository or rank.run in active:
@@ -5705,6 +5723,7 @@ class AdmissionServer:
                 self.reservations[request.episode] = admission
                 if isinstance(request, wire.AdmitRequest) and isinstance(admission.place, wire.LocalPlace):
                     self._granted(request.run, _local_step(admission))
+                    self._end_plan_slots(request.run, request.plan)
                 slot = verify_slots.get(records.waiter_owner(waiting.row))
                 if slot is not None:
                     current = self.verify_run_slots.get(slot.key)
@@ -5805,13 +5824,16 @@ class AdmissionServer:
             # A release that fails before its intent save keeps its ending, so a restart finishes the step.
             self.persist()
             raise
-        if ((started or not isinstance(ending, LocalGrantReturned)) and record.step != "doc"
+        if ((started or not isinstance(ending, LocalGrantReturned))
+                and (record.step != "doc" or isinstance(record.plan, records.StepPlan))
                 and isinstance(record.place, wire.LocalPlace) and isinstance(record.run, wire.RunIdentity)
                 and self._run_alive(record.run)
                 and isinstance(self.last_usable_configuration, records.MemoryConfig)):
             if isinstance(record.slot_staff, records.NoEndedStepStaff):
                 row["slot_staff"] = step_staff(record.queue_waiter, self.host)
-            slot = gate.ended_step_slot(row, ended_at, self.last_usable_configuration.policy)
+            slot = gate.ended_step_slot(row, ended_at, self.last_usable_configuration.policy,
+                retry=isinstance(ending, (FirstStepHandOff, TokenWaiting))
+                    or isinstance(ending, ReleaseStatus) and ending.status == 137)
             if isinstance(slot, records.BetweenStepsSlot):
                 self.slots[slot.reservation] = slot
         self._prune_watches()
@@ -7007,7 +7029,7 @@ done
         return wire.AdmitRequest(request.episode, owner, local.argv, local.cwd, request.since, local.sidecar,
             identity, local.call, local.test_width, request.profile, local.fresh_test, local.token_back_at, request.run,
             session=request.constraints.session, trace_sampling=local.trace_sampling,
-            memory_kill_retry=local.memory_kill_retry)
+            memory_kill_retry=local.memory_kill_retry, plan=request.plan)
 
     def _placement_row(self, request: wire.PlacementRequest) -> records.Waiter:
         admission = self._placement_admission(request)
@@ -7199,7 +7221,18 @@ done
         if not isinstance(run, wire.RunIdentity) or request.profile.step == "doc":
             return
         for key, slot in list(self.slots.items()):
-            if isinstance(slot, records.BetweenStepsSlot) and (slot.run.pid, slot.run.start_time) == (run.pid, run.start_time):
+            if (isinstance(slot, records.BetweenStepsSlot) and isinstance(slot.plan, records.NoStepPlan)
+                    and slot.run == _live_run(run)):
+                del self.slots[key]
+
+    def _end_plan_slots(self, run: wire.RunIdentity | wire.NoRun, plan: records.StepPlan | records.NoStepPlan,
+                        *, end: bool = False) -> None:
+        if not isinstance(run, wire.RunIdentity) or (isinstance(plan, records.NoStepPlan) and not end):
+            return
+        for key, state in list(self.slots.items()):
+            slot = gate.between_steps(state)
+            if (slot.run == _live_run(run) and isinstance(slot.plan, records.StepPlan)
+                    and (end or isinstance(plan, records.StepPlan) and plan.number >= slot.plan.number)):
                 del self.slots[key]
 
     def _end_remote_start_hold(self, request: wire.PlacementRequest,
@@ -8204,6 +8237,7 @@ done
         # A speculative copy repeats a step of the run, so it is not a step of its own.
         if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
             self._granted(submitted.run, _placed_step(submitted))
+            self._end_plan_slots(submitted.run, submitted.plan)
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())
@@ -9038,6 +9072,8 @@ done
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
             return ""
+        if isinstance(request, wire.EndStepPlanRequest):
+            return "" if uid == os.getuid() or self._account(request.run) == uid else "the plan belongs to another account"
         if isinstance(request, wire.VerifyRunSlotRequest):
             if uid != os.getuid() and process_uid(request.owner.pid, self.proc.path) != uid:
                 return "Verify process belongs to another account or no longer exists"
@@ -9342,6 +9378,14 @@ done
             return [self._request_reload(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
+        if isinstance(request, wire.EndStepPlanRequest):
+            self._end_plan_slots(request.run, records.NoStepPlan(), end=True)
+            for key, record in self.reservations.items():
+                if record.run == request.run and isinstance(record.plan, records.StepPlan):
+                    self.reservations[key] = replace(record, plan=records.StepPlan(record.plan.number, record.plan.number))
+            self._schedule_pass()
+            self.persist()
+            return [wire.Ok()]
         key = request.episode if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)) else request.request_id
         replay = self.ledger.get(key)
         if replay is not None:
@@ -9780,7 +9824,7 @@ done
         elif claim_disposition is not WaiterClaimDisposition.TRANSFER:
             claim = waiting.continuation_claim
             if isinstance(claim, records.ContinuationSlot) and self.slots.get(claim.slot.reservation) is claim:
-                del self.slots[claim.slot.reservation]
+                self._return_slot(claim.slot.reservation)
         if not isinstance(reply, NoWaitReply):
             self._deliver(waiting, reply)
         elif isinstance(waiting.connection, Connection):

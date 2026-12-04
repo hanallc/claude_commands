@@ -1195,14 +1195,15 @@ finish_verify_verb_list() {
     # Use the interrupted status when Bash reports no signal status to EXIT.
     if (( status == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then status=128; fi
     if [[ -n "$child" && "$child" != "$VERIFY_VERB_PREVIOUS_JOB" ]]; then collect_child "$child" TERM; fi
+    if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then rm -f -- "$VERIFY_PLAN_PROGRESS"; fi
     finish_verify_run "$status"
     finish_verify_script_pin
     exit "$status"
 }
 
 run_verify_verbs() {
-    local verb length offset=0 status step_list=0
-    local -a session_args=() words=()
+    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 index=0
+    local -a session_args=() words=() counts=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
         step_list=1
@@ -1215,14 +1216,26 @@ run_verify_verbs() {
         VERIFY_STEP_LENGTHS+=("${#words[@]}")
         VERIFY_STEP_WORDS+=("${words[@]}")
     done
+    for length in "${VERIFY_STEP_LENGTHS[@]}"; do
+        local count=1
+        if [[ "${VERIFY_STEP_WORDS[offset]}" == final ]]; then count=2; fi
+        counts+=("$count")
+        plan_remaining=$((plan_remaining + count))
+        offset=$((offset + length))
+    done
+    offset=0
     # Close the startup helper before the children open their own helpers.
     exec 70>&- 71<&-
     unset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT
     [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
+    VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
-        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 bash "$VERIFY_START_DIR/verify.sh" \
+        plan_remaining=$((plan_remaining - counts[index]))
+        env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" \
+            VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
+            bash "$VERIFY_START_DIR/verify.sh" \
             ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 &
         status=0
         wait "$!" || status=$?
@@ -1237,6 +1250,8 @@ run_verify_verbs() {
         (( status == 0 )) || exit "$status"
         # A request probe prepares only the first step for its caller.
         [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || break
+        if [[ -s "$VERIFY_PLAN_PROGRESS" ]]; then read -r plan_offset < "$VERIFY_PLAN_PROGRESS"; fi
+        index=$((index + 1))
         offset=$((offset + length))
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
         unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID
@@ -1596,6 +1611,15 @@ run_step() {
     local -x BUILDLOG_VERIFY_VERB="${CMD:-}" BUILDLOG_VERIFY_CALL="${VERIFY_CALL_TEXT:-}"
     local -x BUILDLOG_VERIFY_TOTAL="${VERIFY_STEP_COUNT:-1}"
     export BUILDLOG_VERIFY_POSITION
+    local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
+    if buildlog_step_compiles "$@"; then
+        VERIFY_PLAN_NUMBER=$((${VERIFY_PLAN_NUMBER:-${VERIFY_PLAN_OFFSET:-0}} + 1))
+        local planned_total=$((${VERIFY_PLAN_OFFSET:-0} + ${VERIFY_STEP_COUNT:-1} + ${VERIFY_PLAN_REMAINING:-0}))
+        local needed_total=$((VERIFY_PLAN_NUMBER + ${VERIFY_PLAN_REMAINING:-0} + ${VERIFY_PLAN_FOLLOWUP:-0}))
+        if (( planned_total < needed_total )); then planned_total=$needed_total; fi
+        BUILDLOG_STEP_PLAN="$VERIFY_PLAN_NUMBER/$planned_total"
+        if [[ -n "${VERIFY_PLAN_PROGRESS:-}" ]]; then printf '%s\n' "$VERIFY_PLAN_NUMBER" > "$VERIFY_PLAN_PROGRESS"; fi
+    fi
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if buildlog_step_compiles "$@"; then
             local STEP_WRITES_TREE=0
@@ -5402,6 +5426,9 @@ verify_cleanup() {
     fi
     stop_copy_watch || true
     if [[ "$status" != interrupted ]]; then interrupt_hold_wait; fi
+    if [[ -n "${VERIFY_PLAN_NUMBER:-}" && -n "${BUILDLOG_RUN:-}" && "${VERIFY_PLAN_REMAINING:-0}" == 0 ]]; then
+        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" end-step-plan --run "$BUILDLOG_RUN" || true
+    fi
     finish_run "${status}" || true
     # finish_run notes only a run with a record log; every other call is noted
     # here (note_event notes a call once). Its build time is unknown.
@@ -5671,6 +5698,8 @@ invoke_judging_clippy() {
 
 run_lint_judgment() {
     if lint_config_enabled clippy; then
+        local VERIFY_PLAN_FOLLOWUP=0
+        if [[ "$HOLD_LINT" == 0 ]]; then VERIFY_PLAN_FOLLOWUP=1; fi
         [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
         start_tree_watch
         # Store diagnostics in the watch directory for cancellation cleanup.
@@ -5716,6 +5745,7 @@ run_lint_judgment() {
                 clippy_tree_before="$clippy_tree_after"
             done
             lint_copy_return || exit 1
+            VERIFY_PLAN_FOLLOWUP=0
             start_tree_watch
             clippy_status=0
             invoke_judging_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?

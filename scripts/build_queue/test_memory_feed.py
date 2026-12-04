@@ -8341,6 +8341,10 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_stage_shows_the_next_planned_step(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--step-count-shot")
+        self.assertEqual(verdict.get("stage"), "step 2 of 4")
+
     def test_builds_updates_keep_the_new_item_draft(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
         self.assertEqual(verdict.get("proof"), "New item focus")
@@ -8497,6 +8501,16 @@ def page_proof_fixture() -> Path:
     return _page_proof_fixture[0]
 
 
+def planned_hold_reading() -> admission_records.QueueRead:
+    inputs = captured_reading().explanation.decided_from
+    run = LiveBuildRun(101, "retained-run", inputs.now - 240)
+    facts = admission_records.EndedStepFacts("test hana", admission_records.PackageNotRecorded(),
+        "hana", "/fixture/hana", admission_records.NoEndedStepStaff(), caller_name="queue")
+    slot = admission_records.BetweenStepsSlot(run, "previous", 10 * admission_records.GIB, inputs.now - 20, facts,
+        plan=admission_records.StepPlan(1, 4))
+    return gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
+
+
 def write_browser_fixture(folder: Path) -> None:
     """Publish private feed readings for the browser proof."""
     fixture = MemoryFeedTests()
@@ -8525,6 +8539,7 @@ def write_browser_fixture(folder: Path) -> None:
             leftover_step(19 * 60, small=True), leftover_step(2 * 24 * 60, small=True), live, compiler))
         base = gate.queue_read_from(inputs, admission_policy_fixture())
         readings: dict[str, admission_records.QueueRead] = {"good": base}
+        readings["step_count"] = planned_hold_reading()
         for name, available, swapped in (("head_memory", 8, 0), ("head_shortfall", 2, 0), ("head_swap_shortfall", 4, 6)):
             held = gate.queue_read_from(replace(inputs, pressure=admission_records.NoPressureHold(),
                 host=admission_records.HostMemory(available * admission_records.GIB, 60 * admission_records.GIB,

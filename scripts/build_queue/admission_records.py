@@ -438,6 +438,22 @@ class FoundRun:
     run: LiveBuildRun | NoLiveBuildRun
 
 
+@dataclass(frozen=True)
+class NoStepPlan:
+    """The caller sent no step plan."""
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """The current step and the number of steps in the run."""
+    number: int
+    count: int
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.number <= self.count:
+            raise ValueError("the step number must be within the plan")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -467,6 +483,7 @@ class Reservation(TypedDict):
     build_run: NotRequired[LiveBuildRun | NoLiveBuildRun]
     run_origin: NotRequired[CallerRun | FoundRun]
     slot_staff: NotRequired[StaffId | NoEndedStepStaff]
+    step_plan: NotRequired[StepPlan]
     job: NotRequired[StepJob]
 
 
@@ -968,7 +985,7 @@ class HoldPredatesStepFacts(_FieldlessTag):
 
 @dataclass(frozen=True)
 class BetweenStepsSlot:
-    """The run retains memory between steps until the slot expires."""
+    """The run retains memory while it waits for its next step."""
     run: LiveBuildRun
     reservation: str
     bytes: int
@@ -977,6 +994,7 @@ class BetweenStepsSlot:
     # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
     # A retry after a memory stop needs at least this much (List 888).
     ended_peak: int = field(default=0, kw_only=True)
+    plan: StepPlan | NoStepPlan = field(default=NoStepPlan(), kw_only=True)
 
 
 @dataclass(frozen=True)

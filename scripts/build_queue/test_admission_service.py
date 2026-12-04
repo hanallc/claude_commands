@@ -8173,6 +8173,90 @@ class CloudAdmissionTests(unittest.TestCase):
 
 class RoomAndSlotTests(unittest.TestCase):
 
+    def test_planned_hold_lasts_until_the_next_grant_and_final_release_frees_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = fixture.request(run=run, need=6 * GIB)
+            request = wire.encode_request(first).replace('"data":{',
+                '"data":{"plan":{"kind":"StepPlan","number":1,"count":2},', 1)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(request)))
+            fixture.release(grant)
+            fixture.clock.advance(11)
+            _ = fixture.run_pass()
+            self.assertIn(grant.reservation, fixture.server.slots)
+
+            second = fixture.request(run=run, need=6 * GIB)
+            request = wire.encode_request(second).replace('"data":{',
+                '"data":{"plan":{"kind":"StepPlan","number":2,"count":2},', 1)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(request)))
+            self.assertFalse(fixture.server.slots)
+            fixture.release(grant)
+            self.assertFalse(fixture.server.slots)
+
+    def test_caller_exit_and_early_plan_end_free_the_hold(self) -> None:
+        for end in ("exit", "early"):
+            with self.subTest(end=end), AdmissionFixture() as fixture:
+                run = fixture.run_owner()
+                request = replace(fixture.request(run=run), plan=records.StepPlan(1, 3))
+                grant = only_admitted(fixture.server.handle_request(request))
+                fixture.release(grant)
+                self.assertIn(grant.reservation, fixture.server.slots)
+                if end == "exit":
+                    fixture.end_run(run)
+                else:
+                    self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+                self.assertFalse(fixture.server.slots)
+
+    def test_older_request_keeps_the_timed_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(slot_gap_seconds=10)
+            request = fixture.request(run=fixture.run_owner())
+            raw = wire.encode_request(request)
+            self.assertNotIn('"plan"', raw)
+            grant = only_admitted(fixture.server.handle_request(wire.parse_request(raw)))
+            fixture.release(grant)
+            fixture.clock.advance(9)
+            _ = fixture.run_pass()
+            self.assertIn(grant.reservation, fixture.server.slots)
+            fixture.clock.advance(1)
+            _ = fixture.run_pass()
+            self.assertFalse(fixture.server.slots)
+
+    def test_the_plan_can_grow_after_a_service_restart(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            first = only_admitted(fixture.server.handle_request(request))
+            fixture.release(first)
+            fixture.clock.advance(11)
+            fixture.restart()
+            self.assertIn(first.reservation, fixture.server.slots)
+            request = replace(fixture.request(run=run), plan=records.StepPlan(2, 3))
+            second = only_admitted(fixture.server.handle_request(request))
+            self.assertNotIn(first.reservation, fixture.server.slots)
+            fixture.release(second)
+            self.assertIn(second.reservation, fixture.server.slots)
+
+    def test_remote_permission_frees_the_planned_local_hold(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run), plan=records.StepPlan(1, 3))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.release(grant)
+            request = replace(mac_linux_and_natedev_request(fixture), run=run, plan=records.StepPlan(2, 3))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            self.assertIn(grant.reservation, fixture.server.slots)
+            granted, = consume_guest_permission(fixture, assignment, holder)
+            self.assertIsInstance(granted, wire.FirstAuthorization)
+            self.assertFalse(fixture.server.slots)
+
     def test_an_oversized_head_starts_alone_but_unreadable_host_or_pressure_holds_it(self) -> None:
         for blocked in ("clear", "pressure", "unreadable pressure", "unreadable host"):
             with self.subTest(blocked=blocked), AdmissionFixture() as fixture:
