@@ -132,7 +132,9 @@ After a title conflict, the next save uses the current title as its starting val
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 Studio also offers **Mark read** when an owner or producer update makes a Question unread.
 Reading an update without an unread answer clears the unread mark and keeps the Question state.
-The List refuses **Mark read** if an answer arrives after the form loads.
+An ask or parking alone leaves the Question unread and offers no **Mark read**.
+The List refuses **Mark read** if an update arrives after the form loads.
+The refusal names a new answer or a new update. Studio offers the new content.
 A parked item with an unread change answer appears under **Needs me**.
 
 `investigation.py file` files an Investigation on the List.

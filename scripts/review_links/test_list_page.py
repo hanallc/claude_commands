@@ -4167,6 +4167,35 @@ window.fetch=()=>new Promise(resolve=>{
                                  ("Working", "false", "false"))
                 self.assertNotIn('value="read">Mark read</button>', after.get("detail_html", ""))
 
+        unread_moves = (
+            ("approval ask", "question/approval", list_exchange.Source.STAFF_QUESTION,
+             list_exchange.Direction.QUESTION_TO_NATE, OWNER.id, list_exchange.Nate.USER, "initial", "New"),
+            ("parking", "submission/question/parking", list_exchange.Source.SCOPED_REPLY,
+             list_exchange.Direction.ANSWER_TO_NATE, list_exchange.Nate.USER, OWNER.id, "followup:1", "Working"),
+        )
+        for move, key, exchange_source, direction, asker, recipient, exchange_id, state in unread_moves:
+            with self.subTest(unread_move=move):
+                exchange = list_exchange.Exchange(exchange_source, key, exchange_id, direction, "Which labels fit?",
+                                                  NOW, asker, recipient, list_exchange.QuestionWithoutAnswer.OPEN)
+                with the_list.lock_exchange_source(key) as source:
+                    row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+                identity = f"L{row.number}"
+                if move == "approval ask":
+                    _ = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
+                                         what="Approve the labels.", why="The labels changed.", config=False,
+                                         requester=row.keeper, source="morty")
+                else:
+                    _ = the_list.park(row.keeper, identity, NOW + timedelta(days=1), source=the_list.PAGE_SOURCE)
+                current = the_list.load(row.keeper, identity)
+                saved = list_page.saved_action_state(row.keeper, identity, status=status, include_detail=True)
+                self.assertEqual((saved["item_state"], saved["unread"], saved.get("unread_answer")),
+                                 (state, "true", "false"))
+                self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
+                with self.assertRaises(the_list.ListError):
+                    _ = list_page.submit(status.root, urlencode(self.fields(current, "read")), status)
+                self.assertEqual(the_list.load(row.keeper, identity), current)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answers_chip_includes_a_parked_question_with_a_new_reply(self) -> None:
         key = "submission/question/parked-and-answered"
@@ -8347,6 +8376,28 @@ window.fetch=async(_path,options={})=>{
   'The restored row returns focus to Park');
  check(requests.length===1,'The browser does not retry a refusal');
 """)
+        key = "submission/question/expired-park"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.update(row.keeper, f"L{row.number}", {"latest_status": "The layout fits."}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const item=row(ITEM_NUMBER);
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-feedback-form]');
+ const read=()=>recordDetails(item).querySelector('[value="read"]');
+ check(read(),'The Question has an unread field update.');
+ form.elements.until.value='2026-11-15';
+ form.requestSubmit(form.querySelector('[value="park"]'));
+ await until(()=>recordDetails(item).querySelector('[data-send-status]')?.textContent.includes('Choose a future parking date.'));
+ check(item.dataset.unread==='true' && read(),'The refused Park keeps Mark read.');
+""".replace("ITEM_NUMBER", str(item.number)))
+        self.assertEqual(the_list.load(row.keeper, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_expired_park_draft_keeps_the_calendar_in_the_tab_order(self) -> None:
@@ -9546,6 +9597,24 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIn('The next check passed.', panel)
                 self.assertIn('data-log-index="Q1-answered"', log)
                 self.assertNotIn('data-log-index="Q2-answered"', log)
+
+        key = "submission/question/status-after-answer"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        question = the_list.load(row.keeper, f"L{row.number}")
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
+            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
+            stale_status = self.rendered_list_read(question, status)
+            self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)
+        current = the_list.load(row.keeper, question.id)
+        with self.assertRaisesRegex(the_list.ListError, r"^A new update arrived\. Read it, then press Mark read again\.$"):
+            _ = list_page.submit(root, urlencode(stale_status), status)
+        self.assertEqual(the_list.load(row.keeper, question.id), current)
 
     def test_answer_returns_a_parked_item_with_its_current_parking(self) -> None:
         root = self.root / "reviews"

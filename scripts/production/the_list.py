@@ -339,6 +339,13 @@ class ReadCurrentUpdate(StrEnum):
     CURRENT = "current update"
 
 
+QuestionReplyRevision = NewType("QuestionReplyRevision", str)
+
+
+class UnrecordedQuestionReplies(Enum):
+    FORM_WITHOUT_REVISION = "the form did not sign the replies"
+
+
 @dataclass(frozen=True)
 class PageRequest:
     """Identify the action and its input for a retry."""
@@ -3628,7 +3635,7 @@ def question_visibility(keeper: staff.StaffId, item: ListItem,
     if not unanswered:
         return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
     waiting = (item.question_kind is NoQuestionItem.ORDINARY
-               or item.state is not ItemState.ANSWERED and not unread_answer_ids(item))
+               or not question_can_mark_read(item, unread_answer_ids(item)))
     failed: set[str] = set()
     for question in unanswered:
         target = list_question_target(keeper, item, question.recipient_id(keeper))
@@ -6748,6 +6755,7 @@ _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in (
     *_PRODUCER_UPDATE_FIELDS, *_PRODUCER_MARK_OPTIONS))
 PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field for field in _PRODUCER_SCHEDULE_FIELDS))
+_QUESTION_PRODUCER_FIELDS = frozenset(_PRODUCER_UPDATE_FIELDS) - {"state", "owner", "item_type"}
 
 
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
@@ -7876,6 +7884,14 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
                 yield change
 
 
+def question_reply_revision(item: ListItem) -> QuestionReplyRevision:
+    """Identify the unread replies shown when Studio signs a Question form."""
+    replies = [(change.time.isoformat(), _unread_log_content(change.what), change.source)
+               for change in _unread_question_replies(item)]
+    text = json.dumps(replies, ensure_ascii=False)
+    return QuestionReplyRevision(hashlib.sha256(text.encode()).hexdigest())
+
+
 def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
@@ -7899,14 +7915,20 @@ def _clear_unread(item: ListItem) -> ListItem:
 
 
 NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
+NEW_UPDATE_REFUSAL = "A new update arrived. Read it, then press Mark read again."
 
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
                            shown_linked_answer: bool = False) -> bool:
     """Allow a read of a question update or reply."""
-    return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (item.state is ItemState.ANSWERED or isinstance(item.unread_since, datetime)
-                 or bool(unread_answers) or shown_linked_answer))
+    if item.question_kind is NoQuestionItem.ORDINARY:
+        return False
+    return (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer
+            or any(isinstance(change.what, OwnerUpdateChange)
+                   or (isinstance(change.what, FieldChange) and change.what.action == "Updated"
+                       and change.source != "nate" and not is_page_source(change.source)
+                       and not _QUESTION_PRODUCER_FIELDS.isdisjoint(change.what.fields))
+                   for change in _unread_changes(item)))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -7918,6 +7940,8 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
+                   shown_replies: QuestionReplyRevision | UnrecordedQuestionReplies =
+                   UnrecordedQuestionReplies.FORM_WITHOUT_REVISION,
                    prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
                    ) -> ListEdit:
     """Return the result and the item read under the write lock.
@@ -7931,7 +7955,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
         if question:
             if changed:
-                raise ListError(NEW_ANSWER_REFUSAL)
+                new_answer = bool(unread_answer_ids(item)) and shown_replies != question_reply_revision(item)
+                raise ListError(NEW_ANSWER_REFUSAL if new_answer else NEW_UPDATE_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
@@ -7940,7 +7965,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
         if question:
             if not question_can_mark_read(item, unread_answers):
-                raise ListError(NEW_ANSWER_REFUSAL)
+                raise ListError("This question has no update to mark read.")
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
@@ -9269,14 +9294,13 @@ def _check_cli_description_size(keeper: staff.StaffId, identity: str, descriptio
     form_overhead += field_size(identity)
     keeper_size = field_size(keeper)
     root = record_store.state_root()
-    limit = conf.read("the_list").origin("max_chars.latest_status", conf.positive_whole)
     try:
         name_max = os.pathconf(root, "PC_NAME_MAX")
     except OSError:
         name_max = -1
-    if isinstance(limit, conf.UsableLiveValue) and name_max > 0:
+    if name_max > 0:
         # A character uses at most four UTF-8 bytes. The form can triple each byte.
-        longest_words = 12 * max(limit.value, len(description))
+        longest_words = 12 * len(description)
         longest_keeper = max(keeper_size, 3 * name_max)
         if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
             return

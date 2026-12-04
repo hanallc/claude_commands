@@ -39,7 +39,7 @@ from scripts.notify import review
 from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
+from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -519,6 +519,13 @@ class TheListTests(unittest.TestCase):
             self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the layout.",
                                           "--source", "morty"), (0, "", ""))
             self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the layout.")
+        with self.subTest(description="high limit with short text"):
+            _ = self.list_config.write_text(settings)
+            with studio_cache.recorded_reads() as reads:
+                self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the wide layout.",
+                                              "--source", "morty"), (0, "", ""))
+            self.assertNotIn(record_store.state_root(), reads)
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the wide layout.")
         with self.subTest(description="oversize with an invalid alias"):
             _ = self.list_config.write_text(settings)
             before_item = the_list.load(MORTY.id, item.id)

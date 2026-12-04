@@ -896,12 +896,15 @@ class ListFormRequestPrefix:
     priority: SignedPriority = NoSignedPriority.ABSENT
     priority_producer: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
     linked_answers: str = ""
+    shown_replies: the_list.QuestionReplyRevision | the_list.UnrecordedQuestionReplies = (
+        the_list.UnrecordedQuestionReplies.FORM_WITHOUT_REVISION)
 
     @classmethod
     def parse(cls, request: str) -> tuple[ListFormRequestPrefix, str]:
         """Read the signed prefix and its optional retry suffix."""
         match = re.fullmatch(r"(?P<nonce>[a-f0-9]{32})(?P<update>[a-f0-9]{64})?" +
                              r"(?::(?P<linked_answers>[a-f0-9]{64}))?" +
+                             r"(?:%(?P<replies>[a-f0-9]{64}))?" +
                              r"(?:!(?P<repair>[a-f0-9]{64}))?(?:@(?P<ask>[a-f0-9]{64}))?" +
                              r"(?:\^(?P<priority>[a-f0-9]{32}|legacy)(?::(?P<priority_producer>[^~.\s]+))?)?" +
                              r"(?:~(?P<escaped>\.)?(?P<recipient>[^.\s]+))?" +
@@ -927,15 +930,18 @@ class ListFormRequestPrefix:
                 priority_producer = the_list.staff_id(unquote(value), "producer")
             except the_list.ListError as error:
                 raise question_record.AnswerRefused("the List request does not match this page") from error
+        shown_replies = (the_list.QuestionReplyRevision(replies) if (replies := match["replies"])
+                         else the_list.UnrecordedQuestionReplies.FORM_WITHOUT_REVISION)
         return cls(match["nonce"], update, recipient, repair, ask_signature, priority, priority_producer,
-                   match["linked_answers"] or ""), match["retry"] or ""
+                   match["linked_answers"] or "", shown_replies), match["retry"] or ""
 
     def format(self) -> str:
         update = self.seen_update
         unread = update.fingerprint if isinstance(update, the_list.UnreadUpdate) else ""
         repair = "!" + self.repair.digest if isinstance(self.repair, the_list.RepairRevision) else ""
         linked = ":" + self.linked_answers if self.linked_answers else ""
-        prefix = self.nonce + unread + linked + repair
+        replies = "%" + self.shown_replies if isinstance(self.shown_replies, str) else ""
+        prefix = self.nonce + unread + linked + replies + repair
         if isinstance(self.ask_signature, str):
             prefix += "@" + self.ask_signature
         if self.priority is not NoSignedPriority.ABSENT:
@@ -977,9 +983,11 @@ def request_token(root: Path, keeper: str, identity: str, prefix: str) -> str:
 def signed_item_request(entry: ListRecord, secret: str, *,
                         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
                         priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> tuple[str, str]:
+    replies = (the_list.question_reply_revision(entry.item) if isinstance(entry.item.question_kind, the_list.QuestionItemKind)
+               else the_list.UnrecordedQuestionReplies.FORM_WITHOUT_REVISION)
     request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
                                     feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
-                                    priority, entry.item.producer, change_read_digest(change_read)).format()
+                                    priority, entry.item.producer, change_read_digest(change_read), replies).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
 
@@ -3002,6 +3010,7 @@ class NoTagRemoval(Enum):
 class SavedActionState(TypedDict):
     unread: str
     unread_sort: float
+    question_can_read: bool
     item_state: str
     item_marks: NotRequired[str]
     parked: str
@@ -3086,6 +3095,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     open_ask = bool(the_list.answerable_asks(item, members))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
+                               "question_can_read": the_list.question_can_mark_read(item, unread_answers),
                                "item_state": item.state.value,
                                "item_marks": json.dumps(the_list.ordered_marks(item.marks)),
                                "parked": str(parked).lower(), "parked_until": parked_until,
@@ -3160,11 +3170,14 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         change_answers = changes.unread_answers()
+        shown_answers = list_answer_ids(item, changes.keys)
+        saved["question_can_read"] = the_list.question_can_mark_read(
+            item, shown_answers, shown_linked_answer=bool(change_answers))
         saved['change_answer_time'] = max((answer.time.timestamp() for answer in change_answers.values()), default=0)
         changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
                                            change_answers, members)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, list_answer_ids(item, changes.keys), parking_label=parked_until,
+                       visibility, shown_answers, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), changes_html=changes_html, change_keys=changes.keys,
                        change_read=change_read_data(change_answers))
@@ -3533,7 +3546,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         observed = observed_change_answers(prefix, fields.get("change_read", [""])[0])
         with change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
-                page_request=the_list.PageRequest(request, "read", words),
+                page_request=the_list.PageRequest(request, "read", words), shown_replies=prefix.shown_replies,
                 prepare_linked_read=partial(prepare_linked_changes_read, root, keeper, observed))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
@@ -5974,8 +5987,6 @@ function primaryMark(state,marks){
  const mark=primaryMarkByState[state];
  return marks.includes(mark) ? mark : undefined;
 }
-const questionNeedsRead=data=>data.questionItem!==undefined &&
- (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
  const parked=isParked(data) && data.askedAfterPark!=='true';
@@ -6573,7 +6584,7 @@ function syncSuggestedAction(item,form){
   button.toggleAttribute('data-suggested',button.value===action);
  }
 }
-function syncUnread(item,form,unread,unreadSort){
+function syncUnread(item,form,unread,unreadSort,questionCanRead=false){
  item.dataset.unread=String(unread);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[7]=Math.max(unread ? unreadSort : 0,Number(item.dataset.changeAnswerTime || 0));
@@ -6589,8 +6600,8 @@ function syncUnread(item,form,unread,unreadSort){
    .insertAdjacentHTML('afterend',newAnswerMarkup);
  }else answerMark?.remove();
  if(!form) return;
- const canRead=Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
-  : form.hasAttribute('data-waiting-actions')
+ const canRead=item.dataset.questionItem!==undefined ? questionCanRead
+  : Boolean(form.elements.change_read) || (form.hasAttribute('data-waiting-actions')
    ? unread && (item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true')
    : unread || hasNewAnswer(item.dataset));
  if(!canRead) read?.remove();
@@ -7634,7 +7645,7 @@ function bindFeedbackForm(form,view=tableView){
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
    unread:item.dataset.unread==='true',unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
-   unreadSort:JSON.parse(item.dataset.sortValues)[7]});
+   unreadSort:JSON.parse(item.dataset.sortValues)[7],questionCanRead:Boolean(form.querySelector('[value="read"]'))});
   let confirmed=confirmation();
   const syncConfirmed=(metadataOnly=false)=>{
    item.dataset.state=confirmed.state;
@@ -7644,7 +7655,7 @@ function bindFeedbackForm(form,view=tableView){
    item.dataset.unreadDelivery=confirmed.unreadDelivery;
    item.dataset.unreadAnswer=confirmed.unreadAnswer;
    if(!metadataOnly && unpark) unpark.hidden=confirmed.state!=='Scheduled' && (!isParked(confirmed) || confirmed.state==='Closed');
-   syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort);
+   syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort,confirmed.questionCanRead);
   };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
    delete item.dataset.listReviewVersion;
@@ -7667,6 +7678,7 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.parked=result.parked_until===deliveryParking ? deliveryParking : result.parked;
    if(['true','false'].includes(result.unread_delivery)) confirmed.unreadDelivery=result.unread_delivery;
    if(['true','false'].includes(result.unread_answer)) confirmed.unreadAnswer=result.unread_answer;
+   if(typeof result.question_can_read==='boolean') confirmed.questionCanRead=result.question_can_read;
    if(['true','false'].includes(result.unread)){
     confirmed.unread=unread;
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
@@ -8204,7 +8216,8 @@ function bindFeedbackForm(form,view=tableView){
     if(questionRead && !response.ok){
      refreshQuestionUpdate=currentRequest() && view===tableView && isActiveStudioQuestion(item) &&
       (result.reason==='The question changed. Check it again before marking it read.' ||
-       result.reason===''' + json.dumps(the_list.NEW_ANSWER_REFUSAL) + r''');
+       result.reason===''' + json.dumps(the_list.NEW_ANSWER_REFUSAL) + r''' ||
+       result.reason===''' + json.dumps(the_list.NEW_UPDATE_REFUSAL) + r''');
      throw new Error(result.reason || 'HTTP '+response.status);
     }
     if(saved && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
