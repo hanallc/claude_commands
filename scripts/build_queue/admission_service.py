@@ -87,7 +87,7 @@ from scripts.accounts import outage_alerts
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
-    from scripts.build_targets.mac_linux import GuestCleanupAlert, GuestSshIdentity
+    from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
@@ -254,7 +254,7 @@ class GuestSettlementProvider(Protocol):
     def settlement(self, episode: str, attempt: int, *,
                    legacy_holder_ended: bool = False) -> placement.Settled | placement.Pending: ...
 
-    def guest_cleanup_notice(self, episode: str, attempt: int) -> placement.Settled | GuestCleanupAlert: ...
+    def guest_cleanup_notice(self, episode: str, attempt: int) -> EndProofSaved | GuestCleanupAlert: ...
 
 
 def mac_linux_provider() -> GuestSettlementProvider:
@@ -5419,12 +5419,14 @@ class AdmissionServer:
 
     def _send_guest_cleanup_alert(self, assignment: placement.PlacementAssignment, key: str, message: str) -> bool:
         """Check saved end proof before sending the alert."""
+        from scripts.build_targets.mac_linux import EndProofSaved
+
         try:
             notice = mac_linux_provider().guest_cleanup_notice(
                 assignment.episode, placement.scaler_attempt_number(assignment.attempt))
         except OSError:
             return False
-        if isinstance(notice, placement.Settled):
+        if isinstance(notice, EndProofSaved):
             return True
         return self.settlement_alert_send.send("builds", message + notice.detail, once_key=f"guest-cleanup-{key}")
 

@@ -2061,6 +2061,11 @@ class GuestLaunchUnrecorded:
     """Recovery has no journal entry for the attempt."""
 
 
+@dataclass(frozen=True)
+class EndProofSaved:
+    """The journal contains end proof for the attempt."""
+
+
 def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.ClaimIdentity,
                          settings: GuestSettings) -> GuestLaunchRecovery:
     from scripts.build_queue.execution_identity import attempt_key
@@ -2098,9 +2103,9 @@ def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
 
 
 def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
-                    ) -> Settled | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
+                    ) -> EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
     from scripts.build_queue.execution_identity import attempt_key
-    from scripts.build_queue.placement import Pending, Settled
+    from scripts.build_queue.placement import Pending
 
     key = attempt_key(episode, f'{attempt:032x}')
     result: GuestEndRecovery | GuestLaunchUnrecorded = GuestLaunchUnrecorded()
@@ -2128,7 +2133,7 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
                     claim = ledger.text(row, 'claim')
                     if kind in ('proven', 'not started'):
                         if for_alert:
-                            return Settled()
+                            return EndProofSaved()
                         proven = True
                     if kind == 'unproven' and 'armed' in row:
                         saved = ledger.mapping(row['armed'])
@@ -2186,7 +2191,7 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
     if proven:
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
-        return Settled()
+        return EndProofSaved()
     if isinstance(result, GuestEndRecovery):
         return replace(result, launch=launch if launch is not None and launch.claim == result.claim else None)
     if not recorded:
@@ -2201,12 +2206,10 @@ class GuestCleanupAlert:
     detail: str
 
 
-def guest_cleanup_notice(episode: str, attempt: int) -> Settled | GuestCleanupAlert:
+def guest_cleanup_notice(episode: str, attempt: int) -> EndProofSaved | GuestCleanupAlert:
     """Give the alert detail when the journal has no end proof."""
-    from scripts.build_queue.placement import Settled
-
     recovery = _read_guest_end(episode, attempt, for_alert=True)
-    if isinstance(recovery, Settled):
+    if isinstance(recovery, EndProofSaved):
         return recovery
     launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
     missing = launch is None or isinstance(launch, GuestLaunchUnrecorded)
@@ -2222,6 +2225,8 @@ def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False)
     from scripts.build_queue.placement import Pending, Settled
 
     result = _read_guest_end(episode, attempt)
+    if isinstance(result, EndProofSaved):
+        return Settled()
     if isinstance(result, GuestLaunchUnrecorded):
         return Settled() if legacy_holder_ended else Pending('The legacy Mac Linux launch holder can still be live.')
     if isinstance(result, (GuestEndRecovery, GuestLaunchRecovery)):
@@ -2279,7 +2284,7 @@ def reconcile_unproven(episode: str, attempt: int) -> bool:
         return False
 
 
-def _guest_recovery_ready(recovery: Settled | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded) -> bool:
+def _guest_recovery_ready(recovery: EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded) -> bool:
     if isinstance(recovery, GuestLaunchRecovery):
         return not any(holder.may_be_live() for holder in recovery.holders)
     return isinstance(recovery, GuestEndRecovery)

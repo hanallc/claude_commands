@@ -349,7 +349,8 @@ The page shows the guest attempt name and `cleanup unconfirmed` above Running wh
 This also applies when the start report is missing.
 The page also shows `cleanup unconfirmed` when a guest slot needs end proof for `unreachable_wait_seconds`.
 Before it sends a Placement recovery alert to builds, the queue reads the end proof journal for that attempt.
-A `proven` or `not started` row prevents the alert, including after a service restart.
+A `proven` or `not started` row gives `EndProofSaved` and prevents the alert, including after a service restart.
+A live launch holder can still prevent settlement.
 The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
 The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
 A failed start or an existing unit does not use the interval.

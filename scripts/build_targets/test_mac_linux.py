@@ -1758,6 +1758,7 @@ fi
                 proof = cast(dict[str, object], json.loads(line))
                 self.assertEqual(proof['claim'], self.consumed[0][0].claim.claim_id)
                 self.assertEqual(proof['result'], 'proven')
+                self.assertEqual(mac_linux.guest_cleanup_notice(self.placed.episode, 16), mac_linux.EndProofSaved())
                 self.assertIsInstance(mac_linux.settlement(self.placed.episode, 16), placement.Pending)
                 return pending
             with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
