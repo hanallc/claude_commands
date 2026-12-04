@@ -60,6 +60,8 @@ from scripts.lib import build_folders, conf, conf_reads, free_space, process_gro
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
+from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lib.shell_test_support import shell_functions
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -1333,7 +1335,8 @@ class BusyHolderTests(unittest.TestCase):
 
 @final
 class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixture):
-    def test_verify_returns_the_kept_claim_before_continuing_locally(self) -> None:
+    def local_after_kept_claim(self, *, give_back_failure: bool, reserve_before_route: bool
+                               ) -> tuple[subprocess.CompletedProcess[str], claim_state.RunRecord, Path]:
         assignment = self.assigned_remote("mac", "nextest")
         path = Path(self.environment["MAC_TEST_STATE_DIR"]) / "run.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1344,21 +1347,73 @@ class VerifyMirrorWaitTests(verify_mac_offload_test_support.VerifyMacOffloadFixt
         }
         mac_test.write_json(path, previous)
         result = self.call_mac_functions(r'''
-status=0
-verify_helper "$BUILD_TARGETS_SCRIPT" reserve --assignment-file "$TEST_ASSIGNMENT" --pid $$ \
-    --repo-root "$PACKAGE_ROOT" --package sample --kind test --reservation-file "$HOLD_WAIT_DIR/ssh-reservation" \
-    --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity" || status=$?
-printf 'Reserve status: %s\n' "$status"
-[[ "$status" == 13 ]]
-release_wait_claim
-printf 'Verify can continue locally\n'
-''', extra={"TEST_ASSIGNMENT": str(assignment), "VERIFY_MAC_TEST_SCRIPT": str(mac_test.__file__)})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Verify can continue locally", result.stdout)
+trap ':' EXIT
+check_routing_hold() { return 0; }
+collect_routing_wait() { :; }
+release_token() { :; }
+try_reserved_target() {
+    printf 'Mac attempt took over the claim\n'
+    grep -Eq "\"pid\":[[:space:]]*$$," "$TEST_CLAIM_PATH" || return 96
+    LAST_TARGET_REASON=busy
+}
+placement_once() {
+    if [[ "${PLACEMENT_PROVIDER:-}" == "" && "$TEST_RESERVE_FIRST" == 0 ]]; then
+        PLACEMENT_PROVIDER=ssh
+        PLACEMENT_ASSIGNMENT_FILE=$TEST_ASSIGNMENT
+        STEP_ASSIGNED_TARGET=mac STEP_ASSIGNED_PLATFORM=macos
+    else
+        if [[ "$TEST_RESERVE_FIRST" == 0 && -e "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            printf 'The next placement still has the reservation\n'
+            return 97
+        fi
+        PLACEMENT_PROVIDER=local
+        STEP_ASSIGNED_TARGET=natedev STEP_ASSIGNED_PLATFORM=linux
+    fi
+}
+take_local_placement() {
+    printf 'Local work starts\n'
+    cat "$TEST_CLAIM_PATH"
+}
+if [[ "$TEST_GIVE_BACK_FAILURE" == 1 ]]; then
+    MAC_TEST_SCRIPT=$TEST_REFUSE_GIVE_BACK
+fi
+if [[ "$TEST_RESERVE_FIRST" == 1 ]]; then
+    status=0
+    verify_helper "$BUILD_TARGETS_SCRIPT" reserve --assignment-file "$TEST_ASSIGNMENT" --pid $$ \
+        --repo-root "$PACKAGE_ROOT" --package sample --kind test --reservation-file "$HOLD_WAIT_DIR/ssh-reservation" \
+        --claim-identity-file "$HOLD_WAIT_DIR/ssh-reservation.identity" || status=$?
+    printf 'Reserve status: %s\n' "$status"
+    [[ "$status" == 13 ]]
+fi
+route_test
+''', extra={"TEST_ASSIGNMENT": str(assignment),
+            "TEST_CLAIM_PATH": str(path), "TEST_RESERVE_FIRST": str(int(reserve_before_route)),
+            "TEST_GIVE_BACK_FAILURE": str(int(give_back_failure)),
+            "TEST_REFUSE_GIVE_BACK": str(self.root / "refuse-give-back.py")})
         given = claim_state.read_run(path)
         assert not isinstance(given, claim_state.NoRun)
-        self.assertEqual((given["pid"], given["proc_start"]), (previous["pid"], previous["proc_start"]))
         self.assertEqual(claim_state.claim_identity(given), claim_state.claim_identity(previous))
+        return result, given, self.runner_state / "hold"
+
+    def test_verify_returns_the_kept_claim_before_continuing_locally(self) -> None:
+        result, given, hold = self.local_after_kept_claim(give_back_failure=False, reserve_before_route=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, marker, printed = result.stdout.partition("Local work starts\n")
+        self.assertTrue(marker, result.stdout)
+        at_start = cast(dict[str, object], json.loads(printed))
+        self.assertEqual((at_start["pid"], at_start["proc_start"]), (1073741824, "gone"))
+        self.assertEqual((given["pid"], given["proc_start"]), (1073741824, "gone"))
+        self.assertFalse((hold / "ssh-reservation.identity").exists())
+
+    def test_verify_refuses_local_work_when_give_back_fails(self) -> None:
+        _ = (self.root / "refuse-give-back.py").write_text(
+            "import sys\nprint('state unreadable: fixture', file=sys.stderr)\nraise SystemExit(12)\n")
+        result, given, hold = self.local_after_kept_claim(give_back_failure=True, reserve_before_route=True)
+        self.assertNotIn("Local work starts", result.stdout)
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertNotEqual(given["pid"], 1073741824)
+        self.assertTrue((hold / "ssh-reservation").exists())
+        self.assertTrue((hold / "ssh-reservation.identity").exists())
 
     def test_verify_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
@@ -1402,6 +1457,128 @@ fi
         self.assertEqual(result.stderr.count(f"verify.sh: Mac holder: {holder}.\n"), 1)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
+
+
+class VerifyClaimCleanupTests(unittest.TestCase):
+    def run_cleanup_shell(self, root: Path, body: str, *names: str) -> subprocess.CompletedProcess[str]:
+        hold = root / "hold"
+        hold.mkdir()
+        _ = (hold / "ssh-reservation").write_text("mac\tsettings\n")
+        _ = (hold / "ssh-reservation.identity").write_text("claim\tepisode\tattempt\tsession\n")
+        setup = r'''
+HOLD_WAIT_DIR=$1/hold CACHE_DIR=$1/cache
+MAC_TEST_SCRIPT=mac_test.py
+verify_helper() {
+    case "$2" in
+        give-back)
+            if [[ "${GIVE_BACK_RETRY:-0}" == 1 ]]; then return 0; fi
+            printf 'fixture give-back failed\n' >&2
+            return 12 ;;
+        release-wait) : ;;
+        finish-wait) printf 'Closed wait %s\n' "$6" ;;
+        *) printf 'Unexpected helper %s\n' "$*" >&2; return 98 ;;
+    esac
+}
+note_event() { printf 'Call %s status %s\n' "$1" "$6"; }
+'''
+        functions = shell_functions(verify_mac_offload_test_support.VERIFY, "release_wait_claim", *names)
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + functions + setup + body, "fixture", str(root)],
+                              env=verify_test_environment(), capture_output=True, text=True, check=False,
+                              timeout=TEST_HANG_GUARD_SECS)
+
+    def test_give_back_failure_in_a_step_writes_no_lint_verdict(self) -> None:
+        for retry_succeeds in (False, True):
+            with self.subTest(retry_succeeds=retry_succeeds):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                (root / "cache").mkdir()
+                taplo = r'''
+cd "$1"
+git init --quiet --template=
+printf 'value = 1\n' > tracked.toml
+git add -- tracked.toml
+run() { release_wait_claim; }
+workspace_taplo --check || EXIT_STATUS=$?
+'''
+                if retry_succeeds:
+                    taplo = r'''
+ln -s "$HOLD_WAIT_DIR/missing/failed" "$HOLD_WAIT_DIR/claim-give-back-failed"
+''' + taplo + r'''
+GIVE_BACK_RETRY=1 release_wait_claim
+printf 'Exit retry succeeded\n'
+'''
+                result = self.run_cleanup_shell(root, r'''
+CMD=lint RUN_STARTED=$SECONDS EXIT_STATUS=0 BUILD_TARGETS_SCRIPT=build_targets.py
+CLIPPY_FIX_LIMIT_REACHED=0 PLACEMENT_FAILED=0 LINT_FIX_INCOMPLETE=0
+LINT_LOADED_CODE_KEY=fixture VERIFY_PACKAGE="" COMMAND_ARGS=()
+build_seconds() { printf '0\n'; }
+lint_code_key() { printf 'fixture\n'; }
+tree_key() { printf '%s\n' "$VERDICT_KEY"; }
+user_clock() { printf 'fixture time\n'; }
+''' + taplo + r'''
+[[ "$EXIT_STATUS" == 12 ]]
+for outcome in error completed; do
+    VERDICT_KEY=$outcome RUN_LOG=$CACHE_DIR/run.log
+    printf 'fixture log\n' > "$RUN_LOG"
+    finish_run "$outcome"
+done
+''', "workspace_taplo", "finish_run", "lint_failure_is_the_tree", "cache_record")
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("fixture give-back failed", result.stderr)
+                if retry_succeeds:
+                    self.assertIn("Exit retry succeeded", result.stdout)
+                self.assertEqual(sorted(path.name for path in (root / "cache").iterdir()), [], output)
+
+    def test_give_back_failure_closes_waits_and_records_the_exit_status(self) -> None:
+        source = verify_mac_offload_test_support.VERIFY.read_text()
+        early_trap = re.search(r"(?ms)^trap 'hold_status=.*?^' EXIT$", source)
+        assert early_trap is not None
+        setup = r'''
+PHASE_WAIT_RECORDER=progress_history.py PHASE_WAIT_SESSION=fixture
+printf 'fixture-wait\n' > "$HOLD_WAIT_DIR/phase-wait.fixture"
+mkdir "$HOLD_WAIT_DIR/wait-lint"
+: > "$HOLD_WAIT_DIR/wait-lint/seconds"
+: > "$HOLD_WAIT_DIR/.temporary"
+TOKEN_WAIT_ENTRY=$1/token-wait
+: > "$TOKEN_WAIT_ENTRY"
+interrupt_hold_wait() { :; }
+collect_hold_wait() { :; }
+remove_step_record() { printf 'Removed step\n'; }
+finish_verify_run() { printf 'Verify status %s\n' "$1"; }
+finish_verify_script_pin() { :; }
+'''
+        main_exit = r'''
+EXIT_STATUS=0 TREE_CHANGED_STATUS=125 RUN_LOG="" RUN_STARTED=$SECONDS
+STEP_RECORD_ACTIVE=0 ACTIVITY_ACTIVE=0 PLACEMENT_OUTCOME=""
+stop_tree_watch() { :; }
+remove_tree_watch() { :; }
+lint_copy_drop() { :; }
+stop_copy_watch() { :; }
+finish_hana_gpu_cost() { :; }
+apply_placement_outcome() { :; }
+release_token() { printf 'Released token\n'; }
+verify_cleanup completed
+finish_verify_run "$EXIT_STATUS"
+exit "$EXIT_STATUS"
+'''
+        for exit_body in (early_trap.group() + "\nexit 0\n", main_exit):
+            with self.subTest(main_exit=exit_body == main_exit):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                result = self.run_cleanup_shell(root, setup + exit_body, "verify_cleanup", "finish_run",
+                                                "finish_hold_wait", "phase_wait_finish_all")
+                self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+                self.assertIn("Closed wait fixture-wait", result.stdout)
+                self.assertIn("Removed step", result.stdout)
+                self.assertIn("Verify status 12", result.stdout)
+                if exit_body == main_exit:
+                    self.assertIn("Released token", result.stdout)
+                    self.assertIn("Call failed status 12", result.stdout)
+                self.assertFalse((root / "token-wait").exists())
+                hold = root / "hold"
+                self.assertEqual(sorted(path.name for path in hold.iterdir()),
+                                 ["ssh-reservation", "ssh-reservation.identity"])
+                self.assertEqual((hold / "ssh-reservation").read_text(), "mac\tsettings\n")
+                self.assertEqual((hold / "ssh-reservation.identity").read_text(), "claim\tepisode\tattempt\tsession\n")
 
 
 class HanaCleanupEvidenceTests(unittest.TestCase):
@@ -1717,6 +1894,67 @@ class FixedFolderRouteTests(unittest.TestCase):
                                                     offload.RecordedOffloadCheckout(self.checkout),
                                                     include_open_files=True)
         self.assertIn('file_records=$(lsof -n -P -a -u "$(id -u)" -Fpn) || return 1', script)
+
+    def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
+        _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
+        tools = self.root / "selectors"
+        indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
+        normal = "/Users/fixture/.cargo/bin/cargo-nextest"
+        identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+
+        def clear_record(record: Path) -> None:
+            write_stdlib_tool(tools / "lsof", "raise SystemExit(0)\n")
+            write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
+            offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+
+        for case, paths, probe_error, command_match, held in (
+            ("indexer", {71: indexer}, None, False, False),
+            ("mixed", {71: indexer, 72: normal}, None, False, True),
+            ("lookup-refused", {73: errno.EACCES}, PermissionError(), False, True),
+            ("missing-path", {74: errno.ENOENT}, None, False, True),
+            ("missing-text-vnode", {75: errno.ESRCH}, None, False, True),
+            ("probe-failed", {76: errno.ENOENT}, OSError(errno.EIO, "probe failed"), False, True),
+            ("gone", {77: errno.ESRCH, 78: errno.ENOENT}, ProcessLookupError(), False, False),
+            ("command-match", {71: indexer}, None, True, True),
+        ):
+            with self.subTest(case=case), ExitStack() as cleanup:
+                state = offload.fixed_folder_record(identity, "mac", case).path
+                record = Path.home() / state
+                with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+                    self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+                _ = cleanup.callback(clear_record, record)
+                records = "".join(f"p{pid}\nftxt\nn/System/Library/dyld\n"
+                                  + (f"ftxt\nn{path}\n" if isinstance(path, str) else "")
+                                  + f"f3\nn{self.checkout}/source.rs\n" for pid, path in paths.items())
+                write_stdlib_tool(tools / "lsof", f"print({records!r}, end='')\n")
+                write_stdlib_tool(tools / "pgrep", "print(71)\n" if command_match else "raise SystemExit(1)\n")
+
+                def executable(pid: int) -> str:
+                    path = paths[pid]
+                    if isinstance(path, int):
+                        raise OSError(path, os.strerror(path))
+                    return path
+
+                read_executable = mock.Mock(side_effect=executable)
+                probe = mock.Mock(return_value=None, side_effect=probe_error)
+                with (mock.patch.object(offload, "MacProcessExecutable", return_value=read_executable),
+                      mock.patch.object(os, "kill", probe)):
+                    if held:
+                        with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
+                            offload.check_fixed_folder_clearance(self.checkout)
+                        with self.assertRaisesRegex(BlockingIOError, "the saved attempt can still have work"):
+                            _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
+                    else:
+                        offload.check_fixed_folder_clearance(self.checkout)
+                        self.assertTrue(offload.recover_idle_fixed_offload_folder(self.checkout, "mac"))
+                if command_match:
+                    read_executable.assert_not_called()
+                else:
+                    self.assertEqual(read_executable.call_args_list, [mock.call(pid) for pid in paths] * 2)
+                self.assertEqual(probe.call_args_list, [mock.call(pid, 0) for pid, path in paths.items()
+                                                       if isinstance(path, int)] * 2)
+                self.assertEqual(record.exists(), held)
+                self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))

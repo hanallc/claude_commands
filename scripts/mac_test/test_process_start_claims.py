@@ -452,6 +452,11 @@ class ClaimProcessStartTests(unittest.TestCase):
                   redirect_stdout(io.StringIO()), redirect_stderr(diagnostics)):
                 self.assertEqual(mac_test.command_claim(owner, paths, watch_claim=False, session=session), 13)
                 self.assertEqual(mac_test.command_claim(runner, paths, watch_claim=False, session=session), 13)
+                taken = paths.run.read_bytes()
+                with mock.patch.object(identity, "process_start", return_value=identity.Unreadable("fixture")):
+                    self.assertEqual(mac_test.command_give_back(runner, paths), 12)
+                    self.assertIn("start is unreadable", diagnostics.getvalue())
+                    self.assertEqual(paths.run.read_bytes(), taken)
                 self.assertEqual(mac_test.command_give_back(runner, paths), 0, diagnostics.getvalue())
                 given, = mac_test.read_claims(paths)
                 self.assertTrue(mac_test.recoverable_kept_claim(given.record))

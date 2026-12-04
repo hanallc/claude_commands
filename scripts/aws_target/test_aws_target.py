@@ -14,6 +14,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.alerts import switch
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
@@ -152,6 +153,17 @@ class HoursGapPolicyTests(CostFixture):
             self.replace('cost_explorer_unchanged_reads', '2')
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
+
+    def test_a_notice_kept_for_the_next_batch_counts_as_sent(self) -> None:
+        # List 2249: send.py keeps a message for bob's next batch; the hourly service failed and sent it again each hour.
+        for header, code, accepted in (('SENT: delivered', 0, True), ('KEPT: saved for the next batch to bob', 0, True),
+                                       ('QUEUED: queued for bob', 1, True), ('FAILED: no route', 3, False),
+                                       ('HELD: waits for review', 4, False)):
+            with self.subTest(header=header):
+                answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
+                with (mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                    self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
