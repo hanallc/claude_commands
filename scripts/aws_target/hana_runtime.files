@@ -86,6 +86,7 @@ scripts/lib/process_start.py
 scripts/lib/process_stat.py
 scripts/lib/process_stop.py
 scripts/lib/python_startup/sitecustomize.py
+scripts/lib/registry_rows.py
 scripts/lib/release_waiter.py
 scripts/lib/removal_guard.py
 scripts/lib/scratch.py

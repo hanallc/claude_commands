@@ -595,50 +595,63 @@ TEST_CONFIG_DEFAULTS = {
         "machine_aws_dark=dbaa7d\n"
     ),
     "models.conf": (
+        "[assignments]\n"
         "direct=codex\n"
         "direct.simplify=claude\n"
         "cli=codex\n"
         "production=claude\n"
-        "design_roles=codex\n"
-        "model=claude:fable:high\n"
+        "design_roles=codex\n\n"
+        "[producer_defaults]\n"
+        "model=claude:fable:high\n\n"
+        "[producers]\n"
         "morty=claude:fable:high\n"
         "brain=claude:fable:high\n"
         "dwight=claude:fable:high\n"
-        "bob=claude:fable:high\n"
+        "bob=claude:fable:high\n\n"
+        "[compact_windows]\n"
+        "producer=300000\n\n"
+        "[production.claude]\n"
         "director=opus:xhigh\n"
-        "showrunner=opus:high\n"
+        "showrunner=opus:high\n\n"
+        "[production.codex]\n\n"
+        "[design_roles.codex]\n"
         "designer=astra:xhigh\n"
-        "reviewer=astra:xhigh\n"
+        "reviewer=astra:xhigh\n\n"
+        "[direct.codex]\n"
         "impl=sol:high\n"
         "test=sol:high\n"
         "fix=sol:high\n"
-        "review=sol:high\n"
-        "simplify=opus:high\n"
-        "merge_branch=luna:high\n"
-        "interactive=sol:high\n"
-        "claude.model=opus:high\n"
-        "claude.role=units\n"
+        "review=sol:high\n\n"
+        "[direct.claude]\n"
+        "simplify=opus:high\n\n"
+        "[direct.options]\n"
+        "claude_account.simplify=caller\n\n"
+        "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"
         "gpt-6.1-terra=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-luna=low,medium,high,xhigh,max\n"
         "gpt-5.6-sol=low,medium,high,xhigh,max,ultra\n"
+        "gpt-5.6-terra=low,medium,high,xhigh,max,ultra\n"
         "gpt-5.6-luna=low,medium,high,xhigh,max\n"
         "gpt-6.2-sol=low,medium,high,xhigh,max,ultra\n"
-        "gpt-6.2-astra=low,medium,high,xhigh,max,ultra\n"
+        "gpt-6.2-astra=low,medium,high,xhigh,max,ultra\n\n"
+        "[codex.families]\n"
         "astra=gpt-6.2-astra\n"
+        "luna=gpt-6-luna\n"
         "sol=gpt-6.2-sol\n"
+        "terra=gpt-6.1-terra\n\n"
+        "[claude.agents]\n"
         "fable=low,medium,high,xhigh,max\n"
         "opus=low,medium,high,xhigh,max\n"
         "sonnet=low,medium,high,xhigh,max\n"
-        "haiku=low,medium,high,xhigh,max\n"
+        "haiku=low,medium,high,xhigh,max\n\n"
+        "[claude.families]\n\n"
+        "[claude.context]\n"
         "default=200k\n"
-        "claude_account.simplify=caller\n"
-        "gpt-5.6-terra=low,medium,high,xhigh,max,ultra\n"
-        "luna=gpt-6-luna\n"
-        "terra=gpt-6.1-terra\n"
-        "mythos=5:1m\n"
+        "mythos=5:1m\n\n"
+        "[producer_creations]\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
@@ -946,6 +959,16 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
                  settings: SettingsReader, decimal: NumberReader, explicit: bool = False) -> list[str]:
     """Shift inherited numbers and keep explicit fixture settings."""
     defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(filename, "")
+    if filename == "models.conf" and not explicit:
+        from scripts.lib import registry_rows
+
+        # Use fixture settings for the model registry. Match each row by section and key.
+        for layer in (existing, overrides):
+            if layer:
+                edits = [registry_rows.RowChange(row.section, row.key, row.line)
+                         for row in registry_rows.rows(layer).values()]
+                defaults = registry_rows.replay(defaults, edits, False)
+        return defaults.splitlines()
     return list(_config_lines(text, defaults, existing, overrides, settings, decimal, explicit))
 
 

@@ -57,6 +57,18 @@
       "Type": "CommaDelimitedList",
       "Default": ""
     },
+    "GateGpuBucketArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "arn:aws:s3:::cloud-claude-gate-unconfigured-"
+    },
+    "GateGpuInputArns": {
+      "Type": "CommaDelimitedList",
+      "Default": "arn:aws:s3:::cloud-claude-gate-unconfigured-/requests/gpu-size-trial/*"
+    },
+    "GateGpuCreationArn": {
+      "Type": "String",
+      "Default": "arn:aws:s3:::cloud-claude-gate-unconfigured-"
+    },
     "GateVpcs": {
       "Type": "CommaDelimitedList",
       "Default": ""
@@ -1259,6 +1271,96 @@
               ],
               "Resource": {
                 "Fn::Sub": "${GateBucket.Arn}/requests/gpu-size-trial/*"
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:CreateBucket",
+                "s3:TagResource"
+              ],
+              "Resource": {
+                "Ref": "GateGpuBucketArns"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestTag/GateDeployment": {
+                    "Ref": "DeploymentId"
+                  },
+                  "aws:RequestTag/Workload": "cloud-claude-gate"
+                },
+                "StringEqualsIfExists": {
+                  "s3:LocationConstraint": "${aws:RequestedRegion}"
+                }
+              }
+            },
+            {
+              "Effect": "Deny",
+              "Action": "s3:CreateBucket",
+              "NotResource": {
+                "Ref": "GateGpuCreationArn"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestTag/GateDeployment": {
+                    "Ref": "DeploymentId"
+                  }
+                }
+              }
+            },
+            {
+              "Effect": "Deny",
+              "Action": "s3:CreateBucket",
+              "Resource": {
+                "Ref": "GateGpuCreationArn"
+              },
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:RequestedRegion": "us-east-1"
+                },
+                "Null": {
+                  "s3:LocationConstraint": "true"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:ListBucket",
+                "s3:GetBucketTagging",
+                "s3:PutBucketTagging",
+                "s3:PutBucketPublicAccessBlock",
+                "s3:PutEncryptionConfiguration",
+                "s3:PutLifecycleConfiguration",
+                "s3:PutBucketPolicy"
+              ],
+              "Resource": {
+                "Ref": "GateGpuBucketArns"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "s3:ResourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetObject",
+                "s3:PutObject",
+                "s3:AbortMultipartUpload"
+              ],
+              "Resource": {
+                "Ref": "GateGpuInputArns"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "s3:ResourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
               }
             }
           ]

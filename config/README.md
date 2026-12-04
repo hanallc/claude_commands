@@ -712,6 +712,20 @@ The configured platform selects the mirror layout.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
+`build_admission.conf` controls run limits through `max_runs.natedev.<repo>`, `gpu_test_slots`, and `cloud_gate_slots`.
+`max_runs.exempt_unit` names the unit that can exceed a positive repository limit.
+Mac routing uses `offload` in `mac_test.conf`. AWS routing uses `enabled` in `cloud_gate.conf` and `hana_aws.conf`.
+The machine watcher already reads `enabled.hana-aws`.
+Until routing uses the new keys, change `enabled.hana-aws` and `enabled` in `hana_aws.conf` together.
+
+The lane keys take effect when placement, launch, page, and provider readers move to the new keys.
+After that move, `enabled.<target>` controls new work on each target.
+`lanes.<target>.<repo>` sets the lane count for one repository on one target.
+A count of `0` or a missing lane closes the lane. A positive count limits concurrent runs.
+`unlimited` removes the lane limit. The `mac`, `mac-linux`, and `hana-aws` targets accept only `0` or `1`.
+`lanes.natedev.hana.gpu_tests` sets the separate count for Hana GPU tests on natedev.
+`lanes.exempt_unit` names the unit that can exceed a positive cap. Its runs count toward the cap.
+
 `gpu_test_filter` selects the Hana nextest groups `gpu` and names that start with `gpu-`.
 The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
