@@ -1114,7 +1114,8 @@ The result fields and transfer links keep their existing format.
 Gate setup records the pinned Linux tool paths after it verifies their availability in the Nix binary cache.
 A new gate uses the current-files transfer when the deployment has those tool paths.
 Older deployment records and saved launches keep the clone path.
-The repository visibility and `clone_url` stay in place until an AWS gate proof passes.
+Each current-files gate needs guest read access to `clone_url`.
+A private repository breaks each gate launch until the guest has read access.
 
 The controller packs objects reachable from the candidate that the captured `origin/main` does not contain.
 The pack is empty when the captured `origin/main` already contains the candidate.
@@ -1127,6 +1128,8 @@ If the reply omits the time, the worker saves it from the first EC2 check that r
 Signed user data stays out of controller records.
 For an EC2 launch timeout, the failure reason and launch history record the operation and timeout duration.
 The local pack stays until settlement and is removed after an interrupted submission when no worker can use it.
+Before a new submission, the controller discards any full-tree pack from the old format.
+A resumed launch keeps the guest program and pack that it already uploaded.
 
 The guest checks the SHA-256, clones `clone_url` with full history, and imports the pack into the clone.
 It checks both commit and tree IDs before it starts tests.

@@ -2235,6 +2235,23 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.fake.launches), 1)
         self.assertTrue(any('Name=client-token,Values=attempt-0' in args for args in self.fake.commands))
 
+    def test_saved_variant_uses_the_uploaded_legacy_guest_and_pack(self) -> None:
+        self.current_files_fixture()
+        archive = (self.folder / gate_source.SOURCE_ARCHIVE).replace(self.folder / 'current-files.pack')
+        digest = gate_source.archive_sha256(archive)
+        variant = cloud_gate.GateLaunchVariant('us-east-2', 'm7a.8xlarge', 'fixture-a', 'a')
+        cloud_gate.save(self.folder / 'launch.json', {'variant': 0, 'variants': [asdict(variant)]})
+        self.assertIsInstance(self.book.reserve_gate(self.settings, ledger.GateReservation(
+            'attempt', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'))), ledger.GateReserved)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        result = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(result['status'], 'complete', result)
+        launch, = self.fake.launches
+        self.assertIn(digest, ledger.text(launch, 'UserData'))
+        self.assertFalse(any('put-object' in args for args in self.fake.commands))
+        self.assertEqual(list(self.folder.glob('*.pack')), [])
+
     def test_saved_west_launch_uses_its_region_and_token_after_type_change(self) -> None:
         regional = ledger.rows(self.deployment, 'regions')[0]
         self.deployment['regions'] = [{**regional, 'region': region} for region in ('us-east-2', 'us-west-2')]
@@ -6046,19 +6063,30 @@ print('200', end='')
         archive.assert_not_called()
         service.assert_not_called()
 
-        archive_paths: list[Path] = []
+        archives: list[tuple[Path, bytes]] = []
 
         def refuse(command: Sequence[str]) -> int:
             folder = Path(command[command.index('--worker') + 1])
             path = folder / gate_source.SOURCE_ARCHIVE
             self.assertTrue(path.is_file())
-            archive_paths.append(path)
+            archives.append((path, path.read_bytes()))
             return 1
 
-        result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=refuse)
-        self.assertEqual(result, cloud_gate.CloudDeclined('The scaler service has no final result'))
-        path, = archive_paths
-        self.assertFalse(path.exists())
+        for count, saved_archive in enumerate(('none', 'legacy'), 1):
+            with self.subTest(saved_archive=saved_archive):
+                if saved_archive == 'legacy':
+                    path, first_pack = archives[0]
+                    main = gate_source.git(self.repo, 'rev-parse', 'origin/main')
+                    legacy_pack = subprocess.check_output(['git', '-C', str(self.repo), 'pack-objects', '--stdout', '--revs'],
+                                                          input=(main + '\n').encode())
+                    _ = path.with_name('current-files.pack').write_bytes(legacy_pack)
+                    self.assertNotEqual(first_pack, legacy_pack)
+                result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=refuse)
+                self.assertEqual(result, cloud_gate.CloudDeclined('The scaler service has no final result'))
+                self.assertEqual(len(archives), count)
+                if saved_archive == 'legacy':
+                    self.assertEqual(archives[-1], archives[0])
+                self.assertEqual(list(archives[-1][0].parent.glob('*.pack')), [])
 
     def test_private_archive_is_removed_on_interrupt_before_worker_submission(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template',

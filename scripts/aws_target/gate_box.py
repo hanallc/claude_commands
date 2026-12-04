@@ -441,7 +441,7 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
                           get: Callable[[str, Path], None]) -> Path:
     """Verify the source and check out the requested trees."""
     repo = root / 'repo'
-    package = root / 'current-files.pack'
+    package = root / 'incremental-files.pack'
 
     def git(path: Path, *arguments: str) -> str:
         return subprocess.check_output(['git', '-C', str(path), *arguments], text=True).strip()
