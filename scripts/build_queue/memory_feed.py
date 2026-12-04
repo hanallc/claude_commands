@@ -228,7 +228,7 @@ def read_configuration(settings: conf.ConfigRead | conf.UseConfiguredValue = con
 
 class PageArguments(CodeRootArguments):
     once: bool = False
-    command: Literal["feed", "link"] = "feed"
+    command: Literal["feed", "link", "refresh-report"] = "feed"
 
 
 def page_arguments(argv: Sequence[str]) -> PageArguments:
@@ -238,6 +238,7 @@ def page_arguments(argv: Sequence[str]) -> PageArguments:
                             help="Read the installed admission code from this repository.")
     commands = parser.add_subparsers(dest="command")
     _ = commands.add_parser("link", help="Print the build memory page link.")
+    _ = commands.add_parser("refresh-report", help="Request a report refresh on the next feed cycle.")
     parser.set_defaults(command="feed")
     return parser.parse_args(argv, namespace=PageArguments())
 
@@ -1821,6 +1822,7 @@ class ReportSections:
 # The page reads report.json only when this version in memory.json changes.
 REPORT_NAME = "report.json"
 REPORT_VERSION_LENGTH = 16
+REPORT_REFRESH_REQUEST = ".report-refresh"
 
 
 @dataclass(frozen=True)
@@ -5161,6 +5163,10 @@ def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
         return page_link()
+    if args.command == "refresh-report":
+        folder = configured_output_folder(conf.read("memory_feed"))
+        write_text_atomic(folder / REPORT_REFRESH_REQUEST, os.urandom(16).hex() + "\n", new_file_mode=0o600)
+        return 0
     configuration = read_configuration()
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
@@ -5170,6 +5176,8 @@ def main(argv: Sequence[str]) -> int:
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
     report_version = ""
+    refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
+    last_refresh_request = ""
     next_report_at = 0.0
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.report_refresh_seconds, configuration.interval_seconds)
@@ -5192,13 +5200,18 @@ def main(argv: Sequence[str]) -> int:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
-        if now >= next_report_at:
+        try:
+            requested = refresh_request.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            requested = ""
+        if now >= next_report_at or requested != last_refresh_request:
             report = report_file(report_reading(configuration.history_days),
                                  aws_costs.read_saved_costs(int(time.time())))
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
+            last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:

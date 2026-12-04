@@ -4410,8 +4410,26 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(configuration.report_refresh_seconds, 600)
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
+        for request_refresh, expected in ((False, [1, 1, 2]), (True, [1, 2, 2])):
+            with self.subTest(request_refresh=request_refresh):
+                self.check_report_refresh(request_refresh, expected)
+
+    def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+
+        def request() -> None:
+            if request_refresh:
+                self.assertEqual(memory_feed.main(["refresh-report"]), 0)
+
+        cycles = iter((request, lambda: None))
+
+        def advance(_seconds: float) -> None:
+            if action := next(cycles, None):
+                action()
+            else:
+                raise FeedStopped
+
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
@@ -4421,7 +4439,7 @@ const refresh = createPageRefresh(tick);
                   100.0, 100.0, 100.0, 100.0,
                   301.0, 301.0, 301.0, 301.0,
               )) as clock,
-              mock.patch.object(time, "sleep", side_effect=[None, None, FeedStopped]),
+              mock.patch.object(time, "sleep", side_effect=advance),
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
@@ -4432,7 +4450,7 @@ const refresh = createPageRefresh(tick);
                 _ = memory_feed.main([])
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
-        self.assertEqual(report_calls_per_cycle, [1, 1, 2])
+        self.assertEqual(report_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]

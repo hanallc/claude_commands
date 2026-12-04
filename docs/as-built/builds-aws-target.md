@@ -1454,10 +1454,20 @@ Yesterday shows the AWS bill so far when its bill has not settled, split by usag
 Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
 Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
-The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
+The day is the UTC day.
+The hourly buildlog run collects AWS readings and publishes the page.
+`/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
+The reader republishes from the saved readings.
+The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf`, `hana_aws.conf` and `user_zone.conf`.
+Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
+Each successful regional Spot reading saves all requested instance types in `requested_types`.
+A failed read preserves the prior regional reading and its requested types.
+The card uses the regional snapshot's `requested_types` list to classify missing prices.
+A requested type with no offer in a current regional snapshot shows `Not sold here`.
+If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
 1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
    Show starts with Spot price, Cost per gate, and Quota on.
