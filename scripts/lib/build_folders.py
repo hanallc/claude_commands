@@ -14,13 +14,13 @@ from datetime import datetime, timezone
 import fcntl
 import os
 import errno
+import pwd
 import re
 import shlex
 import signal
 import stat
 import subprocess
 from enum import Enum, auto
-from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -584,12 +584,19 @@ class LiveBuildRootInTest(AssertionError):
     """A test fixture configuration gives the live build root."""
 
 
-@cache
 def _template_build_root() -> str:
-    """Return the build root that the repository configuration gives this host."""
+    """Read the repository build root for this host."""
     from scripts.lib import conf
 
     return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
+def _live_build_root() -> Path:
+    """Resolve the repository build root with the account home."""
+    configured = _template_build_root()
+    if configured == "~" or configured.startswith("~/"):
+        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
+    return Path(configured).expanduser().resolve()
 
 
 @contextmanager
@@ -618,20 +625,6 @@ def _private_test_folders(root: Path) -> list[Path]:
     module = os.environ.get(GATE_MODULE_FOLDER_ENV)
     folders = [run, Path(module).resolve() if module else None]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
-
-
-def _refuse_live_root_in_test(root: Path, configured: str) -> None:
-    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
-    if "CONF_DIR" not in os.environ:
-        return
-    run = active_test_run_folder()
-    if run is None:
-        return
-    resolved = root.resolve()
-    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
-        return
-    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
-                              + "Give the fixture a private build root.")
 
 
 @contextmanager
@@ -941,46 +934,49 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
     return canonical
 
 
-def _build_root_from_settings(settings: ConfigRead, configured: str) -> Path:
-    """Use a private build root when a test inherits the repository configuration."""
-    from scripts.lib import conf
-
-    if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
-            and settings.source == conf.repository_root() / "config" / "build_folders.conf"):
-        return run / "build"
-    return Path(configured).expanduser()
-
-
-def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
-    """Return the build root and its configured text; a root that use_build_root selected has no text."""
+def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
+    """Read the build root before test isolation."""
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return root, None
+            return root
         settings = _settings()
-    configured = settings.text("roots.build")
-    return _build_root_from_settings(settings, configured), configured
+    return Path(settings.text("roots.build")).expanduser()
+
+
+def _build_root_for_run(configured_root: Path, *paths: Path) -> Path:
+    """Redirect reads of the live root and refuse paths outside private test folders."""
+    if "CONF_DIR" not in os.environ or (run := active_test_run_folder()) is None:
+        return configured_root
+    live = _live_build_root()
+    if configured_root.resolve() != live:
+        return configured_root
+    if paths:
+        private = _private_test_folders(live)
+        for path in paths:
+            resolved = path.resolve()
+            if ((Path(os.path.abspath(path)).is_relative_to(live) or resolved.is_relative_to(live))
+                    and not any(resolved.is_relative_to(folder) for folder in private)):
+                raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
+                                          + "Give the fixture a private build root.")
+    return run / "build"
 
 
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
                form: PerUnitBuildFolders | FixedRepositoryBuildFolders = _PER_UNIT_BUILD_FOLDERS) -> Path:
     """Read the build root. Check placement for the fixed layout."""
     if isinstance(form, PerUnitBuildFolders):
-        root, configured = _configured_build_root(settings)
-        if configured is not None:
-            _refuse_live_root_in_test(root, configured)
-        return root
+        return _build_root_for_run(_configured_build_root(settings))
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return _check_fixed_build_root(root, _settings())
+            return _check_fixed_build_root(_build_root_for_run(root), _settings())
         settings = _settings()
     try:
         configured = settings.text("roots.build", recover_invalid=False)
     except (RuntimeError, Unusable) as error:
         raise InvalidFixedBuildRoot(f"roots.build: {error}") from error
-    root = _build_root_from_settings(settings, configured)
-    _refuse_live_root_in_test(root, configured)
+    root = _build_root_for_run(Path(configured).expanduser())
     return _check_fixed_build_root(root, settings)
 
 
@@ -1007,24 +1003,9 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
 
 
 def _root_for_paths(*paths: Path) -> Path:
-    """Return the resolved build root to test whether the paths are in it.
-
-    A path outside the root does not use the root, so only a path in the root gets the fixture check.
-    A test socket folder under roots.system is outside the root (List 431 base red on natedev).
-    A path in the test run folder or the gate module folder is private to the test. On natedev both
-    folders, and the TMPDIR in them, are under /build, so such a path gets no check either.
-    """
-    root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
-    resolved = root.resolve()
-    if configured is not None:
-        # Keep the guard on the configured root after a test selects its private root.
-        configured_root = Path(configured).expanduser()
-        guard_root = resolved if configured_root == root else configured_root.resolve()
-        private = _private_test_folders(guard_root)
-        if any((_claim_locations(path, guard_root) or path.resolve() == guard_root)
-               and not any(path.resolve().is_relative_to(folder) for folder in private) for path in paths):
-            _refuse_live_root_in_test(configured_root, configured)
-    return resolved
+    """Check the paths against the live root before returning the root for this run."""
+    configured_root = _configured_build_root(UseConfiguredValue.CURRENT)
+    return _build_root_for_run(configured_root, *paths).resolve()
 
 
 def repo_word(repository: Path) -> str:
@@ -2050,7 +2031,7 @@ class FixedFolderRemovalRules:
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
         # The scan only identifies the root; the fixture root check runs where a path is claimed or removed.
-        build = _build_root_path(_configured_build_root(UseConfiguredValue.CURRENT)[0])
+        build = _build_root_path(build_root())
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:
