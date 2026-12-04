@@ -388,10 +388,13 @@ Check mixed-version refusal before enabling any changed receiver.
 
 ## 6. Decisions for the showrunner
 
-1. Decide whether verified configured main checkouts can supply repo authority for both make and removal.
-2. Approve additional service and stage forms after P5 lists their current callers.
-3. Select the window to drain old actors and enable P4 on both hosts.
-4. Decide whether direct administrative moves require an operating system boundary.
+Answered by bob through builds, 2026-12-04 12:41 EST:
+1. Repo authority: staff-derived names stay the default. A verified main checkout needs nate's word (bob adhoc point 490). The P5 matcher takes repo authority as one input, so that answer changes the input, not the structure.
+2. Service and stage forms: send the list to builds for bob after the P5 inventory. A form that needs a config key change goes to nate.
+3. P4 drain window: a hold needs nate's explicit request. When P3 is at its tip, send the window length and the work that stops on each host.
+4. OS boundary for direct admin moves: not in this item. The line stays in section 7.
+
+End times accepted: Dec 6 12:00 EST for P1, P2 and the P5 matcher; Dec 7 18:00 EST for P3 and P4.
 
 ## 7. Not proved
 
