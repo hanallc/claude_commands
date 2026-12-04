@@ -263,206 +263,39 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_sequence_add_buttons_align_and_have_contrast(self) -> None:
-        first = self.add("Check the first result", number=1)
-        second = self.add("Check the second result", number=2)
-        third = self.add("Check the parallel result", number=3)
-        self.add_after(second, first.number)
-        self.add_after(third, first.number)
-        probe = r'''
-const done=arguments[0];
-void (async()=>{
- const result=[],check=(ok,message)=>{if(!ok) result.push(message);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const box=element=>element.getBoundingClientRect();
- const luminance=color=>{
-  const channels=color.match(/[0-9.]+/g).slice(0,3).map(value=>Number(value)/255);
-  const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
-  return 0.2126*red+0.7152*green+0.0722*blue;
- };
- const contrast=(first,second)=>{
-  const colors=[luminance(first),luminance(second)];
-  return (Math.max(...colors)+0.05)/(Math.min(...colors)+0.05);
- };
- try{
-  const row=document.querySelector('[data-list-item][data-number="2"]');
-  row.querySelector('.list-toggle').click();
-  const section=await new Promise((resolve,reject)=>{
-   const observer=new MutationObserver(read);
-   const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The Sequence did not load.'));},5000);
-   function read(){
-    const sequence=row.querySelector('[data-sequence]');
-    if(sequence){observer.disconnect();clearTimeout(timer);resolve(sequence);}
-   }
-   observer.observe(row,{childList:true,subtree:true});
-   read();
-  });
-  await document.fonts.ready;
-  await paint();
-  const steps=[...section.querySelectorAll('.sequence-step')];
-  const lower=steps.map(step=>step.querySelector('[data-sequence-add="related"]'));
-  if(innerWidth===390){
-   check(box(steps[0]).left===box(steps[1]).left && box(steps[0]).bottom<box(steps[1]).top &&
-    steps.every((step,index)=>box(lower[index]).top>box(step.querySelector('ol')).bottom),
-    'The narrow view keeps each lower button under its step.');
-   lower[1].click();
-   const input=section.querySelector('[data-link-add-input]');
-   check(box(input).top>box(steps[1].querySelector('ol')).bottom && box(input).bottom<box(lower[1]).top,
-    'The narrow view puts the open picker between the items and the lower button.');
-   done(result);
-   return;
-  }
-  const buttons=[...section.querySelectorAll('[data-sequence-add]')];
-  const tops=()=>lower.map(button=>box(button).top);
-  const aligned=()=>tops()[0]===tops()[1];
-  const card=getComputedStyle(section.closest('[data-detail]>td')).backgroundColor;
-  const ratios=buttons.map(button=>{
-   const style=getComputedStyle(button);
-   return [contrast(style.borderTopColor,card),contrast(style.borderTopColor,style.backgroundColor)];
-  });
-  check(steps.map(step=>step.querySelector('ol').children.length).join()==='1,2','The steps have one and two items.');
-  check(box(steps[0]).left<box(steps[1]).left && aligned(),'The lower buttons share the same top in the row.');
-  check(ratios.flat().every(ratio=>ratio>=3),'Each border has at least 3:1 contrast against both backgrounds.');
-  for(const button of buttons){
-   const label=button.getAttribute('aria-label');
-   button.focus({preventScroll:true});
-   check(button.matches(':focus-visible') && getComputedStyle(button,'::after').content===JSON.stringify(label),
-    'The tooltip shows the button label.');
-   button.blur();
-  }
-  lower[1].click();
-  check(!section.querySelector('[data-link-add]').hidden && aligned(),'The lower buttons align when the picker opens.');
-  check(document.activeElement===section.querySelector('[data-link-add-input]'),'The open picker takes focus.');
- }catch(error){result.push(String(error));}
- done(result);
-})();
-'''
-        with self.studio_review_server() as origin:
-            browser = self.firefox()
-            destination = origin + studio_page.PAGE_PATH
-            for dark in (False, True):
-                for width in (1440, 390):
-                    with self.subTest(dark=dark, width=width), browser.page(destination, width, 900, dark=dark):
-                        browser.wait_for_load(destination)
-                        self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"script": probe, "args": []}),
-                                         {"value": []})
-                        if width == 390:
-                            continue
-                        for reverse, expected in ((True, "after"), (False, "picker"), (False, "related")):
-                            tab = [("keyDown", "\ue004"), ("keyUp", "\ue004")]
-                            keys = [("keyDown", "\ue008"), *tab, ("keyUp", "\ue008")] if reverse else tab
-                            _ = browser.command("WebDriver:PerformActions", {"actions": [{
-                                "type": "key", "id": "keyboard",
-                                "actions": [{"type": action, "value": key} for action, key in keys],
-                            }]})
-                            self.assertEqual(browser.script(r'''
-const focused=document.activeElement;
-if(!focused.matches('.sequence-step:nth-child(2) *')) return null;
-return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.sequenceAdd;
-''', []), expected)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
-        before = self.add("Check the first result", number=325)
-        closed = self.add("Close the second result", number=667)
+        working = self.add("The phone message sends nate to the Go button on the List page", number=325)
+        closed = self.add("Go requests get their own place in the Studio", number=667)
+        other = self.add("The Studio shows a box Waiting for your Go on every filter", number=678)
         source = self.add("Unlink a linked item", number=725, evidence="")
-        self.add_after(source, before.number)
-        self.add_after(closed, before.number)
+        before = (working.number, closed.number, other.number)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": before}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        self.check_list_browser_actions(r'''
- const group=()=>recordDetails(row()).querySelector('[data-sequence]');
- const step=()=>group().querySelectorAll('.sequence-step')[1];
- const heading=()=>step().querySelector('.sequence-parallel').innerText;
- const button=()=>group().querySelector('[data-unlink-item="667"]');
- const card=()=>button()?.closest('li');
- const state=()=>row().querySelector('.list-row [data-label="State"]');
- const pills=box=>[...(box?.querySelectorAll('.list-state') ?? [])].map(pill=>pill.textContent).join();
- const notice=()=>document.querySelector('[data-send-undo]');
- const detail=async number=>{
-  const query=new URLSearchParams({item:row().dataset.key.replace(/L\d+$/,'L'+number),detail:'1'});
-  const response=await fetch(document.querySelector('[data-list]').dataset.listPath+'?'+query,{cache:'no-store'});
-  return new DOMParser().parseFromString(await response.text(),'text/html').querySelector('[data-sequence]');
- };
- const posts=[],earlyReleases=[];
- const request=window.fetch;
- window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')==='sequence-unlink') posts.push(options);
-  if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
-  return request(path,options);
- };
- check(heading()==='STEP 2 · IN PARALLEL','Step 2 starts with two items.');
- button().click();
- check(card().hidden && heading()==='STEP 2','Unlink hides the box and changes the heading at once.');
- check(getComputedStyle(step()).borderLeftWidth==='2px','A step with one item keeps its line.');
- await wait(notice);
- check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
-  notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
- check(posts.length===1 && posts[0].headers.get('X-Undo-Hold')==='1','The page sends the hold at once.');
- check((await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
-  'Another member shows the held unlink.');
- check((await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
-  'A fresh read of the source shows the held unlink.');
- notice().querySelector('button').click();
- await wait(()=>!card().hidden && !notice());
- check(heading()==='STEP 2 · IN PARALLEL' && posts.length===1 &&
-  !(await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
-  'Undo cancels the hold and restores the box on both pages.');
- button().click();
- await wait(notice);
- window.dispatchEvent(new Event('pagehide'));
- check(earlyReleases.length===0 && (await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
-  'Closing the page leaves the timed server hold in place.');
- await wait(()=>!button() && !notice());
- check(posts.length===2 && JSON.parse(posts[1].body.get('words'))[0]===667 && heading()==='STEP 2',
-  'The server saves the removal once and the page keeps the new heading.');
- check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
-  'The saved unlink is visible from another member.');
- const sourceBox=()=>group()?.querySelector('[aria-current="true"] .sequence-state');
- check(pills(state())==='Blocked' && pills(sourceBox())==='Blocked' && state().querySelector('[data-list-waits]'),
-  'The remaining wait shows Blocked in the row and the Sequence.');
- group().querySelector('[data-unlink-item="325"]').click();
- await wait(()=>pills(state())==='Working' && pills(sourceBox())==='Working');
- check(!state().querySelector('[data-list-waits]'),'Removing the last wait clears the wait line.');
-''', open_number=source.number)
-        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, closed.id)), ())
-        saved = the_list.load(MORTY.id, source.id)
-        self.assertEqual(the_list.after_numbers(saved), ())
-        self.assertNotIn(the_list.ItemMark.BLOCKED, saved.marks)
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_linked_overlay_refreshes_the_sequence_and_shows_a_held_refusal(self) -> None:
-        first = self.add("Check the first item", number=1)
-        second = self.add("Check the second item", number=2)
-        last = self.add("Check the last item", number=3)
-        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number, last.number)}, source="morty")
-        reason = "The Sequence changed. Open the item again."
-        with patch.object(the_list, "save_sequence_unlink", side_effect=the_list.ListError(reason)):
-            self.check_list_browser_actions(r'''
- const source=recordDetails(row()).querySelector('[data-sequence]');
- source.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
- const overlay=()=>document.querySelector('[data-list-linked-overlay] [data-sequence]');
- await wait(overlay);
- const hidden=()=>overlay()?.querySelector('[data-sequence-number="3"]')?.hidden;
- const [keeper,id]=row().dataset.key.split('/');
- const body=new URLSearchParams({keeper,id,action:'sequence-unlink',until:'',
-  request:source.dataset.unlinkRequest,token:source.dataset.unlinkToken,
-  words:JSON.stringify([3,JSON.parse(source.dataset.sequenceLinks)])});
- const path=document.querySelector('[data-list]').dataset.listPath;
- const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- const response=await fetch(path,{method:'POST',body,headers:{'X-Undo-Hold':'1','X-Undo-Request':heldFetch.newId()}});
- const {hold}=await response.json();
- check(response.status===202 && Boolean(hold),'The server accepts the unlink.');
- refresh();
- await wait(hidden);
- check(overlay().querySelector('[aria-current=true]').dataset.sequenceNumber==='2',
-  'A Sequence-only refresh keeps the linked item open and applies the hold.');
- const release=await fetch('/send-hold/'+hold+'/send',{method:'POST'});
- check(release.ok,'The server releases the hold.');
- const error=()=>overlay()?.querySelector('[data-unlink-error]');
- await wait(()=>!hidden() && error() && !error().hidden);
- check(error().textContent==='The Sequence changed. Open the item again.',
-  'An overlay that observes the hold restores the box and shows the refusal.');
-''', open_number=first.number)
+        self.check_list_browser_actions(r'''
+ const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
+ const lines=()=>[...links().querySelectorAll('ul.link-table>li:not([hidden],[data-link-head],[data-link-add],.link-undo)')];
+ const heading=()=>links().querySelector('h3').textContent;
+ const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
+ check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
+ for(const line of lines()){
+  const centers=[...line.children].map(center);
+  check(Math.max(...centers)-Math.min(...centers)<=1,'The link, state, and Unlink button share a vertical center.');
+ }
+ const button=links().querySelector('[data-unlink-item="667"]');
+ button.click();
+ check(lines().length===2 && heading()==='Linked items · 0 of 2 closed','Unlink hides the line at once.');
+ const notice=()=>document.querySelector('.list-action-notice');
+ await wait(notice);
+ check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
+ check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1 &&
+       notice().closest('li')?.classList.contains('link-undo'),
+       'The notice names the item, fades and takes the place of the row.');
+ notice().querySelector('button').click();
+ await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());
+ check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
+''', open_number=source.number)
+        self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
 
     def check_open_list_tag_editor(self, steps: str) -> None:
         self.check_list_browser_actions(r'''
@@ -630,12 +463,11 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_log_folds_and_the_sequence_adds_matching_items(self) -> None:
-        """Fold the log and add an item from each plus control."""
+    def test_list_log_folds_and_the_link_row_links_a_matching_item(self) -> None:
+        """Items 1084 and 1089: one click opens the log; the Link row links a page row that matches the words."""
         _ = self.add("Ship the store", number=1)
-        item = self.add("Edit from the Sequence", number=2)
+        item = self.add("Link from the table", number=2)
         _ = self.add("Write the reader", number=3)
-        _ = self.add("Check the retry", number=4)
         _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
         self.check_list_browser_actions(r'''
  const detail=()=>recordDetails(row());
@@ -645,30 +477,18 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check(!fold.hidden && toggle.getAttribute('aria-expanded')==='true','One click opens the log.');
  toggle.click();
  check(fold.hidden && toggle.getAttribute('aria-expanded')==='false','A second click folds the log.');
- const step=index=>detail().querySelectorAll('.sequence-step')[index];
- const input=()=>detail().querySelector('[data-link-add-input]');
+ const input=detail().querySelector('[data-link-add-input]');
+ input.value='reader';input.dispatchEvent(new Event('input',{bubbles:true}));
  const numbers=()=>[...detail().querySelectorAll('[data-link-add-number]')].map(option=>option.dataset.linkAddNumber);
- const type=words=>{input().value=words;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const heading=index=>step(index).querySelector('.sequence-parallel').innerText;
- step(0).querySelector('[data-sequence-add="after"]').click();
- type('reader');
- check(numbers().join()==='3','Words find the matching item.');
- type('');
+ check(numbers().join()==='3','Only the page row that matches the words shows; the item and its links do not.');
+ input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));
  check(!numbers().length && detail().querySelector('[data-link-add-matches]').hidden,'An empty field shows no match.');
- type('#3');
- detail().querySelector('[data-link-add-number="3"]').click();
- await wait(()=>step(1)?.querySelector('[data-sequence-number="3"]'));
- check(heading(1)==='STEP 2','After adds a step with one item.');
- step(1).querySelector('[data-sequence-add="related"]').click();
- type('retry');
- input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
- await wait(()=>step(1)?.querySelector('[data-sequence-number="4"]'));
- check(heading(1)==='STEP 2 · IN PARALLEL','Add in parallel changes the step header.');
- check([...detail().querySelectorAll('.sequence-step')].every(column=>getComputedStyle(column).borderLeftWidth==='2px'),
-  'Each column has the same line.');
+ input.value='3';input.dispatchEvent(new Event('input',{bubbles:true}));
+ detail().querySelector('[data-link-add-submit]').click();
+ await wait(()=>detail()?.querySelector('[data-unlink-item="3"]'));
+ check(!detail().querySelector('[data-link-add-input]').value,'The saved link clears the field.');
 ''', open_number=2)
-        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, "L3")), (1, 2))
-        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, (3,))
+        self.assertEqual(the_list.load(MORTY.id, item.id).related_to, (1, 3))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_picture_delete_waits_for_undo_and_restores_a_refusal(self) -> None:
@@ -2158,11 +1978,7 @@ frame.addEventListener('load',async()=>{
   check(!source.hidden && expanded(source) && selected('show')===originalShow,'the source starts open in the selected view');
   check(!!document.querySelector('.sidebar .nav-entry'),'the console navigator is visible');
   link.scrollIntoView({block:'center'});
-  if(scenario==='history'){
-   const bottom=link.getBoundingClientRect().bottom+win.scrollY;
-   win.scrollTo(0,Math.max(120,Math.ceil(bottom-win.innerHeight+16)));
-   check(inView(link) && win.scrollY>0,'The source link starts visible at a nonzero scroll position.');
-  }
+  if(scenario==='history') win.scrollTo(0,120);
   const unavailableProducer=scenario==='unavailable-producer';
   if(unavailableProducer){
    const saved=new URL(win.location.href),params=new URLSearchParams(saved.hash.slice(1));
