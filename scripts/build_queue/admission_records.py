@@ -1830,6 +1830,22 @@ class QueueRead:
     diagnostics: tuple[ConfigurationDiagnostic, ...] = ()
     held_places: tuple[HeldPlace, ...] = field(default=(), kw_only=True)
 
+    def blocker_places(self) -> dict[int, int]:
+        """Find current blocker places from the captured decisions."""
+        places = {(step.pid, step.since): place for place, step in enumerate(self.view.waiting, 1)}
+        current = {waiter_owner(row): places.get((row["pid"], row["since"]), 0) for _, row in self.ordered}
+        captured = {(row["pid"], row["since"]): waiter_owner(row) for row in self.explanation.ordered}
+        head = self.explanation.head
+        decisions = self.explanation.line.steps
+        rows = (head, *decisions) if isinstance(head, HeadExplanation) else decisions
+        blockers: dict[int, int] = {}
+        for row in rows:
+            hold = row.decision.order_hold
+            owner = captured.get((row.waiter.pid, row.waiter.since), "")
+            if isinstance(hold, HeldBehindHead) and (place := current.get(owner, 0)):
+                blockers[place] = current.get(waiter_owner(hold.waiter), 0)
+        return blockers
+
     def waiting_with_order_times(self) -> Iterator[tuple[WaitingStep, float]]:
         """Return waiting steps in view order with the times used to rank them."""
         order_times = {(row["pid"], row["since"]): row["order_since"] for _, row in self.ordered if "order_since" in row}
@@ -2598,8 +2614,11 @@ def eligible_head_position(waiting: Sequence[WaitingStep]) -> int:
                 if not isinstance(step.reason, TokenWaitingWaiter))
 
 
-def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep]) -> int:
+def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
+                 follower_place: int = 0, blocker_places: Mapping[int, int] | None = None) -> int:
     """Find the captured position of the step that holds this waiter."""
+    if blocker_places is not None and follower_place in blocker_places:
+        return blocker_places[follower_place]
     return next((place for place, step in enumerate(waiting, 1)
                  if step.session_id == reason.head_session_id and step.since == reason.joined_at), 0)
 
@@ -2612,7 +2631,8 @@ def blocking_waiter_text(label: str, phrase: str = "") -> str:
     return f"behind {label}, which waits for {phrase}" if phrase else f"behind {label}"
 
 
-def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
+def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep], *,
+                         follower_place: int = 0, blocker_places: Mapping[int, int] | None = None) -> str:
     """Use the same wait reason for the blocker and the follower."""
     names: list[str] = []
     seen: set[int] = set()
@@ -2621,7 +2641,7 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
         if not isinstance(cause, BehindHead):
             phrase = reason_phrase(reason, waiting)
             break
-        place = behind_place(cause, waiting)
+        place = behind_place(cause, waiting, follower_place=follower_place, blocker_places=blocker_places)
         if not place or place in seen:
             phrase = blocking_waiter_text(select_queue_name(cause.head_name))
             break
@@ -2630,6 +2650,7 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
         names.append(wait_line_name(blocker.unit, blocker.session_name, blocker.folder,
                                     row_what(blocker.what, blocker.step), fallback_name=cause.head_name))
         reason = blocker.reason
+        follower_place = place
     for name in reversed(names):
         phrase = blocking_waiter_text(name, phrase)
     return phrase

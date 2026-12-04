@@ -4779,6 +4779,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     wait_reason_places: set[int] = set()
+    blocker_places = parsed.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
@@ -4794,9 +4795,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
             wait_reason_places.add(place)
-            if blocker := admission_records.behind_place(cause, waiting):
+            if blocker := admission_records.behind_place(cause, waiting, follower_place=place,
+                                                        blocker_places=blocker_places):
                 wait_reason_places.add(blocker)
-            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting)
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+                                                            blocker_places=blocker_places)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)

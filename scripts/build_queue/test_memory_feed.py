@@ -5166,6 +5166,46 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual({row["pid"]: row["reason"] for row in page["waiters"]},
                     {head.pid: head_reason, middle.pid: middle_reason, follower.pid: follower_reason})
 
+    def test_a_move_keeps_the_recorded_blocker_when_session_and_join_time_match(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 1
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, unit="builds"))
+            other = fixture.request(since=since)
+            other = replace(other, identity=replace(other.identity, session_id=head.identity.session_id, unit="queue"))
+            follower = fixture.request()
+            server = fixture.server
+            for request in (head, other, follower):
+                self.assertIsInstance(server.handle_request(request)[0], wire.Wait)
+            wait = server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            order = wait.snapshot.decision.order_hold
+            assert isinstance(order, admission_records.HeldBehindHead)
+            self.assertEqual(admission_records.waiter_owner(order.waiter),
+                             admission_records.run_owner(head.owner.pid, head.owner.start_time))
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            line = before.view.move_line
+            assert isinstance(line, admission_records.QueueMoveLine)
+            self.assertEqual([row.pid for row in before.view.waiting], [head.owner.pid, other.owner.pid, follower.owner.pid])
+            moved, = server.handle_request(wire.QueueMoveRequest(
+                "move-matching-waiter", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in after.view.waiting], [other.owner.pid, head.owner.pid, follower.owner.pid])
+            self.assertEqual(server.waiters[follower.episode].last_reply, wait)
+            expected = "behind builds: test-affected, which waits for free memory"
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput()(wait)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+            for reading in (before, after):
+                with (self.subTest(order=[row.pid for row in reading.view.waiting]),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+                    page = memory_feed.reading()
+                    row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                    self.assertEqual(row["reason"], expected)
+
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
         for package, module, alias in cases:
