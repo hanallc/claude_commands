@@ -4329,7 +4329,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(forms.pending, dict.fromkeys(forms.rows, True))
         self.assertEqual(forms.outcomes["page-owner/C1"], ["works", "not works", "validate", "question", "feedback"])
         with self.subTest(button="negative verdict label"):
-            self.assertIn('name="outcome" value="not works">Does not work</button>', body)
+            self.assertIn('name="outcome" value="not works" data-verdict-label="Does not work">Does not work</button>',
+                          body)
             self.assertNotIn('>Not works</button>', body)
         self.assertIn('data-next hidden>Skip for now', body)
         self.assertNotIn('data-left', body)
@@ -4381,8 +4382,10 @@ class ChangePageTests(unittest.TestCase):
                           + ' style="color:#a379fd">Showrunner:</span></label>', body)
             self.assertIn('>Comment, question or feedback</label>', body)
             self.assertIn('value="validate">Ask showrunner to check</button>', body)
-            self.assertIn('<div class="answer-actions"><button name="outcome" value="works">Works</button>'
-                          + '<button name="outcome" value="not works">Does not work</button>'
+            self.assertIn('<div class="answer-actions"><button name="outcome" value="works" '
+                          + 'data-verdict-label="Works">Works</button>'
+                          + '<button name="outcome" value="not works" data-verdict-label="Does not work">'
+                          + 'Does not work</button>'
                           + '<button name="outcome" value="validate">Ask showrunner to check</button>', body)
             self.assertIn('value="feedback">Send feedback</button></div></form>', body)
             self.assertNotIn('secondary-actions', body)
@@ -5017,7 +5020,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("Internal comments clarified", body)
         self.assertIn("The old and new comments agree with the tests", body)
         self.assertIn('id="feedback-C3"', body)
-        self.assertIn('value="works">Works', body)
+        self.assertIn('value="works" data-verdict-label="Works">Works</button>', body)
         self.assertEqual(self.request(self.page_path, self.answer("C3")).status, 303)
         reloaded = self.request(self.page_path, {}).body
         self.assertIn("Internal comments clarified", reloaded)

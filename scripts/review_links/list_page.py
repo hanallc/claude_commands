@@ -323,6 +323,11 @@ class ListRecord(NamedTuple):
     def key(self) -> str:
         return f"{self.keeper}/{self.item.id}"
 
+    @property
+    def browser_id(self) -> str:
+        folder = the_list.list_folder_identity(self.keeper)
+        return hashlib.sha256(bytes(folder) + b"\0" + self.item.id.encode()).hexdigest()[:24]
+
 
 class TopPriority(Enum):
     """Whether a List view shows each producer's top priority item."""
@@ -983,9 +988,37 @@ def signed_item_request(entry: ListRecord, secret: str, *,
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
 
+def signed_edit_request(entry: ListRecord, secret: str) -> tuple[str, str]:
+    request = secrets.token_hex(16)
+    return request, signed_token(secret, entry.keeper, entry.item.id, request)
+
+
 class SignedTagRequest(TypedDict):
     request: str
     token: str
+
+
+class SignedFeedbackRequest(SignedTagRequest):
+    change_read: str
+
+
+class ListSignatures(TypedDict):
+    item: str
+    keeper: str
+    id: str
+    edit: SignedTagRequest | None
+    feedback: SignedFeedbackRequest | None
+    go: dict[str, str]
+    link: NotRequired[SignedTagRequest]
+
+
+def item_signatures(entry: ListRecord, secret: str) -> ListSignatures:
+    edit: SignedTagRequest | None = None
+    if entry.item.state is not the_list.ItemState.CLOSED:
+        request, token = signed_edit_request(entry, secret)
+        edit = {"request": request, "token": token}
+    return {"item": entry.browser_id, "keeper": entry.keeper, "id": entry.item.id,
+            "edit": edit, "feedback": None, "go": {}}
 
 
 def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> SignedTagRequest:
@@ -998,8 +1031,11 @@ def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> Sign
 
 def signed_form_fields(entry: ListRecord, secret: str, *,
                        ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> str:
+                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
+                       signatures: ListSignatures | None = None) -> str:
     request, token = signed_item_request(entry, secret, ask_signature=ask_signature, priority=priority, change_read=change_read)
+    if signatures is not None:
+        signatures["feedback"] = {"request": request, "token": token, "change_read": change_read}
     fields = {"keeper": entry.keeper, "id": entry.item.id, "request": request, "token": token}
     if change_read:
         fields["change_read"] = change_read
@@ -1026,10 +1062,10 @@ def unconfirmed_list_words(item: the_list.ListItem) -> Iterable[tuple[str, the_l
             yield notice.request, notice
 
 
-def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
+def saved_words_retry_source(entry: ListRecord) -> str:
     """Allow an open card to look for saved words without reading Go records for every row."""
     if any(ask.go_id for ask in entry.item.asks) or any(unconfirmed_list_words(entry.item)):
-        return '<template data-saved-words-retries>' + signed_form_fields(entry, secret) + '</template>'
+        return '<template data-saved-words-retries></template>'
     return ''
 
 
@@ -1153,7 +1189,8 @@ FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[the_list.UnreadAnswerId],
-                  mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
+                  mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '',
+                  signatures: ListSignatures | None = None) -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
     unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
@@ -1170,7 +1207,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
-                + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
+                + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read, signatures=signatures)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
@@ -1216,7 +1253,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
     priority = producer.top_item if producer is not None else staff.NoTopItem()
     revision = priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT
-    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision, change_read=change_read)
+    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision, change_read=change_read,
+                                signatures=signatures)
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
@@ -1475,7 +1513,8 @@ def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
             + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
 
 
-def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
+def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames,
+              signatures: ListSignatures | None = None) -> str:
     """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
     boxes = [go_sent_html(ask, names) for ask in entry.item.asks
              if ask.kind is the_list.AskKind.GO and ask.state is the_list.GoState.GIVEN]
@@ -1485,16 +1524,15 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
         assert member is not None
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
         token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-        hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                         for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                             ("ask", ask.ask_id), ("token", token)))
+        if signatures is not None:
+            signatures["go"][ask.ask_id] = token
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
             + f'<h3 id="{box_id}">{ASK_HEADINGS[ask.kind]}</h3>'
             + f'<dl><dt>What</dt><dd>{item_text_html(ask.what)}</dd>'
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
             + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
-            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
+            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form onsubmit="return false">'
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
             + '</form>'
@@ -1947,7 +1985,7 @@ def link_order_html(number: int, after: bool) -> str:
             + f' aria-label="Order of #{number}">{options}</select></span>')
 
 
-def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str,
+def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord],
                       links: ListLinks, sequence: ItemSequence | None = None) -> str:
     """Show the Sequence through this item, then its Linked items with their Order."""
     rows: list[str] = []
@@ -1976,18 +2014,16 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
     shown_sequence = sequence_html(entry, sequence if sequence is not None else ItemSequence.of(entry.item, links))
     if not rows:
         return shown_sequence
-    request, token = signed_item_request(entry, secret)
     return (shown_sequence
             + f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
-            + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}"'
-            + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
+            + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}">'
             + LINK_TABLE_HEAD + ''.join(rows) + start_delay_html(entry.item) + LINK_ADD_ROW + '</ul>'
             + '<p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
-def single_linked_items_html(entry: ListRecord, secret: str, links: ListLinks | None = None) -> str:
+def single_linked_items_html(entry: ListRecord, links: ListLinks | None = None) -> str:
     """Show the links of one item that the page reads alone."""
-    return linked_items_html(entry, related_records(entry), secret,
+    return linked_items_html(entry, related_records(entry),
                              ListLinks.loaded(entry.keeper) if links is None else links)
 
 
@@ -2228,7 +2264,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
-                 links: ListLinks | None = None) -> str:
+                 links: ListLinks | None = None, signatures: ListSignatures | None = None) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -2282,7 +2318,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                       for label, _, text in (line.partition(": ") for line in delivered))
             + '</section>') if delivered else ''
     count = log.markup.count(' data-log-index="')
-    return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
+    signed = f' data-list-signatures="{html.escape(json.dumps(signatures), quote=True)}"' if signatures is not None else ''
+    return (f'<div class="list-panel list-panel-column"{signed}><div>' + needs_me_html(item) + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
@@ -2488,7 +2525,7 @@ def review_version(item: the_list.ListItem) -> str:
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
-                          mark: TopPriorityMark, change_read: str = '') -> str:
+                          mark: TopPriorityMark, change_read: str = '', signatures: ListSignatures | None = None) -> str:
     top = top_button(mark)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
     if not parking_label and not unread and not top and not repair:
@@ -2499,7 +2536,8 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     note = 'Parked until ' + parking_label if parking_label else ''
     read = mark_read_button(suggested_action(entry.item.state, works_shown=False, unread=unread)) if unread else ''
     closed = ' data-closed-actions' if entry.item.state is the_list.ItemState.CLOSED else ''
-    return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
+    return (FEEDBACK_FORM + f' data-waiting-actions{closed}>'
+            + signed_form_fields(entry, secret, change_read=change_read, signatures=signatures)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -2634,17 +2672,20 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
                         and the_list.ItemMark.NEEDS_ME in item.marks)
+    signatures = item_signatures(entry, secret)
     if waits_for_answer:
         can_read = the_list.question_can_mark_read(item, unread_answers, shown_linked_answer=bool(change_read))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
-                                     mark=TopPriorityMark.HIDDEN, change_read=change_read)
+                                     mark=TopPriorityMark.HIDDEN, change_read=change_read, signatures=signatures)
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
-                             today=today, mark=mark, routing=routing, unread_answers=unread_answers, change_read=change_read)
+                             today=today, mark=mark, routing=routing, unread_answers=unread_answers,
+                             change_read=change_read, signatures=signatures)
     return detail_panel(
-        entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
+        entry, sections + questions + form + saved_words_retry_source(entry), today, names, unread_answers, progress,
+        ask_boxes(entry, secret, names, signatures),
         schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret), links=links)
+        description=description_section(entry, secret), links=links, signatures=signatures)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -2653,12 +2694,17 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     can_read = the_list.question_can_mark_read(item, unread_answers)
+    signatures = item_signatures(entry, secret)
+    if linked_numbers(item):
+        request, token = signed_item_request(entry, secret)
+        signatures["link"] = {"request": request, "token": token}
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if can_read:
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
-            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
+            entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN, signatures=signatures)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
-                        linked_items=linked_items, description=description_section(entry, secret), links=links)
+                        linked_items=linked_items, description=description_section(entry, secret), links=links,
+                        signatures=signatures)
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -2685,12 +2731,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing,
-                   linked_items=single_linked_items_html(entry, secret, links), links=links,
+                   linked_items=single_linked_items_html(entry, links), links=links,
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     change_answers, names.members),
                    change_keys=changes.keys, change_read=change_read_data(change_answers))
-    revision = detail_revision(item, body, secret)
-    return (f'<div data-list-card-detail data-detail-revision="{revision}">{body}</div>').encode()
+    revision = detail_revision(entry, body, secret)
+    return f'<div data-list-card-detail data-detail-revision="{revision}">{body}</div>'.encode()
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -2723,17 +2769,15 @@ def description_body_html(item: the_list.ListItem) -> str:
 
 
 def description_section(entry: ListRecord, secret: str) -> str:
-    """Show the description of the ask; an open item also carries the signed editor."""
+    """Show the description and its editor for an open item."""
     item = entry.item
     before = html.escape(the_list.item_description(item), quote=True)
     editor = button = ''
     if secret and item.state is not the_list.ItemState.CLOSED:
-        request = secrets.token_hex(16)
-        token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
                   f' title="Edit description">{TITLE_PENCIL}</button>')
-        editor = (f'<form data-description-editor data-request="{html.escape(request, quote=True)}" data-token="{token}"'
-                  ' novalidate hidden><textarea name="description" rows="6" aria-label="Item description" required>'
+        editor = ('<form data-description-editor novalidate hidden>'
+                  '<textarea name="description" rows="6" aria-label="Item description" required>'
                   '</textarea><div><button type="submit">Save</button>'
                   '<button type="button" data-cancel-description>Cancel</button></div></form>'
                   '<p data-description-error role="status" hidden></p>')
@@ -2793,7 +2837,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     key = entry.key
     open_followup = the_list.has_open_followup(item)
     attributes = {
-        "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
+        "key": key, "item-id": entry.browser_id, "number": str(item.number), "owner": str(item.owner),
+        "producer": item.producer,
         "item-type": type_value(the_list.item_type(item)),
         "state": item.state.value, "marks": json.dumps(the_list.ordered_marks(item.marks)),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
@@ -2811,10 +2856,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             attributes[name] = "true"
     if search_text.request:
         attributes["request-words"] = search_text.request
-    if item.state is not the_list.ItemState.CLOSED:
-        title_request = secrets.token_hex(16)
-        attributes["title-request"] = title_request
-        attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
     if change_unread is not None:
         attributes["unread-change"] = "true"
         attributes["change-answer-time"] = str(change_unread.timestamp())
@@ -2902,12 +2943,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
 
-def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
+def detail_revision(entry: ListRecord, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
-    # Keep the unread fingerprint in the detail revision.
-    version = re.sub(r'(name="request" value="|data-unlink-request="|data-request=")[a-f0-9]{32}', r'\1', version)
-    version = re.sub(r'(name="token" value="|data-unlink-token="|data-token=")[a-f0-9]{64}', r'\1', version)
-    return hmac.new(secret.encode(), f'list-detail:{item.updated}\0{item.title}\0{version}'.encode(),
+    version = re.sub(r' data-list-signatures="[^"]*"', '', version, count=1)
+    # Keep the feedback fingerprints in the detail revision.
+    version = re.sub(r'(name="request" value=")[a-f0-9]{32}', r'\1', version)
+    version = re.sub(r'(name="token" value=")[a-f0-9]{64}', r'\1', version)
+    return hmac.new(secret.encode(), f'list-detail:{entry.key}\0{entry.item.updated}\0{entry.item.title}\0{version}'.encode(),
                     hashlib.sha256).hexdigest()
 
 @dataclass(frozen=True)
@@ -3175,7 +3217,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
-            revision = "action:" + detail_revision(item, body, secret)
+            revision = "action:" + detail_revision(entry, body, secret)
             saved.update(detail_html=body, detail_revision=revision)
     return saved
 
@@ -3562,7 +3604,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["description"] = the_list.item_description(item)
             state["description_html"] = description_body_html(item)
         if edits_links:
-            state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item), form_secret(root))
+            state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item))
     except Exception as error:
         print(f"review-links List saved {identity}: {error}", file=sys.stderr)
         return delivery, None
@@ -5260,7 +5302,6 @@ const tagChipTemplate=document.querySelector('#list-tag-chips').content;
 const rowTagTemplate=document.querySelector('#list-row-tag').content;
 const undoNotices=document.querySelector('#list-tag-notices');
 const tagDrafts=new Map(),tagErrors=new Map(),tagSaves=new Map(),undoItems=new Map();
-const tagRequests=new Map();
 let tagCatalog=new Set(),tagCounts=new Map(),selectedTags=[],tagAllCount=0,selectedTagCount=0;
 let savedTagFilter='',savedTagSelection=[];
 const tagControlOrSurrogate=/[\p{Cc}\p{Cs}]/u;
@@ -5541,6 +5582,12 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
    else if(create && input.value) select({value:input.value});
   }
  });
+ input.restoreValueChoice=value=>{
+  if(value===null){hide();return;}
+  const index=options.findIndex(option=>option.choice.value===value);
+  if(index>=0) highlight(index,true);
+  if(shown()) placeValueChoices(menu);
+ };
  return (text=input.value)=>{
   const textChanged=input.value!==text;
   if(textChanged) input.value=text;
@@ -5665,20 +5712,6 @@ document.addEventListener('pointerdown',event=>{
  if(openPicker && !event.target.closest?.('[data-picker="'+openPicker+'"]')) showPicker('');
 });
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
-function tagRequest(key,keeper,id){
- const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
- if(form?.elements.keeper?.value===keeper && form.elements.id?.value===id)
-  return {request:form.elements.request.value,token:form.elements.token.value};
- if(!tagRequests.has(key)){
-  const query=new URLSearchParams({'tag-fields':id,keeper});
-  tagRequests.set(key,fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()})
-   .then(response=>{
-    if(!response.ok) throw new Error('Could not prepare the tag edit.');
-    return response.json();
-   }).catch(error=>{tagRequests.delete(key);throw error;}));
- }
- return tagRequests.get(key);
-}
 function pendingTags(key,item=rowIn(content,key)){
  const tags=new Set(listTags(item));
  for(const edit of tagSaves.get(key)?.edits ?? []){
@@ -5755,8 +5788,7 @@ function mountOpenTagEditor(item){
   },
  });
  input.addEventListener('focus',()=>{
-  const [keeper,identity]=key.split('/');
-  void Promise.resolve(tagRequest(key,keeper,identity)).catch(()=>{});
+  void Promise.resolve(loadListSignatures(key)).catch(()=>{});
  },{once:true});
  showTagEditorStatus(key,editor);
  editor.drawTags();
@@ -5772,8 +5804,7 @@ function mountTagEditor(item){
  status.id=input.id+'-error';pending.id=input.id+'-pending';
  input.setAttribute('aria-describedby',status.id+' '+pending.id);
  input.value=tagDrafts.get(key)?.text ?? input.value;
- const [keeper,id]=key.split('/');
- void Promise.resolve(tagRequest(key,keeper,id)).catch(()=>{});
+ void Promise.resolve(loadListSignatures(key)).catch(()=>{});
  showTagEditorStatus(key,editor);
  bindTagField(editor.querySelector('.list-tag-field'),{
   currentTags:()=>pendingTags(key),choose:tag=>void queueTagSave(key,'add-tag',tag),
@@ -5813,6 +5844,45 @@ function updateListTags(item,tags,keepFocus){
  }else chips?.remove();
  if(refocus) editor.querySelector('[data-tag-input]').focus({preventScroll:true});
 }
+function moveTagDraft(key,nextKey){
+ if(!nextKey || nextKey===key || !tagDrafts.has(key)) return;
+ tagDrafts.set(nextKey,tagDrafts.get(key));
+ tagDrafts.delete(key);
+}
+function restoreOpenTagFocus(input){
+ const {selectionStart,selectionEnd,selectionDirection}=input;
+ const menu=input.nextElementSibling;
+ const choice=menu.matches(':popover-open') ? menu.querySelector('[aria-selected="true"]')?.dataset.valueOption : null;
+ return item=>{
+  const next=item?.querySelector('[data-open-tag-editor] [role="combobox"]');
+  if(!next) return;
+  next.focus({preventScroll:true});
+  next.setSelectionRange(selectionStart,selectionEnd,selectionDirection);
+  next.restoreValueChoice(choice);
+ };
+}
+function installOverlaySnapshot(item,snapshot,view,install){
+ const key=item.dataset.key,nextKey=snapshot.dataset.key;
+ if(nextKey===key){install();return;}
+ const editor=item.querySelector('[data-open-tag-editor]');
+ const input=editor?.querySelector('[role="combobox"]');
+ const pencilFocused=document.activeElement===item.querySelector('[data-edit-title]');
+ const restoreFocus=input===document.activeElement ? restoreOpenTagFocus(input) : null;
+ moveTagDraft(key,nextKey);
+ unmountTitleControls(item);
+ editor?.remove();
+ item.dataset.key=nextKey;
+ if('tags' in snapshot.dataset) item.dataset.tags=snapshot.dataset.tags;
+ else delete item.dataset.tags;
+ view.opened.delete(key);
+ view.opened.add(nextKey);
+ listTagEditor(item)?.replaceWith(listTagEditor(snapshot).cloneNode(true));
+ install();
+ mountTitleControls(item);
+ mountOpenTagEditor(item);
+ if(pencilFocused) (item.querySelector('[data-edit-title]') ?? item.querySelector('.list-toggle')).focus({preventScroll:true});
+ restoreFocus?.(item);
+}
 function retainTagEditor(field,fresh){
  const editor=field?.closest('[data-tag-editor]');
  if(!editor) return;
@@ -5820,8 +5890,7 @@ function retainTagEditor(field,fresh){
  const key=item.dataset.key,next=rowIn(fresh,key),incoming=listTagEditor(next);
  if(!incoming || incoming===editor) return;
  if(next.dataset.key!==key){
-  tagDrafts.set(next.dataset.key,{text:editor.querySelector('[data-tag-input]').value});
-  tagDrafts.delete(key);
+  moveTagDraft(key,next.dataset.key);
   return incoming.querySelector('[data-tag-input]');
  }
  incoming.replaceWith(editor);
@@ -5891,20 +5960,20 @@ async function readTagResult(response){
  return result;
 }
 async function saveListTag(key,edit,draft,undo){
- const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
- const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let signed,result,saved=false;
  try{
-  const signed=fields instanceof Promise ? await fields : fields;
-  const {token}=signed;
-  request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
-  const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
+  const fields=loadListSignatures(key);
+  const item=fields instanceof Promise ? await fields : fields;
+  if(item && !item.edit) throw new Error('the List item is closed');
+  signed=listActionFields(item,'edit');
+  const body=new URLSearchParams({...signed,action,words,until:''});
   result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
   saved=true;
  }catch(error){
   let message=error.message;
-  if(request){
+  if(signed){
+   const {keeper,id,request}=signed;
    const query=new URLSearchParams({'item-state':id,keeper});
    if(action==='remove-tag'){
     query.set('tag-removal-request',request);
@@ -6133,6 +6202,7 @@ function loadClosedRows(){
   return null;
  }
  closedRowsRead=(async()=>{
+  const signatureRevision=++listSignatureRevision;
   const markup=await readClosedRows(list);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
@@ -6146,6 +6216,7 @@ function loadClosedRows(){
   }
   const rows=document.createElement('template');
   rows.innerHTML='<table>'+markup+'</table>';
+  stampListSignatures(rows.content,signatureRevision);
   const table=list.querySelector('.list-table table');
   const linked=tableView.linkedItem;
   // A link clicked before this read names a row that arrives now; the page goes to it.
@@ -6457,15 +6528,18 @@ const repairRequests=(()=>{
  async function readStatus(url,body){
   const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),
    'not-fixed-request':body.get('request')});
+  const signatureRevision=++listSignatureRevision;
   const response=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-  return response.ok ? await response.json() : null;
+  return response.ok ? await readListActionResult(response,signatureRevision) : null;
  }
  function begin(key,body,receiver,draft){
   const existing=stored(key);
   const draftFields={words:draft.words,until:draft.until,stamp:draft.stamp};
   if(existing){save(key,{...existing,draft:draftFields});return {payload:existing.payload,resume:true};}
   const payload={request:body.get('request'),body:body.toString(),receiver,words:draft.words,stamp:draft.stamp};
-  save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields});
+  const signatureRevision=++listSignatureRevision;
+  save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields,
+   signatureRevision,signatureOrigin:performance.timeOrigin});
   return {payload,resume:false};
  }
  async function send(key,url,hold,resume){
@@ -6474,6 +6548,8 @@ const repairRequests=(()=>{
   active.add(key);
   let holdId=record.hold,undoEndsRequest=record.undoEndsRequest,accepted=record.accepted;
   const body=new URLSearchParams(record.payload.body);
+  // A stored reply from an earlier page is older than the current page.
+  const signatureRevision=record.signatureOrigin===performance.timeOrigin ? record.signatureRevision : -1;
   let showSaved;
   const saved=new Promise(resolve=>{showSaved=resolve;});
   function accept(){
@@ -6482,13 +6558,14 @@ const repairRequests=(()=>{
   function pending(result){
    if(receiptState(result,id)!=='accepted' || !result.delivery_pending) return false;
    accept();
-   showSaved(result);
+   showSaved({...result,signatureRevision});
    return true;
   }
   async function reply(response){
    const result=await response.json().catch(()=>null);
    const state=receiptState(result,id);
    if(response.ok && (state==='accepted' || state==='delivered')){
+    result.signatureRevision=signatureRevision;
     accept();
     if(result.delivery_pending){
      // An older server could store a pending reply as the final hold result.
@@ -6667,7 +6744,8 @@ function syncUnread(item,form,unread,unreadSort){
    .insertAdjacentHTML('afterend',newAnswerMarkup);
  }else answerMark?.remove();
  if(!form) return;
- const canRead=Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
+ const canRead=Boolean(listSignatures.get(item.dataset.itemId)?.feedback?.change_read) ||
+  (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
   : form.hasAttribute('data-waiting-actions')
    ? unread && (item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true')
    : unread || hasNewAnswer(item.dataset));
@@ -6691,6 +6769,7 @@ function installListDetail(item,view=tableView){
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  rememberListSignatures(item,readListSignatures(detail));
   const form=detail.querySelector('[data-feedback-form]');
   mountTagEditor(item);
   if(!form) bindActionWordsRetries(item,form);
@@ -6819,11 +6898,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(snapshot){
   const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
-  const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
-  const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
+  const form=shown.querySelector('[data-feedback-form]');
+  const answersChanged=readListSignatures(shown)?.feedback?.change_read!==
+   readListSignatures(incoming)?.feedback?.change_read;
   const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
   const itemChanged=inlineHost && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion;
-  const replaceDetails=answersChanged || itemChanged;
+  const replaceDetails=answersChanged || itemChanged || item.dataset.key!==snapshot.dataset.key;
   if(!replaceDetails && !changesChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
@@ -6836,7 +6916,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    // Keep the current fields editable until the refreshed cards are ready.
    await Promise.all([...next.querySelectorAll('[data-studio-change]')]
     .filter(card=>opened.has(card.dataset.studioChange)).map(async card=>{
-     card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
+     card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(snapshot,card);
     }));
   }
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
@@ -6848,18 +6928,20 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    restoreLinkedChanges(next,openLinkedChanges(previous));
    if(replaceDetails){
     form?.retainDraft?.();
-    detail.replaceChildren(...incoming.childNodes);
-    keepOpenLogs(detail);
-    row.dataset.detailRevision=revision;
-    row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
-    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
-     if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
-     else delete row.dataset[name];
-    }
-    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
-    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
-    installListDetail(row,view);
+    installOverlaySnapshot(row,snapshot,view,()=>{
+     detail.replaceChildren(...incoming.childNodes);
+     keepOpenLogs(detail);
+     row.dataset.detailRevision=revision;
+     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
+     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
+         'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
+      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
+      else delete row.dataset[name];
+     }
+     showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
+     syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
+     installListDetail(row,view);
+    });
     return;
    }
    if(!next){previous.remove();return;}
@@ -6873,6 +6955,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  }
  const [keeper,id]=item.dataset.key.split('/');
  const query=new URLSearchParams({'item-state':id,keeper});
+ const signatureRevision=++listSignatureRevision;
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error();
  const result=await response.json();
@@ -6891,7 +6974,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(result.detail_closed) closedKeys.add(item.dataset.key);
  if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string') showListState(item,result.item_state,result.item_marks);
- installSavedListDetail(request,revision,text,{retainLinks:true},view);
+ installSavedListDetail(request,revision,text,{retainLinks:true,signatureRevision},view);
  const control=focusID ? document.getElementById(focusID) :
   restoreButton && !changeKey ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]') : null;
  control?.focus({preventScroll:true});
@@ -7166,11 +7249,68 @@ function bindStudioQuestion(item,card,form,view){
  bindReviewForm(form,{zone:()=>content.dataset.zone,settings:()=>JSON.parse(content.dataset.parking),send});
 }
 const listDetailRequests=new Map();
+const listSignatures=new Map();
+// Order signature records by request start. Keep that order when a card is copied.
+let listSignatureRevision=0;
+function stampListSignatures(detail,revision){
+ for(const source of detail.querySelectorAll('[data-list-signatures]'))
+  source.dataset.listSignatureRevision=revision;
+}
+function readListSignatures(detail){
+ const source=detail.querySelector('[data-list-signatures]');
+ if(!source) return;
+ const signed=JSON.parse(source.dataset.listSignatures);
+ if(signed?.go && (signed.edit===null || signed.edit?.request && signed.edit.token) &&
+    (signed.feedback===null || signed.feedback?.request && signed.feedback.token))
+  return {...signed,revision:Number(source.dataset.listSignatureRevision ?? 0)};
+}
+async function readListActionResult(response,signatureRevision){
+ const result=await response.json();
+ if(result && (result.detail_html || result.waiting_details_html)) result.signatureRevision=signatureRevision;
+ return result;
+}
+function listSignatureRowClosed(item,key){
+ return item?.dataset.state==='Closed' || (!item || item!==activeListCard?.item) && closedKeys.has(key);
+}
+function rememberListSignatures(item,signed){
+ if(!signed || signed.item!==item.dataset.itemId || signed.keeper+'/'+signed.id!==item.dataset.key) return;
+ if(signed.edit && listSignatureRowClosed(item,item.dataset.key)) return;
+ const current=listSignatures.get(signed.item);
+ if(current && current.revision>=signed.revision) return current;
+ listSignatures.set(signed.item,signed);
+ return signed;
+}
+function listActionFields(item,kind){
+ const signed=item?.[kind];
+ if(!signed) throw new Error('The item edit data is unavailable.');
+ return {keeper:item.keeper,id:item.id,request:freshListRequest(signed.request),token:signed.token};
+}
+function loadListSignatures(key,id){
+ const overlay=activeListCard?.item;
+ const item=overlay?.dataset.key===key ? overlay : rowIn(content,key);
+ id ??= item?.dataset.itemId;
+ if(item && item.dataset.itemId!==id) return Promise.reject(new Error('The item is unavailable.'));
+ let signed=listSignatures.get(id);
+ if(signed?.edit && listSignatureRowClosed(item,key)){
+  listSignatures.delete(id);
+  signed=undefined;
+ }
+ if(!signed || item && signed.keeper+'/'+signed.id!==item.dataset.key){
+  if(!item) return Promise.reject(new Error('The item is unavailable.'));
+  return readListDetail(item.dataset.key,item.dataset.listCardVersion)
+   .then(result=>rememberListSignatures(item,result.signatures));
+ }
+ return signed;
+}
+async function listEditFields(key,id){
+ return listActionFields(await loadListSignatures(key,id),'edit');
+}
 function readListDetail(key,version,readSince=0){
  const pending=listDetailRequests.get(key);
  if(pending) return pending.version===version && pending.startedAt>=readSince ? pending.result :
   pending.result.catch(()=>{}).then(()=>readListDetail(key,version,readSince));
  const query=new URLSearchParams({item:key,detail:'1'});
+ const signatureRevision=++listSignatureRevision;
  const result=Promise.resolve().then(async()=>{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) throw new Error('The item is unavailable.');
@@ -7178,15 +7318,24 @@ function readListDetail(key,version,readSince=0){
   template.innerHTML=await response.text();
   const body=template.content.querySelector('[data-list-card-detail]');
   if(!body?.firstElementChild) throw new Error('The item is unavailable.');
-  return {text:body.innerHTML,revision:body.dataset.detailRevision ?? version};
+  stampListSignatures(body,signatureRevision);
+  return {text:body.innerHTML,revision:body.dataset.detailRevision ?? version,signatures:readListSignatures(body)};
  }).finally(()=>listDetailRequests.delete(key));
  listDetailRequests.set(key,{version,startedAt:performance.now(),result});
  return result;
 }
-async function readListSnapshotDetail(item,readSince){
- const {text,revision}=await readListDetail(item.dataset.key,item.dataset.listCardVersion,readSince);
- recordDetails(item).innerHTML=text;
- item.dataset.detailRevision=revision;
+async function readListSnapshotDetail(item,snapshot,{readSince,retainDetailOnError=false}={}){
+ const key=snapshot.dataset.key;
+ const keeperChanged=key!==item.dataset.key;
+ try{
+  const {text,revision,signatures}=await readListDetail(key,snapshot.dataset.listCardVersion,readSince);
+  if(keeperChanged && (signatures?.item!==snapshot.dataset.itemId || signatures.keeper+'/'+signatures.id!==key))
+   throw new Error('The item edit data is incomplete.');
+  recordDetails(snapshot).innerHTML=text;
+  snapshot.dataset.detailRevision=revision;
+ }catch(error){
+  if(keeperChanged || !retainDetailOnError) throw error;
+ }
 }
 async function loadListDetail(item,view){
  const key=item.dataset.key,version=item.dataset.listCardVersion;
@@ -7210,11 +7359,12 @@ async function loadListDetail(item,view){
   }
  }
 }
-function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
+function replaceListDetail(detail,text,{retainLinkedItems=true,signatureRevision}={}){
  const linked=retainLinkedItems ? detail.querySelector('[data-linked-items]') : null;
  const sequence=retainLinkedItems ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
+ if(signatureRevision!==undefined) stampListSignatures(detail,signatureRevision);
  keepOpenLogs(detail);
  restoreLinkedChanges(detail,opened);
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
@@ -7223,11 +7373,11 @@ function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
   if(place) place.before(sequence); else detail.querySelector('.list-item-fields')?.after(sequence);
  }
 }
-function renderListDetail(revision,text,{retainLinks=false,view=tableView}={}){
+function renderListDetail(revision,text,{retainLinks=false,signatureRevision,view=tableView}={}){
  return (row,detail)=>{
   const links=retainLinks ? detail.querySelector('[data-list-review-links]') : null;
   row.dataset.detailRevision=revision;
-  replaceListDetail(detail,text,{retainLinkedItems:revision.startsWith('action:')});
+  replaceListDetail(detail,text,{retainLinkedItems:revision.startsWith('action:'),signatureRevision});
   if(links) detail.querySelector('[data-list-review-links]')?.replaceWith(links);
   installListDetail(row,view);
  };
@@ -7238,7 +7388,7 @@ function installSavedListDetail(request,revision,text,options,view=tableView){
 function presentListDetail(item,result,view=tableView){
  const revision=result.detail_revision,text=result.detail_html;
  if(revision && typeof text==='string')
-  view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
+  view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,signatureRevision:result.signatureRevision,view}));
 }
 const tableView=createRecordTable({content:()=>content,
  shows,
@@ -7769,6 +7919,7 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
+    if(listSignatures.get(item.dataset.itemId)?.edit) listSignatures.delete(item.dataset.itemId);
     if(!metadataOnly) view.closeCard(key);
    }
    const unread=result.unread==='true';
@@ -7841,7 +7992,10 @@ function bindFeedbackForm(form,view=tableView){
      const field=keepDetailFocus && listOwnsFocus() && detail.contains(document.activeElement)
       ? document.activeElement : null;
      const reviewLink=field?.matches('[data-list-review-card]') ? reviewLinkPlace(field) : null;
-     view.updateItemDetail(item,detail=>replaceListDetail(detail,result.waiting_details_html));
+     view.updateItemDetail(item,detail=>{
+      replaceListDetail(detail,result.waiting_details_html,{signatureRevision:result.signatureRevision});
+      rememberListSignatures(item,readListSignatures(detail));
+     });
      if(reviewLink) restoreReviewLink(reviewLink);
      else if(field?.id && field!==unpark) document.getElementById(field.id)?.focus({preventScroll:true});
      return detail.querySelector('[data-feedback-form]');
@@ -7883,13 +8037,13 @@ function bindFeedbackForm(form,view=tableView){
     return;
    }
    const retry=matching('tell');
-   const name=retry?.receiver ?? signed.receiver;
+   const name=retry?.receiver ?? recipients.receiver;
    const askRetry=matching('question','');
-   const askReceiver=askRetry ? askRetry.askReceiver : signed.askReceiver;
-   const split=signed.showAskName && askReceiver && askReceiver!==name;
+   const askReceiver=askRetry ? askRetry.askReceiver : recipients.askReceiver;
+   const split=recipients.showAskName && askReceiver && askReceiver!==name;
    const wordsLabel=canReject ? 'Your words about this repair' :
     split ? 'Your words' : 'Your words for '+name+' about this item';
-   tell.textContent=retry?.tellLabel ?? signed.tellLabel;
+   tell.textContent=retry?.tellLabel ?? recipients.tellLabel;
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
@@ -7902,16 +8056,13 @@ function bindFeedbackForm(form,view=tableView){
     ask.disabled=tell.disabled;
    }
   };
-  // Keep the signed update and recipient from the rendered form.
-  const signed={request:form.elements.request.value,token:form.elements.token.value,receiver:sendReceiver(tell),
-   changeRead:form.elements.change_read?.value,
+  const recipients={receiver:sendReceiver(tell),
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
-  let fresh=signed;
-  const newRequest=()=>({
-   ...signed,
-   request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
-  });
+  const newRequest=()=>{
+   const signed=listSignatures.get(item.dataset.itemId);
+   return {...listActionFields(signed,'feedback'),changeRead:signed.feedback.change_read,...recipients};
+  };
   const draft=drafts.get(key);if(draft) words.value=draft.words;
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
@@ -7927,11 +8078,10 @@ function bindFeedbackForm(form,view=tableView){
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
-  const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
   async function saveTopDuringSend(button){
-   const request=newRequest(),data=new URLSearchParams(new FormData(form));
-   data.set('action','top');data.set('words','');data.set('until','');data.delete('change_read');
-   data.set('request',request.request);data.set('token',request.token);
+   const signed=listSignatures.get(item.dataset.itemId);
+   if(!signed?.feedback) return;
+   const data=new URLSearchParams({...listActionFields(signed,'feedback'),action:'top',words:'',until:''});
    const restoreFocus=!inlineHost ? studioActionFocus(view,form,button) : undefined;
    startListSave();
    const priority=beginPrioritySave(item,'top');
@@ -7964,7 +8114,6 @@ function bindFeedbackForm(form,view=tableView){
    if(retiredDraft || latest?.stamp>draftStamp) return;
    drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,
     stamp:draftStamp,unconfirmed,schedule:waitingForm ? latest?.schedule : scheduleEditor?.draft()});
-   identity(matching() ?? fresh);
   };
   const retain=()=>{retainDraft();syncTell();};
   form.retainDraft=retainDraft;
@@ -8014,8 +8163,8 @@ function bindFeedbackForm(form,view=tableView){
     formatSummary:formatParkingTime,retryTime:()=>Date.parse(matching('park')?.parkingTime ?? '')});
   }
   const submit=async (submitter,restorePriorFocus)=>{
-   const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
+   const formKey=current?.dataset.key;
    const closedRead=closedKeys.has(key) && submitter?.value==='read' && current?.dataset.questionItem!==undefined;
    if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
@@ -8100,11 +8249,12 @@ function bindFeedbackForm(form,view=tableView){
     }
    }
    if(changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
-   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
-   identity(attempt);
-   const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
+   if(!retry && !listSignatures.get(current.dataset.itemId)?.feedback) return;
+   const attempt=retry ?? {...newRequest(),action,words:words.value,until:until.value,parkingTime,scheduleKey};
+   const {keeper,id,request:signedRequest,token}=attempt;
+   const data=new URLSearchParams({keeper,id,request:signedRequest,token,action:parkForDelivery ? 'park' : action,
+    words:words.value,until:until.value});
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
-   else data.delete('change_read');
    if(parks || scheduleWrite) data.set('until',parks ? parkingTime : '');
    if(action==='schedule' || clearsPriority) data.set('words','');
    if(schedule?.scope){data.set('scope',schedule.scope);data.set('run',schedule.number);}
@@ -8126,7 +8276,6 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(!retry){
      if(!changesPriority && !rejectsRepair && (!preset || parkForDelivery)) unconfirmed.add(attempt);
-    fresh=newRequest();
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
    retainDraft();
@@ -8284,7 +8433,7 @@ function bindFeedbackForm(form,view=tableView){
     }
    };
    const reportReadFailure=error=>{
-    const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
+    const body=new URLSearchParams({row:keeper+'/'+id,keeper,id,
      request:data.get('request'),token:data.get('token'),feedback:data.get('words'),
      failure_attempt:saveAttempt,reason:error.message});
     const edit={draft:{feedback:data.get('words')}};
@@ -8336,6 +8485,7 @@ function bindFeedbackForm(form,view=tableView){
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
     const shownReceiver=saveAction || asksQuestion || changesPriority ? null : receiver;
+    const signatureRevision=++listSignatureRevision;
     const response=await (backgroundSave
      ? postBackgroundAction(hold,actionPath,{...options,requestTimeoutSeconds},shownReceiver,{
       followDelivery:followCloseDelivery && (delivery=>followCloseDelivery(delivery,deliveryLabel)),
@@ -8350,7 +8500,7 @@ function bindFeedbackForm(form,view=tableView){
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
      if(!changesPriority && !parkingReceipt) saved=response.ok;
     }
-    const result=await response.json().catch(error=>{
+    const result=await readListActionResult(response,signatureRevision).catch(error=>{
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
@@ -8397,8 +8547,9 @@ function bindFeedbackForm(form,view=tableView){
     const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
      'park-request':attempt.request});
     try{
+     const signatureRevision=++listSignatureRevision;
      const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-     if(response.ok) return await response.json();
+     if(response.ok) return await readListActionResult(response,signatureRevision);
     }catch(_){}
    };
    try{
@@ -8422,6 +8573,10 @@ function bindFeedbackForm(form,view=tableView){
     if(!latestRequest()) return;
     delete item.dataset.undoPending;
     saved=true;
+    if(repair?.resume && listSignatures.get(item.dataset.itemId)?.revision>result.signatureRevision){
+     stale=true;
+     return;
+    }
     if(action!=='unpark') clearPreview?.();
     delete item.dataset.studioActionChip;
     if(inPlace && releasesLink) view.releaseLink(key);
@@ -8471,9 +8626,11 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!rejectsRepair) view.startDeliveryWindow(request,result);
     let revision=result.detail_revision,text=result.detail_html ?? result.waiting_details_html;
+    let signatureRevision=result.signatureRevision;
     if(typeof text!=='string' && ('delivery_pending' in result || revision || result.detail_unavailable)){
      revision='action:'+attempt;
      ({text}=await readListDetail(key,revision));
+     signatureRevision=undefined;
     }
     stale=!currentRequest();
     if(stale) return;
@@ -8488,7 +8645,7 @@ function bindFeedbackForm(form,view=tableView){
      if(hasDetail){
       if(!rejectsRepair) unconfirmed.delete(attempt);
       retainDraft();
-      installSavedListDetail(request,revision,text,undefined,view);
+      installSavedListDetail(request,revision,text,{signatureRevision},view);
      }
      showSavedActionResult(result);
      if(dismissInline) closeSavedCard();
@@ -8630,10 +8787,7 @@ function bindFeedbackForm(form,view=tableView){
       syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
-     if(!stale){
-      if(retiredDraft) identity(fresh);
-      else retainDraft();
-     }
+     if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
       if(currentRequest())
@@ -8778,10 +8932,9 @@ async function restoreSavedWordsRetries(item,source){
  if(!source || source.hasAttribute('data-loaded') || readingSavedWords.has(key)) return;
  const checked=new Set();
  readingSavedWords.set(key,checked);
- const query=new URLSearchParams({'words-retries':'1'});
- for(const field of source.content.querySelectorAll('input')) query.set(field.name,field.value);
- query.set('item-state',query.get('id'));
  try{
+  const signed=await listEditFields(key,item.dataset.itemId);
+  const query=new URLSearchParams({...signed,'item-state':signed.id,'words-retries':'1'});
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
   const {words_retries:retries}=await response.json();
@@ -8881,8 +9034,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   tableView.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
-// A Go form sends nate's Go or Approved for one ask; the server closes the ask.
-document.addEventListener('submit',async event=>{
+// Submit Go or Approved for one ask.
+async function submitListGo(event){
  const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
  if(!form) return;
  const view=listOverlay.contains(form) ? activeListCard?.view : tableView;
@@ -8891,7 +9044,9 @@ document.addEventListener('submit',async event=>{
  const item=recordFromDetail(form),box=form.closest('[data-ask]'),button=form.querySelector('button');
  if(button.disabled) return;
  const key=item.dataset.key,hadFocus=box.contains(document.activeElement);
- const data=new URLSearchParams(new FormData(form));
+ const signed=listSignatures.get(item.dataset.itemId),ask=box.dataset.ask,token=signed?.go[ask];
+ if(!token) return;
+ const data=new URLSearchParams({keeper:signed.keeper,id:signed.id,ask,token});
  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
  data.set('page',location.href);
  data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
@@ -8935,7 +9090,8 @@ document.addEventListener('submit',async event=>{
   saving--;
   refreshAfterListSave(saved || refreshListToken);
  }
-});
+}
+document.addEventListener('submit',submitListGo);
 let listCounts=null,reviewSaveVersion=0;
 const listCountsSource=()=>content.querySelector('[data-list-counts-url]');
 function presentReviewLinks(row,links,view=tableView){
@@ -9038,10 +9194,11 @@ function retainOpenStudioQuestion(item,next){
  offerStudioQuestionUpdate(item,latest);
  return true;
 }
-function applyStudioDelta(list,shown,delta){
+function applyStudioDelta(list,shown,delta,signatureRevision){
  const table=studioTable(list);
  if(!table || !shown?.rows || shown.etag!==delta.base) throw new Error('The Studio refresh has no matching page.');
  table.insertAdjacentHTML('beforeend',delta.rows);
+ stampListSignatures(table,signatureRevision);
  const rows=new Map(shown.rows);
  for(const key of delta.removed) rows.delete(key);
  for(const [key,row] of readStudioRows(table)) rows.set(key,row);
@@ -9079,6 +9236,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const headers=etag ? {'If-None-Match':etag} : undefined;
  if(shown?.rows) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
+ const signatureRevision=++listSignatureRevision;
  const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
@@ -9102,7 +9260,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
  try{
-  rows=delta ? applyStudioDelta(fresh,shown,delta) : studioRows(fresh,freshEtag);
+  if(fresh && !delta) stampListSignatures(fresh,signatureRevision);
+  rows=delta ? applyStudioDelta(fresh,shown,delta,signatureRevision) : studioRows(fresh,freshEtag);
  }catch(error){refreshNeeded=true;throw error;}
  if(fresh) decodeListKeys(fresh);
  if(listOverlayBlocksRefresh()){
@@ -9119,7 +9278,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
-   try{await readListSnapshotDetail(snapshot);}
+   try{await readListSnapshotDetail(item,snapshot);}
    catch(_){return;}
    if(!overlayCurrent()) return;
   }
@@ -9138,38 +9297,41 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   return {...shown.facts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
  if(!fresh) throw new Error('The page has no list.');
- const open=tableView.openItem;
  const overlay=activeListCard?.item;
  let overlaySnapshot=overlay ? rowIn(fresh,overlay.dataset.key) : undefined;
- const readOpenDetail=(item,next)=>{
+ const readOpenDetail=(item,next,main=false)=>{
   if(!next || recordDetails(next).firstElementChild) return;
   const clearing=clearsAwaitingSnapshot.has(item.dataset.key);
-  if(item===open && !clearing && (!recordDetails(item).querySelector('[data-list-item-content]') ||
+  const sameKeeper=next.dataset.key===item.dataset.key;
+  if(sameKeeper && main && !clearing && (!recordDetails(item).querySelector('[data-list-item-content]') ||
      next.dataset.listCardVersion===item.dataset.listCardVersion)) return;
   const question=pendingStudioQuestionUpdate?.latest;
-  if(!clearing && pendingStudioQuestionUpdate?.item===item && question.dataset.listCardVersion===next.dataset.listCardVersion){
+  if(sameKeeper && !clearing && pendingStudioQuestionUpdate?.item===item && question.dataset.listCardVersion===next.dataset.listCardVersion){
    recordDetails(next).innerHTML=recordDetails(question).innerHTML;
    next.dataset.detailRevision=question.dataset.detailRevision;
    return;
   }
-  return readListSnapshotDetail(next,clearing ? requestStarted : undefined).catch(error=>{
-   if(clearing) throw error;
-  });
+  return readListSnapshotDetail(item,next,{readSince:clearing ? requestStarted : undefined,retainDetailOnError:!clearing});
  };
- const pending=[readOpenDetail(open,open && rowIn(fresh,open.dataset.key))];
- if(overlay && !overlaySnapshot){
-  pending.push(readListRow(overlay.dataset.key,signal).then(row=>{
+ const overlayRead=overlay && !overlaySnapshot
+  ? readListRow(overlay.dataset.key,signal).then(row=>{
    overlaySnapshot=row;
    return readOpenDetail(overlay,row);
-  }));
- }else pending.push(readOpenDetail(overlay,overlaySnapshot));
- const reads=pending.filter(Boolean);
- if(reads.length){
-  await Promise.all(reads);
+  })
+  : readOpenDetail(overlay,overlaySnapshot);
+ for(;;){
+  const open=tableView.openItem,session=tableView.openSession;
+  const openRead=readOpenDetail(open,open && rowIn(fresh,open.dataset.key),true);
+  if(!openRead && !overlayRead) break;
+  const [detail,linkedDetail]=await Promise.allSettled([openRead,overlayRead]);
   await tableView.settled();
   beforeApply=pauseForTyping();
   if(beforeApply) await beforeApply;
   if(!current() || held() || overlay!==activeListCard?.item) return newer;
+  if(linkedDetail.status==='rejected') throw linkedDetail.reason;
+  if(open!==tableView.openItem || session!==tableView.openSession) continue;
+  if(detail.status==='rejected') throw detail.reason;
+  break;
  }
  const facts=pageRefreshFacts(page);
  refreshNeeded=false;
@@ -9196,6 +9358,7 @@ function applyListSnapshot(fresh,overlaySnapshot){
  const tagField=field?.closest('.list-row .list-tag-field');
  const tagChoices=tagField?.querySelector('[data-tag-choices]:not([hidden])');
  const suggestions=tagChoices && [...tagChoices.childNodes];
+ const restoreTagFocus=field?.matches('[data-open-tag-editor] [role="combobox"]') ? restoreOpenTagFocus(field) : null;
  const reviewLink=field?.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
  const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
  const action=field?.matches('button[name="action"]') ? field.value : '';
@@ -9225,6 +9388,7 @@ function applyListSnapshot(fresh,overlaySnapshot){
  if(nextItem) restoreLinkedChanges(recordDetails(nextItem),openLinkedChanges(recordDetails(tableView.openItem)));
  if(key && !nextItem) tableView.closeCard(key);
  const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
+ moveTagDraft(key,nextItem?.dataset.key);
  // Keep the caret open when the refresh first measures the new header.
  if(nextItem && recordIsOpen(tableView.openItem)) nextItem.querySelector('.list-toggle').setAttribute('aria-expanded','true');
  const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&
@@ -9240,6 +9404,12 @@ function applyListSnapshot(fresh,overlaySnapshot){
  const newTagInput=retainTagEditor(tagField,fresh);
  content.replaceWith(fresh);content=fresh;
  closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
+ const closedRows=new Set([...content.querySelectorAll('[data-list-item][data-state="Closed"]')]
+  .map(row=>row.dataset.itemId));
+ for(const [id,signed] of listSignatures){
+  if(signed.edit && (closedRows.has(id) || closedKeys.has(resolveListKey(content,signed.keeper+'/'+signed.id))))
+   listSignatures.delete(id);
+ }
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
  controls.scrollTop=tabScroll;
@@ -9252,12 +9422,14 @@ function applyListSnapshot(fresh,overlaySnapshot){
   const {item,view}=activeListCard;
   syncPriorityRows([item],overlayTop ? item.dataset.number : null);
   const revision=overlaySnapshot.dataset.detailRevision;
-  if(overlayDetail && item.dataset.detailRevision!==revision){
+  if(overlayDetail && (item.dataset.detailRevision!==revision || item.dataset.key!==overlaySnapshot.dataset.key)){
    const detail=recordDetails(item);
    const restoreFocus=detail.contains(document.activeElement) ? restoreFocusAfterRefresh() : null;
    detail.querySelector('[data-feedback-form]')?.retainDraft?.();
    item.dataset.listCardVersion=overlaySnapshot.dataset.listCardVersion;
-   view.presentItemRevision(item,revision,renderListDetail(revision,overlayDetail,{view}));
+   const render=renderListDetail(revision,overlayDetail,{view});
+   view.presentItemRevision(item,revision,(row,body)=>
+    installOverlaySnapshot(row,overlaySnapshot,view,()=>render(row,body)));
    restoreFocus?.();
   }
  }
@@ -9270,7 +9442,8 @@ function applyListSnapshot(fresh,overlaySnapshot){
   tagChoices.hidden=false;
  }
  const nextField=newTagInput ?? (field?.isConnected ? field : focus && document.getElementById(focus));
- if(nextField){
+ if(restoreTagFocus) restoreTagFocus(openItem);
+ else if(nextField){
   nextField.focus({preventScroll:true});
   if(typeof nextField.setSelectionRange==='function' && typeof start==='number' && typeof end==='number')
    nextField.setSelectionRange(start,end,direction);
@@ -9541,12 +9714,14 @@ function nameOverlayFields(item){
 
 async function readListRow(key,signal=listRequestSignal()){
  const query=new URLSearchParams({item:key,detail:'row'});
+ const signatureRevision=++listSignatureRevision;
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal});
  if(response.status===404) return null;
  if(!response.ok) throw new Error('The List item is unavailable.');
  const page=new DOMParser().parseFromString(await response.text(),'text/html');
  const list=page.querySelector('[data-list]');
  if(!list) throw new Error('The page has no list.');
+ stampListSignatures(list,signatureRevision);
  decodeListKeys(list);
  return rowIn(list,key);
 }
@@ -9649,15 +9824,13 @@ function setTitleText(title,text){
  title.replaceChildren(text.slice(0,lastWord),tail);
 }
 function mountTitleControls(item){
- if(!item?.dataset.titleRequest) return;
+ if(!item || item.dataset.state==='Closed') return;
  const cell=item.querySelector('[data-label="Item"]');
  if(cell.querySelector('[data-title-controls]')) return;
  const template=document.querySelector('[data-list-title-template]');
  const controls=template.content.firstElementChild.cloneNode(true);
- const pencil=controls.querySelector('[data-edit-title]'),form=controls.querySelector('[data-title-editor]');
- pencil.id=item.querySelector('.list-toggle').id.replace(/^list-toggle-/,'edit-title-');
- form.dataset.request=item.dataset.titleRequest;
- form.dataset.token=item.dataset.titleToken;
+ const pencil=controls.querySelector('[data-edit-title]');
+ pencil.id=item.querySelector('.list-toggle').id.replace('list-toggle-','edit-title-');
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
@@ -9719,16 +9892,15 @@ function showListTitle(key,title,titleSort){
   if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+title;
  });
 }
-async function saveListTitle(key,signed,before,title){
+async function saveListTitle(key,itemId,before,title){
  if(titleSaves.has(key)) return null;
  const {item,view}=activeListCard ?? {};
- const [keeper,id]=key.split('/');
- const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
-  action:'edit-title',words:JSON.stringify([before,title]),until:''});
  titleSaves.add(key);
  startListSave();
  let saved=false;
  try{
+  const signed=await listEditFields(key,itemId);
+  const body=new URLSearchParams({...signed,action:'edit-title',words:JSON.stringify([before,title]),until:''});
   const result=await postListEdit(body,'The title could not be saved.',reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined);
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
@@ -9744,6 +9916,7 @@ async function saveListTitle(key,signed,before,title){
 }
 async function submitTitleEditor(form){
  const item=recordFromDetail(form),key=item.dataset.key,input=form.elements.title;
+ const itemId=item.dataset.itemId;
  const before=item.querySelector('[data-label="Item"] strong').textContent,title=input.value.trim();
  if(titleSaves.has(key) || !recordIsOpen(item)) return;
  const error=form.nextElementSibling;
@@ -9752,13 +9925,13 @@ async function submitTitleEditor(form){
  error.hidden=true;
  for(const control of form.elements) control.disabled=true;
  try{
-  const saved=await saveListTitle(key,form.dataset,before,title);
+  const saved=await saveListTitle(key,itemId,before,title);
   resetTitleEditor(form,true);
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
    restore:async()=>{
     try{
-     const restored=await saveListTitle(key,form.dataset,title,before);
+     const restored=await saveListTitle(key,itemId,title,before);
      tableView.apply();
      return restored===before;
     }catch{return false;}
@@ -9835,8 +10008,8 @@ async function submitDescriptionEditor(form){
  startListSave();
  let saved=false;
  try{
-  const [keeper,id]=key.split('/');
-  const body=new URLSearchParams({keeper,id,request:freshListRequest(form.dataset.request),token:form.dataset.token,
+  const signed=await listEditFields(key,item.dataset.itemId);
+  const body=new URLSearchParams({...signed,
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
   const result=await postListEdit(body,'The description could not be saved.');
   if(typeof result.description!=='string' || typeof result.description_html!=='string')
@@ -9891,19 +10064,24 @@ async function postListEdit(body,failure,refused){
  }
  return result;
 }
-async function saveLinkedItem(key,signed,action,words,request,showError){
- if(linkedItemSaves.has(key)) return false;
+async function saveLinkedItem(key,itemId,action,words,showError,unlink){
+ if(linkedItemSaves.has(key)) return null;
  const view=activeListCard?.item?.dataset.key===key ? activeListCard.view : tableView;
  const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
- const [keeper,id]=key.split('/');
- const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
  linkedItemSaves.add(key);
  startListSave();
- let saved=false;
+ let saved=null;
  try{
+  let signed;
+  if(unlink) signed={...unlink,request:freshListRequest(unlink.request)};
+  else{
+   const item=await loadListSignatures(key,itemId);
+   signed=listActionFields(item,item?.edit ? 'edit' : 'link');
+  }
+  const body=new URLSearchParams({...signed,action,words,until:''});
   const result=await postListEdit(body,'The link could not be saved.');
   if(typeof result.linked_items_html!=='string') throw new Error('The saved links could not be displayed.');
-  saved=true;
+  saved=signed;
   if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
    detail.querySelector('[data-sequence]')?.remove();
    const current=detail.querySelector('[data-linked-items]');
@@ -9915,7 +10093,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  finally{
   linkedItemSaves.delete(key);
   saving--;
-  refreshAfterListSave(saved);
+  refreshAfterListSave(Boolean(saved));
  }
  return saved;
 }
@@ -9945,10 +10123,9 @@ async function unlinkListItem(button){
  const key=item?.dataset.key,section=button.closest('[data-linked-items]');
  if(!key || linkedItemSaves.has(key)) return;
  const list=section.querySelector('ul'),line=button.closest('li'),number=Number(button.dataset.unlinkItem);
- const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
+ const itemId=item.dataset.itemId;
  const related=JSON.parse(list.dataset.relatedTo);
  const words=JSON.stringify(line.dataset.linkAfter==='true' ? [number,related,'after'] : [number,related]);
- const request=freshListRequest(signed.request);
  const heading=section.querySelector('h3'),previous=heading.textContent,error=section.querySelector('[data-unlink-error]');
  const detail=section.closest('[data-detail]');
  const place=[...list.querySelectorAll(':scope>li:not([data-link-head],[data-link-add])')].indexOf(line);
@@ -9958,12 +10135,12 @@ async function unlinkListItem(button){
  heading.textContent='Linked items · '+list.querySelectorAll('[data-linked-closed]:not([hidden])').length+
   ' of '+remaining.length+' closed';
  if(!remaining.length) section.hidden=true;
- const saved=await saveLinkedItem(key,signed,'unlink-item',words,request,message=>{
+ const unlink=await saveLinkedItem(key,itemId,'unlink-item',words,message=>{
   line.hidden=false;section.hidden=false;heading.textContent=previous;
   error.textContent=message;error.hidden=false;
  });
- if(saved) offerListUndo({key,fixed:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
-  restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
+ if(unlink) offerListUndo({key,fixed:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
+  restore:()=>saveLinkedItem(key,itemId,'undo-unlink-item',unlink.request,undefined,unlink),
   failure:'Could not restore #'+number+'.',row:unlinkedRowPlace(detail,place)});
 }
 /** Item 1090: the fading Undo line takes the place of the unlinked row in the new table. */
@@ -10019,13 +10196,11 @@ async function linkListItem(add,picked=null){
  const number=chosen ? Number(chosen.dataset.linkAddNumber) : (/^[0-9]+$/.test(typed) ? Number(typed) : 0);
  const section=add.closest('[data-linked-items]'),error=section.querySelector('[data-unlink-error]');
  if(!number){error.textContent='Type an item number or choose a match.';error.hidden=false;return;}
- const key=recordFromDetail(add)?.dataset.key;
+ const item=recordFromDetail(add),key=item?.dataset.key;
  if(!key || linkedItemSaves.has(key)) return;
- const table=section.querySelector('ul.link-table');
- const signed={request:table.dataset.unlinkRequest,token:table.dataset.unlinkToken};
  const order=add.querySelector('[data-link-add-order]').value;
  error.hidden=true;hideLinkMatches(add);button.disabled=true;
- const saved=await saveLinkedItem(key,signed,'link-item',JSON.stringify([number,order]),freshListRequest(signed.request),message=>{
+ const saved=await saveLinkedItem(key,item.dataset.itemId,'link-item',JSON.stringify([number,order]),message=>{
   error.textContent=message;error.hidden=false;
  });
  if(button.isConnected) button.disabled=false;
@@ -10055,12 +10230,11 @@ async function orderLinkedItem(select){
  const key=item?.dataset.key,section=select.closest('[data-linked-items]');
  const previous=line.dataset.linkAfter==='true' ? 'after' : 'related';
  if(!key || linkedItemSaves.has(key)){select.value=previous;return;}
- const list=section.querySelector('ul'),error=section.querySelector('[data-unlink-error]');
- const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
+ const error=section.querySelector('[data-unlink-error]');
  const words=JSON.stringify([Number(select.dataset.linkOrder),select.value]);
  error.hidden=true;
  select.disabled=true;
- const saved=await saveLinkedItem(key,signed,'link-order',words,freshListRequest(signed.request),message=>{
+ const saved=await saveLinkedItem(key,item.dataset.itemId,'link-order',words,message=>{
   select.value=previous;error.textContent=message;error.hidden=false;
  });
  if(select.isConnected) select.disabled=false;
@@ -10081,12 +10255,11 @@ async function saveStartDelay(line,hours){
  };
  if(!key || hours===shown){reset();return;}
  if(linkedItemSaves.has(key)){reset();return;}
- const list=section.querySelector('ul'),error=section.querySelector('[data-unlink-error]');
- const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
+ const error=section.querySelector('[data-unlink-error]');
  const controls=[...line.querySelectorAll('select,input')];
  error.hidden=true;
  for(const control of controls) control.disabled=true;
- const saved=await saveLinkedItem(key,signed,'start-delay',JSON.stringify([shown,hours]),freshListRequest(signed.request),
+ const saved=await saveLinkedItem(key,item.dataset.itemId,'start-delay',JSON.stringify([shown,hours]),
   message=>{error.textContent=message;error.hidden=false;});
  if(!saved && line.isConnected){for(const control of controls) control.disabled=false;reset();}
 }

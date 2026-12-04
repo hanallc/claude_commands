@@ -742,7 +742,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
-                self.assertIn('<div class="list-panel list-panel-column"><div><section class="list-done" data-list-done>'
+                signatures = html.escape(json.dumps({"item": list_page.ListRecord(MORTY.id, delivered).browser_id,
+                    "keeper": MORTY.id, "id": item.id, "edit": None, "feedback": None, "go": {}}), quote=True)
+                self.assertIn(f'<div class="list-panel list-panel-column" data-list-signatures="{signatures}"><div>'
+                              + '<section class="list-done" data-list-done>'
                               + '<p class="list-done-mark"><span>✓ Done</span></p>'
                               + f'<p><span>How</span><span>{instructions}</span></p>', detail)
                 self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
@@ -2105,6 +2108,60 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
         self.assertCountEqual([call.args[0] for call in send.call_args_list], (OWNER.id, DWIGHT.id))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_resumed_not_fixed_keeps_a_newer_repair_and_its_signatures(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        item = self.file_repaired_report("Fix the menu")
+        instructions = "Open the new menu."
+        with (patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("""(() => {
+ const fetchPage=window.fetch;
+ window.repairSignature=()=>JSON.parse(recordDetails(repairRow())
+  .querySelector('[data-list-signatures]').dataset.listSignatures).feedback;
+ window.fetch=async(url,options)=>{
+  const path=new URL(url,location.href);
+  const body=options?.body;
+  if(body?.get?.('action')==='works'){
+   window.worksPost=[body.get('request').split('.')[0],body.get('token')];
+   return Response.json({reason:'The fixture records the Works signature.'},{status:400});
+  }
+  if(window.resuming && path.pathname===location.pathname && !path.search && options?.method!=='POST')
+   return new Response(null,{status:503});
+  const response=await fetchPage(url,options);
+  if(path.pathname.startsWith('/send-hold/') && response.ok && response.headers.get('X-Send-Hold')!=='pending'){
+   const result=await response.clone().json();
+   if(result.not_fixed_receipt?.state==='delivered'){
+    if(window.resuming) window.replayed=result;
+    else{
+     window.oldReply=result;
+     return Response.json({reason:'The fixture lost the stored reply.'},{status:503});
+    }
+   }
+  }
+  return response;
+ };
+ repairButton().click();
+})()""")
+            self.studio_wait("window.oldReply?.detail_html && !repairForm()?.dataset.sending && !repairButton()?.disabled")
+            _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED, "next_step": instructions},
+                                source="dwight")
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            current = f"repairRow().dataset.state==='Delivered' && repairRow().textContent.includes({json.dumps(instructions)})"
+            self.studio_wait(f"{current} && repairForm() && !repairButton()?.disabled")
+            signature = self.studio_evaluate("[repairSignature().request.split('.')[0],repairSignature().token]")
+            _ = self.studio_evaluate("window.resuming=true; repairButton().click()")
+            self.studio_wait("window.replayed && !repairForm()?.dataset.sending && " +
+                             "!Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'))")
+            self.assertIs(self.studio_evaluate(current), True)
+            self.assertEqual(self.studio_evaluate("[repairSignature().request.split('.')[0],repairSignature().token]"),
+                             signature)
+            self.studio_click('repairForm().querySelector(\'[value="works"]\')')
+            self.studio_wait("window.worksPost")
+            self.assertEqual(self.studio_evaluate("window.worksPost"), signature)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_not_fixed_undo_times_out_while_reading_the_body(self) -> None:

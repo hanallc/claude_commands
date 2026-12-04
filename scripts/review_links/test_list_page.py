@@ -42,7 +42,6 @@ from scripts.review_links import (console, delivered_page, go_ledger, image_stor
                                   serve, settings_page, staff_names, studio_page, version_notice)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
-from scripts.review_links import delivered_page, version_notice
 from scripts.review_links.browser_test_support import Chrome, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
@@ -1039,40 +1038,51 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_tag_draft_saves_after_the_keeper_alias_changes(self) -> None:
         item = self.add("Edit tags after refresh", number=1)
+        other = self.add("Suggest tags", number=2)
+        for text in ("review checklist", "review flow"):
+            _ = the_list.add_tag(MORTY.id, other.id, the_list.Tag(text), source="morty")
         keeper = staff.StaffId("000-list-alias")
         alias = the_list.folder(keeper)
         alias.parent.mkdir(parents=True, exist_ok=True)
-        draft = "review flow"
+        draft = "review"
         row = f'document.querySelector(\'[data-list-item][data-number="{item.number}"]\')'
-        field = f"{row}.querySelector('[data-tag-input]')"
+        field = f"{row}.querySelector('[data-open-tag-editor] [role=combobox]')"
         form = f"recordDetails({row}).querySelector('[data-feedback-form]')"
+        refresh = """dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))"""
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#" + urlencode({"item": f"{MORTY.id}/{item.id}"}))
             self.studio_wait(form)
+            self.studio_wait(f"{field}?.getClientRects().length")
             _ = self.studio_evaluate(f"""(() => {{
  const input={field};
- window.originalTagInput=input;
  input.focus();input.value={json.dumps(draft)};
  input.dispatchEvent(new Event('input',{{bubbles:true}}));
+ input.dispatchEvent(new KeyboardEvent('keydown',{{key:'ArrowDown',bubbles:true,cancelable:true}}));
  input.setSelectionRange(1,4,'backward');
 }})()""")
-            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
-            _ = the_list.add_tag(keeper, item.id, the_list.Tag("existing tag"), source="morty")
-            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
- source:window,origin:location.origin,data:'console-shown'
-}))""")
-            self.studio_wait(f"{form}?.elements.keeper.value==={json.dumps(keeper)}")
-            self.assertIs(self.studio_evaluate(f"document.activeElement==={field}"), True)
-            self.assertEqual(self.studio_evaluate(f"{field}.value"), draft)
-            self.assertEqual(self.studio_evaluate(
-                f"[{field}.selectionStart,{field}.selectionEnd,{field}.selectionDirection]"), [1, 4, "backward"])
+            for current, tag in ((MORTY.id, "first tag"), (keeper, "second tag")):
+                if current == keeper:
+                    alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+                _ = the_list.add_tag(current, item.id, the_list.Tag(tag), source="morty")
+                _ = self.studio_evaluate(refresh)
+                pill = f"{row}.querySelector('[data-value-pill=\"{tag}\"]')"
+                self.studio_wait(f"{pill} && {form}?.elements.keeper.value==={json.dumps(current)}")
+                self.assertEqual(self.studio_evaluate(f"{field}.value"), draft)
+                self.assertIs(self.studio_evaluate(f"document.activeElement==={field}"), True)
+                self.assertEqual(self.studio_evaluate(
+                    f"[{field}.selectionStart,{field}.selectionEnd,{field}.selectionDirection]"), [1, 4, "backward"])
+                self.assertEqual(self.studio_evaluate(
+                    f"{field}.nextElementSibling.querySelector(':popover-open [aria-selected=true]')?.dataset.valueOption"),
+                    "review flow")
             result = self.studio_evaluate(f"""new Promise(resolve=>{{
  const fetchPage=window.fetch;
  window.fetch=async(url,options)=>{{
   const response=await fetchPage(url,options);
-  if(options?.body?.get('action')==='add-tag'){{
+  if(options?.body?.get?.('action')==='add-tag'){{
    window.fetch=fetchPage;
-   resolve([options.body.get('keeper'),response.status,await response.clone().json()]);
+   resolve([options.body.get('keeper'),options.body.get('words'),response.status,await response.clone().json()]);
   }}
   return response;
  }};
@@ -1080,10 +1090,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 }})""")
             self.assertIsInstance(result, list)
             assert isinstance(result, list)
-            self.assertEqual(result[:2], [keeper, 200], result)
-            self.assertIs(self.studio_evaluate("!window.originalTagInput.isConnected"), True)
+            self.assertEqual(result[:3], [keeper, "review flow", 200], result)
             self.assertEqual(the_list.load(keeper, item.id).tags,
-                             (the_list.Tag("existing tag"), the_list.Tag(draft)))
+                             tuple(the_list.Tag(tag) for tag in ("first tag", "second tag", "review flow")))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
@@ -1302,6 +1311,283 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   {section}.querySelector('[data-description-text]').textContent.trim()==='A short ask.')
 """)
         self.assertEqual(the_list.load(MORTY.id, item.id).description, "A short ask.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_saves_description_after_a_keeper_detail_read_fails(self) -> None:
+        item = self.add("Describe the ask", number=1)
+        keeper = staff.StaffId("000-list-alias")
+        alias = the_list.folder(keeper)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        row = "document.querySelector('[data-list-item][data-number=\"1\"]')"
+        detail = f"recordDetails({row})"
+        form = f"{detail}.querySelector('[data-description-editor]')"
+        words = "Save with the current keeper."
+        next_key = json.dumps(f"{keeper}/{item.id}")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": f"{MORTY.id}/{item.id}"}))
+            self.studio_wait(form)
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch;
+ window.beforeRefresh=document.querySelector('[data-list]');
+ window.fetch=async(url,options)=>{{
+  const query=new URL(url,location.href).searchParams;
+  if(!window.failedDetail && query.get('detail')==='1' && query.get('item')==={next_key}){{
+   window.failedDetail=true;
+   return new Response('',{{status:503}});
+  }}
+  const response=await fetchPage(url,options);
+  if(options?.body?.get?.('action')==='edit-description')
+   window.descriptionReply=[options.body.get('keeper'),response.status,await response.clone().json()];
+  return response;
+ }};
+}})()""")
+            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            failed_status = "document.querySelector('[data-page-status][data-state=Failed]')"
+            self.studio_wait(f"window.failedDetail && (!window.beforeRefresh.isConnected || {failed_status})")
+            self.studio_click(f"{detail}.querySelector('[data-edit-description]')")
+            _ = self.studio_evaluate(f"{form}.elements.description.value={json.dumps(words)}; {form}.requestSubmit()")
+            self.studio_wait("window.descriptionReply")
+            result = self.studio_evaluate("window.descriptionReply")
+            assert isinstance(result, list)
+            self.assertEqual(result[:2], [MORTY.id, 200], result)
+            description = f"{detail}.querySelector('[data-description-text]').textContent"
+            self.studio_wait(f"{row}.dataset.key==={next_key} && {description}==={json.dumps(words)}")
+            self.assertEqual(the_list.load(keeper, item.id).description, words)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_saves_description_on_a_row_opened_during_a_keeper_refresh(self) -> None:
+        first = self.add("First item", number=1)
+        second = self.add("Second item", number=2)
+        keeper = staff.StaffId("000-list-alias")
+        alias = the_list.folder(keeper)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        first_key = json.dumps(f"{keeper}/{first.id}")
+        second_key = json.dumps(f"{keeper}/{second.id}")
+        row = "document.querySelector('[data-list-item][data-number=\"2\"]')"
+        detail = f"recordDetails({row})"
+        form = f"{detail}.querySelector('[data-description-editor]')"
+        words = "Save the second description."
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": f"{MORTY.id}/{first.id}"}))
+            self.studio_wait("document.querySelector('[data-description-editor]')")
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch;
+ const held=new Promise(resolve=>{{window.releaseDetail=resolve;}});
+ window.fetch=async(url,options)=>{{
+  const query=new URL(url,location.href).searchParams;
+  if(query.get('detail')==='1' && query.get('item')==={first_key}){{
+   window.firstDetailRead=true;
+   await held;
+  }}
+  const response=await fetchPage(url,options);
+  if(options?.body?.get?.('action')==='edit-description')
+   window.descriptionReply=[options.body.get('keeper'),response.status,await response.clone().json()];
+  return response;
+ }};
+}})()""")
+            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            self.studio_wait("window.firstDetailRead")
+            self.studio_click(f"{row}.querySelector('.list-toggle')")
+            self.studio_wait(f"recordIsOpen({row}) && {form}")
+            _ = self.studio_evaluate("window.releaseDetail()")
+            self.studio_wait(f"recordIsOpen({row}) && {row}.dataset.key==={second_key}")
+            self.studio_click(f"{detail}.querySelector('[data-edit-description]')")
+            _ = self.studio_evaluate(f"{form}.elements.description.value={json.dumps(words)}; {form}.requestSubmit()")
+            self.studio_wait("window.descriptionReply")
+            result = self.studio_evaluate("window.descriptionReply")
+            assert isinstance(result, list)
+            self.assertEqual(result[:2], [keeper, 200], result)
+            self.studio_wait(f"{detail}.querySelector('[data-description-text]').textContent==={json.dumps(words)}")
+            self.assertEqual(the_list.load(keeper, second.id).description, words)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_discards_a_late_tag_read_after_the_keeper_changes(self) -> None:
+        item = self.add("Review the current keeper", number=1)
+        keeper = staff.StaffId("000-list-alias")
+        alias = the_list.folder(keeper)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        old_key = json.dumps(f"{MORTY.id}/{item.id}")
+        new_key = json.dumps(f"{keeper}/{item.id}")
+        row = "document.querySelector('[data-list-item][data-number=\"1\"]')"
+        detail = f"recordDetails({row})"
+        with (patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_wait(f"{row} && !recordIsOpen({row})")
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch;
+ window.fetch=async(url,options)=>{{
+  const query=new URL(url,location.href).searchParams;
+  const response=await fetchPage(url,options);
+  if(query.get('detail')==='1' && query.get('item')==={old_key} && !window.releaseOldRead){{
+   const body=await response.text();
+   await new Promise(resolve=>{{window.releaseOldRead=resolve;}});
+   return {{ok:response.ok,text:async()=>{{
+    setTimeout(()=>{{window.oldReadFinished=true;}},0);
+    return body;
+   }}}};
+  }}
+  const body=options?.body;
+  if(body?.get?.('action')==='read') window.feedbackPost=[body.get('keeper'),body.get('token')];
+  if(new URL(url,location.href).pathname==={json.dumps(go_ledger.GO_PATH)} && options?.method==='POST')
+   window.goPost=[body.get('keeper'),body.get('token'),response.status];
+  return response;
+ }};
+ {row}.querySelector('[data-tag-input]').focus();
+}})()""")
+            self.studio_wait("window.releaseOldRead")
+            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+            ask = the_list.add_ask(keeper, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Run the check.",
+                                   why="The check needs a Go.", config=False, requester=MORTY.id, source="morty")
+            _ = self.studio_evaluate("""document.activeElement.blur();
+ dispatchEvent(new MessageEvent('message',{source:window,origin:location.origin,data:'console-shown'}));
+""")
+            self.studio_wait(f"{row}.dataset.key==={new_key}")
+            self.studio_click(f"{row}.querySelector('.list-toggle')")
+            go = f"{detail}.querySelector('[data-go-form] button')"
+            read = f"{detail}.querySelector('[data-feedback-form] [value=read]')"
+            self.studio_wait(f"{go} && {read}")
+            tokens = self.studio_evaluate(f"""(() => {{
+ const signed=JSON.parse({detail}.querySelector('[data-list-signatures]').dataset.listSignatures);
+ return [signed.feedback.token,signed.go[{json.dumps(ask.ask_id)}]];
+}})()""")
+            assert isinstance(tokens, list)
+            _ = self.studio_evaluate("window.releaseOldRead()")
+            self.studio_wait("window.oldReadFinished")
+            self.studio_click(read)
+            self.studio_wait("window.feedbackPost")
+            self.assertEqual(self.studio_evaluate("window.feedbackPost"), [keeper, tokens[0]])
+            self.studio_wait(f"!{read} && {go}?.matches(':enabled')")
+            self.studio_click(go)
+            self.studio_wait("window.goPost")
+            self.assertEqual(self.studio_evaluate("window.goPost"), [keeper, tokens[1], 200])
+            self.assertEqual(the_list.open_asks(the_list.load(keeper, item.id)), ())
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_refuses_to_remove_a_tag_from_a_closed_item_without_feedback(self) -> None:
+        item = self.add("Keep the tag on the closed item", number=1)
+        tag = the_list.Tag("review flow")
+        _ = the_list.add_tag(MORTY.id, item.id, tag, source="morty")
+        members = staff.snapshot()
+        key = f"question/{OWNER.id}/closed-tag.md"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which width?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.NOT_TRACKED))
+        with the_list.lock_exchange_source(key) as source:
+            question = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                               owner=OWNER.id, members=members)
+        question_id = f"L{question.number}"
+        _ = the_list.add_tag(question.keeper, question_id, tag, source="morty")
+        _ = the_list.close(question.keeper, question_id, "The width works.", source=OWNER.name,
+                           assigned_to=the_list.ListCloseCaller(OWNER, False))
+        key = "submission/question/closed-tag-reply"
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use 600 pixels.", NOW + timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question, linked=question, owner=OWNER.id, members=members)
+        row = "document.querySelector('[data-list-item][data-number=\"1\"]')"
+        toggle = f"{row}.querySelector('.list-toggle')"
+        signature = f"recordDetails({row}).querySelector('[data-list-signatures]')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_click(toggle)
+            self.studio_wait(f"{signature} && JSON.parse({signature}.dataset.listSignatures).edit?.token")
+            self.studio_click(toggle)
+            self.studio_wait(f"!recordIsOpen({row})")
+            _ = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+            _ = self.studio_evaluate("""document.querySelector('#filter-show-closed').click();
+ dispatchEvent(new MessageEvent('message',{source:window,origin:location.origin,data:'console-shown'}));
+""")
+            self.studio_wait(f"{row}?.dataset.state==='Closed' && !{row}.hidden")
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch;
+ window.tagPosts=0;
+ window.fetch=(url,options)=>{{
+  if(options?.body?.get?.('action')==='remove-tag') window.tagPosts++;
+  return fetchPage(url,options);
+ }};
+ {row}.querySelector('[data-tag-remove]').click();
+}})()""")
+            status = f"{row}.querySelector('[data-tag-error]:not([hidden])')"
+            self.studio_wait(f"{status} || window.tagPosts")
+            self.assertEqual(self.studio_evaluate("window.tagPosts"), 0)
+            self.assertEqual(self.studio_evaluate(f"{status}.textContent"), "the List item is closed")
+            self.assertIs(self.studio_evaluate(f"Boolean({row}.querySelector('[data-row-tag=\"review flow\"]'))"), True)
+            question_row = f"document.querySelector('[data-list-item][data-number=\"{question.number}\"]')"
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_wait(f"{question_row}?.dataset.state==='Closed' && !{question_row}.hidden && " +
+                             f"!recordIsOpen({question_row})")
+            _ = self.studio_evaluate(f"""(() => {{
+ const fetchPage=window.fetch,question={question_row};
+ window.tagPosts=0;
+ const status=question.querySelector('[data-tag-error]');
+ const observer=new MutationObserver(()=>{{
+  if(status.hidden) return;
+  window.questionTagError=status.textContent;
+  observer.disconnect();
+ }});
+ observer.observe(status,{{attributes:true,attributeFilter:['hidden']}});
+ window.fetch=async(url,options)=>{{
+  if(options?.body?.get?.('action')==='remove-tag') window.tagPosts++;
+  const response=await fetchPage(url,options);
+  const query=new URL(url,location.href).searchParams;
+  if(query.get('item')===question.dataset.key && query.get('detail')==='1'){{
+   const html=await response.clone().text();
+   const panel=new DOMParser().parseFromString(html,'text/html').querySelector('[data-list-signatures]');
+   const signed=JSON.parse(panel.dataset.listSignatures);
+   window.questionRead=Boolean(signed.feedback?.token && signed.edit===null);
+  }}
+  return response;
+ }};
+ question.querySelector('[data-tag-row]').focus();
+}})()""")
+            self.studio_click(f"{question_row}.querySelector('[data-tag-remove]')")
+            self.studio_wait("window.questionRead===true && (window.questionTagError || window.tagPosts)")
+            self.assertEqual(self.studio_evaluate("window.tagPosts"), 0)
+            self.assertEqual(self.studio_evaluate("window.questionTagError"), "the List item is closed")
+            self.assertIs(self.studio_evaluate(f"Boolean({question_row}.querySelector('[data-row-tag=\"review flow\"]'))"), True)
+        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (tag,))
+        self.assertEqual(the_list.load(question.keeper, question_id).tags, (tag,))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_undoes_the_last_closed_link_removal_after_refresh(self) -> None:
+        item = self.add("Unlink from a closed item", number=1)
+        target = self.add("The last linked item", number=2)
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (target.number,)}, source="morty")
+        _ = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        row = "document.querySelector('[data-list-item][data-number=\"1\"]')"
+        toggle = f"{row}.querySelector('.list-toggle')"
+        signatures = f"recordDetails({row}).querySelector('[data-list-signatures]')"
+        unlink = f"recordDetails({row}).querySelector('[data-unlink-item=\"2\"]')"
+        undo = "document.querySelector('[aria-label=\"Undo unlink of #2\"]')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=closed")
+            self.studio_wait(f"{row}?.dataset.state==='Closed' && !{row}.hidden")
+            self.studio_click(toggle)
+            self.studio_wait(unlink)
+            _ = self.studio_evaluate(f"{unlink}.click()")
+            self.studio_wait(undo)
+            self.assertEqual(the_list.load(MORTY.id, item.id).related_to, ())
+            self.studio_click(toggle)
+            self.studio_wait(f"!recordIsOpen({row})")
+            _ = self.studio_evaluate(f"window.beforeRefresh={row}")
+            _ = the_list.close(MORTY.id, target.id, "The check passed.", source="morty")
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            self.studio_wait(f"{row} && {row}!==window.beforeRefresh")
+            self.studio_click(toggle)
+            self.studio_wait(f"{signatures} && !JSON.parse({signatures}.dataset.listSignatures).link")
+            self.studio_click(undo)
+            self.studio_wait(f"{unlink} && !{undo}")
+        self.assertEqual(the_list.load(MORTY.id, item.id).related_to, (target.number,))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_pencil_and_escape(self) -> None:
@@ -3433,6 +3719,54 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_saves_title_after_the_keeper_alias_changes(self) -> None:
+        target = self.add("Check the original title", number=1)
+        source = self.add("Open the linked item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        keeper = staff.StaffId("000-list-alias")
+        alias = the_list.folder(keeper)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        row = "document.querySelector('[data-list-linked-overlay] [data-list-item]')"
+        pencil = f"{row}.querySelector('[data-edit-title]')"
+        form = f"{row}.querySelector('[data-title-editor]')"
+        feedback = f"recordDetails({row})?.querySelector('[data-feedback-form]')"
+        title = "Save the linked title"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#" + urlencode({"item": f"{MORTY.id}/{source.id}"}))
+            self.studio_click("document.querySelector('[data-list-linked-card]')")
+            self.studio_wait(feedback)
+            pencil_id = self.studio_evaluate(f"{pencil}.id")
+            _ = self.studio_evaluate(f"{pencil}.focus()")
+            alias.symlink_to(the_list.folder(MORTY.id), target_is_directory=True)
+            _ = self.studio_evaluate("""dispatchEvent(new MessageEvent('message',{
+ source:window,origin:location.origin,data:'console-shown'
+}))""")
+            key = json.dumps(f"{keeper}/{target.id}")
+            self.studio_wait(f"{row}.dataset.key==={key} && {feedback}?.elements.keeper.value==={json.dumps(keeper)}")
+            self.assertEqual(self.studio_evaluate(f"{pencil}.id"), pencil_id)
+            self.assertIs(self.studio_evaluate(f"document.activeElement==={pencil}"), True)
+            self.title_key(self.chrome(), "Enter")
+            self.studio_wait(f"!{form}.hidden && document.activeElement==={form}.elements.title")
+            result = self.studio_evaluate(f"""new Promise(resolve=>{{
+ const fetchPage=window.fetch;
+ window.fetch=async(url,options)=>{{
+  const response=await fetchPage(url,options);
+  if(options?.body?.get?.('action')==='edit-title'){{
+   window.fetch=fetchPage;
+   resolve([options.body.get('keeper'),response.status,await response.clone().json()]);
+  }}
+  return response;
+ }};
+ const form={form};
+ form.elements.title.value={json.dumps(title)};
+ form.requestSubmit();
+}})""")
+            assert isinstance(result, list)
+            self.assertEqual(result[:2], [keeper, 200], result)
+            self.studio_wait(f"{form}.hidden && {row}.querySelector('strong').textContent==={json.dumps(title)}")
+            self.assertEqual(the_list.load(keeper, target.id).title, title)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_after_a_refused_title_edit(self) -> None:
         target = self.add('Check the original title')
         source = self.add('Check the linked item')
@@ -3785,6 +4119,50 @@ window.fetch=()=>new Promise(resolve=>{
        overlay.dataset.state==='Working',
        'The header shows Working.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_saves_description_after_another_session_reopens_it(self) -> None:
+        target = self.add("Edit a reopened item")
+        source = self.add("Check the linked item")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        words = "The reopened item has a new description."
+        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+            self.seed_linked_change_question(page, status)
+            _ = the_list.close(MORTY.id, target.id, "The check passed.", source="morty")
+            self.check_studio_linked_changes(r"""
+ await refreshList();
+ document.querySelector('[data-closed-rows-end]').scrollIntoView();
+ await ready(()=>row(1)?.dataset.state==='Closed','the Closed row');
+ await openRow(row(2));
+ const overlay=await openLinked(2);
+ check(overlay.dataset.state==='Closed','The linked item starts Closed.');
+""")
+            _ = the_list.reopen(MORTY.id, target.id, source="morty")
+            self.answer_linked_change(page, status, "C1", "The window stays open.")
+            self.check_studio_linked_changes(r"""
+ const overlay=await readyLinkedItem();
+ turn();
+ await ready(()=>overlay.dataset.state==='New' && overlay.querySelector('[data-edit-description]'),
+             'the editor for the reopened item');
+ check(row(1).dataset.state==='Closed','The table still shows Closed.');
+ const fetchPage=window.fetch;
+ let reply;
+ window.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(options?.body?.get?.('action')==='edit-description') reply=response.status;
+  return response;
+ };
+ try{
+  overlay.querySelector('[data-edit-description]').click();
+  const form=overlay.querySelector('[data-description-editor]');
+  form.elements.description.value=DESCRIPTION;
+  form.requestSubmit();
+  const error=()=>overlay.querySelector('[data-description-error]:not([hidden])');
+  await ready(()=>reply || error(),'the description save result');
+  check(reply===200,'The description save sends and succeeds.');
+ }finally{window.fetch=fetchPage;}
+""".replace("DESCRIPTION", json.dumps(words)))
+        self.assertEqual(the_list.load(MORTY.id, target.id).description, words)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_a_showrunner_verdict_and_keeps_the_draft(self) -> None:

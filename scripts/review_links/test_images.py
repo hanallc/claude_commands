@@ -1477,8 +1477,8 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
    check(saved.get('REMOVED')?.words === 'Keep the title.', 'The newer revision remains in storage.');
  } catch (error) { failures.push(String(error)); }
  await realFetch('/results', {method:'POST', body:JSON.stringify(failures)});
-})();</script>""".replace("REMOVED", identity).replace("OTHER", other["id"]).replace("FRESH", fresh).replace(
-            "ROUND", json.dumps(round_id))
+})();</script>""".replace("REMOVED", identity).replace("OTHER", other["id"]).replace(
+            "ROUND", json.dumps(round_id)).replace("FRESH", fresh)
         markup = page.replace(f"<script>{images.SCRIPT}", seed + f"<script>{images.SCRIPT}")
         self.assertEqual(firefox_probe_results(markup.replace("</body>", probe + "</body>").encode()), [[]])
 

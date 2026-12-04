@@ -261,7 +261,7 @@ async function sendSaved() {
    check(closeToLauncher(), 'Cancel restores focus to the launcher.');
 
    const ownerPosts = [], ownerEndpoint = '/console/review/new-item?page=builds';
-   let pngAvailable = true, discarded, useLiveSends = false, dropPageReply = true, lostHold;
+   let pngAvailable = true, discarded, useLiveSends = false, dropPageReply = true, lostReply;
    let captureKey = 'd34db33fd34db33fd34db33fd34db33f';
    let ownerToken = 'owner-token';
    let releasePreview, expireNextSend = false, failNextSend = false;
@@ -278,8 +278,9 @@ async function sendSaved() {
     }
     if (url !== '/console/review/new-item' || options?.method !== 'POST') return originalFetch(url, options);
     const hold = new Headers(options.headers).get('X-Undo-Request');
-    if (lostHold && hold === lostHold && !options.keepalive) {
-     lostHold = null;
+    if (lostReply && hold === lostReply.hold) {
+     check(options.body === lostReply.body, 'The automatic retry sends the original body.');
+     lostReply = null;
      return Promise.reject(new Error('The Send response was lost.'));
     }
     const payload = JSON.parse(options.body);
@@ -316,7 +317,8 @@ async function sendSaved() {
      return payload.page && dropPageReply ? response.then(saved => {
       if (!saved.ok) return saved;
       dropPageReply = false;
-      if (options.keepalive) lostHold = hold;
+      check(Boolean(hold), 'The first Send has a hold request ID.');
+      lostReply = {hold, body:options.body};
       throw new Error('The Send response was lost.');
      }) : response;
     }
@@ -1145,7 +1147,7 @@ const failures = [];
 const check = (value, description) => { if (!value) failures.push(description); };
 const wire = [], fetchHTTP = window.fetch;
 let holdCapture = __PHOTO__;
-let releaseCapture, loseSend = false, lostHold, previewPending = false, previewRequests = 0;
+let releaseCapture, loseSend = false, lostReply, previewPending = false, previewRequests = 0;
 const saved = {id:'I1',key:'bug/owner/I1'};
 window.fetch = async (path, options) => {
  if (!String(path).startsWith('/console/review/new-item')) return fetchHTTP(path, options);
@@ -1159,8 +1161,9 @@ window.fetch = async (path, options) => {
  }
  if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc',proposal:true}]});
  const hold = new Headers(options.headers).get('X-Undo-Request');
- if (lostHold && hold === lostHold && !options.keepalive) {
-  lostHold = null;
+ if (lostReply && hold === lostReply.hold) {
+  check(options.body === lostReply.body, 'The automatic retry sends the original capture body.');
+  lostReply = null;
   throw new TypeError('The Send response was lost.');
  }
  const payload = JSON.parse(options.body);
@@ -1174,7 +1177,8 @@ window.fetch = async (path, options) => {
  }
  if (loseSend) {
   loseSend = false;
-  if (options.keepalive) lostHold = hold;
+  check(Boolean(hold), 'The first Send has a hold request ID.');
+  lostReply = {hold, body:options.body};
   throw new TypeError('The Send response was lost.');
  }
  return Response.json(saved);
@@ -1890,15 +1894,16 @@ function storeShippedPointer(id, value) {
 }
 history.replaceState(null, '', '/console/list.html' + location.search);
 const posts = [], fetchHTTP = window.fetch;
-let lostHold;
+let lostReply, replayedLostReply = false;
 window.fetch = async (path, options) => {
  if (!reloadAfterSend && path.endsWith('?capture_key=' + firstKey)) {
   return fetchHTTP(path.replace(firstKey, readyKey), options);
  }
  if (path === '/console/review/new-item' && options?.method === 'POST') {
   const hold = new Headers(options.headers).get('X-Undo-Request');
-  if (lostHold && hold === lostHold && !options.keepalive) {
-   lostHold = null;
+  if (lostReply && hold === lostReply.hold && !replayedLostReply) {
+   check(options.body === lostReply.body, 'The automatic retry sends the original body.');
+   replayedLostReply = true;
    throw new TypeError('The Send response was lost.');
   }
   const item = JSON.parse(options.body);
@@ -1918,7 +1923,8 @@ window.fetch = async (path, options) => {
      const response = await fetchHTTP(path, options);
      if (response.status !== 503) return response;
     }
-    if (options.keepalive) lostHold = hold;
+    check(Boolean(hold), 'The first Send has a hold request ID.');
+    lostReply = {hold, body:options.body};
     throw new TypeError('The Send response was lost.');
    }
   }
@@ -2045,6 +2051,7 @@ async function checkListRetry() {
   if (send.disabled) throw new Error('Send is disabled.');
   send.click();
   await waitFor(sendFinished);
+  check(replayedLostReply, 'The automatic retry uses the original hold request ID.');
   if (reloadAfterSend && !failures.length) {
    check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before reload.');
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
@@ -3452,7 +3459,7 @@ const hold = 'a'.repeat(24);
 const uploads = [], reads = [], sends = [], discarded = [], revoked = [];
 const tokenReads = [];
 const continuesFiledDraft = ['already-filed','continuation-compression','continuation-token'].includes(outcome);
-let serverToken = 'fixture', lostHold;
+let serverToken = 'fixture', lostReply, replayedLostReply = false;
 const readyImage = () => new Response(new Blob(['fixture PNG'], {type:'image/png'}));
 const lateImage = Promise.withResolvers();
 const releasePreparation = Promise.withResolvers();
@@ -3536,17 +3543,20 @@ window.fetch = async (path, options = {}) => {
   discarded.push(payload.discard_capture);
   return Response.json({});
  }
- if (lostHold && new Headers(options.headers).get('X-Undo-Request') === lostHold && !options.keepalive) {
-  lostHold = null;
+ const holdId = new Headers(options.headers).get('X-Undo-Request');
+ if (lostReply && holdId === lostReply.holdId && !replayedLostReply) {
+  check(options.body === lostReply.body, 'The automatic retry sends the original capture body.');
+  replayedLostReply = true;
   throw new TypeError('The Send response was lost.');
  }
- sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
+ sends.push({payload, signal:options.signal, holdId});
  if (sends.length === 1) {
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   if (['lost','error-close'].includes(outcome)) {
-   if (options.keepalive) lostHold = new Headers(options.headers).get('X-Undo-Request');
+   check(Boolean(holdId), 'The first Send has a hold request ID.');
+   lostReply = {holdId, body:options.body};
    throw new TypeError('The Send response was lost.');
   }
   if (continuesFiledDraft) {
@@ -3693,6 +3703,7 @@ async function checkOtherPage() {
          'A pending capture is sent with the held request.');
   }
   if (['lost','error-close'].includes(outcome)) {
+   check(replayedLostReply, 'The automatic retry uses the original hold request ID.');
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
          'A lost response locks Retry and keeps the capture.');
    if (outcome === 'error-close') {

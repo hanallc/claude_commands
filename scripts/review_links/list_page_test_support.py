@@ -100,11 +100,11 @@ def rows_with_fixture_cards[**P](
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
+            linked_items=list_page.linked_items_html(entry, fields["linked_records"], links,
                                                    list_page.ItemSequence.of(item, links)),
             change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
         )
-        revision = list_page.detail_revision(item, body, secret)
+        revision = list_page.detail_revision(entry, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
         assert end
         start = re.sub(r'data-detail-revision="[^"]+"', f'data-detail-revision="{revision}"', start, count=1)
@@ -380,6 +380,7 @@ class ListPageFixture(unittest.TestCase):
  };
  try{
   const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
+  const titleSignature=()=>JSON.parse(recordDetails(card()).querySelector('[data-list-signatures]').dataset.listSignatures);
   card().querySelector('.list-toggle').click();
   await wait(words);
   words().focus({preventScroll:true});words().value='Keep this Studio draft.';
@@ -395,7 +396,9 @@ class ListPageFixture(unittest.TestCase):
   await paint();
   check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
    'The first refresh reads a full page without a validator.');
-  const {titleRequest,titleToken}=card().dataset;
+  const {keeper,id,edit:{request:titleRequest,token:titleToken}}=titleSignature();
+  check(titleRequest && titleToken && keeper+'/'+id===card().dataset.key,
+   'The title signature belongs to the open row.');
   let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
@@ -442,7 +445,9 @@ class ListPageFixture(unittest.TestCase):
   filter('all').click();
   check(!row(3).hidden && row(3).querySelector('strong').textContent==='Studio item 3 changed',
    'The All filter restores the task with its updated title.');
-  check(titleRequest && titleToken && card().dataset.titleRequest===titleRequest && card().dataset.titleToken===titleToken,
+  const retained=titleSignature();
+  check(retained.keeper+'/'+retained.id===card().dataset.key && retained.keeper===keeper && retained.id===id &&
+   retained.edit?.request===titleRequest && retained.edit.token===titleToken,
    'The kept row retains its signed title request across the deltas.');
   const title=()=>card().querySelector('[data-label="Item"] strong').textContent;
   const editTitle=()=>{
@@ -454,13 +459,13 @@ class ListPageFixture(unittest.TestCase):
   check(unchanged.hidden && title()==='Studio item 12' && titlePosts.length===0,
    'Saving the same title leaves the title unchanged.');
   const edit=editTitle();
-  check(edit.dataset.request===titleRequest && edit.dataset.token===titleToken,
-   'The second edit uses the same signed title request.');
   edit.elements.title.value='Edit the kept Studio row';
   edit.requestSubmit();
   await wait(()=>title()==='Edit the kept Studio row');
-  check(titlePosts.length===1 && titlePosts[0].get('request').startsWith(titleRequest+'.') &&
-   titlePosts[0].get('token')===titleToken,'The kept title request saves the edit.');
+  const [post]=titlePosts;
+  check(titlePosts.length===1 && post.get('keeper')===keeper && post.get('id')===id &&
+   post.get('request').startsWith(titleRequest+'.') && post.get('token')===titleToken,
+   'The edit saves with the keeper and signature of the retained row.');
  }catch(error){failures.push(String(error));}
  await fetch('/fixture/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -3696,21 +3701,24 @@ try{
  check(tellRow.dataset.unread==='true' && recordDetails(tellRow).querySelector('[value="read"]'),'Tell starts with a fresh unread row');
  let retryForm=recordDetails(tellRow).querySelector('[data-feedback-form]');
  retryForm.elements.words.value='Deliver this feedback once';retryForm.elements.words.dispatchEvent(new Event('input'));
- const retryId=retryForm.elements.request.value,retryToken=retryForm.elements.token.value,startPosts=posts.length;
+ const startPosts=posts.length;
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
+ const retryId=posts[startPosts].get('request'),retryToken=posts[startPosts].get('token');
  const beforeRetryRefresh=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await until(()=>!beforeRetryRefresh.isConnected,'the refreshed List after the lost response');
  retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
- check(retryForm.elements.request.value===retryId && retryForm.elements.token.value===retryToken,'refresh keeps the failed request identity');
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
  check(posts.length===startPosts+3,'the lost response has one transport retry and one manual retry');
  check(posts.slice(startPosts).every(post=>post.get('request')===retryId && post.get('token')===retryToken),
        'each attempt uses the original signature');
  retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
- check(retryForm.elements.request.value!==retryId,'success clears the saved retry identity');
  check(retryForm.elements.words.value==='' && retryForm.querySelector('[value="tell"]').disabled,'a successful send clears the box and disables Tell morty');
  realFeedback=false;failRefresh=true;
+ retryForm.elements.words.value='Deliver this feedback once';
+ retryForm.elements.words.dispatchEvent(new Event('input'));
+ await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
+ check(posts.at(-1).get('request')!==retryId,'The same words use a new request after success.');
  rows().find(row=>row.dataset.number==='106').querySelector('.list-toggle').click();
  const requestIds=[];
  for(const action of ['read','park','tell','remove']){
@@ -3718,7 +3726,6 @@ try{
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
   const form=recordDetails(row).querySelector('[data-feedback-form]');
   form.elements.until.value='2026-12-03';form.elements.words.value='Explain this simply';
-  requestIds.push(form.elements.request.value);
   holdPost=action==='tell';
   form.requestSubmit(form.querySelector('[value="'+action+'"]'));
   if(holdPost){await until(()=>typeof finishPost==='function','the held response');
@@ -3729,9 +3736,8 @@ try{
   await until(()=>!form.dataset.sending,'the '+action+' response');
   check(posts.at(-1).get('action')===action && posts.at(-1).get('id')==='L106','signed feedback '+action);
   check(posts.at(-1).get('token').length===64,'the form carries its token');
-  check(form.elements.request.value!==requestIds.at(-1),'success renews the request without refresh: '+action);
+  requestIds.push(posts.at(-1).get('request'));
   if(action==='remove') check(form.elements.words.value==='','a confirmed Remove clears its words');
-  else check(form.elements.request.value!==requestIds.at(-1),'success renews the request without refresh');
   const motions=[...document.querySelectorAll('[data-record-motion]')].flatMap(node=>node.getAnimations({subtree:true}));
   await Promise.allSettled(motions.map(animation=>animation.finished));
   if(action==='tell'){
