@@ -1814,9 +1814,34 @@ def watch_claim(
             except (OSError, copies.CopyError, conf.Unusable) as error:
                 print(f"Mac claim cleanup lease unavailable: {error}", flush=True)
                 return True
+            restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = (
+                claim_state.MAC_RESTART_NOT_CONFIRMED)
+            if check_mirror and origin is not None and "boot_session_uuid" in origin and paths.platform == "macos":
+                answer = _watch_claim_boot(paths, claim, origin)
+                if isinstance(answer, offload.MacAttemptRestarted):
+                    restart = answer
             return apply_claim_activity(paths, config, claim, activity, now, holds,
-                                        release_remote=True, check_mirror=check_mirror)
+                                        release_remote=True, check_mirror=check_mirror, restart=restart)
     return apply_claim_activity(paths, config, claim, activity, now, holds, release_remote=False)
+
+
+def _watch_claim_boot(paths: StatePaths, claim: HeldClaim, origin: claim_state.MacWatchOrigin
+                      ) -> offload.MacAttemptSameBoot | offload.MacAttemptRestarted | offload.MacReconnectIdentityUnavailable:
+    """Read the saved attempt's boot on the configured host."""
+    from scripts.mac_test import eligibility, offload
+
+    try:
+        settings = eligibility.probe_settings(conf.read(config_path(paths.target)))
+        if settings.host != claim.record.get("remote_host"):
+            return offload.MacReconnectProbeRefused(detail="the configured host differs from the saved host")
+        deadline = time.monotonic() + settings.probe_timeout_s
+        controller = offload.ProcessController()
+        controller.claim_identity = claim_state.claim_identity(claim.record)
+        controller.claim_scope_key = claim_state.claim_fence_scope_key(claim.path, claim.record)
+        controller.mac_attempt_boot = claim_state.mac_attempt_boot(origin["machine_id"], origin.get("boot_session_uuid"))
+        return offload.reconnect_mac_attempt(controller, settings, paths.target, deadline, watching_claim=True)
+    except (OSError, ValueError) as error:
+        return offload.MacReconnectProbeRefused(detail=str(error))
 
 
 def claim_idle_expired(run: RunRecord, path: Path, config: MacTestConfig, now: datetime) -> bool:
@@ -1827,6 +1852,7 @@ def claim_idle_expired(run: RunRecord, path: Path, config: MacTestConfig, now: d
 def apply_claim_activity(
     paths: StatePaths, config: MacTestConfig, claim: HeldClaim, activity: MacActivity, now: datetime,
     holds: KeptFenceHolds, *, release_remote: bool, check_mirror: bool = False,
+    restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
 ) -> bool:
     """Check the saved claim again before updating or releasing it."""
     from scripts.buildlog import transfer_bytes
@@ -1866,7 +1892,9 @@ def apply_claim_activity(
                 changed = True
         if changed:
             write_json(claim.path, current)
-        if isinstance(activity, ActivityCheckFailed) and not (check_mirror and current.get("cleanup_given_back")):
+        restarted = not isinstance(restart, claim_state.MacRestartNotConfirmed)
+        if (isinstance(activity, ActivityCheckFailed) and not restarted
+                and not (check_mirror and current.get("cleanup_given_back"))):
             return True
         idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
@@ -1874,10 +1902,13 @@ def apply_claim_activity(
     if check_mirror:
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
-                                          watched_claim=claim, watched_idle=idle_release)
+                                          watched_claim=claim, watched_idle=idle_release, restart=restart)
         except (OSError, ValueError) as error:
             result = ClaimReleaseRefused(str(error))
         if isinstance(result, ClaimReleaseRefused):
+            if restarted:
+                print(f"Mac claim restart cleanup kept the claim: {result.reason}", flush=True)
+                return True
             if not result.idle_only:
                 if not result.fence_missing:
                     print(f"Mac claim mirror check kept the claim: {result.reason}", flush=True)
@@ -1903,7 +1934,7 @@ def apply_claim_activity(
     if "remote_host" in current:
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
-    reason = ("the run left its mirror" if mirror_ended
+    reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
@@ -2824,6 +2855,7 @@ def release_exact_claims(
     release_deadline: claim_state.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
     watched_claim: HeldClaim | None = None, watched_idle: bool = False,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
+    restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
 ) -> ClaimsReleased | ClaimReleaseRefused:
     """Release the claims that pid holds under identity, after their remote start fence settles.
 
@@ -2914,12 +2946,20 @@ def release_exact_claims(
                     if origin is None or not isinstance(saved, claim_state.MacMirrorIdentity):
                         return ClaimReleaseRefused("the saved Mac or mirror is unavailable", idle_only=True)
                     machine_id = origin["machine_id"]
+                    mode = offload.LeftoverCheckMode.OBSERVE
+                    if isinstance(restart, offload.MacAttemptRestarted):
+                        if (restart.boot.machine_id != machine_id or "boot_session_uuid" not in origin
+                                or origin["boot_session_uuid"] == restart.boot.session_uuid
+                                or not recoverable_kept_claim(record)):
+                            return ClaimReleaseRefused("the saved claim does not match the confirmed restart")
+                        mode = offload.LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR
                     root = MacMirrorRoot(origin["mirror_root"])
                     fence = offload.start_fence_relative(identity, paths.target, scope_key=scope_key).with_suffix(".lock")
                     observation = offload.leftover_check_script(offload.mac_cleanup_scope(saved), paths.target,
-                                                                fence=fence, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
+                                                                fence=fence, mode=mode, mirror_root=root)
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
-                        report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
+                        report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id),
+                        restart=restart)
                 elif fence_pending:
                     if isinstance(remote_work, EndStoppedWork):
                         # The suffix preserves the final newline in command substitution.
@@ -2962,7 +3002,7 @@ if actual != sys.argv[1]:
                     fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
-                        if not watched_idle:
+                        if not watched_idle and isinstance(restart, claim_state.MacRestartNotConfirmed):
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
                     elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:

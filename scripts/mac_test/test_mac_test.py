@@ -5,8 +5,8 @@ from __future__ import annotations
 
 
 from datetime import datetime, timedelta, timezone
-from contextlib import chdir, contextmanager, redirect_stdout, redirect_stderr
-from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack, chdir, contextmanager, redirect_stdout, redirect_stderr
+from collections.abc import Callable, Generator, Mapping, Sequence
 from enum import Enum
 import io
 import json
@@ -39,6 +39,7 @@ from scripts.lint.memory_test_support import write_config_fixture, commit_config
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import claim_state, mac_test
+from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lib import conf
 from scripts.lib import test_hang_guard
 
@@ -3273,6 +3274,7 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         write_shell(self.root / "ioreg", f'machine_id="${{WATCH_MACHINE_ID-{self.machine_id}}}"\n'
                     + '[[ -n "$machine_id" ]] || exit 0\n'
                     + 'printf \'"IOPlatformUUID" = "%s"\\n\' "$machine_id"\n')
+        write_shell(self.root / "sysctl", 'printf "%s\\n" "${WATCH_BOOT_ID:-}"\n')
         write_shell(self.root / "lsof", r'''
 if [[ $* == *"-d cwd"* ]]; then
     printf 'p2345\nn%s/.local/state/mac-test/mirror/cargo-liner\n' "$HOME"
@@ -3293,13 +3295,24 @@ fi
         def shell(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "claim-mac"))
             command = arguments[-1]
+            if "dispatch_reconnect_end=" in command:
+                result = self.run_private_shell(command, self.root)
+                failure = os.environ.get("WATCH_BOOT_FAILURE")
+                if failure == "slow":
+                    raise subprocess.TimeoutExpired(arguments, cast(float, options["timeout"]), output=result.stdout)
+                if failure == "ssh":
+                    return subprocess.CompletedProcess(arguments, 255, result.stdout, "Broken pipe")
+                return result
             if "dispatch_mac_id=" in command:
-                _, _, _, fence, _, script, limit, machine = shlex.split(command)
+                _, _, _, fence, _, script, limit, machine, *boot = shlex.split(command)
                 self.assertTrue(Path(bytes.fromhex(fence).decode()).is_relative_to(
                     Path(".local/state/mac-test/dispatch-fences")))
                 self.assertEqual(machine, self.machine_id)
                 self.assertNotIn("kill ", bytes.fromhex(script).decode())
                 self.assertEqual(float(limit), options["timeout"])
+                if boot and (changed := os.environ.get("WATCH_CLEANUP_BOOT")):
+                    with mock.patch.dict(os.environ, {"WATCH_BOOT_ID": changed}):
+                        return self.run_private_shell(command, self.root)
             return self.run_private_shell(command, self.root)
 
         with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
@@ -3740,6 +3753,99 @@ fi
         self.assertTrue(other.exists())
         self.assertIn("nothing ran on the Mac for 15 minutes", output)
         check.assert_called_once()
+
+    def test_kept_claim_releases_only_after_confirmed_boot_change_and_exact_cleanup(self) -> None:
+        from scripts.mac_test import eligibility
+        from scripts.mac_test.offload_test_commands import install_saved_folder_recovery
+
+        first = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        second = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff"
+        other_machine = "11111111-2222-3333-4444-aaaaaaaaaaaa"
+        install_saved_folder_recovery(self.root)
+        original_state = self.paths
+        for case, boot, overrides, released in (
+            ("restart", second, {}, True),
+            ("restart with a saved fence", second, {}, True),
+            ("same boot", first, {}, False),
+            ("same boot with backoff", first, {}, False),
+            ("restart with backoff", second, {}, False),
+            ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, False),
+            ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, False),
+            ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, False),
+            ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, False),
+            ("missing boot", "", {}, False),
+            ("different host", second, {}, False),
+            ("legacy", second, {}, False),
+            ("boot changed before cleanup", second, {"WATCH_CLEANUP_BOOT": first}, False),
+            ("fence held on new boot", second, {}, False),
+        ):
+            with self.subTest(case=case):
+                self.paths = mac_test.StatePaths(original_state.directory / case)
+                self.paths.directory.mkdir()
+                host = "other-mac" if case == "different host" else "claim-mac"
+                _ = write_config_fixture(self.root / "mac_test.conf", f"host={host}\nclaim_idle_minutes=15\n")
+                origin = {"mirror_root": self.original_root, "machine_id": self.machine_id}
+                if case != "legacy":
+                    origin["boot_session_uuid"] = first
+                path, fence = self.saved_mirror_claim(claim_id=case, mac_watch_origin=origin)
+                claim, = claim_state.read_claims(self.paths)
+                identity = claim_state.claim_identity(claim.record)
+                pending = claim_state.claim_pending_start(self.paths, path, claim.record)
+                pending.parent.mkdir(parents=True)
+                key = claim_state.pending_start_key(identity)
+                _ = pending.write_text(key)
+                fence.parent.mkdir(parents=True, exist_ok=True)
+                folder = fence.with_suffix(".folder")
+                checkout = self.root / "old-checkout"
+                saved_folder = released or case in (
+                    "boot changed before cleanup", "fence held on new boot", "restart with live mirror work",
+                )
+                if saved_folder:
+                    _ = folder.write_text(str(checkout) + "\n")
+                if case == "restart with a saved fence":
+                    fence.touch()
+                verdict = fence.with_suffix(".verdict")
+                report = f"dispatch_mac_verdict={key} mac_exit=42\n"
+                _ = verdict.write_text(report)
+                unrelated = fence.with_name("current-boot.lock")
+                activity = (mac_test.ActivityCheckFailed("the Mac did not answer the activity check")
+                            if case == "restart with a saved fence" else mac_test.MacActive(2, 2))
+                with unrelated.open("w") as held, mock.patch.dict(os.environ, {
+                    "MAC_TEST_STATE_DIR": str(self.paths.directory), "WATCH_BOOT_ID": boot, **overrides,
+                }), self.watch_mirror(activity) as check, ExitStack() as locks:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    if case in ("fence held on new boot", "restart with backoff"):
+                        old_lock = locks.enter_context(fence.open("w"))
+                        fcntl.flock(old_lock, fcntl.LOCK_EX)
+                    active_backoff = case in ("same boot with backoff", "restart with backoff")
+                    if active_backoff:
+                        backoff = eligibility.backoff_path()
+                        backoff.parent.mkdir(parents=True, exist_ok=True)
+                        _ = backoff.write_text(f"{time.time() + 3600}\n")
+                    output = self.watch_once()
+                    if active_backoff:
+                        self.assertIsInstance(eligibility.read_backoff(time.time()), eligibility.ActiveBackoff)
+                    self.assertEqual(bool(claim_state.read_claims(self.paths)), not released, output)
+                    remaining = {entry.name for entry in fence.parent.iterdir()}
+                    self.assertEqual(folder.name in remaining, saved_folder and not released)
+                    self.assertEqual(pending.name in {entry.name for entry in pending.parent.iterdir()}, not released)
+                    self.assertEqual(verdict.read_text(), report)
+                    self.assertIn(unrelated.name, remaining)
+                    if released:
+                        self.assertIn("the Mac restarted", output)
+                        self.assertNotIn(fence.name, remaining)
+                    calls = [cast(list[str], call.args[0])[-1] for call in check.call_args_list]
+                    self.assertEqual(sum("dispatch_reconnect_end=" in command for command in calls),
+                                     int(case not in ("different host", "legacy")))
+                if case in ("legacy", "same boot"):
+                    record = mac_test.read_run(path)
+                    assert not isinstance(record, mac_test.NoRun)
+                    mac_test.write_json(path, {**record,
+                        "idle_since": mac_test.timestamp(self.now - timedelta(minutes=15))})
+                    with mock.patch.dict(os.environ, {"WATCH_BOOT_ID": boot}), self.watch_mirror(mac_test.MacIdle()):
+                        output = self.watch_once()
+                    self.assertEqual(claim_state.read_claims(self.paths), ())
+                    self.assertIn("nothing ran on the Mac", output)
 
     def test_kept_mirror_claim_stays_when_the_check_gives_no_answer(self) -> None:
         expired = mac_test.timestamp(self.now - timedelta(minutes=15))
@@ -4930,6 +5036,46 @@ exec(program)
         _ = write_config_fixture(path, "host=other-mac\nclaim_idle_minutes=0.5\nclaim_poll_seconds=2\n")
         config = mac_test.read_config()
         self.assertEqual((config.claim_idle_minutes, config.claim_poll_seconds), (0.5, 2))
+
+
+@final
+class DelayedMacLaunchTests(OffloadCommandFixture):
+    def test_delayed_launch_refuses_a_different_boot(self) -> None:
+        from scripts.mac_test import offload
+        from scripts.mac_test.offload_test_commands import write_shell
+
+        original_boot = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        new_boot = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff"
+        self.fixture["probe_lines"].extend((
+            "dispatch_mac_id=11111111-2222-3333-4444-555555555555",
+            f"dispatch_mac_boot={original_boot}",
+        ))
+        self.sync_fixture()
+        write_shell(self.bin_directory / "sysctl", 'printf "%s\\n" "$FIXTURE_LAUNCH_BOOT"\n')
+        floor_command = offload.after_mac_floor_group
+        payload = "fixture test started"
+
+        def fake_test(mirror: str, command: str) -> str:
+            if "lint nextest" in command:
+                return shlex.join(["printf", "%s\\n", payload])
+            return floor_command(mirror, command)
+
+        def launch(controller: offload.ProcessController, arguments: Sequence[str],
+                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | offload.NoCommandTimeLimit
+                   = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+            self.assertIsInstance(limit, offload.CleanupAfterVerdict)
+            self.assertIsInstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)
+            for boot, status, expected in ((new_boot, 75, ""), (original_boot, 0, payload)):
+                with self.subTest(boot=boot):
+                    reply = subprocess.run(["/bin/sh", "-c", arguments[-1]], text=True, capture_output=True,
+                        env={**os.environ, "FIXTURE_LAUNCH_BOOT": boot}, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.assertEqual((reply.returncode, reply.stdout.strip()), (status, expected), reply.stderr)
+            return offload.MacSshLocalError("the fixture checked the generated launch")
+
+        with (mock.patch.object(offload, "after_mac_floor_group", side_effect=fake_test),
+              mock.patch.object(offload.ProcessController, "stream_mac_run", autospec=True, side_effect=launch) as run):
+            result = self.command()
+        self.assertEqual(run.call_count, 1, result.stdout)
 
 
 @final

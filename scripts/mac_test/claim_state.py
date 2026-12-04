@@ -338,6 +338,13 @@ class MacAttemptBootUnavailable:
     """The Mac did not supply both UUIDs for the attempt."""
 
 
+class MacRestartNotConfirmed:
+    """The attempt has no proof of a restart."""
+
+
+MAC_RESTART_NOT_CONFIRMED = MacRestartNotConfirmed()
+
+
 def mac_attempt_boot(machine: object, boot: object) -> MacAttemptBoot | MacAttemptBootUnavailable:
     machine_uuid, session_uuid = _mac_uuid(machine), _mac_uuid(boot)
     if machine_uuid is None or session_uuid is None:
