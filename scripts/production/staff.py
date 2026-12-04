@@ -1017,8 +1017,8 @@ class StudioRoleOrder:
         match fields:
             case {"action": str(action), "role": str(role), "key": str(key), "since": str(since)} if (
                     action in ("pause", "resume") and role in STUDIO_ROLE_NAMES and key and since):
-                workers = _studio_order_strings(fields.get("resume_workers", []))
-                incomplete = _studio_order_strings(fields.get("incomplete_roles", []))
+                workers = parse_studio_order_strings(fields.get("resume_workers", []))
+                incomplete = parse_studio_order_strings(fields.get("incomplete_roles", []))
                 applying = fields.get("applying", False)
                 if set(incomplete) <= set(STUDIO_ROLE_NAMES) and isinstance(applying, bool):
                     return cls(action, role, key, since, tuple(map(StaffId, workers)), incomplete, applying)
@@ -1027,7 +1027,7 @@ class StudioRoleOrder:
         raise ValueError("The studio role order is invalid.")
 
 
-def _studio_order_strings(value: object) -> tuple[str, ...]:
+def parse_studio_order_strings(value: object) -> tuple[str, ...]:
     if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
         return tuple(cast(list[str], value))
     raise ValueError("The studio role order has an invalid list.")
@@ -1035,21 +1035,21 @@ def _studio_order_strings(value: object) -> tuple[str, ...]:
 
 def studio_role_message(action: str, role: str) -> str:
     index = STUDIO_ROLE_NAMES.index(role)
-    roles = _studio_role_series(STUDIO_ROLE_NAMES[index:])
+    roles = format_name_series(STUDIO_ROLE_NAMES[index:], "and")
     supersedes = "This order replaces every earlier pause or resume order."
     if action == "resume":
         return f"Resume order from nate: {roles} are resumed now. {supersedes} {roles.capitalize()}: continue your work."
     parts = [f"Pause order from nate: {roles} are paused now. {supersedes}",
              f"{roles.capitalize()}: stop your current turn and wait."]
     if index:
-        others = _studio_role_series(STUDIO_ROLE_NAMES[:index])
+        others = format_name_series(STUDIO_ROLE_NAMES[:index], "and")
         parts.append(f"{others.capitalize()}: keep working.")
     parts.append("List items keep their state, and no one sets Paused on an item for this pause.")
     return " ".join(parts)
 
 
-def _studio_role_series(names: tuple[str, ...]) -> str:
-    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+def format_name_series(names: Sequence[str], joiner: str) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} {joiner} {names[-1]}"
 
 
 @dataclass(frozen=True)
@@ -1076,7 +1076,7 @@ class PendingStudioAnnouncement:
         if isinstance(raw, dict):
             match cast(dict[str, object], raw):
                 case {"key": str(key), "text": str(text), "recipients": recipients} if key and text:
-                    return cls(key, text, frozenset(map(StaffId, _studio_order_strings(recipients))))
+                    return cls(key, text, frozenset(map(StaffId, parse_studio_order_strings(recipients))))
                 case _:
                     pass
         raise ValueError("The pending studio announcement is invalid.")

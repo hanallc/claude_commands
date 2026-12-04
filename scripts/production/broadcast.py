@@ -35,6 +35,7 @@ from scripts.lib import names as display_names  # noqa: E402
 from scripts.message import send_result, session_send, sessions
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
+from scripts.production.staff import format_name_series as series
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
 USAGE = ("usage: broadcast.py [--here] [--announcement] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
@@ -223,10 +224,6 @@ def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions:
                     and entry.director.address == address)
         case TopLevel():
             return roster.is_top_level(entry)
-
-
-def series(names: list[str], joiner: str) -> str:
-    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} {joiner} {names[-1]}"
 
 
 def ending(told: Collection[BroadcastGroup], scope: roster.RosterScope = roster.ALL_MACHINES) -> str:

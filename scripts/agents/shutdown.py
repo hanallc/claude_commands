@@ -165,12 +165,6 @@ STUDIO_PAUSE_REASON = "studio role order"
 STUDIO_ORDER_QUEUE_KEY = "studio-role-order"
 
 
-def _order_strings(value: object) -> tuple[str, ...]:
-    if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
-        return tuple(cast(list[str], value))
-    raise ValueError("The studio role order has an invalid list.")
-
-
 @dataclass(frozen=True)
 class RoleOrderResult:
     code: int
@@ -335,10 +329,10 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
         else:
             try:
                 remote_result = cast(dict[str, object], json.loads(output))
-                remaining = set(map(staff.StaffId, _order_strings(remote_result["pending"])))
+                remaining = set(map(staff.StaffId, staff.parse_studio_order_strings(remote_result["pending"])))
                 if not remaining <= peer:
                     raise ValueError("The worker resume reply contains an unknown worker.")
-                result.failures.extend(_order_strings(remote_result["failures"]))
+                result.failures.extend(staff.parse_studio_order_strings(remote_result["failures"]))
                 result.pending.update(remaining)
             except (ValueError, TypeError, KeyError) as error:
                 result.failures.append(f"Cannot read the worker order reply from {other_machine()}. {error}")

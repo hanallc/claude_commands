@@ -2040,8 +2040,11 @@ def director_recipient(row: staff.StaffRow | None) -> staff.StaffRow | NoStaffRe
     return NoStaffRecipient()
 
 
-def current_director_hold(identity: staff.StaffId) -> review_hold.DirectorPauseHold | review_hold.NoDirectorPause:
-    current = staff.authority_snapshot().by_id(identity)
+def current_director_hold(
+    identity: staff.StaffId, *, local: bool = False,
+) -> review_hold.DirectorPauseHold | review_hold.NoDirectorPause:
+    membership = staff.local_snapshot() if local else staff.authority_snapshot()
+    current = membership.by_id(identity)
     if current is None:
         return review_hold.NoDirectorPause()
     return review_hold.director_pause(current, directory=STATE)
@@ -3404,31 +3407,34 @@ def _studio_startup_notice(membership: staff.StaffSnapshot, session: str) -> Stu
         identity = member.id
     if not identity:
         return staff.NoStudioAnnouncement()
-    if not staff.is_owner():
-        try:
-            membership = staff.authority_snapshot()
-        except staff.StaffUnreadable:
-            pass
     announcement = membership.studio_announcement
     if isinstance(announcement, staff.PendingStudioAnnouncement) and identity in announcement.recipients:
         return StudioStartupNotice(f"studio-start:{announcement.key}:{identity}", announcement.text)
     return staff.NoStudioAnnouncement()
 
 
-def _unread_studio_notice(notice: StudioStartupNotice) -> bool:
-    # Callers hold the message lock through output and receipt.
-    state = read_key_states().get(notice.key, {"last": {}})
-    return not state.get("once_accepted")
+def _deliver_pending_text(text: str, notice: StudioStartupNotice | staff.NoStudioAnnouncement,
+                          output: PendingTextFormat | CodexHookContext, *, emit: bool) -> str:
+    """Print one response and save the studio receipt under the message lock."""
+    receipt: tuple[str, ...] = ()
+    if (isinstance(notice, StudioStartupNotice)
+            and not read_key_states().get(notice.key, {"last": {}}).get("once_accepted")):
+        text = f"{text}\n\n{notice.text}" if text else notice.text
+        receipt = (notice.key,)
+    if emit and text:
+        rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
+                    if isinstance(output, CodexHookContext) else text)
+        print(rendered, flush=True)
+        if receipt:
+            record_once_locked(receipt)
+    return text
 
 
 def show_studio_announcement_at_start(membership: staff.StaffSnapshot, session: str) -> None:
     notice = _studio_startup_notice(membership, session)
     if isinstance(notice, StudioStartupNotice):
         with locked():
-            if _unread_studio_notice(notice):
-                print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                                        "additionalContext": notice.text}}), flush=True)
-                record_once_locked((notice.key,))
+            _ = _deliver_pending_text("", notice, CodexHookContext("SessionStart"), emit=True)
 
 
 def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
@@ -3443,13 +3449,15 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
     if isinstance(to, str) and to.startswith("codex:"):
         to = CodexQueueOwner(to.removeprefix("codex:"))
     membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
-    notice = (_studio_startup_notice(membership, to.thread_id)
-              if isinstance(to, CodexQueueOwner) and isinstance(output, CodexHookContext)
-              and output.event == "SessionStart" else staff.NoStudioAnnouncement())
+    codex_startup = False
+    notice: StudioStartupNotice | staff.NoStudioAnnouncement = staff.NoStudioAnnouncement()
     explicit_staff = isinstance(to, str) and to.startswith("staff:")
     session: sessions.SessionRecord | None = None
     if isinstance(to, CodexQueueOwner):
         own = to.thread_id
+        if isinstance(output, CodexHookContext) and output.event == "SessionStart":
+            codex_startup = True
+            notice = _studio_startup_notice(membership, own)
         keys = [f"session-{own}", f"session:{own}", f"codex:{own}", own]
     else:
         records = sessions.live_sessions()
@@ -3489,10 +3497,13 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         elif isinstance(director, staff.StaffRow):
             if isinstance(output, CodexHookContext) or to is None:
                 if not locks.enter_context(review_hold.try_pause_lock(director.id)):
+                    if isinstance(notice, StudioStartupNotice):
+                        with locked():
+                            return _deliver_pending_text("", notice, output, emit=emit)
                     return ""
             else:
                 _ = locks.enter_context(review_hold.pause_lock(director.id))
-            hold = current_director_hold(director.id)
+            hold = current_director_hold(director.id, local=codex_startup)
         _ = locks.enter_context(locked())
         entries: list[QueuedMessage] = []
         receipts: dict[int, str] = {}
@@ -3610,14 +3621,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             review_batch=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
-        if isinstance(notice, StudioStartupNotice) and _unread_studio_notice(notice):
-            text = f"{text}\n\n{notice.text}" if text else notice.text
-        if emit and text:
-            rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
-                        if isinstance(output, CodexHookContext) else text)
-            print(rendered, flush=True)
-            if isinstance(notice, StudioStartupNotice):
-                record_once_locked((notice.key,))
+        text = _deliver_pending_text(text, notice, output, emit=emit)
         for path, kept in rewrites:
             _rewrite_queue(path, kept)
         return text
