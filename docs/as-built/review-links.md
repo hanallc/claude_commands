@@ -3326,7 +3326,7 @@ A retry keeps the saved words while the close needs a List write, receipt sync, 
 If you supply different words during recovery, the command shows the saved words when recovery completes.
 After the close completes, the command refuses different words.
 After filing, the asker receives one notice if the withdrawal names another caller and the asker has a staff row.
-The notice includes the item, closer, and saved words.
+The notice names the caller who withdrew the question and includes the item and saved words.
 Skipping a repeated run sends no close notice.
 The notice uses the source saved with the close to name whose words they are.
 A notice failure leaves the close saved. Repeat the close to send only the notice.

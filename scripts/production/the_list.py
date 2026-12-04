@@ -4178,12 +4178,18 @@ def _acknowledged_replies(item: ListItem) -> frozenset[UnreadAnswerId]:
     return frozenset(replies - unread_answer_ids(item))
 
 
+def _bind_question_origin(item: ListItem, origin: NativeQuestionItem,
+                          acknowledged: frozenset[UnreadAnswerId]) -> ListItem:
+    return replace(item, native_question=origin, legacy_read_replies=acknowledged,
+                   keyless_question_kind=NoQuestionItem.ORDINARY)
+
+
 def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling,
                         origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
     if not isinstance(origin, NativeQuestionItem) or work_type(item):
         return item
     marks = _acknowledged_replies(before)
-    item = replace(item, native_question=origin, legacy_read_replies=marks, keyless_question_kind=NoQuestionItem.ORDINARY)
+    item = _bind_question_origin(item, origin, marks)
     exchanges = question_item_exchanges(item)
     before_exchanges = question_item_exchanges(replace(before, native_question=origin))
     historical = filing is QuestionFiling.HISTORY or bool(
@@ -4658,8 +4664,13 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     changed = row
     if isinstance(row, ExistingExchangeRow):
         before_filing = row.item
-        if (before_filing.question_kind is QuestionItemKind.TO_NATE
-                and isinstance(withdrawal, update_registration.ListQuestionWithdrawal)):
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal) and not work_type(before_filing):
+            if before_filing.native_question is NoQuestionItem.ORDINARY:
+                origin = NativeQuestionItem(QuestionItemKind.TO_NATE, key)
+                if (submission_question != origin
+                        or before_filing.keyless_question_kind not in (NoQuestionItem.ORDINARY, origin.kind)):
+                    raise ListError("The List withdrawal does not match the filed question.")
+                before_filing = _bind_question_origin(before_filing, origin, _acknowledged_replies(before_filing))
             before_filing = _apply_withdrawn_question_close(store.owner, before_filing, candidate, withdrawal)
         changed = ExistingExchangeRow(_with_filed_exchanges(before_filing, candidate, question_filing, submission_question))
     elif isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -7750,6 +7761,10 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
         with store.locked():
             members = staff.snapshot()
+            member = members.by_current_session(caller.member.current_session)
+            if member is None or member.id != caller.member.id:
+                raise ListError("The current session no longer has the same staff row.")
+            caller = replace(caller, member=member)
             item = load(keeper, identity)
             native = question_item_exchanges(item)
             if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
@@ -9711,8 +9726,8 @@ def _notify_question_asker(item: ListItem, reservation: Path,
     if recipient is None:
         return
     asker_name = recipient.name
-    closer = members.by_id(close.caller)
-    closer_name = closer.name if closer is not None else close.caller
+    caller = members.by_id(close.caller)
+    caller_name = caller.name if caller is not None else close.caller
     receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
     pending = receipt.with_suffix(".close-notice-pending")
     with ExitStack() as locks:
@@ -9722,7 +9737,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
             if not sent:
                 # Keep the journal until the notice receipt directory is durable.
                 write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
-                message = (f"{closer_name} closed List item {item.number}: {item.title}\n"
+                message = (f"{caller_name} withdrew the question on List item {item.number}: {item.title}\n"
                            f"{close.source}'s closing words:\n{item.closing_words}")
                 _send_assignment_notice(recipient, message, once_key=once_key)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:

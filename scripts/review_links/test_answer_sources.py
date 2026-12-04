@@ -1624,6 +1624,9 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.", "", "restored pending"),
             (kinds.TO_NATE, states.NEW, unit, OWNER, parent, "Close it.", "", "unit showrunner"),
             (kinds.TO_NATE, states.WORKING, unit, OWNER, parent, "Close it.", "", "unit transfer"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "session replacement"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Keep the first words.", "", "keyless withdrawal"),
+            (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Keep the first words.", "", "conflicting keyless kind"),
             *((kinds.TO_NATE, states.NEW, ASKER, OWNER, closer, "Close it.", "", case)
               for case, (_, closer, _) in invalid_sources.items()),
         )
@@ -1633,6 +1636,7 @@ class AnswerSourceTests(unittest.TestCase):
                 legacy_receipt_failure = failure in ("legacy type edit", "legacy producer retry")
                 pending_retry = failure in ("legacy producer pending retry", "parent pending retry")
                 retry_closer = producer if legacy else asker
+                keyless_withdrawal = failure in ("keyless withdrawal", "conflicting keyless kind")
                 unit_showrunner = failure in ("unit showrunner", "parent pending retry", "unit transfer")
                 missing_initial = failure == "missing initial"
                 legacy_added = failure == "closed source with legacy Added"
@@ -1648,10 +1652,11 @@ class AnswerSourceTests(unittest.TestCase):
                 if state is states.NEW or working_closed_prompt:
                     key = self.native(f"close-{index}", {"since": FILED, "text": title, "question": "Which plan?"},
                                       asker=asker.id)
-                    if checks_notice_conversion or unit_showrunner or failure in (
+                    if checks_notice_conversion or unit_showrunner or keyless_withdrawal or failure in (
                             "producer type edit", "withdraw receipt recovery", "notice after pending",
                             "closed source receipt sync", "notice receipt sync", "Working receipt sync",
-                            "restored pending", "journal removal sync", "type edit after journal removal sync"
+                            "restored pending", "journal removal sync", "type edit after journal removal sync",
+                            "session replacement",
                     ) or failure in invalid_sources:
                         answer_sources.file_saved_question(update_registration.read_question_record(source_path), members)
                     else:
@@ -1808,10 +1813,10 @@ class AnswerSourceTests(unittest.TestCase):
                                         mode: int | None = None) -> None:
                     if (path.suffix == failure or (path.suffix == ".saved" and (
                             legacy_receipt_failure or failure in ("withdraw receipt recovery", "restored pending"))) or
-                        (path.suffix == ".pending" and failure in (
+                        (path.suffix == ".pending" and (keyless_withdrawal or failure in (
                             "answer filing", "ordinary recovery", "withdraw filing recovery", "Studio conversion",
                             "producer type edit", "ordinary withdrawal", "notice after pending",
-                            "legacy producer pending retry", "parent pending retry"))):
+                            "legacy producer pending retry", "parent pending retry")))):
                         raise OSError("The exchange write failed.")
                     if isinstance(content, bytes):
                         atomic_file.write_bytes_atomic(path, content, mode=mode)
@@ -1845,14 +1850,13 @@ class AnswerSourceTests(unittest.TestCase):
                 if failure == "missing asker row":
                     _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [
                         member.to_json() for member in MEMBERS.rows if member.id != asker.id]}), encoding="utf-8")
-                elif unit_showrunner:
-                    _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [
-                        member.to_json() for member in unit_members.rows]}), encoding="utf-8")
+                elif unit_showrunner or failure == "session replacement":
+                    _ = staff_file.write_text(members.encode(), encoding="utf-8")
                 with (patch.object(staff, "caller_identity", return_value=closer.id),
                       patch.object(the_list, "_send_assignment_notice", send_notice),
                       patch.object(console_text, "require"), redirect_stderr(errors), redirect_stdout(output),
                       patch.dict(os.environ, {"STAFF_FILE": str(staff_file)})
-                      if failure == "missing asker row" or unit_showrunner else nullcontext()):
+                      if failure in ("missing asker row", "session replacement") or unit_showrunner else nullcontext()):
                     if failure in invalid_sources:
                         invalid_source, _, message = invalid_sources[failure]
                         before = source_path.read_bytes()
@@ -1875,25 +1879,81 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
                         self.assertEqual(source_path.read_bytes(), before)
                         self.assertEqual(notices, [])
-                    if failure == "unit transfer":
+                    if failure in ("unit transfer", "session replacement"):
                         before = source_path.read_bytes()
                         lock_source = the_list.lock_exchange_source
+                        if failure == "unit transfer":
+                            transferred_unit = replace(unit, parent=staff.ReportsTo(other_showrunner.id))
+                            changed_members = staff.StaffSnapshot((*MEMBERS.rows, parent, other_showrunner,
+                                                                  transferred_unit))
+                            refusal_text = f"the_list: {unit_close_roles} can close this question.\n"
+                        else:
+                            replacement = member(7, "producer", "replacement").current_session
+                            changed_members = staff.StaffSnapshot(tuple(
+                                replace(row, current_session=replacement) if row.id == closer.id else row
+                                for row in MEMBERS.rows))
+                            refusal_text = "the_list: The current session no longer has the same staff row.\n"
 
                         @contextmanager
-                        def transfer_under_source_lock(source_key: str) -> Generator[the_list.LockedExchangeSource]:
+                        def change_staff_under_source_lock(source_key: str) -> Generator[the_list.LockedExchangeSource]:
                             with lock_source(source_key) as locked:
-                                transferred_unit = replace(unit, parent=staff.ReportsTo(other_showrunner.id))
-                                transferred_members = staff.StaffSnapshot((*MEMBERS.rows, parent, other_showrunner,
-                                                                           transferred_unit))
-                                _ = staff_file.write_text(transferred_members.encode(), encoding="utf-8")
+                                _ = staff_file.write_text(changed_members.encode(), encoding="utf-8")
                                 yield locked
 
-                        with patch.object(the_list, "lock_exchange_source", transfer_under_source_lock):
+                        with patch.object(the_list, "lock_exchange_source", change_staff_under_source_lock):
                             self.assertEqual(the_list.main(argv), 1)
-                        self.assertEqual(errors.getvalue(), f"the_list: {unit_close_roles} can close this question.\n")
+                        self.assertEqual(errors.getvalue(), refusal_text)
                         self.assertEqual(the_list.load(row.keeper, item.id), item)
                         self.assertEqual(source_path.read_bytes(), before)
                         self.assertEqual(notices, [])
+                        continue
+                    if keyless_withdrawal:
+                        initial, = item.filed_exchanges
+                        with the_list.lock_exchange_source(key) as locked:
+                            pending = locked.reservation.with_suffix(".pending")
+                        journal = list_exchange.encode((initial,)).encode()
+                        atomic_file.write_bytes_atomic(pending, journal, mode=0o600)
+                        with block_exchange_write():
+                            self.assertEqual(the_list.main(argv), 1)
+                        self.assertIn("The exchange write failed.", errors.getvalue())
+                        self.assertEqual(the_list.load(row.keeper, item.id), item)
+                        record = update_registration.read_question_record(source_path)
+                        withdrawal = update_registration.list_question_withdrawal(record)
+                        assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                        saved_source = source_path.read_bytes()
+                        store = list_draft.list_records(row.keeper, the_list.ListError)
+                        with store.locked():
+                            fields, body = store.read(item.id)
+                            del fields["question_source_key"]
+                            fields["item_type"] = the_list.ItemType.QUESTION.value
+                            if failure == "conflicting keyless kind":
+                                fields["question_kind"] = kinds.FROM_NATE.value
+                            store.write(item.id, fields, body)
+                        with redirect_stderr(io.StringIO()) as filing_errors:
+                            answer_sources.file_saved_question(record, members)
+                        recovered = the_list.load(row.keeper, item.id)
+                        self.assertEqual(source_path.read_bytes(), saved_source)
+                        if failure == "conflicting keyless kind":
+                            self.assertIs(recovered.state, states.NEW)
+                            closed_initial = replace(initial, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                            self.assertEqual(the_list.confirmed_exchanges(key, row, (closed_initial,)), frozenset())
+                            self.assertEqual(store.read(item.id), (fields, body))
+                            self.assertEqual(pending.read_bytes(), journal)
+                            self.assertIn("The List withdrawal does not match the filed question.", filing_errors.getvalue())
+                            continue
+                        self.assertEqual(filing_errors.getvalue(), "")
+                        self.assertEqual(recovered.native_question, item.native_question)
+                        self.assertEqual((recovered.state, recovered.closing_words, recovered.closed),
+                                         (states.CLOSED, words, withdrawal.closed_at))
+                        close_entries = [(entry.time, entry.source, entry.what.fields.get("closing_words"))
+                                         for entry in recovered.log if isinstance(entry.what, the_list.FieldChange)
+                                         and entry.what.action == "Closed"]
+                        self.assertEqual(close_entries, [(withdrawal.closed_at, source, words)])
+                        saved_initial, = the_list.question_item_exchanges(recovered)
+                        self.assertIs(saved_initial.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+                        self.assertEqual(the_list.confirmed_exchanges(key, row, (saved_initial,)), {saved_initial})
+                        self.assertEqual(the_list.main(argv), 0, errors.getvalue())
+                        self.assertEqual(the_list.load(row.keeper, item.id), recovered)
                         continue
                     if failure == "answer filing":
                         with block_exchange_write(), redirect_stderr(io.StringIO()):
@@ -2239,8 +2299,10 @@ class AnswerSourceTests(unittest.TestCase):
                         self.assertEqual(notices, [])
                     elif fails_notice_send or failure in (
                             "closed source", "producer notice", "notice lock failure", ".saved", "ordinary recovery",
-                            "legacy withdrawal", "withdraw filing recovery", ".pending", "unit showrunner"):
-                        message = f"{closer.name} closed List item {item.number}: {item.title}\n{source}'s closing words:\n{words}"
+                            "legacy withdrawal", "withdraw filing recovery", ".pending", "unit showrunner",
+                            "parent pending retry"):
+                        message = (f"{closer.name} withdrew the question on List item {item.number}: {item.title}\n"
+                                   + f"{source}'s closing words:\n{words}")
                         self.assertEqual(notices, [(asker, message)] * (2 if fails_notice_send else 1))
                         if fails_notice_send:
                             self.assertEqual(notice_keys[0], notice_keys[1])
