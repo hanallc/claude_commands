@@ -30,6 +30,7 @@ from scripts.accounts import role_map
 from scripts.agents import producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
+from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
@@ -1115,6 +1116,17 @@ class StaffTests(StaffCommandTestCase):
             del os.environ["CLAUDE_CODE_SESSION_ID"]
             self.assertEqual(staff.caller_identity(), "")
 
+    def resume_live_units(self, *arguments: str, units: tuple[staff.StaffRow, ...]) -> subprocess.CompletedProcess[str]:
+        live = {row.current_session for row in units}
+
+        def observed_account(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            if kind != "claude" or identity not in live:
+                return sessions.SessionNotLive()
+            return stop_resume.ClaudeUp(identity, pane or "w1:p1", "claude2", start_state=ClaudeStartState.ALREADY_RUNNING)
+
+        with mock.patch.object(stop_resume, "running_on_account", side_effect=observed_account):
+            return self.agents("resume", *arguments)
+
     def test_pause_and_resume_one_unit_preserve_membership_and_allow_reruns(self) -> None:
         from scripts.production.fake_showrunner import write_session
 
@@ -1142,7 +1154,7 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(staff.by_id(worker.id), worker)
         for attempt in range(2):
             with self.subTest(resume=attempt):
-                result = self.agents("resume", f"{owner.name}/{unit.name}")
+                result = self.resume_live_units(f"{owner.name}/{unit.name}", units=(unit,))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(staff.by_id(unit.id), unit)
 
@@ -1169,7 +1181,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(cast(dict[str, object], current.to_json()["paused"])["why"], "review the production")
         self.assertEqual(staff.by_id(other.id), other)
         self.assertEqual(staff.by_id(worker.id), worker)
-        _ = self.agents("resume", "--production", owner.name)
+        _ = self.resume_live_units("--production", owner.name, units=(first, second))
         self.assertEqual(staff.by_id(first.id), first)
         self.assertEqual(staff.by_id(second.id), second)
 
@@ -1184,7 +1196,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(cast(dict[str, object], current.to_json()["paused"])["why"], "review the selected unit")
         for original in (first, second, worker):
             self.assertEqual(staff.by_id(original.id), original)
-        _ = self.agents("resume", "--production", owner.name)
+        _ = self.resume_live_units("--production", owner.name, units=(selected,))
         self.assertEqual(staff.by_id(selected.id), selected)
 
     def test_production_pause_except_accepts_the_unit_suffix(self) -> None:

@@ -11,7 +11,8 @@ The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
 When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
-An owner update preserves the unread state and the unread entry.
+An owner or producer update marks a work item unread.
+On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
 The List sends no message for this update.
 The item producer can also update the other fields that `the_list.py update` permits for producers.
 Morty can update any item with its full set of update fields.
@@ -32,8 +33,26 @@ When only completed After links hold the item, the List clears Blocked and start
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
-`the_list.save_start_delay` sets the delay. A clock that runs moves its start by the change; the start is never before now.
-The delay belongs to the After links: an unlink that removes the last After link sets it to 0.
+`the_list.save_start_delay` sets the delay.
+A running clock moves its start by the change. The start cannot move before now.
+Removing the last After link sets the delay to 0.
+
+The Studio Sequence uses the connected group of After and Related links (List 2257).
+An After link is a `blocked_by` entry with the condition Delivered.
+A Related link is a `related_to` entry.
+Each After link places the waiting item in a later step.
+An item with only Related links joins the step of its nearest item with an After link.
+A group with only Related links has one step.
+`the_list.save_sequence_add` saves links on the added item.
+Add after sets an After link to each item in the selected step.
+Add in parallel checks that the new item and all items in the selected step will share that step.
+It saves a Related link to a readable item in that step.
+`the_list.save_sequence_unlink` removes the links to and from the removed item.
+If removal splits a group, a readable item gets Related links to keep its other members in the group.
+The writes check the links shown by the page.
+Each changed record keeps its request receipt for a retry.
+If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
+The error names each record the List could not restore.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
@@ -130,7 +149,7 @@ Reading a linked change answer keeps the item state and saves no next-step notic
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
-The List refuses **Mark read** if a linked answer arrives after the form loads.
+The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
 `investigation.py file` files an Investigation on the List.
@@ -139,8 +158,27 @@ An interrupted command with the same words resumes the filing until it prints th
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
-a Needs me item without a sentence, a Working item without an owner or an ETA (a date, or `Waiting for nate`),
+a Needs me item without a sentence, a Working item without an owner or ETA (a date or `No ETA yet`),
 a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
+
+Run `the_list.py eta-move` from the Morty session to preview the ETA changes and requests.
+Use `--write` to replace retired ETA words and missing Working ETAs with `No ETA yet`.
+The move keeps marks and old log entries.
+Before the move, routine edits keep retired ETA words in the record. The List shows them as `No ETA yet`.
+Picture answers keep retired ETA words for the move.
+An explicit ETA replaces the retired word in the record.
+The move checks the current state of records saved with an old wait state.
+The move asks for an ETA only on Working items without the Paused mark.
+It groups requests by recipient and includes a `start` command for each item.
+The producer receives the request when the owner has no active staff row.
+The move reports a missing recipient and keeps its request pending.
+A repeat run sends requests that the sender did not accept.
+
+Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
+Without an explicit ETA, the tool saves `No ETA yet` and sends a request to the producer.
+The request names the owner who gives the new ETA and includes an update command with `--keeper` and `--id`.
+Studio includes the words from the box in the producer's notice.
+Studio Unpause keeps the unread state.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.
@@ -165,7 +203,7 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
   The move writes only the order file.
 - `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
-  The ETA can be `No time yet` here. `the_list.py update` still refuses a Working item with that ETA.
+  Both `start` and `update` accept `No ETA yet` for a Working item.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.

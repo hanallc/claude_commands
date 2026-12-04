@@ -99,6 +99,7 @@ from scripts.lib import finished_output, merged_branch, origin_deletion, scratch
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
+    code_mode,
     producer_lifecycle,
     producer_transfer,
     restart,
@@ -541,7 +542,8 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
     if not accepted:
-        print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
+        purpose = "pause notice" if text == review_hold.PAUSE_NOTICE else "continuation delivery"
+        print(f"anomaly: {row.name}: {purpose}: {result}", file=sys.stderr)
     return result
 
 
@@ -740,10 +742,12 @@ def _lifecycle(options: CommandLine) -> int:
                     continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
-                    if not _paused_resume_needs_message(row):
+                    takeover_pending = row.kind in ("unit", "showrunner") and isinstance(
+                        stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
+                    if takeover_pending or not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
-                        if not isinstance(result, stop_resume.ClaudeUp):
+                        if row.kind in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
                             continue
                         started = result
                     status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)

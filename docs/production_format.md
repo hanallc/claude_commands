@@ -251,6 +251,8 @@ The untracked `.unit.toml` in your worktree gives your plan, port and short duty
 
 Set the latest status, next step and ETA of your unit's own List item with this command.
 `the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
 Send the producer no message for this update.
 
 A turn with nothing for the user replies with just "—": never "No update for

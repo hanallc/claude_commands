@@ -157,8 +157,14 @@ Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
-`/tune` writes the value live on the Mac over ssh in the same step.
-It then starts each notes part that `readers` in `config/live_settings.conf` names for the file.
+`/tune` starts the readers from `config/live_settings.conf` after the natedev write.
+It starts each reader in a transient systemd user service and prints the start result.
+`/tune` then writes the value live on the Mac over ssh.
+Main synchronization, publish setup and promotion use the same code to move the live checkout.
+The code records pending readers by config stem in the checkout's Git directory before it moves HEAD.
+It starts the readers after it restores waiting rows.
+The journal records successful starts and retains failed starts across rebases.
+Main synchronization retries pending readers even when HEAD is current.
 `/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
 The merge push publishes the waiting rows to main under the main push lock that the merge holds.
 `promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.
@@ -681,7 +687,9 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
 `add` and `update` follow the item model (item 941):
 
 - Only a Working item goes to Needs me, Blocked or Paused. `add` starts an item New, Working or Scheduled.
-- A Working item needs an owner and an ETA: a date, or `Waiting for nate`. A change of the state, owner or ETA checks it.
+- A Working item needs an owner and an ETA. The tool accepts a date, `No ETA yet`, or a saved legacy ETA description.
+  A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
+  Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
@@ -692,7 +700,7 @@ That write uses the source of the write that finished the item.
 `the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
 It accepts only a Delivered report item and sets it to Working.
 It writes the Studio button's state change under the producer's name, never as nate's click.
-The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No ETA yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
@@ -711,7 +719,7 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<N> --next-st
 A producer can name any keeper in `update`, but it updates only its own fields on items it produces.
 Each command refuses a `--keeper` that has no List folder.
 In a keeper folder other than morty's, `update` refuses `--producer` and `--owner`.
-Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No time yet`, `Waiting for nate`, `Paused`, and `Delivered` as an ETA.
+Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No ETA yet`, and `Delivered` as an ETA.
 The command selects the date nearest to today in the user's time zone.
 The record and log store a date-only ETA as an ISO date, such as `2026-11-20`, with kind `time or status`.
 A date-only ETA becomes late at the start of the next day in the user's time zone.
@@ -841,6 +849,9 @@ They include the date for updates from another day.
 The page shows the time of each log entry beside its source.
 The command refuses a `--source` that ends with a clock time.
 Morty can use every command.
+A unit or showrunner can update the latest status, next step and ETA of its own item.
+The owner update marks the item unread and sends no message to the producer.
+A field update on a Question leaves the unread mark.
 Other producers can add items assigned to themselves.
 The command uses the caller's staff name as the source for those items.
 On add, producers can use `--related-to` for any existing List item.
