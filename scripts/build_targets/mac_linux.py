@@ -98,6 +98,7 @@ GUEST_CLEANUP_TIMEOUT_SECONDS = 25
 MISSING_PREREQUISITE_STATUS = 75
 MISSING_PREREQUISITE_MESSAGE = 'Repository lacks these prerequisite commits:'
 GUEST_END_PENDING_STATUS = 76
+_GUEST_RUN_LOCK_HELD = 'The guest run lock is still held.'
 RUN_LOCK_PATH = '.git/mac-linux-run.lock'
 RUN_LOCK_FD = 9
 # The runner takes this word and the reply descriptor to run the gate in the leased folder.
@@ -1328,7 +1329,7 @@ for ((retry = 0; retry < {GUEST_KILL_GRACE_SECONDS * 10}; retry++)); do
     prove_end || sleep 0.1
 done
 prove_end || :
-printf 'The guest run lock is still held.\\n' >&2
+printf '%s\\n' {shlex.quote(_GUEST_RUN_LOCK_HELD)} >&2
 exit {GUEST_END_PENDING_STATUS}'''
     return armed_guest_checkout_shell(settings, armed) + f'\nexec {open_run_lock_command(8, cleanup)}'
 
@@ -1371,12 +1372,15 @@ class GuestNotStartedProven:
 
 
 def run_guest_end_probe(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
-    with guest_probe():
+    with guest_probe() as record_answer:
         reply = run_guest_ssh(command, timeout)
         if ssh_could_not_connect(reply) or inner_connect_failure(reply):
             raise GuestConnectionFailed(reply.stderr.strip())
         if reply.returncode == 255:
             raise GuestUnavailable(reply.stderr.strip() or 'cleanup SSH exited 255')
+        if (reply.returncode == 0 and reply.stdout.strip() in ('ended', 'not started')
+                or reply.returncode == GUEST_END_PENDING_STATUS and reply.stderr.strip() == _GUEST_RUN_LOCK_HELD):
+            record_answer()
         return reply
 
 

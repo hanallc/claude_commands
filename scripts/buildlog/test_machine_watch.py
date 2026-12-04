@@ -428,13 +428,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
         notice = self.notice("mac-linux")
         self.make_unusable("mac-linux")
         offload.write_backoff(START + notice + 1, "mac-linux", strict=True)
+        os.utime(eligibility.backoff_path("mac-linux"), (START, START))
         self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
         for now in (START, START + notice):
             self.watch("mac-linux", now)
         self.assertEqual(self.receivers(), ["nate"])
         answered = START + notice + 60
-        with mock.patch.object(time, "time", return_value=answered):
-            offload.record_reachable("mac-linux", probe_started_ns=time.time_ns())
+        offload.record_reachable("mac-linux", probe_started_ns=int(answered * 1_000_000_000))
         self.ssh_state = targets.Free()
         self.watch("mac-linux", answered)
         self.assertTrue(machine_watch.cleared("mac-linux", START))
@@ -515,14 +515,29 @@ class MachineWatchTests(NotificationGuardedTestCase):
         def read_target(target: target_config.SshTarget) -> targets.TargetState:
             return targets.ssh_target_snapshot(target).states[0]
 
+        probe_calls: list[Sequence[str]] = []
+
+        def run(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != "ssh":
+                return self.fake_run(list(command), **options)
+            probe_calls.append(command)
+            if case == "watch probe" and len(probe_calls) == 2:
+                return subprocess.CompletedProcess(command, 0, "mac-linux guest shell answered\n", "")
+            raise subprocess.TimeoutExpired(command, mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+
         for index, case in enumerate(("expired backoff", "authenticated answer", "slow answer", "deleted backoff",
-                                      "answer then failure")):
+                                      "answer then failure", "late answer with newer failure",
+                                      "late answer after backoff deletion", "watch probe")):
             with (self.subTest(case=case),
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / f"targets-{index}")}),
+                  mock.patch.object(subprocess, "run", side_effect=run),
                   mock.patch.object(targets, "ssh_target_state", side_effect=read_target)):
                 path.unlink(missing_ok=True)
                 self.commands.clear()
+                probe_calls.clear()
                 offload.write_backoff(after_retry - 1, "mac-linux", strict=True)
+                backoff = eligibility.backoff_path("mac-linux")
+                os.utime(backoff, (START, START))
                 with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(START, timezone.utc)):
                     self.watch("mac-linux", START)
                     self.watch("mac-linux", START + notice)
@@ -534,14 +549,24 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     with self.assertRaises(subprocess.TimeoutExpired):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                 elif case in ("authenticated answer", "answer then failure"):
-                    with mock.patch.object(time, "time", return_value=after_retry - 0.5):
+                    with mock.patch.object(mac_linux, "time_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                     if case == "answer then failure":
                         offload.write_backoff(after_retry + notice + 1, "mac-linux", strict=True)
                     self.assertTrue(machine_watch.cleared("mac-linux", START))
                 elif case == "deleted backoff":
-                    eligibility.backoff_path("mac-linux").unlink()
+                    backoff.unlink()
                     self.assertFalse(machine_watch.cleared("mac-linux", START))
+                elif case.startswith("late answer"):
+                    if case == "late answer after backoff deletion":
+                        backoff.unlink()
+                    with mock.patch.object(time, "time", return_value=after_retry - 0.5):
+                        offload.record_reachable("mac-linux", probe_started_ns=int((START - 1) * 1_000_000_000))
+                    self.assertFalse(machine_watch.cleared("mac-linux", START))
+                elif case == "watch probe":
+                    self.watch("mac-linux", START + notice + 1)
+                    self.assertEqual(probe_calls, [])
+                    backoff.unlink()
                 with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)):
                     self.watch("mac-linux", after_retry)
                 if case == "authenticated answer":
@@ -561,6 +586,14 @@ class MachineWatchTests(NotificationGuardedTestCase):
                         self.watch("mac-linux", next_notice)
                     self.assertEqual(self.receivers(), ["nate", "nate"])
                     self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(after_retry)}")
+                elif case == "watch probe":
+                    self.assertEqual(len(probe_calls), 1)
+                    self.assertFalse(machine_watch.cleared("mac-linux", START))
+                    self.watch("mac-linux", after_retry + 60)
+                    self.assertEqual(len(probe_calls), 2)
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                    self.watch("mac-linux", after_retry + 120)
+                    self.assertEqual(len(probe_calls), 2)
                 else:
                     self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
 

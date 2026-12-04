@@ -293,6 +293,32 @@ def _guest_answer_after(since: float) -> _FreshGuestAnswer | _NoFreshGuestAnswer
     return _NoFreshGuestAnswer()
 
 
+def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
+    """Ask the guest for an answer when the queue has no guest work to check."""
+    from scripts.build_queue import admission_protocol, queue_snapshot
+    from scripts.build_targets import mac_linux
+    from scripts.mac_test import eligibility
+
+    guest = eligibility.MAC_LINUX_TARGET
+    if not isinstance(eligibility.read_backoff(now, guest, strict=True), eligibility.NoBackoff):
+        return
+    try:
+        published = queue_snapshot.read_view_snapshot(store.root() / "admission")
+    except admission_protocol.AdmissionUnavailable:
+        pass
+    else:
+        if published.fresh_until >= now:
+            view = published.reading.view
+            if (any(step.assignment_target == guest for step in view.running)
+                    or any(guest in step.placement_targets for step in view.waiting)):
+                return
+    try:
+        _ = mac_linux.read_guest_main(mac_linux.read_settings(settings),
+                                     wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS, placement_probe=True)
+    except (mac_linux.GuestUnavailable, OSError, ValueError, subprocess.SubprocessError):
+        return
+
+
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
     """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
     from scripts.aws_target import hana_box, hana_placement
@@ -588,6 +614,9 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
     awaiting_guest_answer = False
     if target.name == MAC_LINUX_TARGET and not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.PUSH:
         answer = _guest_answer_after(saved["since"])
+        if isinstance(answer, _NoFreshGuestAnswer) and saved["sent"]:
+            _probe_idle_guest(settings, now)
+            answer = _guest_answer_after(saved["since"])
         if isinstance(answer, _FreshGuestAnswer):
             saved = NO_SAVED_NOTICE
             now = max(now, answer.at)

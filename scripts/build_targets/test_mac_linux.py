@@ -36,7 +36,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
-from scripts.buildlog import machine_facts, sample as machine_sample, store, treekey
+from scripts.buildlog import machine_facts, machine_watch, sample as machine_sample, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
@@ -4877,6 +4877,19 @@ with (patch.object(conf, 'read', read_config),
                 ssh.assert_called_once_with(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                             errors='replace', timeout=settings.unreachable_wait_seconds,
                                             check=False, env=environment)
+
+        with (self.subTest(reply='guest confirms the end'),
+              patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': str(self.root / 'cleanup-state')})):
+            armed = mac_linux.arm_guest(settings, 'cleanup-answer-fixture')
+            watch = self.root / 'machine-watch'
+            watch.mkdir()
+            since = int(time.time()) - 60
+            _ = (watch / 'mac-linux.json').write_text(
+                json.dumps({'since': since, 'sent': True, 'kind': 'push'}), encoding='utf-8')
+            with patch.dict(os.environ, {'MACHINE_WATCH_STATE_DIR': str(watch)}):
+                self.assertFalse(machine_watch.cleared('mac-linux', since))
+                self.assertIsInstance(mac_linux.prove_kept_guest_end(armed), mac_linux.GuestEndProven)
+                self.assertTrue(machine_watch.cleared('mac-linux', since))
 
     def test_keyboard_interrupt_proves_the_end_before_release(self) -> None:
         def interrupt_source(process: subprocess.Popen[bytes], bootstrap: bytes, _timeout: int,
