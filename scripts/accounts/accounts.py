@@ -11,7 +11,6 @@ import argparse
 import ctypes
 import errno
 import fcntl
-import hashlib
 import io
 import json
 import math
@@ -26,7 +25,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections import Counter, OrderedDict
+from collections import Counter
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -37,9 +36,9 @@ from functools import cache, cached_property, partial
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
-from typing import override, TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TextIO, cast, overload
+from typing import override, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TextIO, cast, overload
 from importlib import import_module
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +49,7 @@ _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, transcripts  # noqa: E402
+from scripts.lib import atomic_file, conf, file_lock, machines, models_registry, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -70,7 +69,6 @@ from scripts.accounts.refusals import (  # noqa: E402
 from scripts.accounts import next_moves
 from scripts.agents import member_launch, remote, stop_results
 from scripts.message import send_result
-from scripts.message.session_records import latest_transcript
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
     StoredGroupSelection as StoredGroupSelection, StoredGroupSelections as StoredGroupSelections,
@@ -3087,20 +3085,20 @@ def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
 
 @dataclass(frozen=True)
 class InvalidProducerSettings:
-    """The producer has no usable launch settings for this operation."""
+    """The producers have no usable launch settings for this operation."""
 
 
-_scoped_producer_settings: ContextVar[dict[staff.StaffId, models_registry.LaunchSettings | InvalidProducerSettings]] = (
+_scoped_producer_settings: ContextVar[list[models_registry.LaunchSettings | InvalidProducerSettings]] = (
     ContextVar("scoped_producer_settings"))
 
 
 @contextmanager
 def settings_report_scope() -> Generator[None]:
-    """Resolve and report each producer's settings once within an operation."""
+    """Resolve and report the producer settings once within an operation."""
     try:
         _ = _scoped_producer_settings.get()
     except LookupError:
-        token = _scoped_producer_settings.set({})
+        token = _scoped_producer_settings.set([])
         try:
             yield
         finally:
@@ -3109,18 +3107,18 @@ def settings_report_scope() -> Generator[None]:
         yield
 
 
-def producer_settings(member: staff.StaffRow) -> models_registry.LaunchSettings | InvalidProducerSettings:
-    """Read one producer's settings and exclude it when its settings are invalid."""
-    resolved = _scoped_producer_settings.get({})
-    if member.id in resolved:
-        return resolved[member.id]
+def producer_settings() -> models_registry.LaunchSettings | InvalidProducerSettings:
+    """Read the settings of all producers; invalid settings exclude each producer."""
+    resolved = _scoped_producer_settings.get([])
+    if resolved:
+        return resolved[0]
     try:
         settings: models_registry.LaunchSettings | InvalidProducerSettings = (
-            models_registry.launch_settings("producers", member.name))
+            models_registry.producer_launch_settings())
     except ValueError as error:
-        account_anomaly(f"{member.name}: {error}")
+        account_anomaly(f"producers: {error}")
         settings = InvalidProducerSettings()
-    resolved[member.id] = settings
+    resolved.append(settings)
     return settings
 
 
@@ -3133,7 +3131,7 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
                  if not isinstance(row.paused, staff.Paused)
                  and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
                  and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)
-                 and isinstance(settings := producer_settings(row), models_registry.LaunchSettings)
+                 and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
                  and settings.kind == family)
 
 
@@ -3246,8 +3244,8 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
 def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
-    Producers use their [producers] rows; showrunners and unit directors use [production.claude].
-    Producers on two families, or an unreadable setting, give an unknown family.
+    Producers use producer_defaults.model; showrunners and unit directors use [production.claude].
+    An unreadable setting gives an unknown family.
     """
     families = group_model_families(group)
     return next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
@@ -3265,16 +3263,12 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         role = "director" if group == "units" else "showrunner"
         model = sections.get("production.claude", {}).get(role, "").partition(":")[0]
         return frozenset({refusals.model_family(model, known)})
-    families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
-    for value in sections.get("producers", {}).values():
-        try:
-            profile = models_registry.parse_producer_profile(value)
-        except ValueError:
-            families.add(refusals.UNKNOWN_FAMILY)
-            continue
-        if profile.family == "claude":
-            families.add(refusals.model_family(profile.model, known))
-    return frozenset(families)
+    section, key = models_registry.PRODUCER_PROFILE_ROW
+    try:
+        profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
+    except ValueError:
+        return frozenset({refusals.UNKNOWN_FAMILY})
+    return frozenset({refusals.model_family(profile.model, known)} if profile.family == "claude" else ())
 
 
 def group_label(groups: GroupAccounts, group: ClaudeGroup) -> str | GroupNotConfigured:
@@ -6086,6 +6080,7 @@ def _status_row(
     claude_reading: ObservedClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     fable_left: float | StatusUnavailable = StatusUnavailable()
+    limit_reset_count: int | StatusUnavailable = StatusUnavailable()
     fable_time: FableObservationTime | StatusUnavailable = StatusUnavailable()
     codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
     codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
@@ -6116,6 +6111,7 @@ def _status_row(
                 codex_weekly_freshness = codex_usage.weekly_freshness
             else:
                 claude_reading = _claude_credit_reading(held, now, account_config=account_config)
+                limit_reset_count = held.get("fable_reset_count", StatusUnavailable())
                 if (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
                     fable_left = fable["left"]
                     if (at := _stored_time(fable["at"])) is not None:
@@ -6128,7 +6124,7 @@ def _status_row(
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
         login_ends_at=agent_accounts.login_end_from_iso((usage or {}).get("login_ends_at"))
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
-        fable_left_percent=fable_left, codex_work_readiness=codex_readiness,
+        fable_left_percent=fable_left, limit_reset_count=limit_reset_count, codex_work_readiness=codex_readiness,
         codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset,
         credit_read_at=credits.observed_at, claude_credit_use=claude_credit_use,
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
@@ -7862,563 +7858,64 @@ class LocalRoleSessions:
     running_since: dict[Path, datetime] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class SessionModelOptions:
-    """Model and effort fields from one turn or process command line."""
-
-    model: str = ""
-    effort: str = ""
-
-
-@dataclass(frozen=True)
-class NoRecordedModelTurn:
-    """The scan found no recorded turn."""
-
-
-MODEL_TAIL_BLOCK_BYTES = 16 * 1024
-
-
 def _model_fields(value: object) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
-
-
-def _model_string(value: object) -> str:
-    return value if isinstance(value, str) else ""
 
 
 def _full_session_model(model: str) -> bool:
     return bool(re.fullmatch(r"(?:claude-[a-z][a-z0-9-]*-[0-9][a-z0-9-]*|gpt-[0-9][a-z0-9.-]*)", model))
 
 
-def _model_tail_lines(stream: BinaryIO, offset: int, start: int, *, row_boundary: int
-                      ) -> Generator[tuple[int, bytes]]:
-    """Read rows from the end. Keep fragments until their row starts."""
-    pending: list[bytes] = []
-    while offset > start:
-        floor = max(start, row_boundary) if offset > row_boundary else start
-        size = min(offset - floor, MODEL_TAIL_BLOCK_BYTES)
-        offset -= size
-        _ = stream.seek(offset)
-        block = stream.read(size)
-        if len(block) != size:
-            raise OSError("transcript shrank during the model scan")
-        lines = block.split(b"\n")
-        end = offset + size
-        for line in reversed(lines[1:]):
-            row_start = end - len(line)
-            if pending:
-                line = b"".join((line, *reversed(pending)))
-                pending.clear()
-            yield row_start, line
-            end = row_start - 1
-        pending.append(lines[0])
-        if offset == row_boundary:
-            yield offset, b"".join(reversed(pending))
-            pending.clear()
-
-
-_MODEL_JSON_OBJECT = re.compile(r"\s*\{")
-_MODEL_JSON_FIELD = re.compile(r'\s*("(?:[^"\\]|\\.)*")\s*:\s*')
-_MODEL_JSON_COMMA = re.compile(r"\s*,")
-
-
-def _damaged_model_row(line: bytes, turn_type: str) -> bool:
-    """Read the top-level fields before the payload."""
-    row = line.decode("utf-8", errors="replace")
-    start = _MODEL_JSON_OBJECT.match(row)
-    if start is None:
-        return False
-    offset = start.end()
-    decode = json.JSONDecoder().raw_decode
-    try:
-        while (field := _MODEL_JSON_FIELD.match(row, offset)) is not None and field[1] != '"payload"':
-            value, end = cast(tuple[object, int], decode(row, field.end()))
-            if field[1] == '"type"':
-                return value == turn_type
-            comma = _MODEL_JSON_COMMA.match(row, end)
-            if comma is None:
-                break
-            offset = comma.end()
-    except (ValueError, RecursionError):
-        return False
-    return False
-
-
-def _model_row_options(line: bytes, turn_type: str, marker: bytes) -> SessionModelOptions | SessionModelUnknown | None:
-    if marker not in line:
-        return None
-    try:
-        record = _model_fields(cast(object, json.loads(line)))
-    except (ValueError, UnicodeError, RecursionError):
-        return SessionModelUnknown() if _damaged_model_row(line, turn_type) else None
-    if record.get("type") != turn_type:
-        return None
-    if turn_type == "turn_context":
-        payload = _model_fields(record.get("payload"))
-        return SessionModelOptions(_model_string(payload.get("model")), _model_string(payload.get("effort")))
-    model = _model_string(_model_fields(record.get("message")).get("model"))
-    return None if model == "<synthetic>" else SessionModelOptions(model, _model_string(record.get("effort")))
-
-
-def _model_turn_options(lines: Iterable[bytes], family: Literal["claude", "codex"]
-                        ) -> Generator[SessionModelOptions | SessionModelUnknown]:
-    turn_type = "assistant" if family == "claude" else "turn_context"
-    marker = f'"{turn_type}"'.encode()
-    for line in lines:
-        if (options := _model_row_options(line, turn_type, marker)) is not None:
-            yield options
-
-
-def _stream_model_turn(path: Path, family: Literal["claude", "codex"]
-                       ) -> SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown:
-    turn: SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown = NoRecordedModelTurn()
-    with closing(transcripts.compressed_transcript_lines(path)) as lines:
-        for options in _model_turn_options(lines, family):
-            if isinstance(options, SessionModelOptions) or isinstance(turn, NoRecordedModelTurn):
-                turn = options
-    return turn
-
-
-_compressed_model_turns: OrderedDict[
-    tuple[Path, int, int, Literal["claude", "codex"]],
-    SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown,
-] = OrderedDict()
-_compressed_model_turns_lock = Lock()
-
-
-def _cached_compressed_model_turn(path: Path, family: Literal["claude", "codex"], limit: int
-                                 ) -> SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown:
-    """Reuse a compressed transcript's model result in this process."""
-    path = path.resolve()
-    source = path.stat()
-    stamp = (source.st_size, source.st_mtime_ns)
-    key = (path, *stamp, family)
-    with _compressed_model_turns_lock:
-        turn = _compressed_model_turns.get(key)
-    if turn is None:
-        turn = _stream_model_turn(path, family)
-        current = path.stat()
-        if stamp != (current.st_size, current.st_mtime_ns):
-            return SessionModelUnknown()
-    with _compressed_model_turns_lock:
-        _compressed_model_turns[key] = turn
-        _compressed_model_turns.move_to_end(key)
-        while len(_compressed_model_turns) > limit:
-            _ = _compressed_model_turns.popitem(last=False)
-    return turn
-
-
-def _model_digest(data: bytes) -> str:
-    return hashlib.blake2s(data, digest_size=16).hexdigest()
-
-
-@dataclass(frozen=True)
-class _LocatedModelTurn:
-    start: int
-    length: int
-    digest: str
-    options: SessionModelOptions | SessionModelUnknown
-
-    def matches(self, stream: BinaryIO) -> bool:
-        row = os.pread(stream.fileno(), self.length + 1, self.start)
-        return row.endswith(b"\n") and _model_digest(row[:-1]) == self.digest
-
-
-@dataclass(frozen=True)
-class _RowStartsBeforeScan:
-    """The unfinished row has no start in the scan range."""
-
-
-class _ModelFileStamp(NamedTuple):
-    device: int
-    inode: int
-    size: int
-    modified_ns: int
-    changed_ns: int
-
-    @classmethod
-    def read(cls, stream: BinaryIO) -> _ModelFileStamp:
-        state = os.fstat(stream.fileno())
-        return cls(state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns)
-
-
-_MODEL_EDGE_BYTES = 64
-_ModelCacheKey = tuple[Path, Literal["claude", "codex"], int]
-
-
-def _model_file_edge(stream: BinaryIO, size: int) -> str:
-    """Hash small samples at both ends of the saved prefix."""
-    width = min(size, _MODEL_EDGE_BYTES)
-    first = os.pread(stream.fileno(), width, 0)
-    last = os.pread(stream.fileno(), min(size - width, width), max(width, size - width))
-    return _model_digest(first + last)
-
-
-@dataclass(frozen=True)
-class _PlainModelScan:
-    source: _ModelFileStamp
-    edge: str
-    append_start: int | _RowStartsBeforeScan
-    turn: _LocatedModelTurn | NoRecordedModelTurn
-
-    def result(self, scan_bytes: int) -> SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown:
-        if isinstance(self.turn, _LocatedModelTurn):
-            return self.turn.options
-        return SessionModelUnknown() if self.source.size > scan_bytes else self.turn
-
-    def document(self, key: _ModelCacheKey) -> dict[str, object]:
-        path, family, scan_bytes = key
-        turn = self.turn
-        return {
-            "path": str(path), "family": family, "scan_bytes": scan_bytes,
-            "source": self.source, "edge": self.edge,
-            "append_start": self.append_start if isinstance(self.append_start, int) else None,
-            "turn": (None if isinstance(turn, NoRecordedModelTurn) else {
-                "start": turn.start,
-                "length": turn.length,
-                "digest": turn.digest,
-                "options": (None if isinstance(turn.options, SessionModelUnknown)
-                            else [turn.options.model, turn.options.effort]),
-            }),
-        }
-
-    @classmethod
-    def from_document(cls, value: object) -> tuple[_ModelCacheKey, _PlainModelScan]:
-        row = _model_fields(value)
-        path, family, scan_bytes = row["path"], row["family"], row["scan_bytes"]
-        source, edge = row["source"], row["edge"]
-        if (not isinstance(path, str) or not path or (family != "claude" and family != "codex")
-                or not isinstance(scan_bytes, int) or not 128 * 1024 <= scan_bytes <= 32768 * 1024
-                or not isinstance(source, list) or len(cast(list[object], source)) != 5
-                or not all(type(item) is int for item in cast(list[object], source))
-                or not isinstance(edge, str) or not re.fullmatch(r"[0-9a-f]{32}", edge)):
-            raise ValueError("invalid model cache entry")
-        stamp = _ModelFileStamp(*cast(list[int], source))
-        floor = max(0, stamp.size - scan_bytes)
-        append_start = row["append_start"]
-        if append_start is None:
-            append_start = _RowStartsBeforeScan()
-        elif not isinstance(append_start, int) or not floor <= append_start <= stamp.size:
-            raise ValueError("invalid unfinished model row offset")
-        turn: _LocatedModelTurn | NoRecordedModelTurn = NoRecordedModelTurn()
-        if row["turn"] is not None:
-            saved = _model_fields(row["turn"])
-            start, length, digest = saved["start"], saved["length"], saved["digest"]
-            options = saved["options"]
-            if (not isinstance(start, int) or not floor <= start < stamp.size
-                    or not isinstance(length, int) or not 0 < length <= stamp.size - start
-                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{32}", digest)):
-                raise ValueError("invalid model row anchor")
-            observation: SessionModelOptions | SessionModelUnknown = SessionModelUnknown()
-            if isinstance(options, list) and len(cast(list[object], options)) == 2 and all(
-                    isinstance(item, str) for item in cast(list[object], options)):
-                observation = SessionModelOptions(*cast(list[str], options))
-            elif options is not None:
-                raise ValueError("invalid model row options")
-            turn = _LocatedModelTurn(start, length, digest, observation)
-        key = (Path(path), cast(Literal["claude", "codex"], family), scan_bytes)
-        return key, cls(stamp, edge, append_start, turn)
-
-
-_MODEL_CACHE_VERSION = 2
-_MODEL_CACHE_ENTRY_BYTES = 32768
-_MODEL_CACHE_START = f'{{"version":{_MODEL_CACHE_VERSION},"entries":['
-_MODEL_CACHE_END = "]}\n"
-
-
-@dataclass(frozen=True)
-class _ModelScanCacheEntry:
-    scan: _PlainModelScan
-    encoded: str
-
-
-class _PersistentModelScans:
-    """Load once per status scan and retain the largest transcripts."""
-
-    def __init__(self, limit: int) -> None:
-        root = os.environ.get("XDG_CACHE_HOME")
-        self.path: Path = (Path(root) if root else Path.home() / ".cache") / "claude/session-models.json"
-        self.limit: int = limit
-        self.observed: dict[_ModelCacheKey, _ModelScanCacheEntry] = {}
-
-    @property
-    def max_bytes(self) -> int:
-        return len(_MODEL_CACHE_START) + self.limit * (_MODEL_CACHE_ENTRY_BYTES + 1) + len(_MODEL_CACHE_END)
-
-    @cached_property
-    def previous(self) -> dict[_ModelCacheKey, _PlainModelScan]:
-        try:
-            with self.path.open("rb") as stream:
-                encoded = stream.read(self.max_bytes + 1)
-            if len(encoded) > self.max_bytes:
-                return {}
-            data = _model_fields(cast(object, json.loads(encoded)))
-            rows = data.get("entries")
-            if (data.get("version") != _MODEL_CACHE_VERSION or not isinstance(rows, list)
-                    or len(cast(list[object], rows)) > self.limit):
-                return {}
-            return dict(_PlainModelScan.from_document(row) for row in cast(list[object], rows))
-        except (OSError, ValueError, KeyError, RecursionError):
-            return {}
-
-    def get(self, key: _ModelCacheKey) -> _PlainModelScan | None:
-        entry = self.observed.get(key)
-        return self.previous.get(key) if entry is None else entry.scan
-
-    def remember(self, key: _ModelCacheKey, scan: _PlainModelScan) -> None:
-        encoded = json.dumps(scan.document(key), separators=(",", ":"))
-        if len(encoded) > _MODEL_CACHE_ENTRY_BYTES:
-            _ = self.observed.pop(key, None)
-            return
-        self.observed[key] = _ModelScanCacheEntry(scan, encoded)
-        if len(self.observed) > self.limit:
-            smallest = min(self.observed, key=lambda entry: self.observed[entry].scan.source.size)
-            del self.observed[smallest]
-
-    def save(self) -> None:
-        if not self.observed or {key: entry.scan for key, entry in self.observed.items()} == self.previous:
-            return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            entries = ",".join(entry.encoded for entry in self.observed.values())
-            atomic_file.write_text_atomic(self.path, _MODEL_CACHE_START + entries + _MODEL_CACHE_END,
-                                          new_file_mode=0o600)
-        except OSError:
-            pass
-
-
-_plain_model_turns: OrderedDict[_ModelCacheKey, _PlainModelScan] = OrderedDict()
-_plain_model_turns_lock = Lock()
-
-
-def _scan_plain_model_turn(path: Path, stream: BinaryIO, family: Literal["claude", "codex"], scan_bytes: int,
-                           previous: _PlainModelScan | None) -> _PlainModelScan | SessionModelUnknown:
-    source = _ModelFileStamp.read(stream)
-    if previous is not None and source == previous.source:
-        return previous
-
-    size = source.size
-    floor = max(0, size - scan_bytes)
-    start = floor
-    row_boundary = floor if floor == 0 or os.pread(stream.fileno(), 1, floor - 1) == b"\n" else -1
-    turn: _LocatedModelTurn | NoRecordedModelTurn = NoRecordedModelTurn()
-    if (previous is not None and floor <= previous.source.size < size
-            and (source.device, source.inode) == (previous.source.device, previous.source.inode)
-            and _model_file_edge(stream, previous.source.size) == previous.edge):
-        old_turn = previous.turn
-        if isinstance(previous.append_start, int) and previous.append_start >= floor:
-            if not isinstance(old_turn, _LocatedModelTurn) or old_turn.start < floor:
-                start = row_boundary = previous.append_start
-            elif old_turn.start < previous.append_start and old_turn.matches(stream):
-                start = row_boundary = previous.append_start
-                turn = old_turn
-        else:
-            # Start after the part of the unfinished row that the previous scan read.
-            start, row_boundary = previous.source.size, -1
-
-    append_start: int | _RowStartsBeforeScan = _RowStartsBeforeScan() if size else 0
-    turn_type = "assistant" if family == "claude" else "turn_context"
-    marker = f'"{turn_type}"'.encode()
-    for row_index, (row_start, line) in enumerate(_model_tail_lines(stream, size, start, row_boundary=row_boundary)):
-        if row_index == 0:
-            append_start = row_start
-        if (options := _model_row_options(line, turn_type, marker)) is not None:
-            located = _LocatedModelTurn(row_start, len(line), _model_digest(line), options)
-            if row_index == 0 and isinstance(options, SessionModelUnknown):
-                if isinstance(turn, NoRecordedModelTurn):
-                    turn = located
-                continue
-            turn = located
-            break
-    edge = _model_file_edge(stream, size)
-    current = path.stat()
-    if current.st_size < size or (current.st_dev, current.st_ino) != (source.device, source.inode):
-        return SessionModelUnknown()
-    return _PlainModelScan(source, edge, append_start, turn)
-
-
-def _read_plain_model_turn(path: Path, family: Literal["claude", "codex"], scan_bytes: int, cache_limit: int,
-                           persistent: _PersistentModelScans | None
-                           ) -> SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown:
-    """Read new rows and keep the latest turn that remains in the scan range."""
-    key = (path, family, scan_bytes)
-    if persistent is not None:
-        previous = persistent.get(key)
-    else:
-        with _plain_model_turns_lock:
-            previous = _plain_model_turns.get(key)
-
-    with path.open("rb") as stream:
-        scanned = _scan_plain_model_turn(path, stream, family, scan_bytes, previous)
-    if isinstance(scanned, SessionModelUnknown):
-        return scanned
-    if persistent is not None:
-        persistent.remember(key, scanned)
-    else:
-        with _plain_model_turns_lock:
-            if _plain_model_turns.get(key) is previous:
-                _plain_model_turns[key] = scanned
-                _plain_model_turns.move_to_end(key)
-            while len(_plain_model_turns) > cache_limit:
-                _ = _plain_model_turns.popitem(last=False)
-    return scanned.result(scan_bytes)
-
-
-def _model_process_options(pid: int) -> SessionModelOptions:
-    """Keep only the model and effort options from a live process."""
-    if not pid:
-        return SessionModelOptions()
-    try:
-        if sys.platform == "darwin":
-            argv = account.procargs2_parts(account.kern_procargs2(pid), lambda name: False).arguments
-        else:
-            argv = tuple(os.fsdecode(word) for word in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"))
-    except (OSError, ValueError):
-        return SessionModelOptions()
-    model = effort = ""
-    options = iter(argv[1:])
-    for argument in options:
-        if argument == "--":
-            break
-        flag, separator, value = argument.partition("=")
-        if flag in ("--model", "-m", "--effort", "-c", "--config"):
-            if not separator:
-                value = next(options, "")
-            if flag in ("--model", "-m"):
-                model = value
-            elif flag == "--effort":
-                effort = value
-            else:
-                key, equals, setting = value.partition("=")
-                if equals and key.strip() == "model_reasoning_effort":
-                    effort = setting.strip().strip('"\'')
-    return SessionModelOptions(model, effort)
-
-
 class SessionModelReader:
-    """Reuse catalog and transcript directory reads during one session scan."""
+    """Read the model and effort that each live session shows in the footer on its screen."""
 
-    def __init__(self, persistent: _PersistentModelScans | None = None) -> None:
-        self._persistent: _PersistentModelScans | None = persistent
-        self.codex_rollouts: dict[Path, dict[str, Path]] = {}
-        self.claude_models: dict[Path, dict[str, str]] = {}
-
-    @classmethod
-    @contextmanager
-    def status_scan(cls, *, include_models: bool) -> Generator[SessionModelReader]:
-        if not include_models:
-            yield cls()
-            return
-        cache = _PersistentModelScans(read_account_settings().whole("session_model_cache_entries"))
-        yield cls(cache)
-        cache.save()
+    def __init__(self) -> None:
+        self._codex_catalogs: dict[Path, dict[str, set[str]]] = {}
 
     @cached_property
-    def cache_limit(self) -> int:
-        if self._persistent is not None:
-            return self._persistent.limit
-        return read_account_settings().whole("session_model_cache_entries")
+    def _panes(self) -> dict[str, str]:
+        """Map each native session to its pane in the shared herdr session."""
+        from scripts.herdr import herdr
 
-    @cached_property
-    def scan_bytes(self) -> int:
-        return read_account_settings().whole("session_model_scan_kib") * 1024
-
-    def _turn(self, path: Path, family: Literal["claude", "codex"]
-              ) -> SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown:
-        if path.suffix == ".zst":
-            return _cached_compressed_model_turn(path, family, self.cache_limit)
-        return _read_plain_model_turn(path, family, self.scan_bytes, self.cache_limit, self._persistent)
-
-    @cached_property
-    def registry(self) -> dict[str, dict[str, str]]:
         try:
-            return registry_rows.parse_registry(models_registry.registry_text())
-        except (OSError, ValueError):
-            try:
-                return registry_rows.parse_registry((REPOSITORY_ROOT / models_registry.REGISTRY_PATH).read_text())
-            except (OSError, ValueError):
-                return {}
-
-    def _resolve(self, family: Literal["claude", "codex"], home: Path, model: str) -> str:
-        if not model or _full_session_model(model):
-            return model
-        families = self.registry.get(f"{family}.families", {})
-        if family == "codex":
-            return families.get(model, "")
-        if model not in families:
-            return ""
-        if home not in self.claude_models:
-            self.claude_models[home] = self._claude_aliases(home)
-        return self.claude_models[home].get(model, "")
-
-    @staticmethod
-    def _claude_aliases(home: Path) -> dict[str, str]:
-        try:
-            path = max((home / "cache/model-catalog").glob("*-cc.json"), key=lambda entry: entry.stat().st_mtime)
-            fields = _model_fields(cast(object, json.loads(path.read_bytes())))
-        except (OSError, ValueError, UnicodeError):
+            return {session: row["pane_id"] for row in herdr.Herdr(herdr.shared_session()).panes()
+                    if (session := row["session_id"])}
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return {}
-        config = _model_fields(_model_fields(fields.get("catalog")).get("config"))
-        targets = _model_fields(config.get("provider_alias_targets"))
-        return {name: _model_string(_model_fields(target).get("default")) for name, target in targets.items()}
 
-    def _observation(self, family: Literal["claude", "codex"], home: Path,
-                     turn: SessionModelOptions | NoRecordedModelTurn | SessionModelUnknown, pid: int
-                     ) -> ObservedSessionModel | SessionModelUnknown:
-        if isinstance(turn, SessionModelUnknown):
-            return turn
-        options = _model_process_options(pid) if isinstance(turn, NoRecordedModelTurn) and pid else turn
-        if isinstance(options, SessionModelOptions):
-            model = self._resolve(family, home, options.model)
-            if _full_session_model(model) and options.effort in MODEL_EFFORTS:
-                return ObservedSessionModel(model, options.effort)
+    def _footer(self, identity: str, *, codex: bool) -> tuple[str, ...]:
+        """A session with no pane or no readable screen has no footer."""
+        from scripts.herdr import herdr
+
+        pane = self._panes.get(identity)
+        if pane is None:
+            return ()
+        try:
+            # Added cost: one screen read for each live session, at each status read that includes models.
+            # No cache holds the result, because /model and /effort change the footer at once.
+            # Measured on natedev on 2026-12-03: 1 ms to 4 ms for each read, 0.1 s to 0.3 s for 72 sessions.
+            return herdr.Herdr(herdr.shared_session()).footer(pane, codex=codex)
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return ()
+
+    def claude(self, identity: str) -> SessionModel:
+        shown = session_footer.current_claude_model(self._footer(identity, codex=False))
+        model = f"claude-{shown.model}"
+        if _full_session_model(model) and shown.effort in MODEL_EFFORTS:
+            return ObservedSessionModel(model, shown.effort)
         return SessionModelUnknown()
 
-    def claude(self, home: Path, identity: str, *, pid: int = 0
-               ) -> ObservedSessionModel | SessionModelUnknown:
-        if not re.fullmatch(r"[a-zA-Z0-9-]+", identity):
+    def codex(self, home: Path, identity: str) -> SessionModel:
+        footer = self._footer(identity, codex=True)
+        if not footer:
             return SessionModelUnknown()
-        try:
-            path = latest_transcript(identity, home / "projects")
-            if path is None:
-                return SessionModelUnknown()
-            turn = self._turn(path, "claude")
-        except (OSError, subprocess.SubprocessError):
-            return SessionModelUnknown()
-        return self._observation("claude", home, turn, pid)
-
-    def codex(self, home: Path, identity: str, *, pid: int = 0) -> ObservedSessionModel | SessionModelUnknown:
-        """Find the rollout by its UUIDv7 date or in the flat archive."""
-        folders: list[Path] = []
-        try:
-            thread = UUID(identity)
-            if thread.version == 7:
-                opened = datetime.fromtimestamp((thread.int >> 80) / 1000, timezone.utc)
-                folders.extend(home / "sessions" / (opened + timedelta(days=delta)).strftime("%Y/%m/%d")
-                               for delta in (0, -1, 1))
-        except (ValueError, OverflowError, OSError):
-            return SessionModelUnknown()
-        folders.append(home / "archived_sessions")
-        for location in folders:
-            try:
-                folder = location.resolve()
-            except (OSError, RuntimeError):
-                return SessionModelUnknown()
-            if folder not in self.codex_rollouts:
-                self.codex_rollouts[folder] = {
-                    transcripts.uncompressed_path(path).stem[-36:]: path
-                    for path in transcripts.transcript_paths(folder, "rollout-*.jsonl")
-                }
-            path = self.codex_rollouts[folder].get(identity)
-            if path is None:
-                continue
-            try:
-                turn = self._turn(path, "codex")
-            except (OSError, subprocess.SubprocessError):
-                return SessionModelUnknown()
-            return self._observation("codex", home, turn, pid)
-        if thread.version == 7:
-            return self._observation("codex", home, NoRecordedModelTurn(), pid)
+        if home not in self._codex_catalogs:
+            self._codex_catalogs[home] = session_footer.codex_models(home)
+        shown = session_footer.current_codex_models(footer, self._codex_catalogs[home])
+        if len(shown) == 1:
+            current = next(iter(shown))
+            if _full_session_model(current.model) and current.effort in MODEL_EFFORTS:
+                return ObservedSessionModel(current.model, current.effort)
         return SessionModelUnknown()
 
 
@@ -8563,10 +8060,10 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     from scripts.herdr import herdr
 
     # One pane and process read serves every member in this read.
-    with herdr.observation_snapshot(), SessionModelReader.status_scan(include_models=include_models) as model_reader:
+    with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
                                        include_session_starts=include_session_starts,
-                                       model_reader=model_reader)
+                                       model_reader=SessionModelReader())
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
@@ -8610,15 +8107,12 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         location = owner.worktree
         return not isinstance(location, staff.PresentWorktree) or location.machine == machine
 
-    def record_claude_model(directory: Path, identity: str, pid: int = 0) -> None:
-        if not include_models:
-            return
-        model = model_reader.claude(directory, identity, pid=pid)
-        if isinstance(model, ObservedSessionModel):
+    def record_claude_model(directory: Path, identity: str) -> None:
+        if include_models and isinstance(model := model_reader.claude(identity), ObservedSessionModel):
             models[directory, identity] = model
 
-    def record_codex_model(directory: Path, identity: str, pid: int = 0) -> None:
-        if include_models and isinstance(model := model_reader.codex(directory, identity, pid=pid), ObservedSessionModel):
+    def record_codex_model(directory: Path, identity: str) -> None:
+        if include_models and isinstance(model := model_reader.codex(directory, identity), ObservedSessionModel):
             models[directory, identity] = model
 
     def record_name(directory: Path, identity: str, name: str) -> None:
@@ -8664,7 +8158,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if owner is not None and owner.kind in ("showrunner", "worker"):
             role = "showrunners" if owner.kind == "showrunner" else "workers"
         if owner is not None and owner.kind == "producer":
-            settings = producer_settings(owner)
+            settings = producer_settings()
             role = ("producers" if isinstance(settings, models_registry.LaunchSettings) and settings.kind == "claude"
                     else "")
         label = claude_config_label(directory) if directory is not None else "account unreadable"
@@ -8684,11 +8178,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             counts.setdefault((directory, role), {})[identity] = state
             named_staff = owner or member_row
             record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
-            record_claude_model(directory, identity, session["pid"])
+            record_claude_model(directory, identity)
     # A member without a live session belongs to its selected role account.
     for member in (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"),
                    *(row for row in staff.active(membership, "producer")
-                     if isinstance(settings := producer_settings(row), models_registry.LaunchSettings)
+                     if isinstance(settings := producer_settings(), models_registry.LaunchSettings)
                      and settings.kind == "claude")):
         if member.current_session in live or not local_member(member):
             continue
@@ -8704,7 +8198,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         state = session_state.classify(member, session_state.NoLiveSession(), detached=detached)
         counts.setdefault((directory, stopped_group), {})[member.current_session] = state
         record_name(directory, member.current_session, member.name)
-        record_claude_model(directory, member.current_session)
         session_lines.append(f"session {member.current_session} ({member.name}): {selected}; {state}")
     observed_workers = set(live)
     open_codex_workers: dict[str, Path] = {}
@@ -8735,7 +8228,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if include_workers and member.id not in observed_workers and member.current_session not in observed_workers
         and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
     codex_producers = [member for member in staff.active(membership, "producer")
-        if local_member(member) and isinstance(settings := producer_settings(member), models_registry.LaunchSettings)
+        if local_member(member) and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
         and settings.kind == "codex"]
     if include_session_starts or open_codex_workers or unobserved_workers or codex_producers:
         codex_processes = _local_codex_processes()
@@ -8757,8 +8250,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                         or process_start.process_start(process.pid) == process_start.Started(process.started))):
                     record_start(directory, _session_started_at(process.pid, process.started))
         for identity, directory in open_codex_workers.items():
-            process = codex_processes.get(identity)
-            record_codex_model(directory, identity, process.pid if process else 0)
+            record_codex_model(directory, identity)
         for member in unobserved_workers:
             if process := codex_processes.get(member.current_session):
                 directory = codex_directory(process)
@@ -8767,7 +8259,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 counts.setdefault((directory, "workers"), {})[member.current_session] = session_state.classify(
                     member, session_state.LiveActivity(process.activity), detached=detached)
                 record_name(directory, member.current_session, member.name)
-                record_codex_model(directory, member.current_session, process.pid)
+                record_codex_model(directory, member.current_session)
         for member in codex_producers:
             activity: session_state.LiveActivity | session_state.NoLiveSession = session_state.NoLiveSession()
             if process := codex_processes.get(member.current_session):
@@ -8784,7 +8276,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             counts.setdefault((directory, "producers"), {})[member.current_session] = session_state.classify(
                 member, activity, detached=detached)
             record_name(directory, member.current_session, member.name)
-            record_codex_model(directory, member.current_session, process.pid if process else 0)
+            record_codex_model(directory, member.current_session)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since)

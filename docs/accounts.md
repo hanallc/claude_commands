@@ -157,6 +157,8 @@ Claude has null credits and `use_credits: false`.
 Codex `use_credits` is true only when `codex_credit_accounts` in `config/accounts.conf` names the account.
 
 On the console Accounts page, Claude credits show the reported credit use and any available USD balance, spend, and limit.
+The **resets** column shows available Fable resets for Claude and available reset credits for Codex.
+A dash means the count is unknown.
 Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
 The default is `all`. Use `none` for an empty list.
 Use `all` and `none` alone. Saves reject mixed or invalid values.
@@ -484,6 +486,14 @@ The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
 
+The Accounts page shows a Moves card while a move runs.
+Use **Close** on the card to hide it. The move continues.
+The Moves icon shows a dot and the number of running moves in its title.
+Open the Moves dialog to see each running move's progress in the result column.
+Use **Show** in that row to open the full card again.
+When the move ends, its row shows the result and **Clear**.
+The card expires 10 minutes after the move ends.
+
 Use `agents stop-move GROUP` or the **Stop move** button in the Accounts page Moves view.
 Both stop the running moves for the group.
 Only moves for a group selection can stop this way.
@@ -513,7 +523,7 @@ The ranking chooses the soonest weekly reset, then the most weekly allowance lef
 A caller can keep the current account while it has room.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py placement --explain` to see each account's readings and selection reason.
 
-Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The producers use their family from `[producers]` in `config/models.conf`; unit directors and showrunners use `[production.claude]`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
+Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The producers use the family of `producer_defaults.model` in `config/models.conf`; unit directors and showrunners use `[production.claude]`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
 
 natedev holds the role map for both machines.
 Under `~/.local/state/accounts/`, `groups.json` holds Claude groups, `accounts.json` holds worker selection, and `roles.jsonl` records changes.

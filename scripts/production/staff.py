@@ -2231,21 +2231,20 @@ def _read_remote_producer_creation(name: str) -> RecordedProducerCreation | Prod
     raise StaffUnreadable("invalid producer creation response")
 
 
-def producer_creation_registry(action: str, name: str, marker: str = "",
-                               profile: str = "") -> RecordedProducerCreation | ProducerCreationRegistryStatus:
+def producer_creation_registry(action: str, name: str,
+                               marker: str = "") -> RecordedProducerCreation | ProducerCreationRegistryStatus:
     """Use the staff owner for shared producer creation marker operations."""
     if not is_owner():
         if action == "read":
             return _read_remote_producer_creation(name)
-        result = _remote(["producer-creation", action, f"--name={name}",
-                          f"--marker={marker}", f"--profile={profile}"])
+        result = _remote(["producer-creation", action, f"--name={name}", f"--marker={marker}"])
         if result != "":
             raise StaffUnreadable("invalid producer creation response")
         return ProducerCreationRegistryStatus.UPDATED
-    edit = cast(Callable[[str, str, str, str], RecordedProducerCreation | ProducerCreationRegistryStatus],
+    edit = cast(Callable[[str, str, str], RecordedProducerCreation | ProducerCreationRegistryStatus],
                 import_module("scripts.agents.producer_creation").owner_registry_action)
     try:
-        return edit(action, name, marker, profile)
+        return edit(action, name, marker)
     except ValueError as error:
         raise StaffRefused(str(error)) from error
     except OSError as error:
@@ -2793,61 +2792,28 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
     return _transaction(edit)
 
 
-class CloneProfile(Protocol):
-    """The launch profile that a producer clone admission writes inside its staff write."""
-
-    def check(self, source: StaffRow) -> None: ...
-    def write(self) -> None: ...
-    def remove(self) -> None: ...
-
-
 def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
-                          home: SessionHome, profile: str) -> StaffRow:
-    """Ask the staff owner to admit a producer clone and write its launch profile."""
+                          home: SessionHome) -> StaffRow:
+    """Ask the staff owner to admit a producer clone."""
     return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                        "--profile", profile])
+                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path)])
 
 
 def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
-                         home: SessionHome, *, profile: CloneProfile) -> StaffRow:
-    """Admit a producer clone and write its profile in one staff write; remove the profile when that write fails."""
-    profile_write_started = False
-
+                         home: SessionHome) -> StaffRow:
+    """Admit a producer clone in one staff write."""
     def edit(rows: list[StaffRow]) -> StaffRow:
-        nonlocal profile_write_started
         source = _row_by_id(rows, clone_of.source)
         if source is None or source.kind != "producer":
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        profile.check(source)
         row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
         clone = replace(row, home=home, clone_of=clone_of)
         rows[rows.index(row)] = clone
-        profile_write_started = True
-        profile.write()
         return clone
 
-    try:
-        return _transaction(edit)
-    except (OSError, StaffRefused, ValueError) as error:
-        if not profile_write_started:
-            if isinstance(error, ValueError):
-                raise StaffRefused(str(error)) from error
-            raise
-        # A write can fail after it makes the row or profile visible.
-        try:
-            admitted = _load(initial=True).by_id(native_id(identity))
-        except StaffUnreadable as read_error:
-            raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
-        if admitted is not None:
-            raise StaffUnreadable(str(error)) from error
-        try:
-            profile.remove()
-        except (OSError, ValueError) as cleanup_error:
-            raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
-        raise StaffRefused(str(error)) from error
+    return _transaction(edit)
 
 
 def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
@@ -4353,7 +4319,6 @@ class _Arguments:
     creation_action: str = ""
     design_role: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
     marker: str = ""
-    profile: str = ""
     number: str = ""
     clear: str | None = None
     producer: str = ""
@@ -4468,7 +4433,6 @@ def _parser() -> argparse.ArgumentParser:
             _ = create.add_argument(f"--{field_name}", required=True)
         if verb == "create-producer-clone":
             _ = create.add_argument("--clone-of", required=True)
-            _ = create.add_argument("--profile", required=True)
         _ = create.add_argument("--json", action="store_true")
     worker_parser = verbs.add_parser("ensure-worker", help=argparse.SUPPRESS)
     _ = worker_parser.add_argument("target")
@@ -4508,7 +4472,6 @@ def _parser() -> argparse.ArgumentParser:
     _ = creation.add_argument("creation_action", choices=("read", "claim", "finish", "read-named"))
     _ = creation.add_argument("--name", required=True)
     _ = creation.add_argument("--marker", default="")
-    _ = creation.add_argument("--profile", default="")
     _ = creation.add_argument("--json", action="store_true")
     for command in ("promote-unit", "demote-showrunner"):
         director = verbs.add_parser(command, help=argparse.SUPPRESS)
@@ -4641,12 +4604,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return create_session(arguments.name, arguments.target,
                               SessionLaunchFolder(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "create-producer-clone":
-        # The clone admission also writes the launch profile, so its code sits above staff.
-        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome, str], StaffRow],
-                           import_module("scripts.agents.producer_creation").cli_admit_clone)
+        # The clone admission reads the creation marker, so its code sits above staff.
+        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome], StaffRow],
+                           import_module("scripts.agents.producer_creation").admit_clone)
         return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
-                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
-                           arguments.profile)
+                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "ensure-worker":
         assert arguments.parent is not None
         return ensure_worker(native_id(arguments.target), arguments.name, StaffId(arguments.parent),
@@ -4823,7 +4785,7 @@ def _main(arguments: _Arguments) -> int:
     if arguments.verb == "producer-creation":
         action = arguments.creation_action
         creation = producer_creation_registry("read" if action == "read-named" else action,
-                                              arguments.name, arguments.marker, arguments.profile)
+                                              arguments.name, arguments.marker)
         payload: str | dict[str, str] = ""
         if not isinstance(creation, Enum):
             payload = creation.marker if action == "read" else creation.to_json()

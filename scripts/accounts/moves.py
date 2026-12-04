@@ -432,6 +432,13 @@ class MemberMoveFailed:
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
 
 
+@dataclass(frozen=True, kw_only=True)
+class MemberRetainedOnAccount(MemberMoveFailed):
+    """The live replacement stayed on its current account."""
+
+    account: str
+
+
 @dataclass(frozen=True)
 class MemberWaiting:
     """A move by hand waits for the task that holds the group lock, then starts."""
@@ -458,6 +465,8 @@ class MoveMemberProgress:
     source_account: str | None = None
 
     def account_if_skipped(self, previous_group_account: str) -> str:
+        if isinstance(self.state, MemberRetainedOnAccount):
+            return self.state.account
         return previous_group_account if self.source_account is None else self.source_account
 
 
@@ -1069,9 +1078,13 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if state == "already on target" and isinstance(destination, str):
         return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account)
     if state == "failed" and isinstance(reason := fields.get("reason"), str):
-        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, move_failure_reason(reason), destination,
-                                                            stopped=fields.get("stopped") is True,
-                                                            failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
+        failure = move_failure_reason(reason)
+        if isinstance(account := fields.get("retained_account"), str) and account:
+            return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
+                                                                      account=account), kind, source_account)
+        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
+                                                           stopped=fields.get("stopped") is True,
+                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
     raise ValueError("invalid move member state")
 
 
@@ -1094,6 +1107,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
             {"later": True} if state.later else {})
     if isinstance(state, MemberAlreadyOnTarget):
         return fields | {"state": "already on target"}
+    if isinstance(state, MemberRetainedOnAccount):
+        fields["retained_account"] = state.account
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
                      "stopped": state.stopped, "failure_kind": state.failure_kind.value}
 
@@ -1229,7 +1244,8 @@ def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> T
                                      stopped=(isinstance(state, MemberMoving) and state.stopped or admitted),
                                      failure_kind=MoveFailureKind.USER_STOP)
             row = replace(row, state=state)
-        if isinstance(state, MemberMoveFailed) and (state.stopped or admitted):
+        if (isinstance(state, MemberMoveFailed) and not isinstance(state, MemberRetainedOnAccount)
+                and (state.stopped or admitted)):
             row = replace(row, state=replace(state, stopped=True))
             if admission is not None:
                 recovery[admission.identity] = admission.target
@@ -1262,7 +1278,8 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str]) -> None:
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
                 account = saved.request.target if saved.request.explicit_group_scope else target
-                request = LatestMoveRequest(uuid4().hex, account, explicit_group_scope=True)
+                request = replace(saved.request, request_id=uuid4().hex, target=account,
+                                  explicit_group_scope=True, owner=None)
                 write_latest_request(identity, request, name=saved.member.name)
 
 
@@ -1383,6 +1400,7 @@ class ClaudeMoveTarget:
 def _failed_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
     if (row.kind is not MoveMemberKind.REQUEST and isinstance(state, MemberMoveFailed)
+            and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):
         return state.target
     return None
@@ -1554,6 +1572,7 @@ class LatestMoveRequest:
     explicit_group_scope: bool = False
     # The user command that wrote the claim; None for an automatic move or a plain request.
     owner: ClaimOwner | None = field(default=None, compare=False)
+    source_account: str = field(default="", compare=False)
 
 
 class NoLatestMoveRequest:
@@ -1873,11 +1892,14 @@ class MoveRetryAllowed:
 def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
                             batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
     """Check retry eligibility on the machine that ran the move."""
-    from scripts.agents import shutdown_record
+    class RestartRows(Protocol):
+        def active(self) -> bool: ...
+        def read(self) -> list[str]: ...
 
     failed = _failed_move_retries(history, batch_ids)
     if not failed:
         return {}
+    shutdown_record = cast(RestartRows, cast(object, import_module("scripts.agents.shutdown_record")))
     try:
         try:
             record = staff.local_snapshot()
@@ -1959,6 +1981,8 @@ def write_latest_request(native_session: str, request: LatestMoveRequest, *, nam
         fields["explicit_group_scope"] = True
     if request.owner is not None:
         fields["pid"], fields["start"] = request.owner.pid, request.owner.start
+    if request.source_account:
+        fields["source_account"] = request.source_account
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
 
 
@@ -1976,19 +2000,32 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
         pid, start = fields.get("pid"), fields.get("start")
         owner = ClaimOwner(pid, start) if isinstance(pid, int) and isinstance(start, str) else None
         native_session, name = fields.get("native_session"), fields.get("name")
+        source_account = fields.get("source_account", "")
         if (isinstance(request_id, str) and request_id and isinstance(target, str) and target
                 and (not target.startswith("group:") or target[6:] in role_map.CLAUDE_GROUPS)
                 and isinstance(native_session, str) and native_session and latest_request_path(native_session) == path
                 and isinstance(name, str) and name and isinstance(explicit_group_scope, bool)
+                and isinstance(source_account, str)
                 and (owner is not None or pid is None and start is None)):
             return PendingMoveRequest(MoveMember(native_session, name),
-                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner))
+                                      LatestMoveRequest(request_id, target, explicit_group_scope, owner, source_account))
     raise ValueError("invalid latest move request")
 
 
 def read_latest_request(native_session: str) -> LatestMoveRequest | NoLatestMoveRequest:
     saved = _read_move_request(latest_request_path(native_session))
     return saved if isinstance(saved, NoLatestMoveRequest) else saved.request
+
+
+def record_move_source(native_session: str, request_id: str, source_account: str) -> bool:
+    """Save the first known source only if this request still owns the move."""
+    with claim_lock():
+        saved = _read_move_request(latest_request_path(native_session))
+        if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
+            return False
+        if not saved.request.source_account and source_account:
+            write_latest_request(native_session, replace(saved.request, source_account=source_account), name=saved.member.name)
+        return True
 
 
 def pending_move_requests() -> tuple[PendingMoveRequest, ...]:

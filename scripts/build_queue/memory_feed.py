@@ -64,8 +64,8 @@ from scripts.build_targets import build_targets, targets
 from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
-from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
+from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -94,7 +94,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.review_links import console_theme, page_frame, review_link, setting_controls
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -228,7 +228,7 @@ def read_configuration(settings: conf.ConfigRead | conf.UseConfiguredValue = con
 
 class PageArguments(CodeRootArguments):
     once: bool = False
-    command: Literal["feed", "link"] = "feed"
+    command: Literal["feed", "link", "refresh-report"] = "feed"
 
 
 def page_arguments(argv: Sequence[str]) -> PageArguments:
@@ -238,6 +238,7 @@ def page_arguments(argv: Sequence[str]) -> PageArguments:
                             help="Read the installed admission code from this repository.")
     commands = parser.add_subparsers(dest="command")
     _ = commands.add_parser("link", help="Print the build memory page link.")
+    _ = commands.add_parser("refresh-report", help="Request a report refresh on the next feed cycle.")
     parser.set_defaults(command="feed")
     return parser.parse_args(argv, namespace=PageArguments())
 
@@ -357,7 +358,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET + '</head>', 1)
 
 
 page_html = page_document
@@ -704,10 +705,9 @@ class PageOwnerLabels(TypedDict):
     worker: str
 
 
-# The machine names that rows show in the Machine column, and the words for them in "can run on" text.
+# The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-TARGET_WORDS = {MAC_TARGET: "Mac"}
 HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
 AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
@@ -1062,7 +1062,7 @@ class RunsOn:
 
     def text(self) -> str:
         """Name the allowed machines without the reason."""
-        words = " or ".join(TARGET_WORDS.get(target, target) for target in self.targets)
+        words = " or ".join(self.targets)
         words += " only" if len(self.targets) == 1 else ""
         return words
 
@@ -1085,10 +1085,10 @@ def step_runs_on(route: target_config.StepRoute, routes: target_availability.Mac
     """The targets that can take a natedev queue step: a route that limits the step first, else the Mac routes."""
     if isinstance(route, target_config.LocalRequired):
         return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
-    if mac_only_route(route, routes):
-        return RunsOn((MAC_TARGET,))
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
+    if isinstance(route, target_config.MacOnly):
+        return RunsOn((MAC_TARGET,))
     return local_runs_on(routes.route_fit(route, step, folder, package))
 
 
@@ -1107,16 +1107,21 @@ def unit_name(unit: str) -> str:
 
 
 def target_notes(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
-                 package: str | admission_records.PackageNotRecorded) -> TargetNotes:
+                 package: str | admission_records.PackageNotRecorded, *,
+                 candidates: Sequence[placement.CandidateEligibility] = (), waiting_session: str = "") -> TargetNotes:
     """State the route reason once and name any Mac hold."""
     runs_on = step_runs_on(route, routes, step, folder, package)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
+    owns_hold = mac_hold_owned_by(routes, waiting_session)
     notes: TargetNotes = {"runs_on": runs_on.text(), "targets": list(runs_on.targets),
-                          "because": route_reason(runs_on.reason),
-                          "mac_text": "" if route_excludes_mac else
-                          target_availability.mac_reason(routes.route_fit(route, step, folder, package))}
-    if mac_only_route(route, routes) and (holds := routes.holds(folder)):
+                          "because": route_reason(runs_on.reason), "mac_text": ""}
+    if not route_excludes_mac:
+        fit = routes.route_fit(route, step, folder, package)
+        # For a held Mac, an allowed route gets its note from the hold.
+        if not (owns_hold and isinstance(fit, target_availability.Allowed)):
+            notes["mac_text"] = target_availability.mac_reason(fit)
+    if not owns_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
         notes["because"] = route_reason(holds)
         notes["mac_state"] = holds
         notes["mac_text"] = ""
@@ -1151,6 +1156,11 @@ GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": M
 CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
 
 
+def candidate_reason_words(reason: str) -> str:
+    """Give the display words for a placement reason."""
+    return placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+
+
 def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
     return step in GATE_STEPS and (project in CLAUDE_GATE_REPOSITORIES
                                   or Path(folder).name in CLAUDE_GATE_REPOSITORIES)
@@ -1179,50 +1189,67 @@ def gate_target_reasons(selection: placement.GateTargets | None,
         reason = reason or excluded.get(machine, "")
         if not reason and machine in named:
             continue
-        words = placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+        words = candidate_reason_words(reason)
         reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
     return " · ".join(reasons)
 
 
-def gate_placement_notes(step: admission_records.WaitingStep | admission_records.RunningStep) -> TargetNotes | None:
-    """Use recorded gate targets and placement evidence for the row."""
+@dataclass(frozen=True)
+class GatePlacementRoute:
+    """The allowed targets and the machines covered by the gate explanation."""
+
+    targets: tuple[str, ...]
+    reason_machines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NoGatePlacementRoute:
+    """Use the step's other routing rules."""
+
+
+def gate_placement_route(step: admission_records.WaitingStep | admission_records.RunningStep
+                         ) -> GatePlacementRoute | NoGatePlacementRoute:
+    """Read the gate's target list without formatting reasons."""
     candidates = step.placement_candidates
     names = tuple(dict.fromkeys(item.destination.target for item in candidates
                                if not isinstance(item.eligibility, placement.FixedExclusion)))
     selection = step.gate_targets
-    running = ""
-    if isinstance(step, admission_records.RunningStep):
-        running = step.assignment_target or step.assignment_host or LOCAL_TARGET
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
-        if MAC_LINUX_TARGET not in names:
-            return None
-        machines = (MAC_LINUX_TARGET,)
-    else:
-        machines = placement.GATE_MACHINES
-        if isinstance(step, admission_records.WaitingStep) and step.placement_targets:
-            names = step.placement_targets
-        elif not candidates:
-            names = (selection.names if selection is not None and selection.names
-                     else (running or LOCAL_TARGET,))
-    named = RunsOn(names)
-    return {"runs_on": named.text(), "targets": list(names), "mac_text": "",
-            "because": gate_target_reasons(selection, candidates, names, running=running, machines=machines)}
+        return GatePlacementRoute(names, (MAC_LINUX_TARGET,)) if MAC_LINUX_TARGET in names else NoGatePlacementRoute()
+    if isinstance(step, admission_records.WaitingStep) and step.placement_targets:
+        names = step.placement_targets
+    elif not candidates:
+        names = selection.names if selection is not None and selection.names else (gate_running_target(step) or LOCAL_TARGET,)
+    return GatePlacementRoute(names, placement.GATE_MACHINES)
+
+
+def gate_running_target(step: admission_records.WaitingStep | admission_records.RunningStep) -> str:
+    """Name the machine that accepted the gate."""
+    return ((step.assignment_target or step.assignment_host or LOCAL_TARGET)
+            if isinstance(step, admission_records.RunningStep) else "")
+
+
+def gate_placement_notes(step: admission_records.WaitingStep | admission_records.RunningStep) -> TargetNotes | None:
+    """Use recorded gate targets and placement evidence for the row."""
+    route = gate_placement_route(step)
+    if isinstance(route, NoGatePlacementRoute):
+        return None
+    return {"runs_on": RunsOn(route.targets).text(), "targets": list(route.targets), "mac_text": "",
+            "because": gate_target_reasons(step.gate_targets, step.placement_candidates, route.targets,
+                                           running=gate_running_target(step), machines=route.reason_machines)}
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
                       routes: target_availability.MacRoutes) -> TargetNotes:
-    return gate_placement_notes(step) or target_notes(step.route, routes, step.step, step.folder, step.package)
+    waiting_session = step.session_id if isinstance(step, admission_records.WaitingStep) else ""
+    return gate_placement_notes(step) or target_notes(step.route, routes, step.step, step.folder, step.package,
+                                                     candidates=step.placement_candidates, waiting_session=waiting_session)
 
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
-    if step.started_at <= 0 or not step.assignment_host:
-        return None
-    for candidate in step.placement_candidates:
-        destination = candidate.destination
-        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
-            return {"target": destination.target}
-    return None
+    target = limits_view.running_scaler_target(step)
+    return {"target": target} if target else None
 
 
 def mac_only_route(route: target_config.StepRoute, routes: target_availability.MacRoutes) -> bool:
@@ -1642,7 +1669,19 @@ def leftover_program(pid: int | admission_records.PidNotRecorded, recorded: str)
     return ProcessName(Path(recorded).name)
 
 
-class WaitRow(RowQueueNotes, NamedQueueRow):
+class MachineWait(TypedDict):
+    """The place and current wait for one target in the admission queue."""
+
+    machine: str
+    place: int | ReservedCloudSlot
+    reason: str
+
+
+class WaitingMachineFields(TypedDict):
+    machine_waits: list[MachineWait]
+
+
+class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
     showrunner: str
     unit: str
     pid: int
@@ -1660,8 +1699,10 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
+    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -1777,7 +1818,7 @@ class CloudRunRow(CloudWorkRow, RunFolderField, RunningMachineFields):
     started_at: float
 
 
-class CloudWaitRow(CloudWorkRow):
+class CloudWaitRow(CloudWorkRow, WaitingMachineFields):
     since: float
     reason: str
 
@@ -1821,6 +1862,7 @@ class ReportSections:
 # The page reads report.json only when this version in memory.json changes.
 REPORT_NAME = "report.json"
 REPORT_VERSION_LENGTH = 16
+REPORT_REFRESH_REQUEST = ".report-refresh"
 
 
 @dataclass(frozen=True)
@@ -2423,7 +2465,8 @@ def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -
     if isinstance(counter, progress.NoCounter):
         return {"kind": "NoProgress", "reason": counter.reason}
     return {"kind": "RowProgress", "phase": "testing", "done": counter.done,
-            "total": counter.total, "percent": counter.percent, "unit": "modules"}
+            "total": counter.total, "percent": counter.percent,
+            "unit": "tests" if counter.phase.startswith("test:") else "modules"}
 
 
 def need_in_next_part(steps: Sequence[admission_records.RunningStep]) -> bool:
@@ -2471,6 +2514,90 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return wait_why(reason.cause)
         case _:
             assert_never(reason)
+
+
+def mac_hold_owned_by(routes: target_availability.MacRoutes, session_id: str) -> bool:
+    """Check whether the session owns the hold on this Mac target."""
+    mac = routes.mac
+    return (bool(session_id) and isinstance(mac, targets.TargetSnapshot)
+            and isinstance(state := mac.states[0], targets.Held)
+            and state.holder_session == targets.HolderSession(session_id))
+
+
+def mac_wait_reason(routes: target_availability.MacRoutes, folder: str,
+                    candidates: Sequence[placement.CandidateEligibility], *, session_id: str = "") -> str:
+    """Name the current Mac wait and use the repository scope from placement."""
+    if mac_hold_owned_by(routes, session_id):
+        return ""
+    mac = routes.mac
+    if isinstance(mac, targets.TargetSnapshot):
+        state = mac.states[0]
+        if isinstance(state, (targets.Free, targets.Running)):
+            for candidate in candidates:
+                destination = candidate.destination
+                if (destination.target == mac.target.name and destination.provider == "mac"
+                        and not isinstance(candidate.eligibility, placement.FixedExclusion)):
+                    jobs = "; ".join(claim.record["what"] for claim in target_availability.working_claims(mac)
+                                     if target_availability.same_repository(claim.scope, destination.scope))
+                    return "busy with " + jobs if jobs else ""
+    return routes.holds(folder)
+
+
+def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNotes,
+                         mac_routes_by_target: Mapping[str, target_availability.MacRoutes],
+                         note_routes: target_availability.MacRoutes) -> dict[str, str]:
+    """Use the reason for each target in the waiting step's route."""
+    admission_reason = ("" if isinstance(waiter.reason, admission_records.MachineChoiceWait)
+                        else wait_why(waiter.reason))
+    names = notes["targets"]
+    result: dict[str, str] = {}
+    for machine in names:
+        candidates = [candidate.eligibility for candidate in waiter.placement_candidates
+                      if candidate.destination.target == machine
+                      and not isinstance(candidate.eligibility, placement.FixedExclusion)]
+        reason = admission_reason if machine == LOCAL_TARGET else ""
+        if reason in ("", "its turn") and candidates and not any(isinstance(state, placement.AllowedHost) for state in candidates):
+            recorded = next((state.reason for state in candidates
+                             if not isinstance(state, placement.AllowedHost) and state.reason), "")
+            reason = ("AWS slot" if recorded == "cloud slots full" else route_reason(candidate_reason_words(recorded))) or reason
+        mac_routes = mac_routes_by_target.get(machine)
+        if mac_routes is not None:
+            mac_held = mac_routes.blocked()
+            if not reason or (mac_held and reason == "blocked"):
+                note = notes.get("mac_state", "") if mac_routes is note_routes and not mac_held else ""
+                reason = route_reason(note or mac_wait_reason(
+                    mac_routes, waiter.folder, waiter.placement_candidates, session_id=waiter.session_id)) or reason
+        if not reason and not candidates and len(names) == 1 and not waiter.placement_targets:
+            reason = admission_reason
+        result[machine] = reason or "—"
+    return result
+
+
+def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
+    """Pair each candidate with the reason from the completed queue pass."""
+    reasons: dict[str, str] = {}
+    mac_assignment_wait = False
+    local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    for candidate in step.placement_candidates:
+        state = candidate.eligibility
+        if isinstance(state, placement.FixedExclusion):
+            continue
+        destination = candidate.destination
+        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
+                                                                       admission_records.BuildSpaceHold)):
+            reason = reason_phrase(local_cause, ())
+        elif isinstance(state, placement.AllowedHost):
+            reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
+        else:
+            reason = candidate_reason_words(state.reason)
+            if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
+                mac_assignment_wait = True
+            if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
+                reason = "busy"
+        _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
+    if len(reasons) > 1 or mac_assignment_wait:
+        return " · ".join(f"{target}: {reason}" for target, reason in reasons.items())
+    return ""
 
 
 def route_reason(reason: str) -> str:
@@ -3318,6 +3445,27 @@ def tool_group_children(path: Path) -> list[Path]:
             return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
+
+
+def read_lane_settings() -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Reuse the cell map until the live file changes."""
+    path = conf.path(limits_view.ADMISSION_SETTINGS)
+    stamp = conf.file_stamp(path)
+    if isinstance(stamp, conf.ConfigurationStamp):
+        try:
+            return configured_lane_settings(path, stamp)
+        except conf.Unusable:
+            pass
+    return {}
+
+
+@lru_cache(maxsize=1)
+def configured_lane_settings(path: Path, stamp: conf.ConfigurationStamp) -> dict[str, dict[str, limits_view.LaneSetting]]:
+    """Build the map from the stamped version of the live file."""
+    config = conf.read(path, load=conf.read_bytes)
+    if config.stamp != stamp or not isinstance(config.settings, dict):
+        raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
+    return limits_view.lane_settings(config)
 
 
 def direct_test_time_limit_seconds() -> float | None:
@@ -4344,6 +4492,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     zone = user_zone()
     bump_progress = move_progress(admission)
     routes = target_availability.MacRoutes(snapshots, labels, zone)
+    if isinstance(snapshots, target_availability.SnapshotsUnreadable):
+        mac_routes_by_target = {MAC_TARGET: routes}
+    else:
+        mac_routes_by_target = {snapshot.target.name: routes if routes.is_mac(snapshot.target.name)
+                                else target_availability.MacRoutes((snapshot,), labels, zone)
+                                for snapshot in snapshots if snapshot.target.platform == "macos"}
     ci_readings = gate.ci_readings(entry.step.measured for entry in explanation.running)
     ci_units = ci_runner_units(ci_readings)
     ci_runners = frozenset(ci_runner_name(unit) for unit in ci_units)
@@ -4370,18 +4524,23 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
-    def between_steps_kill_reference(run: LiveBuildRun, session: str) -> str:
-        """A Verify call between its steps keeps the Kill of its steps (List 1010 row f)."""
+    def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
+        """Use the Verify owner when the step has no local holder."""
         nonlocal processes
         if machine != "natedev":
             return ""
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.between_steps_target(run, session, members.members, processes)
+            target = kill_action.verify_owner_target(run, session, members.members, processes)
         except (OSError, ValueError):
             return ""
         return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def remote_verify_kill_reference(step: admission_records.RunningStep) -> str:
+        owner = kill_action.remote_verify_owner(step, machine)
+        return (verify_owner_kill_reference(owner.run, owner.session)
+                if isinstance(owner, kill_action.RemoteVerifyOwner) else "")
 
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
@@ -4543,7 +4702,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
               and isinstance(held.identity, admission_records.EndedStepFacts)
               and isinstance(held.identity.staff_id, str)
-              and (reference := between_steps_kill_reference(
+              and (reference := verify_owner_kill_reference(
                   held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
             walk[-1]["kill_ref"] = reference
         if step is None:
@@ -4593,6 +4752,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
+            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
             key = f"{MAC_LINUX_TARGET}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -4633,7 +4793,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                           or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
                 "pid": remote_pid(step), "detail": owner.labels.unit, "used": row_used,
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None or hana_gpu
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
@@ -4647,6 +4807,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["aws_region"] = step.remote_use.region
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
                 remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
+            if ((hana_gpu or scaler is not None) and isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.used, int)):
+                remote_row["read_at"] = step.remote_use.at
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
@@ -4671,8 +4834,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
                 remote_row = {**remote_row, **aws_prices.scaler(step, scaler["target"])}
-                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
-                    remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
                     remote_row["cpu_share"] = box_cpu_share(box_cpu)
@@ -4694,7 +4855,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 elif (remote_row["machine"] in HANA_CPU_MACHINES
                       or remote_row["assignment_target"] in HANA_CPU_MACHINES):
                     remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
-            if reference := gate_kill_reference(step):
+            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
@@ -4771,14 +4932,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         for pid, held in counts.items():
             token_rows[pid]["tokens"] = held
     waiters: dict[int, MemoryWaitRow] = {}
+    unnamed_targets: dict[int, tuple[str, ...]] = {}
+    wait_reasons: dict[int, dict[str, str]] = {}
     held_places = parsed.numbered_held_places(gate.waiter_order)
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
-    order_holds = {row.waiter.pid: row.decision.order_hold for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-        order_holds[explanation.head.waiter.pid] = explanation.head.decision.order_hold
     waiting = parsed.view.waiting
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
@@ -4786,30 +4947,29 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     kept_members = ({member.row_id: member for member in move_line.kept}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
-    positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    wait_reason_places: set[int] = set()
+    blocker_places = parsed.blocker_places()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
         ci_label = recorded_ci_label(waiter, ci_runners)
         owner = step_page_owner(waiter, labels, ci_runners, members, machine, ci_label=ci_label)
         identity = owner.labels
-        cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
+        cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         target_text = " or ".join(targets)
         if isinstance(cause, admission_records.HomeHeld):
             reason = reason_phrase(waiter.reason, waiting)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
-            order = order_holds.get(waiter.pid)
-            blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
-                       else admission_records.behind_place(cause, waiting))
-            if blocker:
-                ahead = waiting[blocker - 1]
-                name = blocking_step_name(ahead, labels=labels, fallback_name=cause.head_name)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB)
-            else:
-                reason = f"behind {codec.select_queue_name(cause.head_name)}"
+            wait_reason_places.add(place)
+            blocker = admission_records.behind_place(cause, waiting, follower_place=place,
+                                                     blocker_places=blocker_places)
+            if isinstance(blocker, admission_records.BlockerAtPlace):
+                wait_reason_places.add(blocker.place)
+            reason = admission_records.blocking_wait_phrase(waiter.reason, waiting, follower_place=place,
+                                                            blocker_places=blocker_places)
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -4827,9 +4987,19 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         while waiting_position in kept_positions:
             waiting_position += 1
         if isinstance(named, NoNamedStep):
+            if ci_label and not targets:
+                unnamed_targets[place] = (machine,)
+            elif isinstance(gate_route := gate_placement_route(waiter), GatePlacementRoute):
+                unnamed_targets[place] = gate_route.targets
+            else:
+                unnamed_targets[place] = targets or step_runs_on(
+                    waiter.route, routes, waiter.step, waiter.folder, waiter.package).targets
             continue
+        route = waiter.route
+        note_routes = mac_routes_by_target.get(route.target, routes) if isinstance(route, target_config.PinnedTarget) else routes
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
-            "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
+            "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, note_routes))
+        wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
@@ -4840,6 +5010,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
                                 and (check.passes if check is not None else need <= captured.signed_room),
                         "place": waiting_position,
+                        "machine_waits": [],
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
                         "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
@@ -4847,6 +5018,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **local_call_notes(waiter),
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
+        if candidate_reasons := waiting_candidate_reasons(waiter):
+            waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
@@ -4855,6 +5028,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+    for place in wait_reason_places & waiters.keys():
+        waiters[place]["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
@@ -4891,6 +5066,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
+            if (placed is not None and build.origin is not queue_view.MacBuildOrigin.CI
+                    and (reference := remote_verify_kill_reference(placed))):
+                mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
@@ -4979,7 +5157,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 values["because"] = gate_reasons
             if isinstance(cloud.wait, wire.CloudSlotWait):
                 cloud_waiters[cloud.owner] = {**values, "since": cloud.since, "reason": cloud.wait.text,
-                    "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start", "targets": ["aws"]}
+                    "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start",
+                    "targets": ["aws"], "machine_waits": []}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
@@ -4987,10 +5166,31 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
-    waiting_rows: list[WaitRow | CloudWaitRow] = [
-        named_wait for visible in visible_waits
-        if (named_wait := (cloud_waiters.get(entry.owner) if isinstance(entry := visible.source, wire.CloudRow) else
-                           waiters.get(entry.position))) is not None]
+    waiting_rows: list[WaitRow | CloudWaitRow] = []
+    target_places: Counter[str] = Counter()
+    aws_slot_place = 0
+    for visible in visible_waits:
+        entry = visible.source
+        if isinstance(entry, wire.CloudRow):
+            assert isinstance(entry.wait, wire.CloudSlotWait)
+            cloud_wait = cloud_waiters.get(entry.owner)
+            if isinstance(entry.wait.state, ReservedCloudSlot):
+                aws_wait = MachineWait(machine="aws", place=entry.wait.state, reason="launch")
+            else:
+                aws_slot_place += 1
+                aws_wait = MachineWait(machine="aws", place=aws_slot_place, reason="AWS slot")
+            if cloud_wait is not None:
+                cloud_wait["machine_waits"].append(aws_wait)
+                waiting_rows.append(cloud_wait)
+            continue
+        if entry.position in unnamed_targets:
+            target_places.update(unnamed_targets[entry.position])
+            continue
+        named_wait = waiters[entry.position]
+        for target, wait_reason in wait_reasons[entry.position].items():
+            target_places[target] += 1
+            named_wait["machine_waits"].append(MachineWait(machine=target, place=target_places[target], reason=wait_reason))
+        waiting_rows.append(named_wait)
     unmatched_priority_entries: list[admission_records.PriorityEntry] = []
     unmatched_priority_lines: list[str] = []
     unmatched_priority_text = ""
@@ -5033,7 +5233,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"
             elif "machine_name" not in running_row:
-                running_row["machine_name"] = "Mac" if host_label in (MAC_TARGET, MAC_LINUX_TARGET) else host_label
+                running_row["machine_name"] = host_label
     pressure = explanation.decided_from.pressure
     policy = explanation.policy.pressure
     # Without the recorded builds and CI swap, the page reads host swap now instead of failing.
@@ -5094,9 +5294,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
     if limit_source is not None:
+        lane_read_at = time.time()
+        settings = read_lane_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
+            hana_gpu_runs=sum(row.get("assignment_target") == "hana-gpu" for row in work_rows),
+            settings=settings, lane_read_at=lane_read_at)
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
@@ -5153,6 +5357,10 @@ def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
         return page_link()
+    if args.command == "refresh-report":
+        folder = configured_output_folder(conf.read("memory_feed"))
+        write_text_atomic(folder / REPORT_REFRESH_REQUEST, os.urandom(16).hex() + "\n", new_file_mode=0o600)
+        return 0
     configuration = read_configuration()
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
@@ -5162,6 +5370,8 @@ def main(argv: Sequence[str]) -> int:
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
     report_version = ""
+    refresh_request = configuration.output_folder / REPORT_REFRESH_REQUEST
+    last_refresh_request = ""
     next_report_at = 0.0
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.report_refresh_seconds, configuration.interval_seconds)
@@ -5184,13 +5394,18 @@ def main(argv: Sequence[str]) -> int:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
-        if now >= next_report_at:
+        try:
+            requested = refresh_request.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            requested = ""
+        if now >= next_report_at or requested != last_refresh_request:
             report = report_file(report_reading(configuration.history_days),
                                  aws_costs.read_saved_costs(int(time.time())))
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
+            last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         try:
             if now >= next_mac_at:
