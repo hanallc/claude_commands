@@ -15,13 +15,13 @@ import os
 import platform
 from pathlib import Path, PurePosixPath
 import shlex
-import subprocess
 import sys
 import tempfile
 from typing import Literal, NamedTuple
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.main_publish import start_readers as start_readers
 from scripts.lib.waiting_rows import (
     CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
     WaitingChange as WaitingChange, append_setting, apply_move, check_move, cli_tier_key, cli_tier_text, git,
@@ -422,19 +422,6 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
     if done.stdout.strip() == MacWriteSuperseded.NEWER_SAVE:
         return MacWriteSuperseded.NEWER_SAVE
     return f"mac: live now: {key}={value}"
-
-
-def start_readers(stem: str) -> list[str]:
-    """Run each notes part that reads this file now, in its own session; do not wait for it."""
-    pairs = (pair.partition(":") for pair in conf.read_or_repository("live_settings").words("readers"))
-    job = Path(__file__).resolve().parents[1] / "maintenance/agent_notes_job.py"
-    lines: list[str] = []
-    for part in (part for file, _, part in pairs if file == stem):
-        _ = subprocess.Popen([str(Path(__file__).resolve().parent / "py"), str(job), "--now", part],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-        lines.append(f"started now: the {part} pass")
-    return lines
 
 
 def _seconds(key: str) -> int:

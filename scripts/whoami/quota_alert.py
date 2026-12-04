@@ -92,8 +92,8 @@ QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 WORKER_OWNER_LOOKUP_SECONDS = 0.25
 # The Low quota row on the Alerts page (scripts/alerts/registry.py).
 LOW_QUOTA_ALERT = 29
-# The Claude login ends row on the Alerts page (scripts/alerts/registry.py).
-CLAUDE_LOGIN_ALERT = 30
+# The Claude weekly quota row on the Alerts page (scripts/alerts/registry.py).
+CLAUDE_WEEKLY_QUOTA_ALERT = 30
 
 
 def codex_alert_pass(home: Path | NoWorkersHome, reports: list[Report], observed_at: datetime) -> CodexAlertPassReadings:
@@ -1433,10 +1433,22 @@ def credit_line(note: AgentNote) -> str:
         return f"No credit balance is reported for {name}."
 
 
+_ROLE_GROUPS = {"unit": "units", "unit directors": "units", "units": "units",
+                "showrunner": "showrunners", "showrunners": "showrunners",
+                "producer": "producers", "producers": "producers", "worker": "workers", "workers": "workers"}
+
+
 def _claude_move_groups(roles: tuple[str, ...]) -> set[str]:
-    aliases = {"unit": "units", "unit directors": "units", "units": "units",
-               "showrunner": "showrunners", "showrunners": "showrunners"}
-    return {aliases[role] for role in roles if role in aliases}
+    return {group for role in roles if (group := _ROLE_GROUPS.get(role)) in ("units", "showrunners")}
+
+
+def push_roles(roles: tuple[str, ...]) -> str:
+    """Name note roles as the Accounts page names them, in its order: units, producers."""
+    from scripts.accounts import accounts
+
+    order = accounts.ACCOUNT_ROLE_ORDER
+    names = dict.fromkeys(_ROLE_GROUPS.get(role, role) for role in roles if role)
+    return ", ".join(sorted(names, key=lambda name: order.index(name) if name in order else len(order)))
 
 
 def _claude_moves_cover(account: str, groups: set[str]) -> bool:
@@ -1471,7 +1483,8 @@ def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse) -> Qu
             return QuotaStatusNote(note.label, "what happens next is set up")
     except next_moves.NextMoveError as error:
         return QuotaStatusNote(note.label, str(error))
-    return UserPush(note.label, render("quota.claude_next_move", account=note.label, remaining=percent(note, whole=True)))
+    return UserPush(note.label, render("quota.claude_next_move", account=note.label,
+                                       roles=push_roles(claude_roles(note, selection)), remaining=percent(note, whole=True)))
 
 
 def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODEX_QUOTA_FALLBACK,
@@ -1926,27 +1939,52 @@ def alert_allowed(push_id: str) -> bool:
     """False when the Alerts page switched off the alert of this push."""
     if push_id in token_expiry.ALERT_IDS:
         return token_expiry.allowed(push_id)
-    return switch.allowed(CLAUDE_LOGIN_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
+    return switch.allowed(CLAUDE_WEEKLY_QUOTA_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
+
+
+def _run_weekly_expiry_sender(
+    command: list[str], user_send_timeout: float,
+) -> subprocess.CompletedProcess[str] | PushFailed | PushUnconfirmed:
+    try:
+        timeout = send_budget.user_seconds(user_send_timeout)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as error:
+        return PushFailed(str(error))
+    try:
+        with process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except (subprocess.TimeoutExpired, OSError, UnicodeError):
+                process.kill()
+                raise
+    except (subprocess.TimeoutExpired, OSError, UnicodeError) as error:
+        return PushUnconfirmed(str(error))
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
 def tell_user(push: RenderedPush) -> PushDelivery:
     """Convert the sender process result into the user delivery state."""
     from scripts.notify.push_texts import user_send_argv
 
-    if not alert_allowed(push.id):
-        return PushSent()
     expiry = push.id == "quota.claude_expiry"
+    if not alert_allowed(push.id):
+        return PushFailed("the Alerts switch is off") if expiry else PushSent()
     needs_confirmation = expiry or push.id in token_expiry.ALERT_IDS
     user_send_timeout = review.user_send_seconds()
     command = user_send_argv(push, timeout=user_send_timeout)
-    try:
-        done = subprocess.run(command, capture_output=True, text=True,
-                              timeout=send_budget.user_seconds(user_send_timeout),
-                              check=False)
-    except subprocess.TimeoutExpired as error:
-        return PushUnconfirmed(str(error)) if needs_confirmation else PushFailed(str(error))
-    except OSError as error:
-        return PushUnconfirmed(str(error)) if expiry else PushFailed(str(error))
+    if expiry:
+        result = _run_weekly_expiry_sender(command, user_send_timeout)
+        if not isinstance(result, subprocess.CompletedProcess):
+            return result
+        done = result
+    else:
+        try:
+            done = subprocess.run(command, capture_output=True, text=True,
+                                  timeout=send_budget.user_seconds(user_send_timeout), check=False)
+        except subprocess.TimeoutExpired as error:
+            return PushUnconfirmed(str(error)) if needs_confirmation else PushFailed(str(error))
+        except OSError as error:
+            return PushFailed(str(error))
     outcome = send_result.send_outcome(done.returncode, done.stdout)
     why = " ".join(failure_detail(done).split())
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -3075,31 +3113,31 @@ def _codex_zero_alert(config: Config, readings: CodexAlertPassReadings, clock: C
 
 
 @dataclass(frozen=True)
-class ClaudeExpirySchedule:
-    lead: timedelta
-    repeat: timedelta
+class ClaudeExpiryThreshold:
+    percent: int
 
 
-class NoClaudeExpirySchedule(Enum):
-    CONFIGURED = "no usable expiry settings"
+class NoClaudeExpiryThreshold(Enum):
+    UNAVAILABLE = "no usable expiry threshold"
 
 
-def _claude_expiry_schedule() -> ClaudeExpirySchedule | NoClaudeExpirySchedule:
+def _claude_expiry_threshold() -> ClaudeExpiryThreshold | NoClaudeExpiryThreshold:
     settings = conf.read("showrunners")
-    keys = ("claude_expiry.alert_hours", "claude_expiry.repeat_hours")
-    if isinstance(settings.settings, dict) and not any(settings.effective_key(key) in settings.settings for key in keys):
-        return NoClaudeExpirySchedule.CONFIGURED
+    key = "claude_expiry.alert_percent"
+    if isinstance(settings.settings, dict) and settings.effective_key(key) not in settings.settings:
+        return NoClaudeExpiryThreshold.UNAVAILABLE
     try:
-        lead, repeat = (settings.whole(key) for key in keys)
-        if not (1 <= lead <= 168 and 1 <= repeat <= 168):
-            raise ValueError("expiry hours must be between 1 and 168")
+        percent = settings.whole(key)
+        if not 1 <= percent <= 100:
+            raise ValueError("expiry percent must be between 1 and 100")
     except ValueError as error:
-        print(f"quota-alert: Claude expiry settings unavailable: {error}", file=sys.stderr)
-        return NoClaudeExpirySchedule.CONFIGURED
-    return ClaudeExpirySchedule(timedelta(hours=lead), timedelta(hours=repeat))
+        print(f"quota-alert: Claude expiry threshold unavailable: {error}", file=sys.stderr)
+        return NoClaudeExpiryThreshold.UNAVAILABLE
+    return ClaudeExpiryThreshold(percent)
 
 
 WEEKLY_EMPTY_FORMAT = "%a %m-%d %H:%M %Z"
+MIN_NEW_WEEKLY_RESET_SHIFT = run_out.WEEK / 2
 
 
 @dataclass(frozen=True)
@@ -3147,12 +3185,9 @@ def _expiry_current_reading(note: AgentNote, readings: list[run_out.Reading],
     return None
 
 
-def _expiry_attempt_time() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
-                        now: datetime, schedule: ClaudeExpirySchedule) -> list[str]:
+                        now: datetime, threshold: ClaudeExpiryThreshold) -> list[str]:
+    from scripts.accounts import accounts
     from scripts.notify.push_texts import render
 
     left, reset = note_file.remaining(note), reset_time(note.get("resets"))
@@ -3160,38 +3195,52 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
             or left is None or not 0 < left <= 100):
         return []
     current = _expiry_current_reading(note, readings, now, left)
-    if current is None:
+    if current is None or current.used_percent < 100 - threshold.percent:
         return []
     forecast = weekly_forecast(readings, now, reset.value, current=current)
-    if forecast is None or forecast.empty_at is None or forecast.empty_at >= now + schedule.lead:
+    if forecast is None or forecast.empty_at is None:
         return []
     label = note.label
+    roles = note.get_list("role")
     try:
-        if _claude_moves_cover(label, _claude_move_groups(note.get_list("role"))):
+        if _claude_moves_cover(label, _claude_move_groups(roles)):
             return []
     except next_moves.NextMoveError:
         return []
-    if silence.active():
+    if silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
-    display = forecast.empty_at.astimezone(user_zone()).strftime(WEEKLY_EMPTY_FORMAT)
-    push = render("quota.claude_expiry", account=label, empty_at=display)
-    with state_file() as state:
-        at = _expiry_attempt_time()
-        attempts = state.setdefault("claude_expiry", {})
-        previous = attempts.get(label)
-        if previous is not None and reset_time(previous["weekly_reset"]) == reset:
-            last = reset_time(previous["attempted_at"])
-            if isinstance(last, note_file.KnownReset) and at < last.value + schedule.repeat:
-                return []
-        attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(), attempted_at=at.isoformat())
-        attempts[label] = attempt
-    delivery = tell_user(push)
-    # For expiry pushes, PushFailed means the sender confirmed that it did not post.
-    if isinstance(delivery, PushFailed):
+    zone = user_zone()
+    empty_at = forecast.empty_at.astimezone(zone)
+    local_now = now.astimezone(zone)
+    # Use the preceding date for future forecasts to keep the weekday and time.
+    reference = empty_at - timedelta(days=1) if empty_at.date() > local_now.date() else local_now
+    display = accounts.compact_account_time(empty_at, zone, reference)
+    push = render("quota.claude_expiry", account=label, roles=push_roles(roles), empty_at=display)
+    lock_path = STATE.with_name(f".{STATE.name}.claude-expiry-{label}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(lock_path, wait=False) as held:
+        if held is file_lock.LockResult.BUSY:
+            return []
         with state_file() as state:
-            attempts = state.get("claude_expiry", {})
-            if attempts.get(label) == attempt:
-                del attempts[label]
+            attempts = state.setdefault("claude_expiry", {})
+            previous = attempts.get(label)
+            if previous is not None:
+                previous_reset = reset_time(previous["weekly_reset"])
+                if (isinstance(previous_reset, note_file.KnownReset)
+                        and reset.value - previous_reset.value < MIN_NEW_WEEKLY_RESET_SHIFT):
+                    return []
+            attempt = ClaudeExpiryAttempt(weekly_reset=reset.value.isoformat(),
+                                          attempted_at=datetime.now(timezone.utc).isoformat())
+            attempts[label] = attempt
+        delivery = tell_user(push)
+        if isinstance(delivery, PushFailed):
+            with state_file() as state:
+                attempts = state.get("claude_expiry", {})
+                if attempts.get(label) == attempt:
+                    if previous is None:
+                        del attempts[label]
+                    else:
+                        attempts[label] = previous
     return [f"quota Claude expiry {label} -> user: {_push_outcome(delivery)}"]
 
 
@@ -3336,13 +3385,13 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
                     log.append(f"quota status {name}: {push.text}")
     if isinstance(back, SwitchBack):
         log.append(f"switch to claude undone: {back.describe()}")
-    schedule = _claude_expiry_schedule() if _claude_quota_sender() else NoClaudeExpirySchedule.CONFIGURED
+    expiry_threshold = _claude_expiry_threshold() if _claude_quota_sender() else NoClaudeExpiryThreshold.UNAVAILABLE
     with ThreadPoolExecutor() as pool:
         push_futures = [pool.submit(tell_user, push.rendered) for push in pushes]
         expiry_futures = []
-        if isinstance(schedule, ClaudeExpirySchedule) and not silence.active():
+        if isinstance(expiry_threshold, ClaudeExpiryThreshold) and not silence.active():
             readings = run_out.read_readings(run_out.READINGS_LOG)
-            expiry_futures = [pool.submit(_send_claude_expiry, note, readings.get(note.label, []), now, schedule)
+            expiry_futures = [pool.submit(_send_claude_expiry, note, readings.get(note.label, []), now, expiry_threshold)
                               for note in notes if note.tool == "claude"]
         push_deliveries = [future.result() for future in push_futures]
     if pushes:

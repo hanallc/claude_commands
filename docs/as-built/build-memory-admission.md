@@ -135,9 +135,18 @@ The queue requires consumed permission, confirmed holder exit, and an absent pen
 Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
 A claim directory or file read failure makes the provider evidence unavailable.
 The queue preserves the command status, ends the startup hold, and closes the assignment.
-A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
-The next claim for the scope takes the kept claim over and checks for leftovers.
-A pending start keeps the placement current.
+A Mac claim whose holder and submitting owner ended can free its assignment while the claim stays for cleanup.
+For a kept claim with a pending start, the queue requires fresh provider evidence for the exact claim.
+Both the holder and the submitting owner must end.
+The Mac probe must complete the process scan for the exact claim and find no work.
+The scan checks process commands, working directories, and open files in both checkout paths.
+It uses the legacy mirror and the checkout in the claim's saved folder record.
+If the claim has a saved machine ID, the probe must report the same ID.
+A claim scan with a diagnostic supplies no idle result for that claim.
+The probe reports a process from either checkout even if the other checkout scan fails.
+The probe keeps process results and clean idle results from the other claims.
+The assignment stays current if the machine ID check fails or the scan gives no clean result.
+The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
 A settled decline requires provider evidence at or after the report time.
 The status check uses cached provider evidence and starts no probe.
@@ -284,7 +293,8 @@ When a run ends, the gate prints `Gate placement blocked.` and the reason. An ol
 Across passes, a current Mac assignment blocks a grant that overlaps its scope.
 A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
-An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+The queue allows one step to take over a kept Mac claim for cleanup.
+A live cleanup holder or an observed Mac process keeps the claim busy.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
@@ -693,12 +703,50 @@ The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.
 The Builds page continues to use the saved alert.
 
-The Build limits section shows one facts line under each machine heading, in `<div class="build-limit-facts">` below the state.
-The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render and passes it to `limits_view.build_limits(..., facts=)`.
-`limits_view.facts_line()` writes each line into `MachineLimits.facts` with the `facts_*` words in `PAGE_WORDS`.
-Examples: natedev `load 52.7/32 · battery 100% charged · not in use`, Mac `link 3 ms · load 19.6/12 · battery 85% · in use`, AWS `no box running`.
-natedev has no link part. A machine without a battery has no battery part.
-On mains a battery is `not in use`, and a full one shows `battery 100% charged · not in use`. Without mains it shows `battery 54% · in use`.
+The Build limits card follows the pressure pill and precedes the Target availability and memory cards.
+The card starts closed.
+The Build limits table shows a lane box for each repository and target.
+The box shows the lane limit beside marks for runs, kept places, and waits.
+The `hana GPU tests` row shows the GPU test limit on natedev and AWS.
+The card omits Money today, Places, and Memory for builds.
+
+`BuildLimits.lane_settings` maps cells to existing settings in `build_admission.conf`.
+The editable cells are:
+
+- natedev repository limits with an existing `max_runs.natedev.<repo>` setting.
+- natedev and AWS Hana GPU tests with `gpu_test_slots`.
+- AWS repositories that use the shared `cloud_gate_slots` limit.
+
+Cells without a valid live setting have disabled controls.
+The box shows — when the feed cannot read the limit.
+The box shows 0 when the lane is off or the target has no rule for it.
+The shared AWS gate limit covers scaler assignments and direct cloud reservations.
+The configured default scaler route serves `claude_commands`.
+The feed also marks repositories with eligible scaler candidates, scaler assignments, or cloud reservations.
+Each shared cell shows its repository's run marks.
+A Save in one shared cell updates all shared cells.
+The AWS Hana row shows the CPU route limit.
+The AWS Hana GPU tests cell shows the total GPU route limit and its run marks.
+AWS also applies `hana_gpu_runs_per_region` to each region.
+The natedev Hana GPU tests cell shows the local GPU slot waits.
+The feed rebuilds the cell map when the configuration file stamp changes.
+The minus button stops at the minimum in the setting's bounds.
+Builds and Settings use the same browser function to send requests to `/console/tune`.
+Each Builds request includes the displayed limit and the requested value.
+The console checks the displayed limit under the settings journal lock before it writes the new value.
+If the limit changed, the console returns the current value and leaves it in place.
+The Save refreshes the open limit tooltip.
+The box and tooltip show the confirmed value until the feed reads a newer valid value.
+The feed reuses the Mac claim rules until the settings file changes.
+It refreshes the Mac claim counts on each Mac facts refresh.
+
+The feed reads `machine_facts.read_facts(machine_facts.state_path())` once per render.
+`limits_view.machine_facts_display()` supplies the link and load line and the saved battery reading.
+Each machine heading shows these facts in `.build-limit-facts` below its state.
+The heading shows the battery icon with its percentage.
+The heading dims the battery icon and percentage when the machine uses mains power.
+The battery tooltip shows the charge and whether the machine uses the battery.
+natedev has no link reading. A machine without a battery has no battery icon.
 A failed TCP connect shows `link unreachable`. A failed SSH command after a good connect shows `link 3 ms · load unreadable`.
 A UPS that `upsc` cannot read shows `battery unreadable`. A Mac without an `InternalBattery` line in `pmset`, or a machine with no UPS tool, shows no battery part.
 A running AWS gate box shows `box running · no link or load reading`, because its security group accepts no inbound connection.
@@ -714,7 +762,7 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 The feed uses `head_facts.priority_text()` for the page's `priority_text` line.
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `can run on`.
 `can run on` is one line that names the targets that can take the step now.
-A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
+A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
@@ -2579,8 +2627,16 @@ A hold row between steps keeps the Kill of its steps (List 1010).
 Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
 The row then has the same reference as its step rows, so Kill takes the same route.
 A live run between steps that holds no memory is not in the Running table and gets no Kill.
+A running Verify step on the Mac or Hana GPU uses the local Verify owner in `owner_run` (List 193).
+The server checks the owner's existing stop route before it offers Kill.
+Verify forwards TERM to the Mac offload or stops the assigned Hana GPU service.
+Kill saves the exact provider claim with the action.
+After the local run ends, Kill shows **Stop unconfirmed** until it confirms the GPU attempt ended or the Mac claim was released.
+For the exact GPU trial, Kill accepts its cleanup receipt or a ledger that records closure for all its bookings.
+Kill also accepts an exact closed GPU assignment when the provider has no claim or booking for the attempt.
+Kill sends the notice after it confirms the stop.
 The confirmation shows the row, process tree, progress, and recorded caller.
-The server identifies the caller from the reservation's session ID and the current staff record.
+The server identifies the caller from the recorded session ID and the current staff record.
 
 1. The feed publishes an opaque reference for each eligible Cargo reservation or Verify call.
 2. The console supplies a handle if the detached record has `completion_after_slice_cleanup` and the server verifies the stop route.
@@ -2660,7 +2716,8 @@ The row shows **Stopping** while the run record shows an accepted stop is pendin
 The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
-Gate, merge, remote, CI, service, and unowned rows show the unavailable tip on the Kill cell.
+The Kill cell shows the unavailable tip when the server has no verified stop route.
+CI rows need a GitHub job cancellation route.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
 ## Invariants
@@ -2948,7 +3005,6 @@ A closed connection frees its claim. An idle slot expires or ends with its verif
 Repeated release cannot recreate a slot. A standalone request has no reusable slot.
 Slots are not saved. Restart keeps active reservations and run order, but drops handoffs and waiting extras.
 
-Build limits takes the cap from the same render of the Builds page.
 The memory report shows the cap and room from the saved queue pass.
 It uses the saved queue and CI readings.
 The cap calculation subtracts the covered safety and returning swap reserves.
@@ -2972,7 +3028,10 @@ The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (
 The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
 The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
-A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
+The first running `Machine` cell shows the target icon.
+The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+The row tooltip uses `mac` and `mac-linux` in `Runs on`.
+Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
 A value under 10 shows one decimal; a larger value shows a whole percent.
 - A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
@@ -3035,7 +3094,7 @@ The machine colors apply to SVG symbols and to machine names outside the tooltip
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
-Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
+Every match in the map ignores case, so `AWS` uses the color for `aws`.
 The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
 The bar keeps the chart scale. The table moves right when there is room for more heading text.
 When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.
@@ -3073,6 +3132,13 @@ The taken total and cap include the CI service memory.
 Waiting rows use `#` in the first column for their queue place.
 Both sections use the same column widths.
 The table is always beside the chart, and each step uses one row at every pane width.
+The Running column headings stay below the Builds title when the chart and table fit across the pane and Running exceeds the available height.
+The Build limits card scrolls out of view before the Running header holds below the Builds title.
+The Running card clips the opaque band to its edges during cap changes.
+The band is one header row high. The header and band leave the view at the end of the Running rows.
+The scroll handler uses cached bounds. It adjusts the header offset during release.
+The Chrome proof checks coverage during a cap change and with scroll-state queries disabled.
+It also checks release before Waiting, scroll work outside the held range, and a short Running table.
 In a narrow pane the table narrows its column gaps.
 A pane still too narrow for the chart and the table scrolls the Running and Queued card sideways; the page itself does not scroll.
 The card never scrolls down, and its axis labels fit their 16 px row.
@@ -3199,6 +3265,16 @@ The admission service admits each running step on its own machine. No per-row pr
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
+The first waiting row on the Builds page shows its reason below its label.
+The caller and the Builds page describe a wait behind a step as “behind {step}, which waits for {reason}”.
+The text uses the same reason as the blocking row.
+A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
+The Builds page follows recorded blocker identities when a move changes the row order.
+Otherwise, the next admission pass publishes the order and place numbers.
+The move makes an admission pass due at once.
+The next pass updates the wait reasons.
+A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
+If the reply omits the reason for a blocker in place one, the caller uses “free memory”.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles
@@ -3507,10 +3583,10 @@ A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page shows a move at once and sends it behind the screen; moves go to the service in the order the person made them.
+The page shows a move at once.
+It sends moves to the service in the order the person made them.
 A drag can start while an earlier move is still sending.
 The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
-The service writes its view in the same loop that handles moves, so such a reading holds the move.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.

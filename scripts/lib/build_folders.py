@@ -45,7 +45,7 @@ from scripts.buildlog.repository import (
 from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
-from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR, LEGACY_GATE_STATE_DIR
+from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
 from scripts.lib.path_within import path_within
 
 if TYPE_CHECKING:
@@ -880,7 +880,7 @@ def _fixed_placement_scratch_paths() -> list[Path]:
         Path("/tmp/claude"), session_folder.former_root(),
         target_config.ssh_target_state_directory("mac") / "fetched", target_config.build_targets_state_root(),
         Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier"),
-        Path(DEFAULT_GATE_STATE_DIR), Path(LEGACY_GATE_STATE_DIR),
+        Path(DEFAULT_GATE_STATE_DIR),
     ]
     for name in ("SCRATCH_ROOT", "SCRATCH_COPIES_ROOT", "GATE_STATE_DIR"):
         if value := os.environ.get(name):

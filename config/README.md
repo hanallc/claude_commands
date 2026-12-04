@@ -102,6 +102,19 @@ the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
 
+`readers` in `config/live_settings.conf` lists the jobs to start for each config file.
+Each entry pairs a file stem with a reader name, as in `accounts:quota`.
+`/tune` starts each reader after it writes the value on natedev.
+Main synchronization, publish setup and promotion record the changed file stems before they move the live checkout.
+They start the readers after the checkout move and the restoration of waiting rows.
+On Linux, each reader runs in a transient systemd user service.
+On macOS, each reader runs in a detached process.
+The journal records pending readers by config stem, so a rebase preserves failed starts.
+Main synchronization retries those readers even when the checkout is current.
+The `aws-page` reader publishes the AWS page from saved readings and live settings.
+Each successful regional Spot reading saves the requested instance types, including types with no offers.
+The `builds-report` reader requests a refresh on the next Builds feed cycle.
+
 ## Checks
 
 `scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
@@ -1029,7 +1042,7 @@ With `enabled=off`, gate jobs and targeted tests without a placement assignment 
 `enabled=off` also refuses the pinned `hana-gpu` route and stops the hourly placement-score reads.
 `hana_gpu_repository` sets the repository that can use `--target hana-gpu`.
 The route accepts workspace tests and tests selected by package, target, or name.
-`cloud_gate.conf` sets `regions` to all 19 regions of `spot_candidate_regions`.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.
 The list must contain at least one region and must not repeat a region.
 The list can include other regions that the account policy permits.
