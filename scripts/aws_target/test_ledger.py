@@ -2927,9 +2927,9 @@ class LedgerTests(CostFixture):
             run.assert_not_called()
             (self.root / 'alerts.conf').unlink()
 
-            self.configure_gate('enabled=off')
+            self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=off')
             self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
-            self.configure_gate('enabled=on')
+            self.configure_targets('enabled.claude-aws=on')
 
             key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', self.start + 1, off_seen=False))
             self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
