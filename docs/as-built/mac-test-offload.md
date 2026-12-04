@@ -1187,3 +1187,29 @@ The claim and mirror lease still make the final decision under their locks.
 Read access alone does not make a mirror busy.
 A working directory, a mapped file, or a file open for writing still makes it busy.
 Unavailable scans and unreadable lease groups keep their protection.
+
+### Mac restart proof
+
+Run this command from a showrunner session on natedev.
+Use local checkouts and choose tests that will still run when you restart the Mac.
+
+```bash
+~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
+  --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
+  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
+```
+
+Start with both machines answering and with no kept claim or machine alarm.
+Restart the Mac once when the command prints `restart the Mac now`.
+Unlock FileVault if startup requires it.
+
+The proof matches the native queue row by its unique Verify command.
+Before the prompt, the proof checks the saved claim for the exact native attempt.
+The claim and queue authorization show that the attempt can start.
+Direct evidence of native process launch is unavailable.
+
+`PASS` requires a new boot from the same Mac and settlement of the original guest attempt.
+Each original command must report a lost run or pass after the proof sees its replacement attempt on the new boot.
+Both machines must pass a fresh test. No kept claim or machine alarm can remain, including an unsent outage notice.
+A failure names the check and includes its last evidence.
