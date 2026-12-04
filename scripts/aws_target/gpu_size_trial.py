@@ -919,8 +919,7 @@ def keep_run_inputs(folder: Path, manifest: dict[str, object]) -> bool:
             return online['upload_started'] is False and online.get('uploaded') is not True
         if 'bucket' not in online:
             return True
-    if (isinstance(mode, HanaGpuRequest) and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
-            and not isinstance(mode.region, Pinned)):
+    if isinstance(mode, HanaGpuRequest) and not isinstance(mode.region, Pinned):
         region = online.get('region')
         if 'ranked_offers' not in online or not isinstance(region, str):
             return True
@@ -3757,8 +3756,9 @@ class GpuTrialWorker:
         return GpuInputAvailable(s3_expiration(metadata).timestamp(), metadata)
 
     def archive_retention_days(self, archive: StoredHanaArchive, stop_at: int) -> Decimal:
-        metadata = self.gates.api.call('head-object', '--bucket', archive.archive_bucket,
-                                       '--key', archive.archive_s3_key, service='s3api')
+        api = self.gates.regional_api(archive.archive_region)
+        metadata = api.call('head-object', '--bucket', archive.archive_bucket,
+                            '--key', archive.archive_s3_key, service='s3api')
         expiration = s3_expiration(metadata)
         created = datetime.fromisoformat(ledger.text(metadata, 'LastModified'))
         if created.tzinfo is None or expiration <= created:
@@ -4588,10 +4588,12 @@ class GpuTrialWorker:
             allowed_types = string_list(deployment.get(key, []))
             if isinstance(mode.step, ArchiveRunStep):
                 archive = mode.step.archive
-                if archive.archive_bucket != deployment['bucket']:
-                    raise ValueError('The Hana archive must be in the current gate bucket')
-                if archive.archive_region != self.gates.api.region:
-                    raise HanaArchiveRegionMismatch(self.gates.api.region, archive.archive_region)
+                if archive.archive_bucket == deployment['bucket']:
+                    if archive.archive_region != self.gates.api.region:
+                        raise HanaArchiveRegionMismatch(self.gates.api.region, archive.archive_region)
+                elif (archive.archive_bucket != gpu_bucket_prefix(ledger.text(deployment, 'deployment_id')) + archive.archive_region
+                      or not is_gpu_bucket_region(archive.archive_region)):
+                    raise ValueError('The Hana archive must be in a bucket for the current gate deployment')
                 if not any(row['region'] == archive.archive_region for row in ledger.rows(deployment, 'regions')):
                     raise ValueError('The Hana archive bucket region has no GPU gate deployment')
         path = folder / 'online.json'
@@ -4714,8 +4716,7 @@ class GpuTrialWorker:
                     save_hana_capacity_round(folder, online, 'no eligible offer')
                     save_online_trial(path, online)
                     continue
-                if (refused_offers and candidate.region != refused_offers[-1].region
-                        and mode.quota_class is ledger.SpotQuotaClass.G_AND_VT):
+                if refused_offers and candidate.region != refused_offers[-1].region:
                     online['input_bucket_pending'] = True
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
                 if refused_offers or round_number > 1:
@@ -4761,13 +4762,15 @@ class GpuTrialWorker:
         if 'bucket' in online and 'bucket_region' in online:
             home = gpu_result_bucket(online)
         saved = gpu_input_bucket(online) if 'bucket' in online and 'bucket_region' in online else home
-        gpu = isinstance(mode, GpuSizeComparison) or mode.quota_class is ledger.SpotQuotaClass.G_AND_VT
         if online.get('uploaded'):
             _ = online.setdefault('bucket', home.name)
         if isinstance(mode, GpuSizeComparison) and 'bucket' not in online and not online.get('uploaded'):
             _ = online.setdefault('upload_started', False)
-        if gpu and ('bucket' not in online or online.get('input_bucket_pending') or saved != home):
+        if 'bucket' not in online or online.get('input_bucket_pending') or saved != home:
             target = region if saved == home or online.get('input_bucket_pending') else saved.region
+            if saved == home and online.get('uploaded') and (folder / 'inputs-removed.json').is_file():
+                # Reuse the home upload if an older worker removed the local inputs.
+                target = home.region
             bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), target)
             if bucket != saved:
                 for name in ('uploaded', 'shared_inputs_valid_through', 'confirmed_inputs', 'input_refresh_pending'):
@@ -4805,9 +4808,6 @@ class GpuTrialWorker:
             launch_region = ledger.text(regional, 'region')
             if launch_region != archive_region:
                 raise HanaArchiveRegionMismatch(archive_region, launch_region)
-            saved_region = str(online.get('bucket_region', archive_region))
-            if saved_region != archive_region:
-                raise HanaArchiveRegionMismatch(saved_region, launch_region)
         regional_subnets = ledger.rows(regional, 'subnets')
         region = ledger.text(regional, 'region')
         trial_id = ledger.text(online, 'trial')
