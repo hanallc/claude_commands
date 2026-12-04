@@ -13,10 +13,11 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from typing import override
+from types import SimpleNamespace
+from typing import cast, override
 
 from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
@@ -24,8 +25,12 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
 from scripts.agents import remote
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
+
+
+NOTICE_SESSION = fixture_runtime_id("main-sync-notice")
+NOTICE_ADDRESS = f"session:{NOTICE_SESSION}"
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -438,6 +443,43 @@ class MainSyncTests(unittest.TestCase):
         self.assertEqual(main_sync.sync(self.checkout).state, "fetch-failed")
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), before)
 
+    def test_a_blocked_run_delivers_the_notice_to_the_staff_session(self) -> None:
+        from scripts.message import failed_lookup, repeat_guard, send, test_send
+        from scripts.message.repeat_guard_test_support import guard_worker_in_process
+
+        _ = self.commit("b")
+        _ = (self.checkout / "a").write_text("local edit")
+        recipient = fixture_member("showrunner", name="linus", runtime_id=NOTICE_SESSION)
+        address = f"session:{recipient.current_session}"
+        sender = test_send.SendTests()
+        self.addCleanup(sender.doCleanups)
+        sender.setUp()
+        sender.session(str(recipient.current_session), recipient.name)
+        sender.staff_rows[str(recipient.current_session)] = recipient
+        run_git = cast(Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]],
+                       subprocess.run)
+        results: list[send.Result] = []
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+            if command[0] == "git":
+                return run_git(command, **options)
+            self.assertEqual(command[:2], [sys.executable, str(session_send.SEND_SCRIPT)])
+            result = send.send(test_send.local_options(command[2:]))
+            results.append(result)
+            return subprocess.CompletedProcess(command, send.EXIT[result.outcome], b"", result.detail.encode())
+
+        commands = SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+        with (unittest.mock.patch.object(main_sync, "subprocess", commands),
+              unittest.mock.patch.object(repeat_guard, "isolated", guard_worker_in_process),
+              unittest.mock.patch.object(failed_lookup, "send_notice") as notify_failure):
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", address]), 1)
+        notify_failure.assert_not_called()
+        self.assertEqual([result.outcome for result in results], ["sent"], results)
+        notice, = sender.relayed
+        self.assertEqual(notice.to, f"uds:{sender.root / (str(recipient.current_session) + '.sock')}")
+        self.assertEqual(notice.sender, "main-sync")
+        self.assertIn(f"{self.checkout} has local changes that block the update (a)", notice.text)
+
     def test_a_good_run_between_blocked_runs_writes_only_the_log(self) -> None:
         sent: list[str] = []
 
@@ -447,15 +489,15 @@ class MainSyncTests(unittest.TestCase):
         with unittest.mock.patch.object(main_sync, "notify", notify):
             _ = self.commit("b")
             _ = (self.checkout / "a").write_text("local edit")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
             self.assertEqual(sent, ["dirty", "dirty"])
             _ = git(self.checkout, "checkout", "-q", "a")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 0)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 0)
             self.assertEqual(list((self.root / "state").iterdir()), [self.root / "state" / main_sync.SYNC_LOG])
             _ = self.commit("c")
             _ = (self.checkout / "b").write_text("edit again")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
         self.assertEqual(sent, ["dirty", "dirty", "dirty"])
         self.assertEqual(list((self.root / "state").iterdir()), [self.root / "state" / main_sync.SYNC_LOG])
         log = (self.root / "state" / main_sync.SYNC_LOG).read_text().splitlines()
@@ -467,9 +509,9 @@ class MainSyncTests(unittest.TestCase):
               unittest.mock.patch.object(subprocess, "run") as send):
             for minutes in (17, 23):
                 _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
-                self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+                self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
                 send.assert_called_with(
-                    [sys.executable, str(session_send.SEND_SCRIPT), "--to", "natedev", "--from", "main-sync",
+                    [sys.executable, str(session_send.SEND_SCRIPT), "--to", NOTICE_ADDRESS, "--from", "main-sync",
                      "--text", "main sync on fixture-host: local edit. Commands there stay old until this is "
                      + "cleared; the job retries every 15 minutes.", "--key", "main-sync-fixture-host-dirty",
                      "--repeat-minutes", str(minutes)], check=False, capture_output=True)
