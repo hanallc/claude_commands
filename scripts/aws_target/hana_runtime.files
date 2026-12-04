@@ -109,6 +109,7 @@ scripts/lib/cargo_target_config.py
 scripts/lib/checkout_move_lock.py
 scripts/lib/claude_flags.py
 scripts/lib/code_version.py
+scripts/lib/codex_models_cache.py
 scripts/lib/command_locks.py
 scripts/lib/conf.py
 scripts/lib/conf_fixture.py
@@ -161,6 +162,7 @@ scripts/lib/script_envelope.py
 scripts/lib/script_prompts.py
 scripts/lib/session_call.py
 scripts/lib/session_folder.py
+scripts/lib/session_footer.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py
 scripts/lib/sizes.py

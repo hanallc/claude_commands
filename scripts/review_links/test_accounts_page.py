@@ -35,7 +35,7 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records
 from scripts.production import staff
@@ -2611,7 +2611,7 @@ window.fetch=(url,options)=>{
         self.assertIn(b'data-context-value="283800"', failed)
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
-    def test_accounts_refresh_uses_the_context_snapshot_for_session_model_aliases(self) -> None:
+    def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
         home = self.review_root.parent / "home"
         (home / ".claude").mkdir(parents=True)
         _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
@@ -2623,7 +2623,7 @@ window.fetch=(url,options)=>{
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[accounts.ObservedSessionModel | accounts.SessionModelUnknown] = []
+        observed: list[str] = []
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -2635,7 +2635,8 @@ window.fetch=(url,options)=>{
                     include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
             self.assertIsInstance(groups, dict)
             self.assertTrue(include_workers and include_models and include_session_starts)
-            observed.append(model_reader.claude(home, "fixture-session"))
+            del model_reader
+            observed.append(models_registry.registry_text(registry))
             return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
 
         with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
@@ -2644,13 +2645,10 @@ window.fetch=(url,options)=>{
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
               patch.object(accounts, "_start_session_counts_fetch", return_value=False),
               patch.object(accounts, "_observed_role_sessions", side_effect=observe),
-              patch.object(accounts, "latest_transcript", return_value=home / "turn.jsonl"),
-              patch.object(accounts.SessionModelReader, "_turn", return_value=accounts.SessionModelOptions("opus", "high")),
-              patch.object(accounts.SessionModelReader, "_claude_aliases", return_value={"opus": "claude-opus-5-5"}),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [accounts.ObservedSessionModel("claude-opus-5-5", "high")])
+        self.assertEqual(observed, [first])
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:

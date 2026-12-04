@@ -119,7 +119,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
         if row.kind == "producer":
-            settings = models_registry.launch_settings("producers", row.name, configuration=configuration)
+            settings = models_registry.producer_launch_settings(configuration=configuration)
         elif row.kind == "worker":
             if not isinstance(row.role, staff.KnownWorkerRole):
                 raise LaunchConfigurationRefused("the worker role is missing")
@@ -168,11 +168,11 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
 def producer_launch(name: str, *,
                     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                     models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
-    """Read the named profile before producer admission."""
+    """Read the producer profile before the admission of the named producer."""
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        settings = models_registry.launch_settings("producers", name, configuration=configuration)
+        settings = models_registry.producer_launch_settings(configuration=configuration)
         return _launch_settings(settings, role_map.read_role_map(), "producers")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
