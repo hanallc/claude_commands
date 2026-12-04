@@ -2294,7 +2294,8 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
-  const awsRegion = displayedAws?.region ?? row.aws_region;
+  // A priced reading keeps its own region, so the region and the Spot price always match.
+  const awsRegion = displayedAws?.spotPrice ? displayedAws.region : displayedAws?.region ?? row.aws_region;
   const regionFields = awsRegion ? [field('AWS region', awsRegion)] : [];
   const spotPrice = displayedAws?.spotPrice;
   const spotPriceFields = spotPrice ? [field('Spot price', `$${spotPrice.usd_per_hour} / hr`)] : [];
