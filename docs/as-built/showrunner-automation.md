@@ -841,6 +841,7 @@ The command refuses a `--source` that ends with a clock time.
 Morty can use every command.
 A unit or showrunner can update the latest status, next step and ETA of its own item.
 The owner update marks the item unread and sends no message to the producer.
+A field update on a Question leaves the unread mark.
 Other producers can add items assigned to themselves.
 The command uses the caller's staff name as the source for those items.
 On add, producers can use `--related-to` for any existing List item.
