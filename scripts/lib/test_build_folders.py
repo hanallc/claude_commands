@@ -1047,6 +1047,11 @@ class FolderFormTests(unittest.TestCase):
 
                 self.assertEqual((outer / fixed.relative_to(former) / "proof").read_text(), "fixed output")
 
+        _ = write_config_fixture(self.config, "roots.build.natedev=/build\n")
+        with self.subTest(path="configured fixed folder"), folders.mark_test_run_folder(self.root):
+            rules = folders.FixedFolderRemovalRules.read()
+            self.assertTrue(rules.configured(Path("/build").resolve() / "example/mac"))
+
     def test_mac_uses_the_common_build_root(self) -> None:
         with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
             path = folders.output_path("hana", "demo", "mac")
@@ -3064,7 +3069,8 @@ assert not loaded, loaded
     def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
         template = self.root / "template"
         _ = write_config_fixture(template / "build_folders.conf")
-        live = Path(conf.read(template / "build_folders.conf").text("roots.build")).expanduser()
+        settings = conf.read(template / "build_folders.conf")
+        live = Path(settings.text("roots.build")).expanduser()
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
         with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
@@ -3077,6 +3083,19 @@ assert not loaded, loaded
                     self.assertEqual(folders.build_root(form=form), run / "build")
                 with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
                     self.assertEqual(folders.build_root(form=form), outside / "build")
+
+            checkout = self.root / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            target = checkout / "target"
+            direct_run = target / folders.TEST_RUNS_NAME / "r1"
+            gate_root = settings.value("roots." + "gate", Path, host_override=conf.HostOverride.IGNORED)
+            gate_run = gate_root.resolve() / self.root.parent.name
+            fixed = folders.FixedRepositoryBuildFolders("mac")
+            for marked_run in (direct_run, gate_run):
+                with (self.subTest(run=marked_run),
+                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}),
+                      folders.mark_test_run_folder(marked_run)):
+                    self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
 
     def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
         # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
@@ -3110,12 +3129,22 @@ assert not loaded, loaded
                 self.assertEqual(folders.build_root(), outside_run / "build")
             with self.subTest(run="outside", action="private allocation"):
                 parent = folders.ExplicitBuildParent(folders.build_root())
+                parent.path.mkdir()
                 with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", parent)) as path:
                     self.assertEqual(path.parent, outside_run / "build")
             with (self.subTest(run="outside", action="live allocation"),
                   self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
                   folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
                 pass
+        sibling = folders.ExplicitBuildParent(live / "example/sibling")
+        sibling.path.mkdir(parents=True)
+        with mock.patch.dict(os.environ, repository_pin):
+            for marked_run in (run, outside_run):
+                with (self.subTest(run=marked_run, action="live allocation with private config"),
+                      folders.mark_test_run_folder(marked_run),
+                      self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                      folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", sibling))):
+                    pass
         home = self.root / "guest-home"
         home.mkdir()
         guest_config = self.root / "guest-config"
@@ -3139,6 +3168,8 @@ assert not loaded, loaded
         temporary = run / "tmp" / "builds"
         temporary.mkdir(parents=True)
         def check() -> None:
+            with folders.build_folder_creation(run / "review-changes") as claims:
+                self.assertTrue(claims, "The review-changes folder needs shared claims.")
             with folders.temporary_build_folder(
                     folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(temporary))) as path:
                 self.assertTrue(path.is_dir())

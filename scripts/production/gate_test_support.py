@@ -420,8 +420,14 @@ class MergeGateFixture(unittest.TestCase):
         return config_environment(directory)
 
     @classmethod
-    def fixture_runs_parent(cls, _configuration: Path) -> Path:
-        return gate.gate_suite_parent(SCRIPT.parents[2], gate.CHECKOUT_TEST_RUNS)
+    def fixture_runs_parent(cls, configuration: Path) -> Path:
+        run = build_folders.active_test_run_folder()
+        fixture = os.environ.get("GATE_FIXTURE_TMP")
+        if run is not None and fixture and run.is_relative_to(Path(fixture).resolve()):
+            configuration = run
+        parent = configuration.resolve() / "gate-test-runs"
+        parent.mkdir(mode=0o700, exist_ok=True)
+        return parent
 
     @classmethod
     @override

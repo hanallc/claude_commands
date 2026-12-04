@@ -892,6 +892,8 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
         raise InvalidFixedBuildRoot(f"{root}: the fixed build root must be absolute")
     try:
         canonical = root.resolve()
+        run = active_test_run_folder() if "CONF_DIR" in os.environ else None
+        private_root = run is not None and root == run / "build" and root == canonical
         cwd = os.getcwd()
         cargo_home = os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo")
         for key, output in cargo_target_config.cargo_folder_settings([], cwd, os.environ).items():
@@ -900,13 +902,15 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                           if key == "build-dir" else (output.base / output.value).resolve())
             except cargo_target_config.NoCargoManifest:
                 continue
-            if _fixed_path_is_within(canonical, target):
+            if (_fixed_path_is_within(canonical, target)
+                    and not (private_root and _fixed_path_is_within(canonical.parent, target))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({target})")
         for ancestor in (canonical, *canonical.parents):
-            if (_fixed_path_is_within(ancestor, ancestor.parent / "target")
-                    or _entry_exists(ancestor / ".rustc_info.json")):
+            check_ancestor = not private_root or ancestor == canonical
+            if check_ancestor and (_fixed_path_is_within(ancestor, ancestor.parent / "target")
+                                   or _entry_exists(ancestor / ".rustc_info.json")):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({ancestor})")
-            if (_entry_exists(ancestor / ".git")
+            if (check_ancestor and _entry_exists(ancestor / ".git")
                     and not (allow_managed_checkout and ancestor == canonical
                              and _fixed_checkout_can_use_allocator(canonical))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Git checkout ({ancestor})")
@@ -923,7 +927,8 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                     value.replace("${TMPDIR}", str(inherited_temporary_parent())))))
         for location in (*_fixed_placement_scratch_paths(), *configured_roots):
             scratch = location.expanduser().resolve()
-            if _fixed_path_is_within(canonical, scratch):
+            if (_fixed_path_is_within(canonical, scratch)
+                    and not (private_root and _fixed_path_is_within(canonical.parent, scratch))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a scratch root ({scratch})")
         for location in configured_roots:
             scratch = location.expanduser().resolve()
@@ -944,22 +949,12 @@ def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
     return Path(settings.text("roots.build")).expanduser()
 
 
-def _build_root_for_run(configured_root: Path, *paths: Path) -> Path:
-    """Redirect reads of the live root and refuse paths outside private test folders."""
-    if "CONF_DIR" not in os.environ or (run := active_test_run_folder()) is None:
-        return configured_root
-    live = _live_build_root()
-    if configured_root.resolve() != live:
-        return configured_root
-    if paths:
-        private = _private_test_folders(live)
-        for path in paths:
-            resolved = path.resolve()
-            if ((Path(os.path.abspath(path)).is_relative_to(live) or resolved.is_relative_to(live))
-                    and not any(resolved.is_relative_to(folder) for folder in private)):
-                raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
-                                          + "Give the fixture a private build root.")
-    return run / "build"
+def _build_root_for_run(configured_root: Path) -> Path:
+    """Redirect reads of the live root to the private test run."""
+    if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
+            and configured_root.resolve() == _live_build_root()):
+        return run / "build"
+    return configured_root
 
 
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -1003,9 +998,17 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
 
 
 def _root_for_paths(*paths: Path) -> Path:
-    """Check the paths against the live root before returning the root for this run."""
-    configured_root = _configured_build_root(UseConfiguredValue.CURRENT)
-    return _build_root_for_run(configured_root, *paths).resolve()
+    """Check the paths against the live root and return the configured root for claims."""
+    if "CONF_DIR" in os.environ and active_test_run_folder() is not None:
+        live = _live_build_root()
+        private = _private_test_folders(live)
+        for path in paths:
+            resolved = path.resolve()
+            if ((Path(os.path.abspath(path)).is_relative_to(live) or resolved.is_relative_to(live))
+                    and not any(resolved.is_relative_to(folder) for folder in private)):
+                raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
+                                          + "Give the fixture a private build root.")
+    return _configured_build_root(UseConfiguredValue.CURRENT).resolve()
 
 
 def repo_word(repository: Path) -> str:
@@ -2031,7 +2034,7 @@ class FixedFolderRemovalRules:
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
         # The scan only identifies the root; the fixture root check runs where a path is claimed or removed.
-        build = _build_root_path(build_root())
+        build = _build_root_path(_configured_build_root(UseConfiguredValue.CURRENT))
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:
