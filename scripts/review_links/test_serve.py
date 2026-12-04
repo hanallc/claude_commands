@@ -17773,7 +17773,7 @@ addEventListener('DOMContentLoaded', async () => {
                 for _attempt in range(2):
                     status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
-            arguments = ["batch", "--target", "claude2", "--user-command", "--", str(row.id)]
+            arguments = ["batch", "--target", "claude2", "--user-command", "--why", "retry account move", "--", str(row.id)]
             self.assertEqual(detach.call_args_list, [call(arguments, "move", initiator=moves.MoveInitiator.CONSOLE)] * 2)
             up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude2",
                                      start_state=ClaudeStartState.ALREADY_RUNNING)
