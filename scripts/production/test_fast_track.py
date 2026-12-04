@@ -1186,12 +1186,14 @@ owner.verify=verify
         _ = self.git("merge", "--ff-only", "production", cwd=self.promote)
         self.change_module()
 
-        result = self.fast_track()
+        result = self.command("--unit", "alpha", "--production", self.production_name,
+                              "--why", "List item 391: repair the sample", "scripts/sample/item.py")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         row, = self.records()
         self.assertEqual((row["unit"], row["commit"], row["review"]), ("alpha", tip, "pending"))
+        self.assertIn("Change-Review-Item: L391", self.git("show", "-s", "--format=%B", tip, cwd=self.origin).splitlines())
         tests = self.observations("test")
         self.assertEqual({row["module"] for row in tests}, {"test_item", "test_item_extra"})
         for observed in tests:

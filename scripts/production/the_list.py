@@ -5179,9 +5179,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            closed_unlink = (item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
-                             and event.action == "Unlinked reviews")
-            preserve_unread = tags_only or type_only or closed_unlink or keep_reply_update and not stays_unread
+            closed_link_change = item.state is ItemState.CLOSED and isinstance(event, ReviewLinksChanged)
+            preserve_unread = tags_only or type_only or closed_link_change or keep_reply_update and not stays_unread
             unread_since = (item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
@@ -6951,6 +6950,22 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
                        review_keys=chosen).item
 
 
+def link_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """Attach a published change to the work item and keep its state."""
+    keys = (key,)
+    _validate_review_keys(keys)
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *keys))))
+
+    with record_store.list_destination_lock():
+        identity = f"L{destination.number}"
+        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
+               for row in _scan_change_links(keys)):
+            raise ListError(f"{identity}: another List item already holds {key}")
+        _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
+
+
 def change_item_records() -> dict[str, ScannedListRow]:
     """Read each List number once and reject duplicate numbers."""
     result: dict[str, ScannedListRow] = {}
@@ -6960,6 +6975,45 @@ def change_item_records() -> dict[str, ScannedListRow]:
             raise ListError(f"{identity}: this List number exists in two List folders.")
         result[identity] = row
     return result
+
+
+def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
+    item = row.item
+    path = change_backfill_item_path(row.keeper, item.id)
+    if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
+        route = ReportRoute(row.keeper, item.producer, item.unit)
+        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route)
+        initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
+                          log=tuple(replace(entry, time=item.opened) for entry in initial.log))
+        if path.read_bytes() == change_backfill_item_text(initial).encode():
+            return path
+    raise ListError(f"{item.id}: the separate item has work or saved activity. Keep it on the List.")
+
+
+def prepare_published_change_move(key: str, separate_id: str, work_id: str, *,
+                                  review_items: Collection[str]) -> dict[Path, bytes | None]:
+    """Prepare List changes while the caller holds the List folder locks."""
+    _validate_review_keys((key,))
+    rows = change_item_records()
+    if (work := rows.get(work_id)) is None:
+        raise ListError(f"{work_id}: the work item is unavailable")
+    holders = {identity for identity, row in rows.items() if key in row.item.reviews}
+    if holders - {separate_id, work_id}:
+        raise ListError(f"{key}: an unexpected List item holds this link")
+    separate = rows.get(separate_id)
+    if separate is None:
+        if work_id in holders:
+            return {}
+        raise ListError(f"{separate_id}: the separate item is unavailable")
+    separate_path = _require_separate_change_item(separate, key)
+    if separate_id in review_items or separate.item.number in change_backfill_referenced_numbers(rows.values()):
+        raise ListError(f"{separate_id}: another record refers to the separate item")
+    updates: dict[Path, bytes | None] = {}
+    if work_id not in holders:
+        updates[change_backfill_item_path(work.keeper, work_id)] = change_backfill_reverse_text(
+            work, (key,), "change review move", restore=False)
+    updates[separate_path] = None
+    return updates
 
 
 def change_item_links() -> dict[str, tuple[str, ...]]:
