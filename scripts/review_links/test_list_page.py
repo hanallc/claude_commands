@@ -11777,6 +11777,21 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 _ = list_page.submit(root, urlencode({**shown, "words": "Please check both layouts."}), status)
             self.assertEqual(the_list.load(MORTY.id, question.id), current)
 
+        with self.subTest(change="title with one shown reply"):
+            key = "submission/question/title-after-answer"
+            reply = replace(exchange, source_key=key)
+            with the_list.lock_exchange_source(key) as source:
+                row = the_list.file_exchanges(source, (reply,), reply.question, linked=the_list.NextNumber.AVAILABLE,
+                                              owner=OWNER.id, members=staff.snapshot())
+            question = the_list.load(row.keeper, f"L{row.number}")
+            self.assertEqual(len(the_list.unread_answer_ids(question)), 1)
+            shown = self.rendered_list_read(question, status)
+            current = the_list.update(row.keeper, question.id, {"title": "Check the narrow layout"}, source="nate")
+            with self.assertRaises(the_list.ListError) as refusal:
+                _ = list_page.submit(root, urlencode(shown), status)
+            self.assertEqual(str(refusal.exception), the_list.QUESTION_CHANGED_REFUSAL)
+            self.assertEqual(the_list.load(row.keeper, question.id), current)
+
         with self.subTest(change="another tab reads the first reply"):
             key = "submission/question/read-in-another-tab"
             first = replace(exchange, source_key=key)

@@ -9299,14 +9299,13 @@ NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again.
 QUESTION_CHANGED_REFUSAL = "The question changed. Read it, then press Mark read again."
 
 
-def _question_read_after_update(item: ListItem, seen: UnreadUpdate | NoUnreadUpdate, *,
-                                reply_unread: bool) -> MarkedReadKeepingUpdates:
+def _question_read_after_update(item: ListItem, seen: UnreadUpdate | NoUnreadUpdate) -> MarkedReadKeepingUpdates:
     """Keep the asks and parks that followed the signed Question update."""
     first_unseen = min((position for position, update in _question_ask_or_park_updates(item) if update == seen),
                        default=len(item.log))
     if first_unseen < len(item.log):
         return MarkedReadKeepingUpdates(first_unseen)
-    raise ListError(NEW_ANSWER_REFUSAL if reply_unread else QUESTION_CHANGED_REFUSAL)
+    raise ListError(QUESTION_CHANGED_REFUSAL)
 
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
@@ -9356,7 +9355,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if later:
                 raise ListError(NEW_ANSWER_REFUSAL)
             if changed and update is not ReadCurrentUpdate.CURRENT:
-                read_event = _question_read_after_update(item, update, reply_unread=shown)
+                read_event = _question_read_after_update(item, update)
             if not question_can_mark_read(item, frozenset(), shown_linked_answer=shown):
                 raise ListError(QUESTION_CHANGED_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
