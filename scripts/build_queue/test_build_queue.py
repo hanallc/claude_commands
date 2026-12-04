@@ -14,6 +14,7 @@ from scripts.build_queue import admission_service, build_queue, head_facts, pers
 from scripts.buildlog import record as buildlog_record
 from scripts.production import staff
 from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash
+from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
 
@@ -311,12 +312,19 @@ class QueueTests(unittest.TestCase):
 
     def test_named_bump_refuses_a_gpu_floor_wait_before_a_later_match(self) -> None:
         floor, _ = self.publish_gpu_floor_wait()
+        _ = conf.path("machines").write_text(
+            """aliases=worker-mac build-host
+worker-mac.platform=darwin
+worker-mac.hosts=worker-mac
+build-host.platform=linux
+build-host.hosts=build-host
+""", encoding="utf-8")
         labels = {floor.identity.session_id: unit_labels.UnitLabels("shared-worker")}
         with mock.patch.object(unit_labels, "unit_labels_for", return_value=labels):
             for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
                 with self.subTest(selector=selector):
                     self.assertEqual(self.bump_output(selector), (3,
-                        "build queue: the step waits for the natedev safety floor and has no place to bump\n", ""))
+                        "build queue: the step waits for the build-host safety floor and has no place to bump\n", ""))
         self.assertEqual(self.bumps(), [])
 
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:

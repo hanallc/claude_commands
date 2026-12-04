@@ -21,6 +21,7 @@ from scripts.aws_target.hana_placement import (
     HanaClaimReleaseRefused, generation_text,
 )
 from scripts.build_queue import execution_identity
+from scripts.lib import cancellation
 if TYPE_CHECKING:
     from collections.abc import Callable
     from scripts.aws_target import gpu_size_trial
@@ -164,13 +165,15 @@ def claim_assigned(assignment: placement.PlacementAssignment, holder: placement.
     paths = claim_state.state_paths(destination.target)
     with claim_state.locked(paths.lock):
         held = claim_state.read_claims(paths)
-        for old in held:
-            previous = old.record
-            if (old.scope != destination.scope or previous['claim_id'] != execution
-                    or previous['episode'] != assignment.episode or previous['attempt'] != assignment.attempt
-                    or previous['pid'] != holder.pid or previous['proc_start'] != holder.start_time
-                    or previous['submitting_session'] != claim_state.session_id(assignment.session)):
-                return HanaClaimRefused(box.HANA_CLAIM_BUSY)
+        with cancellation.deferred_stops():
+            for old in held:
+                cancellation.check()
+                previous = old.record
+                if (old.scope != destination.scope or previous['claim_id'] != execution
+                        or previous['episode'] != assignment.episode or previous['attempt'] != assignment.attempt
+                        or previous['pid'] != holder.pid or previous['proc_start'] != holder.start_time
+                        or previous['submitting_session'] != claim_state.session_id(assignment.session)):
+                    return HanaClaimRefused(box.HANA_CLAIM_BUSY)
         if execution_command_settled(controller.directory, execution):
             return HanaClaimRefused('The Hana attempt already has a settled command path')
         if held:
@@ -765,14 +768,16 @@ def gpu_claim_is_held(assignment: placement.PlacementAssignment, holder: placeme
                 claim_state.session_id(assignment.session), destination.host, destination.slot, scope.name, scope.key)
     try:
         path = mac_test.claim_path(claim_state.state_paths(destination.target), scope)
-        for claim_path in (path, path.with_name(f'{path.stem}.{reference.claim_id}.json')):
-            record = claim_state.read_run(claim_path)
-            if (not isinstance(record, claim_state.NoRun) and 'remote_host' in record
-                    and not record.get('cleanup_pending')
-                    and (record['claim_id'], record['episode'], record['attempt'], record['pid'], record['proc_start'],
-                         record['submitting_session'], record['remote_host'], record.get('slot'),
-                         record.get('repo_name'), record.get('repo_key', '')) == identity):
-                return True
+        with cancellation.deferred_stops():
+            for claim_path in (path, path.with_name(f'{path.stem}.{reference.claim_id}.json')):
+                cancellation.check()
+                record = claim_state.read_run(claim_path)
+                if (not isinstance(record, claim_state.NoRun) and 'remote_host' in record
+                        and not record.get('cleanup_pending')
+                        and (record['claim_id'], record['episode'], record['attempt'], record['pid'], record['proc_start'],
+                             record['submitting_session'], record['remote_host'], record.get('slot'),
+                             record.get('repo_name'), record.get('repo_key', '')) == identity):
+                    return True
     except (OSError, ValueError):
         return False
     return False
@@ -811,9 +816,10 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     cleanup: list[placement.RetainedCleanupClaim] = []
     claim_regions: list[tuple[str, Pinned]] = []
     reconcile_trials: set[str] = set()
-    with claim_state.locked(paths.lock):
+    with claim_state.locked(paths.lock), cancellation.deferred_stops():
         claims = gpu_size_trial.live_gpu_claims(paths)
         for held in claims:
+            cancellation.check()
             record = held.record
             cleanup_pending = record.get('cleanup_pending')
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
@@ -880,7 +886,7 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     import signal
     from scripts.build_queue.placement import CargoFolder
     from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
-    from scripts.lib import build_folders, cancellation, cargo_target_config
+    from scripts.lib import build_folders, cargo_target_config
     from scripts.production.gate import BuildHoldWait
     from scripts.production.gate_modules import GateRefused
 
@@ -1033,13 +1039,15 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         deadline = time.monotonic() + conf.read(transport.settings).number('api_timeout_s')
         consume = wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder)
         permission = admission_client.consume_permission(consume)
-        while (isinstance(permission, wire.DispatchStatus)
-                and isinstance(permission.permission, placement.PermissionAvailable)
-                and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',
-                    'claim holder is not a live coordinator descendant')
-                and time.monotonic() < deadline):
-            time.sleep(0.25)
-            permission = admission_client.consume_permission(consume)
+        with cancellation.deferred_stops():
+            while (isinstance(permission, wire.DispatchStatus)
+                    and isinstance(permission.permission, placement.PermissionAvailable)
+                    and permission.reason in ('adoption evidence is unavailable or stale', 'the exact claim is not adopted',
+                        'claim holder is not a live coordinator descendant')
+                    and time.monotonic() < deadline):
+                cancellation.check()
+                time.sleep(0.25)
+                permission = admission_client.consume_permission(consume)
         if not isinstance(permission, wire.FirstAuthorization):
             raise ValueError('The queue did not authorize the Hana GPU step')
         if lint is not None:
@@ -1117,6 +1125,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             elif detail == placement.HANA_GPU_RUN_LIMIT_WAIT:
                 outcome = placement.PrelaunchRefused(detail)
                 reason = 'busy'
+                status = 75
             else:
                 outcome = execution_identity.HanaCommandAdmissionRefused(detail)
                 word, status = 'hana_command_admission_refused', 75

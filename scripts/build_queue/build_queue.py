@@ -16,6 +16,7 @@ import uuid
 from scripts.build_hold.override_guard import SharedStateWriteRefused
 from scripts.build_queue import admission_protocol, admission_records, admission_service, person_actions, queue_snapshot
 from scripts.buildlog import store
+from scripts.lib import conf, machines
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
 
@@ -75,7 +76,11 @@ def select_step(directory: Path, selector: str
     matching_sessions.add(selector)
     if any(row.get("session_id", "") in matching_sessions or matches_folder(selector, row.get("folder", ""))
            or selector == row.get("session_name") for row in floor_waiters):
-        return admission_protocol.Refused("the step waits for the natedev safety floor and has no place to bump")
+        try:
+            machine = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
+        except conf.Unusable:
+            machine = "Linux"
+        return admission_protocol.Refused(f"the step waits for the {machine} safety floor and has no place to bump")
     for entry in ordered:
         if caller_session(entry) in matching_sessions:
             return entry
