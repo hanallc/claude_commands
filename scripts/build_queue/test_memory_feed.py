@@ -1,7 +1,7 @@
 """Check feed configuration and publication with private queue readings."""
 from __future__ import annotations
 
-from scripts.review_links.browser_test_support import assert_status_states
+from scripts.review_links.browser_test_support import assert_status_states, chrome_page_dom
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 from scripts.build_queue import snapshot_codec as codec
@@ -49,6 +49,7 @@ from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -56,7 +57,7 @@ from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, mac_linux, target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
+    AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
 from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
@@ -1398,7 +1399,8 @@ class MemoryFeedTests(unittest.TestCase):
             for action, label, _icon, _ids in sections])
         self.assertEqual(re.findall(r'class="lucide lucide-([a-z-]+)"', actions), [icon for _action, _label, icon, _ids in sections])
         main = page[page.index("<main"):page.index("</main>")]
-        self.assertIn('id="build-limits"', main)
+        positions = [main.index(f'id="{element}"') for element in ("pill", "build-limits", "targets", "barwrap")]
+        self.assertEqual(positions, sorted(positions))
         self.assertEqual(page.count(page_frame.CONSOLE_DIALOG_ASSETS), 1)
         for action, label, _icon, ids in sections:
             start = page.index(f'<dialog id="{action}-dialog" aria-labelledby="{action}-title" data-console-dialog>')
@@ -1426,6 +1428,31 @@ process.stdout.write($("leftover-rows").innerHTML);
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "No leftover processes.")
+
+    def test_build_limits_card_is_above_memory_card_in_chrome(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the Builds page layout check.")
+        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot",
+                               return_value=fixture_published_view(reservation_reading())):
+            reading = memory_feed.page_json(memory_feed.reading(limit_source=lambda _: background))
+        probe = """
+<output id="result"></output>
+<script>
+render(__READING__);
+const limits = document.getElementById("build-limits").getBoundingClientRect();
+const memory = document.getElementById("barwrap").closest(".card").getBoundingClientRect();
+document.getElementById("result").textContent =
+  limits.height > 0 && memory.height > 0 && limits.bottom <= memory.top;
+</script>
+""".replace("__READING__", reading)
+        page = self.root / PAGE_NAME
+        _ = page.write_text(self.expected_page(0).replace("</body>", probe + "</body>"))
+        result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(output, "true")
 
     def test_converted_rows_show_their_hosts_without_charging_remote_memory_locally(self) -> None:
         baseline = reservation_reading()
@@ -1605,7 +1632,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         tips, table = self.render_assignment_table(payload)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("mac-linux: not answering", text)
-        self.assertIn("Targets  Mac or natedev or mac-linux or hana-aws", text)
+        self.assertIn("Targets  mac or natedev or mac-linux or hana-aws", text)
         rows = dict(cast(list[tuple[str, str]], re.findall(r'<tr[^>]*data-tip="row:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
         self.assertEqual(machine_icons(rows[str(row.get("key"))]), [("run", "mac")])
 
@@ -1915,7 +1942,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())):
             page = memory_feed.reading()
 
-        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"), assignment_target="hana-gpu")
+        job_step = replace(gpu, job=StepJob("test"), route=target_config.PinnedTarget("hana-gpu"),
+            assignment_target="hana-gpu", remote_use=RemoteUse(8, 6 * admission_records.GIB, PidNotReported(), now - 5),
+            counter=progress_profile.ProgressCounter("test:1", 770, 1395))
         with_job = replace(reading, view=replace(reading.view, running=(linus, job_step)),
             explanation=replace(reading.explanation, running=(explained[0], replace(explained[1], step=job_step))))
         reply = wire.encode_reply(wire.ViewReply(with_job))
@@ -1942,6 +1971,10 @@ process.stdout.write($("leftover-rows").innerHTML);
 
         page = with_job
         row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
+        self.assertEqual(row.get("used"), 6.0)
+        self.assertEqual(row.get("read_at"), page["read_at"] - 5)
+        self.assertEqual(row.get("progress"), {"kind": "RowProgress", "phase": "testing", "unit": "tests",
+                                               "done": 770, "total": 1395, "percent": 77000 / 1395})
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row.get("key")}" tabindex="0"'), 1)
@@ -2414,14 +2447,14 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
-                 1800, "$0.20", 0, 0),
-                ("instance in ledger", priced, 1800, "$0.20", 1, 0),
+                 1800, "$0.200", 0, 0),
+                ("instance in ledger", priced, 1800, "$0.200", 1, 0),
                 ("older journal", {}, None, "—", 1, 0),
-                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.00", 1, 0),
+                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.000", 1, 0),
                 ("beyond configured tolerance", {**priced, "launched_at": now + 2.5}, None, "—", 1, 0),
                 ("one day ahead", {**priced, "launched_at": now + 86_400}, None, "—", 1, 0),
-                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.00", 1, 5),
-                ("missing selection", priced, 1800, "$0.20", 1, 0),
+                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.000", 1, 5),
+                ("missing selection", priced, 1800, "$0.200", 1, 0),
             ):
                 with self.subTest(case=case):
                     if case == "missing selection":
@@ -2519,7 +2552,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                 owner=worker))
         ledger.write_spot_prices(book.directory, (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
         launch_id = sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
-        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.20"), ({}, {}, "—")):
+        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.200"), ({}, {}, "—")):
             with self.subTest(cost=cost):
                 _ = (folder / "launch.json").write_text(json.dumps({"instance": instance, "region": region, "zone": zone,
                     "arguments": {"InstanceType": size}, **timing}))
@@ -2905,7 +2938,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">Mac</span> starting</td>', table)
+                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -3526,6 +3559,46 @@ process.stdout.write(JSON.stringify({
                 self.assertIn(expected, page["pressure"])
                 self.assertNotIn("96.0%", page["pressure"])
 
+
+    def remote_verify_kill_page(self, target: Literal["hana-gpu", "mac"], *, verified: bool = True
+                                ) -> tuple[memory_feed.MemoryPage, str]:
+        """Publish a remote Verify step and the checked stop route of its local owner."""
+        now = captured_reading().explanation.now
+        name = "startup" if target == "mac" else "builds"
+        owner = staff.StaffRow(staff.StaffId(name), "unit", name, staff.StaffRoot(),
+                               current_session=staff.StaffId(name))
+        run = LiveBuildRun(101 if target == "mac" else 102, "77", 0)
+        step = admission_records.RunningStep(name, name, "nextest", "/fixture/hana", 0,
+            admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
+            pid=admission_records.PidNotRecorded(), started_at=now - 30, project="hana", owner_run=run, unit=name,
+            assignment_target=target, assignment_host=target, mac_placement="episode/attempt" if target == "mac" else "",
+            remote_claim=placement.ProviderClaimReference("mac" if target == "mac" else "ssh", target, WHOLE_MAC,
+                execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt"),
+            verify=admission_records.VerifyCall("test", "verify test hana", 1, 1), job=StepJob("test"))
+        candidate = kill_action.GateRunCandidate(run.pid, run.start_time, step.session_id, "verify.sh")
+        stop = kill_action.GateKillTarget(candidate, kill_action.GateChild(run.pid, run.start_time, "verify.sh"),
+                                         owner.id, f"{name}, a unit director", name, "unit director")
+        build = queue_view.MacBuild(710001, "/Users/nate/hana", now - 20, "cargo nextest run", "hana",
+                                    queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.PLACEMENT,
+                                    gate_placement=step.mac_placement)
+        reading = captured_reading(running=(step,))
+        native = queue_view.MacBuildReading(now, (build,) if target == "mac" else ())
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=native),
+              mock.patch.object(kill_action, "verify_owner_target",
+                                return_value=stop if verified else kill_action.NoStopRoute())):
+            return memory_feed.reading(), candidate.reference
+
+    def test_remote_verify_rows_show_the_verified_kill(self) -> None:
+        for target in ("hana-gpu", "mac"):
+            for verified in (True, False):
+                with self.subTest(target=target, verified=verified):
+                    page, reference = self.remote_verify_kill_page(target, verified=verified)
+                    row, = (row for row in page["walk"] if row.get("machine") == target
+                            and (target != "mac" or row.get("kind") == "mac-build"))
+                    self.assertEqual(row.get("kill_ref"), reference if verified else None)
 
     def test_native_mac_row_shows_stage_unit_and_memory_without_changing_local_totals(self) -> None:
         baseline = reservation_reading()
@@ -4370,8 +4443,26 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(configuration.report_refresh_seconds, 600)
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
+        for request_refresh, expected in ((False, [1, 1, 2]), (True, [1, 2, 2])):
+            with self.subTest(request_refresh=request_refresh):
+                self.check_report_refresh(request_refresh, expected)
+
+    def check_report_refresh(self, request_refresh: bool, expected: list[int]) -> None:
         fixed_costs = aws_costs.empty_costs(AWS_COST_TIME)
         report_calls_per_cycle: list[int] = []
+
+        def request() -> None:
+            if request_refresh:
+                self.assertEqual(memory_feed.main(["refresh-report"]), 0)
+
+        cycles = iter((request, lambda: None))
+
+        def advance(_seconds: float) -> None:
+            if action := next(cycles, None):
+                action()
+            else:
+                raise FeedStopped
+
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())) as queue,
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
@@ -4381,7 +4472,7 @@ const refresh = createPageRefresh(tick);
                   100.0, 100.0, 100.0, 100.0,
                   301.0, 301.0, 301.0, 301.0,
               )) as clock,
-              mock.patch.object(time, "sleep", side_effect=[None, None, FeedStopped]),
+              mock.patch.object(time, "sleep", side_effect=advance),
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
             def view(_folder: Path) -> queue_snapshot.PublishedView:
                 report_calls_per_cycle.append(provider.call_count)
@@ -4392,7 +4483,7 @@ const refresh = createPageRefresh(tick);
                 _ = memory_feed.main([])
         self.assertEqual(queue.call_count, 3)
         self.assertEqual(clock.call_count, 12)
-        self.assertEqual(report_calls_per_cycle, [1, 1, 2])
+        self.assertEqual(report_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
         # The second report read has the same text, so only the first one writes report.json.
         written = [cast(Path, call.args[0]).name for call in write.call_args_list]
@@ -4976,7 +5067,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
                   mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
                   mock.patch.object(memory_feed, "host_name", return_value=machine),
-                  mock.patch.object(kill_action, "between_steps_target", return_value=route) as between):
+                  mock.patch.object(kill_action, "verify_owner_target", return_value=route) as between):
                 page = memory_feed.reading()
             row, = [row for row in page["walk"] if row.get("between_steps")]
             self.assertEqual(row.get("kill_ref"), expected)
@@ -5013,7 +5104,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
                   mock.patch.object(memory_feed, "host_name", return_value="natedev"),
                   mock.patch.object(gate, "process_table", return_value={}),
-                  mock.patch.object(kill_action, "between_steps_target", return_value=hold),
+                  mock.patch.object(kill_action, "verify_owner_target", return_value=hold),
                   mock.patch.object(kill_action, "gate_target", return_value=remote)):
                 page = memory_feed.reading()
                 row, = page["walk"]
@@ -5124,7 +5215,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
-            (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
+            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -5146,6 +5237,127 @@ const refresh = createPageRefresh(tick);
                     self.assertNotIn("first step in line", row["reason"])
                 self.assertTrue(page["walk"])
                 self.assertGreater(page["room"], 0)
+
+    def test_a_wait_behind_another_follower_keeps_the_complete_reason(self) -> None:
+        head = admission_records.WaitingStep(201, "head-session", "builds", "test-affected", "/fixture", 1,
+            admission_records.GIB, admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()))
+        middle = replace(head, pid=202, session_id="middle-session", session_name="queue", step="verify hana", since=2,
+            reason=admission_records.BehindHead("builds", 1, "head-session"))
+        cause = admission_records.BehindHead("queue", 2, "middle-session")
+        reading = with_wait_reason(reservation_reading(), cause)
+        follower, = reading.view.waiting
+        head_reason = "retry after a memory stop: no room"
+        middle_reason = f"behind builds: test-affected, which waits for {head_reason}"
+        follower_reason = f"behind queue: verify hana, which waits for {middle_reason}"
+        blocker = admission_records.HeldBehindHead(admission_records.Waiter(
+            pid=middle.pid, start_time="", need=middle.need, since=middle.since,
+            session_name=middle.session_name, step=middle.step))
+        for waiting in ((head, middle, follower), (middle, head, follower)):
+            with self.subTest(order=[step.pid for step in waiting]):
+                moved = replace(reading, view=replace(reading.view, waiting=waiting))
+                reply = wait_reply(cause, 3, text=f"behind #{waiting.index(middle) + 1}")
+                snapshot = replace(reply.snapshot, head_reason=cause,
+                    decision=replace(reply.snapshot.decision, order_hold=blocker),
+                    blocker_phrase=admission_records.blocking_wait_phrase(middle.reason, waiting))
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(moved)),
+                      redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(replace(reply, snapshot=snapshot))
+                self.assertIn(f"reason: {follower_reason}", output.getvalue().split("; "))
+                self.assertEqual({row["pid"]: row["reason"] for row in page["waiters"]},
+                    {head.pid: head_reason, middle.pid: middle_reason, follower.pid: follower_reason})
+
+    def test_a_move_keeps_the_recorded_blocker_when_session_and_join_time_match(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 1
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, unit="builds"))
+            other = fixture.request(since=since)
+            other = replace(other, identity=replace(other.identity, session_id=head.identity.session_id, unit="queue"))
+            follower = fixture.request()
+            server = fixture.server
+            for request in (head, other, follower):
+                self.assertIsInstance(server.handle_request(request)[0], wire.Wait)
+            wait = server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            order = wait.snapshot.decision.order_hold
+            assert isinstance(order, admission_records.HeldBehindHead)
+            self.assertEqual(admission_records.waiter_owner(order.waiter),
+                             admission_records.run_owner(head.owner.pid, head.owner.start_time))
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            line = before.view.move_line
+            assert isinstance(line, admission_records.QueueMoveLine)
+            self.assertEqual([row.pid for row in before.view.waiting], [head.owner.pid, other.owner.pid, follower.owner.pid])
+            moved, = server.handle_request(wire.QueueMoveRequest(
+                "move-matching-waiter", line.members[1].row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in after.view.waiting], [other.owner.pid, head.owner.pid, follower.owner.pid])
+            self.assertEqual(server.waiters[follower.episode].last_reply, wait)
+            expected = "behind builds: test-affected, which waits for free memory"
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput()(wait)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+            for reading in (before, after):
+                with (self.subTest(order=[row.pid for row in reading.view.waiting]),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+                    page = memory_feed.reading()
+                    row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                    self.assertEqual(row["reason"], expected)
+
+    def test_caller_and_page_use_the_recorded_owner_at_the_second_link(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.occupy_host()
+            fixture.free(0)
+            since = fixture.clock.now() - 3
+            other = fixture.request(since=since)
+            head = fixture.request(step="test-affected", since=since)
+            head = replace(head, identity=replace(head.identity, session_id=other.identity.session_id, unit="builds"))
+            middle = fixture.request(since=since + 1)
+            middle = replace(middle, identity=replace(middle.identity, unit="queue"))
+            follower = fixture.request()
+            for request in (other, head, middle, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            saved = fixture.server.waiters
+            head_owner = admission_records.waiter_owner(saved[head.episode].row)
+            links = {
+                admission_records.waiter_owner(saved[middle.episode].row): saved[head.episode].row,
+                admission_records.waiter_owner(saved[follower.episode].row): saved[middle.episode].row,
+            }
+            admission_pass = gate.admission_pass
+
+            def chain_pass(inputs: admission_records.QueueInputs, now: float,
+                           policy: admission_records.AdmissionPolicy) -> gate.PassResult:
+                result = admission_pass(inputs, now, policy)
+                rows: list[gate.PassRow] = []
+                for row in result.rows:
+                    if row.owner == head_owner:
+                        row = replace(row, reason=admission_records.NeedsMemory(),
+                            decision=replace(row.decision, order_hold=admission_records.NoOrderHold()))
+                    elif (blocker := links.get(row.owner)) is not None:
+                        row = replace(row, reason=admission_records.BehindHead(
+                            blocker.get("unit", ""), blocker["since"], blocker.get("session_id", "")),
+                            decision=replace(row.decision, order_hold=admission_records.HeldBehindHead(blocker)))
+                    rows.append(row)
+                return replace(result, rows=tuple(rows))
+
+            with mock.patch.object(gate, "admission_pass", side_effect=chain_pass):
+                _ = fixture.run_pass()
+            reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual([row.pid for row in reading.view.waiting],
+                             [request.owner.pid for request in (other, head, middle, follower)])
+            wait = saved[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            expected = "behind queue: nextest, which waits for behind builds: test-affected, which waits for free memory"
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(wait)
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            self.assertEqual(row["reason"], expected)
+            self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
@@ -5553,7 +5765,7 @@ const refresh = createPageRefresh(tick);
                 self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
-        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or Mac"),
+        for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
                               (target_availability.NotAllowed("creates a Linux install"), "natedev only"),
                               (target_availability.FitUnreadable("Mac state unreadable"), "natedev only"),
                               (target_availability.NoMacTarget(), "natedev only")):
@@ -5564,12 +5776,12 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
                                 (target_config.WRITES_TREE, "natedev only"),
-                                (target_config.MAC_ONLY, "Mac only"),
-                                (target_config.PinnedTarget("mac"), "Mac only"),
+                                (target_config.MAC_ONLY, "mac only"),
+                                (target_config.PinnedTarget("mac"), "mac only"),
                                 (target_config.PinnedTarget("natedev"), "natedev only")):
             with self.subTest(route=route), mock.patch.object(routes, "fit") as fit:
                 self.assertEqual(memory_feed.step_runs_on(route, routes, "nextest", "/fixture/hana", "hana").text(), expected)
-                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "Mac only")
+                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac only")
                 fit.assert_not_called()
         with mock.patch.object(routes, "fit", return_value=target_availability.Allowed("no block or claim recorded")):
             self.assertEqual(memory_feed.step_runs_on(target_config.ANY_ELIGIBLE_TARGET, routes, "nextest",
@@ -5579,8 +5791,8 @@ const refresh = createPageRefresh(tick);
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         reason = "it edits the merged checkout on natedev with mend and fmt, and the push goes from there"
         cases = (
-            (target_config.MAC_ONLY, "Mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("mac"), "Mac only", True, "build hold by research (hana) until released"),
+            (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
             (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
             (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
@@ -5606,7 +5818,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row.get("because"), because)
                     if mac_only:
                         self.assertEqual((row.get("runs_on"), row.get("mac_state")),
-                                         ("Mac only", "build hold by research (hana) until released"))
+                                         ("mac only", "build hold by research (hana) until released"))
                     else:
                         self.assertEqual(row.get("runs_on"), runs_on)
                         self.assertNotIn("mac_state", row)
@@ -5616,14 +5828,14 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
                               "mac_text": ""})
             self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
                              {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
-                             {"runs_on": "Mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
+                             {"runs_on": "mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
     def macroute_page(self, *, local_reason: str = "") -> memory_feed.MemoryPage:
         """Build three rows from their recorded placement routes."""
@@ -5679,6 +5891,70 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(row.get("mac_text"), "")
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
+    def test_wait_behind_the_head_agrees_with_the_caller(self) -> None:
+        gib = admission_records.GIB
+        for limited in (True, False):
+            with self.subTest(limited=limited), AdmissionFixture() as fixture:
+                if limited:
+                    config = fixture.root / "build_admission.conf"
+                    _ = config.write_text(config.read_text()
+                        + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
+                    _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
+                    fixture.allow_next_start()
+                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                else:
+                    _ = fixture.occupy_host()
+                    fixture.free(0)
+                    expected = "behind builds: test-affected, which waits for free memory"
+                head = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
+                head = replace(head, identity=replace(head.identity, unit="builds"))
+                follower = fixture.request(step="test-affected", need=gib)
+                head_wait, = fixture.connect(head).replies()
+                wait, = fixture.connect(follower).replies()
+                assert isinstance(head_wait, wire.Wait) and isinstance(wait, wire.Wait), (head_wait, wait)
+                view, = fixture.connect(wire.ViewRequest()).replies()
+                assert isinstance(view, wire.ViewReply)
+                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                      mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
+                    page = memory_feed.reading()
+                    admission_client.WaitOutput()(wait)
+                row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+                self.assertEqual(row["reason"], expected)
+                self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
+    def test_memory_blocker_after_a_granted_row_agrees_with_the_caller(self) -> None:
+        gib = admission_records.GIB
+        with AdmissionFixture() as fixture:
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            first = fixture.request(need=gib, since=now - 2)
+            head = fixture.request(need=18 * gib, since=now - 1)
+            head = replace(head, identity=replace(head.identity, unit="compiler"))
+            follower = fixture.request(need=gib)
+            for request in (first, head, follower):
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            fixture.free(15 * gib)
+            write_pressure_reading(fixture.root / "pressure")
+            with mock.patch.object(gate, "start_spacing_after", return_value=admission_records.NextStartAt(now)):
+                _ = fixture.run_pass()
+            self.assertIn(first.episode, fixture.server.reservations)
+            wait = fixture.server.waiters[follower.episode].last_reply
+            assert isinstance(wait, wire.Wait)
+            decoded = wire.parse_reply(wire.encode_reply(wait))
+            assert isinstance(decoded, wire.Wait)
+            view, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(view, wire.ViewReply)
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
+                  mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
+                page = memory_feed.reading()
+                admission_client.WaitOutput()(decoded)
+            expected = "behind compiler: nextest, which waits for free memory"
+            row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
+            with self.subTest(display="Builds"):
+                self.assertEqual(row["reason"], expected)
+            with self.subTest(display="caller"):
+                self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
+
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
@@ -5710,7 +5986,7 @@ const refresh = createPageRefresh(tick);
                 page = memory_feed.reading()
             row, = page["waiters"]
             self.assertEqual(row["pid"], request.owner.pid)
-            self.assertEqual(row.get("runs_on"), "natedev or Mac")
+            self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
 
     def verify_call_page(self) -> memory_feed.MemoryPage:
@@ -5935,7 +6211,7 @@ const refresh = createPageRefresh(tick);
             "",
             ""])
         self.assertEqual([row.get("runs_on") for row in page["waiters"]],
-                         ["natedev or Mac", "natedev only",
+                         ["natedev or mac", "natedev only",
                           "natedev only"])
 
     def test_head_room_rows_are_inside_the_queue_cap_and_add_up(self) -> None:
@@ -6035,26 +6311,32 @@ const refresh = createPageRefresh(tick);
 
     def test_gpu_floor_wait_stays_visible_without_a_place_or_a_head(self) -> None:
         gib = admission_records.GIB
-        inputs = captured_reading(host=admission_records.HostMemory(2 * gib, 60 * gib)).explanation.decided_from
+        inputs = replace(reservation_reading().explanation.decided_from,
+                         host=admission_records.HostMemory(2 * gib, 60 * gib))
         floor: admission_records.Waiter = {"pid": 200, "start_time": "200", "need": 9 * gib, "since": 100,
             "step": "build", "folder": "/fixture/hana", "gpu_claim": "hana-gpu"}
         ordinary: admission_records.Waiter = {"pid": 201, "start_time": "201", "need": 9 * gib, "since": 101,
-            "step": "nextest", "folder": "/fixture/demo"}
+            "step": "nextest", "folder": "/fixture/demo", "unit": "compiler"}
+        follower: admission_records.Waiter = {**ordinary, "pid": 202, "start_time": "202", "since": 102}
         policy = replace(admission_policy_fixture(), safety_bytes=3 * gib)
-        for rows in ([floor], [floor, ordinary]):
+        for rows in ([floor], [floor, ordinary, follower]):
             ordered = [(self.root / str(row["pid"]), row) for row in rows]
             reading = gate.queue_read_from(replace(inputs, ordered=ordered), policy)
             publish_fixture_view(self.root / "buildlog" / "admission", reading, ADMISSION_NOW)
             page = memory_feed.reading()
             waiters = page["waiters"]
             with self.subTest(rows=len(rows), check="place"):
-                self.assertEqual([row.get("place") for row in waiters], [0, 1] if len(rows) == 2 else [0])
+                self.assertEqual([row.get("place") for row in waiters], list(range(len(rows))))
             with self.subTest(rows=len(rows), check="head"):
                 self.assertEqual([row["pid"] for row in waiters if row.get("first_in_line")],
-                                 [ordinary["pid"]] if len(rows) == 2 else [])
+                                 [ordinary["pid"]] if len(rows) > 1 else [])
                 self.assertNotIn("head_room", waiters[0])
             with self.subTest(rows=len(rows), check="reason"):
                 self.assertEqual(waiters[0]["reason"], "memory safety floor (3.0 GiB)")
+                if len(rows) > 1:
+                    self.assertEqual(waiters[2]["reason"], "behind compiler: nextest, which waits for free memory")
+                    self.assertEqual([row["pid"] for row in waiters if row.get("show_reason")],
+                                     [ordinary["pid"], follower["pid"]])
 
     def test_fits_follows_the_walk_room_check(self) -> None:
         # List 1027: the room a held remote start keeps makes the walk refuse a step that the free memory alone fits.
@@ -6171,12 +6453,12 @@ const refresh = createPageRefresh(tick);
                 limits = page.get("build_limits")
                 assert limits is not None
                 self.assertEqual(limits.mac.state, "Held")
-                self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
-                                 [("hana", 0, 1)])
+                hana = next(row.mac for row in limits.repositories if row.name == "hana")
+                self.assertEqual((hana.used, hana.limit), (0, 1))
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
-                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or Mac"})
+                self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
     def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
@@ -6244,6 +6526,98 @@ const refresh = createPageRefresh(tick);
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
+    def lane_limits_page(self, *, gpu_slots: int = 4, mac_rules_unavailable: bool = False) -> memory_feed.MemoryPage:
+        names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
+        settings = conf.path("build_admission")
+        original = settings.read_text()
+        _ = write_config_fixture(settings, "".join(f"# whole: 1..\nmax_runs.natedev.{name}=1\n" for name in names[:3])
+            + f"# whole: 1..\ngpu_test_slots={gpu_slots}\n# whole: 1..\ncloud_gate_slots=8\n"
+            + "# whole: 1..\nmax_runs.natedev.nateroids.mac=5\n")
+        try:
+            base = captured_reading()
+            policy = replace(base.explanation.policy,
+                gpu_tests=admission_records.GpuTestSlots(4, frozenset({"hana"})),
+                repository_runs=admission_records.RepositoryRunLimits({f"natedev.{name}": 1 for name in names[:3]}))
+            inputs = replace(base.explanation.decided_from, verify_run_owners={"hana": frozenset({"verified-hana"}),
+                "claude_commands": frozenset({"verified-commands"})})
+            local = gate.queue_read_from(inputs, policy)
+            waits = tuple(admission_records.WaitingStep(200 + index, f"hana-{index}", "builds", "nextest",
+                "/fixture/hana", 100 - index, admission_records.GIB, admission_records.RunLimitWait(1, 1, "hana", machine),
+                project="hana") for index, machine in enumerate(("natedev", "natedev", "mac")))
+            gpu_wait = replace(waits[0], pid=203, reason=admission_records.GpuSlotWait(4, 4))
+            local = replace(local, explanation=replace(local.explanation,
+                local_occupancy=admission_records.LocalAdmissionOccupancy((), inputs.verify_run_owners)),
+                view=replace(local.view, waiting=(*waits, gpu_wait)))
+            cloud = cloud_reading(local)
+            template = cloud.cloud[0]
+            origins = {name: f"https://example.invalid/team/{name}" for name in names}
+            cloud_runs = tuple(replace(template, owner=replace(template.owner, pid=template.owner.pid + index),
+                identity=replace(template.identity, folder=f"/fixture/{name}", session_id=f"cloud-{index}"))
+                for index, name in enumerate(("claude_commands", "cargo-liner")))
+            reading = replace(cloud, cloud=cloud_runs, cloud_slots=8, cloud_slots_used=4)
+            background = limits_view.Background(frozenset(origins.values()),
+                limits_view.Metric("money", 2.0, 50.0, "USD"),
+                hana=(limits_view.HanaCapacity(origins["hana"], 1, 1),), aws_targets=frozenset({"hana-gpu"}),
+                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}))
+            mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
+            mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
+                                         claims_readable=True)
+            snapshots = (snapshot(NATEDEV, targets.Running(())), snapshot(MAC, targets.Free()))
+            facts: machine_facts.SavedFacts = {"version": machine_facts.VERSION, "written": inputs.now, "machines": {
+                "natedev": machine_facts.facts("read", load=13.8, cpus=32, battery={"percent": 100, "mains": True}),
+                "mac": machine_facts.facts("read", link_ms=9, load=2.8, cpus=12, battery={"percent": 81, "mains": False}),
+                "aws": machine_facts.facts("box_running")}}
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(machine_facts, "read_facts", return_value=facts),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots)):
+                return memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
+        finally:
+            _ = settings.write_text(original)
+
+    def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
+        page = self.lane_limits_page()
+        limits = page.get("build_limits")
+        assert limits is not None
+        self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
+                                    for name, setting in rows.items()}
+                          for machine, rows in limits.lane_settings.items()}, {
+            "natedev": {"claude_commands": ("max_runs.natedev.claude_commands", "1", "1", None),
+                        "hana": ("max_runs.natedev.hana", "1", "1", None),
+                        "cargo-liner": ("max_runs.natedev.cargo-liner", "1", "1", None),
+                        "hana GPU tests": ("gpu_test_slots", "4", "1", None)},
+            "aws": {"claude_commands": ("cloud_gate_slots", "8", "1", None)},
+        })
+        self.assertIsNotNone(limits.aws_hana_gpu)
+        self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
+        self.assertEqual([row.name for row in limits.repositories],
+                         ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
+
+    def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
+        path = conf.path(limits_view.ADMISSION_SETTINGS)
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=4\n")
+        with (mock.patch.object(limits_view, "lane_settings", wraps=limits_view.lane_settings) as make_map,
+              mock.patch.object(conf, "read", wraps=conf.read) as read):
+            first = memory_feed.read_lane_settings()
+            self.assertIs(memory_feed.read_lane_settings(), first)
+            make_map.assert_called_once()
+            read.assert_called_once()
+            _ = write_config_fixture(path, "# whole: 1..\ngpu_test_slots=3\n")
+            second = memory_feed.read_lane_settings()
+            self.assertEqual(second["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
+            self.assertEqual(make_map.call_count, 2)
+            path.unlink()
+            self.assertEqual(memory_feed.read_lane_settings(), {})
+
+    def test_build_limits_disables_an_invalid_live_value(self) -> None:
+        limits = self.lane_limits_page(gpu_slots=0).get("build_limits")
+        assert limits is not None
+        self.assertNotIn(limits_view.HANA_GPU_TESTS, limits.lane_settings["natedev"])
+        hana = next(row for row in limits.repositories if row.name == "hana")
+        assert hana.natedev.gpu is not None
+        self.assertEqual(hana.natedev.gpu.limit, 4)
+
     def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
         reading = queued_reading(captured_reading(), ())
         now = reading.explanation.now
@@ -6264,8 +6638,10 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(limits().mac.facts, "facts not sampled")
         _ = (self.root / "machine-facts.json").write_text(json.dumps(saved))
         shown = limits()
+        self.assertEqual(shown.words["mac"], "mac")
         self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
-                         ("load 8.0/32", "link 3 ms · load 1.5/12 · battery 85% · not in use", "no box running"))
+                         ("load 8.0/32", "link 3 ms · load 1.5/12", "no box running"))
+        self.assertEqual(shown.mac.battery, {"percent": 85, "mains": True})
 
     def test_cloud_rows_show_stage_and_location(self) -> None:
         reading = cloud_reading(reservation_reading())
@@ -8374,6 +8750,10 @@ class BuildsPageProofTests(unittest.TestCase):
         for report in ("proof.json", "steady-refresh.json"):
             self.assertFalse((directory / report).exists())
 
+    def test_builds_saves_one_lane_limit_and_disables_cells_without_settings(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--lane-limits")
+        self.assertEqual(verdict.get("proof"), "Build limits")
+
     def test_builds_updates_keep_the_new_item_draft(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
         self.assertEqual(verdict.get("proof"), "New item focus")
@@ -8400,11 +8780,12 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(list(directory.glob("*.png")), [])
 
     def test_every_running_test_run_row_with_a_stop_route_shows_kill(self) -> None:
-        # List 1010: nate wants Kill on every run. The proof names the Mac row as the one gap left.
+        # The Mac and GPU Verify rows use the same control. CI needs a job cancellation route.
         _, verdict = self.run_page_proof(gate=True, mode="--kill-every-row")
         self.assertEqual(verdict.get("rows"), [["row:every-verify", "Kill this run"], ["row:every-aws", "Kill this run"],
-                                               ["row:every-guest", "Kill this run"], ["row:every-mac", None],
-                                           ["outside:ffff", "Kill this run"]])
+                                               ["row:every-guest", "Kill this run"], ["row:every-gpu", "Kill this run"],
+                                               ["row:every-mac", "Kill this run"], ["row:every-ci-linux", None],
+                                               ["row:every-ci-mac", None], ["outside:ffff", "Kill this run"]])
 
     def check_kill_cell(self, cell: str) -> None:
         # One browser checks every Kill cell, each on a fresh page. Each test reads the result of its own cell.
@@ -8607,6 +8988,9 @@ def write_browser_fixture(folder: Path) -> None:
         readings["missing_cap"] = readings["missing_use"] = replace(
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
+        pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
+        pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
+            fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))
         pages["handler_tip_unknown"] = json.loads(memory_feed.page_json(
             fixture.owner_machine_page(unit_labels.UnitLabels("director", unit="handler"))))
@@ -8672,6 +9056,18 @@ def write_browser_fixture(folder: Path) -> None:
             if isinstance(row["pid"], int):
                 row["pid"] = pid
         pages["verify_calls"] = json.loads(memory_feed.page_json(verify_page))
+        gpu_page, _ = fixture.remote_verify_kill_page("hana-gpu")
+        mac_page, _ = fixture.remote_verify_kill_page("mac")
+        gpu_page["walk"].extend(row for row in mac_page["walk"] if row.get("kind") == "mac-build")
+        gpu_page.setdefault("staff_names", {}).update(mac_page.get("staff_names", {}))
+        ci_inputs = reservation_reading(project="hana").explanation.decided_from
+        ci_step = replace(ci_inputs.running[0], ci_runner="hana-linux-2")
+        ci_reading = gate.queue_read_from(replace(ci_inputs, running=(ci_step,)), admission_policy_fixture())
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(ci_reading)),
+              mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+            ci_page = memory_feed.reading(configuration)
+        gpu_page["walk"].extend(row for row in ci_page["walk"] if row.get("ci_label"))
+        pages["remote_verify_kill"] = json.loads(memory_feed.page_json(gpu_page))
         pages["guest_gate"] = json.loads(memory_feed.page_json(fixture.guest_gate_page(memory_age=2.25, vcpus=8)))
         pages["three_target_gate_wait"] = json.loads(memory_feed.page_json(
             fixture.gate_wait_page(placement.AllowedHost())))
@@ -8781,6 +9177,8 @@ def write_browser_fixture(folder: Path) -> None:
         for name, page in pages.items():
             report = reports.get(name, default_report)
             cast(dict[str, object], page).update(report_version=report.version, report=cast(object, json.loads(report.text)))
+        _, running_header_remote = fixture.unitless_gpu_and_scaler_pages()
+        pages["running_header_remote"] = json.loads(memory_feed.page_json(running_header_remote))
         _ = (folder / "fixtures.json").write_text(json.dumps(pages))
     finally:
         _ = fixture.doCleanups()

@@ -784,6 +784,7 @@ class HanaGpuPlacementTests(CostFixture):
                                                       claim_id, self.assignment.episode, self.assignment.attempt)
         reports: list[wire.ExecutionReport] = []
         result = self.root / 'gpu-result'
+        sidecar = self.root / 'gpu-progress.json'
         stdout, stderr = StringIO(), StringIO()
         real_run = gpu_size_trial.run_nextest
         real_unlink = Path.unlink
@@ -797,6 +798,7 @@ class HanaGpuPlacementTests(CostFixture):
         def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuRequest, *,
                 launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
             self.assertEqual((repo, commit, launch.trial), (self.root, 'captured', claim_id))
+            self.assertEqual(launch.sidecar, sidecar)
             if requests is not None:
                 requests.append(request)
             if refuse_start:
@@ -843,7 +845,7 @@ class HanaGpuPlacementTests(CostFixture):
                 mock.patch.object(gpu_size_trial, 'run_nextest', new=run),
                 mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
                 mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(
-                    self.assignment, reference)),
+                    self.assignment, reference, str(sidecar))),
                 mock.patch.object(admission_client, 'report_execution', new=report),
                 mock.patch.object(Path, 'unlink', new=unlink),
                 redirect_stdout(stdout), redirect_stderr(stderr)):

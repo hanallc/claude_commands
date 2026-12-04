@@ -69,13 +69,19 @@ Boxes receive signed URLs and no scaler credential file.
 
 ## Regions, prices, and quotas
 
-`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 19 regions.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 `us-east-2` is the home region for shared artifacts.
 Before deployment:
 
 1. Enable `eu-south-1` and `eu-south-2` on the AWS Account page.
 2. Confirm that each status is `ENABLED`.
-3. Allow all 19 regions in the `RegionFloor` statement of the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy`: `us-east-2`, `us-west-2`, `eu-north-1`, `eu-south-2`, `us-east-1`, `us-west-1`, `eu-south-1`, `ca-central-1`, `sa-east-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1`, `ap-south-1`, `ap-northeast-1`, `ap-northeast-2`, `ap-northeast-3`, `ap-southeast-1` and `ap-southeast-2`.
+3. Allow the 11 regions in the `RegionFloor` statement of `AdvancedModeRegionRestrictionSecurityControlPolicy`.
+
+   | Area | Required regions |
+   | --- | --- |
+   | US | `us-east-2`, `us-west-2`, `us-east-1`, `us-west-1` |
+   | EU | `eu-north-1`, `eu-south-2`, `eu-south-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1` |
+
 4. Make sure that no other statement in that policy denies EC2 in one of these regions.
 5. Preserve the current region permissions.
 
@@ -250,6 +256,20 @@ The first run without saved digests deploys every region and saves each digest a
 An unreadable or invalid `regional-stack-digests.json` produces one warning and deploys every region.
 CloudFormation deployment can take several minutes per changed region.
 For a home-only change, regional time goes to network and image preparation and stack status checks.
+
+### Retire the List 2209 gate regions
+
+1. Deploy the 11 retained regions with `deploy.py up --workload gates --approve-resources`.
+2. Run `deploy.py retire-gate-regions --approve-destroy` after the deploy and its probes pass.
+3. Refresh the plan identity with `deploy.py plan-identity --approve-resources`.
+4. Open AWS Organizations → **Policies** → **Service control policies** in the management account.
+5. Open `AdvancedModeRegionRestrictionSecurityControlPolicy` and choose **Edit policy**.
+6. Remove the retired regions from `RegionFloor` → `Condition.StringNotEquals["aws:RequestedRegion"]`.
+7. Choose **Save changes**.
+
+Keep `RegionFloor` in place until the retirement command passes and its storage reads are complete.
+The command reports account-owned snapshots, volumes, log groups, and general-purpose buckets.
+The regional stacks use public NixOS images. Leave those images in place.
 
 ## Foundation maintenance
 

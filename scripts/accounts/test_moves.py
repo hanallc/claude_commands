@@ -242,27 +242,36 @@ class GroupMoveLockTests(unittest.TestCase):
         interrupted = moves.MemberMoveFailed(at, timedelta(), "Stopped by nate", "claude5", stopped=True,
                                              failure_kind=moves.MoveFailureKind.USER_STOP)
         unconfirmed = moves.MemberMoveFailed(at, timedelta(), "The stop result was lost.", "claude5")
+        retained = moves.MemberRetainedOnAccount(at, timedelta(), "The replacement runs on claude3.", "claude5",
+                                                 account="claude3")
         cases = (("resume failed", failure, False, failure),
                  ("admission before the signal", moves.MemberMoving(at, "claude5"), True, interrupted),
-                 ("unconfirmed stop", unconfirmed, True, replace(unconfirmed, stopped=True)))
+                 ("unconfirmed stop", unconfirmed, True, replace(unconfirmed, stopped=True)),
+                 ("replacement stays on its account", retained, True, retained))
+        stop_lines = cast(Callable[[moves.MoveProgress, str], str], vars(accounts)["_stop_move_lines"])
         for index, (case, state, receipt, expected) in enumerate(cases, start=1):
             with self.subTest(case=case):
                 batch = f"{index:032x}"
-                member = moves.MoveMemberProgress(moves.MoveMember(identity, "needs recovery"), state)
+                member = moves.MoveMemberProgress(moves.MoveMember(identity, "director"), state, source_account="claude4")
                 progress = moves.MoveProgress(batch, "units", "claude5", "", moves.MoveInitiator.CONSOLE, at, (member,))
                 moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"))
                 if receipt:
                     self.assertTrue(moves.record_group_admission(batch, identity, identity, "claude5"))
                     self.assertFalse(moves.record_group_admission(batch, identity, identity, "claude6"))
                     self.assertEqual(moves.group_admission_target(batch, identity), "claude5")
-                moves.finish_stopped_group_batch(moves.TrackedMove(progress, moves.own_claim_owner(), at),
+                moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+                moves.finish_stopped_group_batch(moves.read_tracked_move(batch),
                                                 moves.GroupStopRequest("claude6", "prior selection", at))
 
                 recovery = moves.read_latest_request(identity)
-                assert isinstance(recovery, moves.LatestMoveRequest)
-                self.assertNotEqual(recovery.request_id, batch)
-                self.assertEqual(recovery.target, "claude5")
                 finished = moves.read_tracked_move(batch)
+                if isinstance(expected, moves.MemberRetainedOnAccount):
+                    self.assertIsInstance(recovery, moves.NoLatestMoveRequest)
+                    self.assertIn("director: not moved, stays on claude3.", stop_lines(finished.progress, "claude6"))
+                else:
+                    assert isinstance(recovery, moves.LatestMoveRequest)
+                    self.assertNotEqual(recovery.request_id, batch)
+                    self.assertEqual(recovery.target, "claude5")
                 self.assertEqual(finished.progress.members[0].state, expected)
                 self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (0, 1))
 

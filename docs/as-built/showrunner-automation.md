@@ -157,8 +157,14 @@ Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
 It records the change in `$XDG_STATE_HOME/live-settings/waiting.json` under a lock.
-`/tune` writes the value live on the Mac over ssh in the same step.
-It then starts each notes part that `readers` in `config/live_settings.conf` names for the file.
+`/tune` starts the readers from `config/live_settings.conf` after the natedev write.
+It starts each reader in a transient systemd user service and prints the start result.
+`/tune` then writes the value live on the Mac over ssh.
+Main synchronization, publish setup and promotion use the same code to move the live checkout.
+The code records pending readers by config stem in the checkout's Git directory before it moves HEAD.
+It starts the readers after it restores waiting rows.
+The journal records successful starts and retains failed starts across rebases.
+Main synchronization retries pending readers even when HEAD is current.
 `/tune`, `/zone` and CLI row edits do not commit or push. They print `main: waiting; the next merge or the notes timer adds this row`.
 The merge push publishes the waiting rows to main under the main push lock that the merge holds.
 `promotion.publish` and `publish_legacy_main` call `live_settings.publish_in_merge` after the destinations land, inside that hold.
@@ -217,6 +223,8 @@ Writes use the list lock and atomic publication.
 The queue survives a unit rename because its key is the fixed staff id.
 
 ### Director model and effort: `config/models.conf`
+
+Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 - `[assignments]` has `production=claude`; `[production.claude]` has `director=opus:xhigh`. There is no `[production.codex]`: unit directors launch only on Claude, and the showrunner is whichever session runs `/showrunner:produce`. The header Consumers list names `production unit directors (add_unit.py)`.
 - `director_agent(request) -> DirectorAgent(model, effort: DefaultEffort | Effort(value))` runs `bash -c 'source "$1" && agents_resolve production.director && printf …'` with the `models_config.sh` from the script's own checkout (`Path(__file__).resolve().parents[1] / "agents/models_config.sh"`); `MODELS_CONFIG_FILE` comes from the caller (default `~/.claude/config/models.conf`). A resolver failure is exit 2 with its first `ERROR:` line; a family other than `claude` is exit 2 with `unit directors launch only on claude; production.director resolves to <family> (<model>)`. Both happen in `preflight`, so `--check` refuses too. `--effort` is passed only for `Effort(value)`.
