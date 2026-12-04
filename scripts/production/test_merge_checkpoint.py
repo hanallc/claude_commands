@@ -36,7 +36,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, main_publish, scratch
+from scripts.lib import build_folders, finished_output, main_publish, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -158,6 +158,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env.update({key: value for key, value in fixture_git_environment(root.parent).items()
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
+
+    def test_legacy_git_push_to_main_submits_one_sweep(self) -> None:
+        _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
+                     "-m", "Change-Review: none — fixture publication", cwd=self.promote)
+        tip = self.git("rev-parse", "HEAD", cwd=self.promote)
+        production = production_doc.ProductionDocument(
+            self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+            self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        submit.assert_called_once_with(self.promote)
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (
