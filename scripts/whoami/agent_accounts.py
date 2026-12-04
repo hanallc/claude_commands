@@ -1024,7 +1024,7 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
 def _claude_fable_reset_count(usage: Mapping[str, object]) -> int | None:
     program = _claude_fields(usage.get("cedar_ember"))
     grants = program.get("grants")
-    if not isinstance(grants, list) or program.get("ineligible_reason") in ("cli_version", "surface"):
+    if not isinstance(grants, list):
         return None
     total = 0
     for grant in cast(list[object], grants):

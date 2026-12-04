@@ -272,7 +272,11 @@ class SharedUsageReadTests(unittest.TestCase):
                 {"gives_back_weekly": True, "resets_left": 1},
             ]}}, 3),
             ({"cedar_ember": {"grants": []}}, 0),
-            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, None),
+            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, 0),
+            ({"cedar_ember": {"ineligible_reason": "cli_version", "grants": [
+                {"gives_back_weekly": True, "resets_left": 2},
+                {"gives_back_weekly": True, "resets_left": 3},
+            ]}}, 5),
             ({"cedar_ember": {"grants": {}}}, None),
             ({"cedar_ember": False}, None),
             ({}, None),
