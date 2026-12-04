@@ -352,6 +352,12 @@ Before it sends a Placement recovery alert to builds, the queue reads the end pr
 A `proven` or `not started` row gives `EndProofSaved` and prevents the alert, including after a service restart.
 A live launch holder can still prevent settlement.
 The alert names a missing Mac hardware UUID when the journal does not identify the Mac.
+The alert links to one For-you action for the attempt.
+The action shows `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest <row-id>`.
+Use the eight-character row ID from `build_targets.py status`.
+The command requires one held guest without end proof and checks that its launch holder ended.
+The command saves end proof for the exact attempt.
+Saved end proof completes the action automatically.
 The queue limits successful reconcile starts to one per attempt per `unreachable_wait_seconds`.
 A failed start or an existing unit does not use the interval.
 The queue saves each successful reconcile start in the admission state at once.

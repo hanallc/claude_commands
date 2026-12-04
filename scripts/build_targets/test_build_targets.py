@@ -440,7 +440,7 @@ class StatusTests(IsolatedBuildTargetTest):
         owner = placement.SubmittingOwner("fixture-local", 123, "fixture-start")
         session = NoOwningSession()
         timestamp = SINCE.timestamp()
-        assignment = placement.PlacementAssignment("episode", "attempt", destination, source, owner, session, timestamp)
+        assignment = placement.PlacementAssignment("07983b58-episode", "attempt", destination, source, owner, session, timestamp)
         constraints = placement.PlacementConstraints(source, ("test",), "devtools", "", session,
                                                       (placement.PlacementCandidate(destination),))
         profile = records.StepProfile("devtools", "test", "tree", records.ExpectedPeak(1, "measured", 5))
@@ -455,7 +455,7 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = path.write_text(wire.encode_record(state))
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
             self.assertEqual(self.capture_status(), (
-                0, "mac: free\nmac-linux: busy · devtools: test named since 13:05 PDT\n", ""))
+                0, "mac: free\nmac-linux: busy · devtools: test named [07983b58] since 13:05 PDT\n", ""))
             state.assignments[key] = replace(saved, state=placement.ClosedAssignment("lost"))
             _ = path.write_text(wire.encode_record(state))
             self.assertEqual(self.capture_status(), (0, "mac: free\nmac-linux: free\n", ""))

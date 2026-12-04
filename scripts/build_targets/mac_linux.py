@@ -18,6 +18,7 @@ import errno
 import fcntl
 from functools import partial
 import hashlib
+from importlib import import_module
 from io import BytesIO, TextIOBase
 import json
 import math
@@ -1985,7 +1986,8 @@ def _append_guest_end(dispatch: GuestGateDispatch, evidence: GuestEndProven | Gu
 
 def _write_guest_end(key: str, claim: str,
                      evidence: GuestEndProven | GuestNotStartedProven | ArmedGuestAttempt,
-                     detail: str, *, outage: GuestLossCandidate | None = None) -> None:
+                     detail: str, *, outage: GuestLossCandidate | None = None,
+                     check: Callable[[], None] | None = None) -> None:
     row: dict[str, object] = {'attempt': key, 'claim': claim, 'detail': detail, 'written_at': time()}
     if isinstance(evidence, ArmedGuestAttempt):
         row['result'] = 'unproven'
@@ -1995,10 +1997,12 @@ def _write_guest_end(key: str, claim: str,
             row['outage_since'] = outage.outage_since
     else:
         row['result'] = 'proven' if isinstance(evidence, GuestEndProven) else 'not started'
-    _append_guest_end_row(row)
+    _append_guest_end_row(row, check=check)
+    if not isinstance(evidence, ArmedGuestAttempt):
+        _complete_guest_cleanup_action(key)
 
 
-def _append_guest_end_row(row: dict[str, object]) -> None:
+def _append_guest_end_row(row: dict[str, object], *, check: Callable[[], None] | None = None) -> None:
     path = target_config.mac_linux_end_proof_journal()
     directory = path.parent
     state_root = directory.parent
@@ -2006,6 +2010,8 @@ def _append_guest_end_row(row: dict[str, object]) -> None:
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     with os.fdopen(fd, 'a+b') as journal:
         fcntl.flock(journal, fcntl.LOCK_EX)
+        if check is not None:
+            check()
         if os.fstat(fd).st_size:
             _ = journal.seek(-1, os.SEEK_END)
             if journal.read(1) != b'\n':
@@ -2066,6 +2072,13 @@ class EndProofSaved:
     """The journal contains end proof for the attempt."""
 
 
+class GuestEndRefused(ValueError):
+    """The hand command cannot end this guest row."""
+
+
+GUEST_HOLDER_LIVE = 'The Mac Linux launch holder can still be live.'
+
+
 def _record_guest_launch(assignment: PlacementAssignment, claim: claim_state.ClaimIdentity,
                          settings: GuestSettings) -> GuestLaunchRecovery:
     from scripts.build_queue.execution_identity import attempt_key
@@ -2102,7 +2115,7 @@ def _release_guest_launch(launch: GuestLaunchRecovery) -> None:
                            'holder': {'pid': holder.pid, 'start': holder.start}})
 
 
-def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
+def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, require_holder_ended: bool = False
                     ) -> EndProofSaved | Pending | GuestEndRecovery | GuestLaunchRecovery | GuestLaunchUnrecorded:
     from scripts.build_queue.execution_identity import attempt_key
     from scripts.build_queue.placement import Pending
@@ -2180,9 +2193,11 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False
     except FileNotFoundError:
         pass
     except OSError as error:
-        if for_alert:
+        if for_alert or require_holder_ended:
             raise
         return Pending(f'The Mac Linux end proof journal is unavailable: {error}')
+    if require_holder_ended and any(holder.may_be_live() for _, holder in holders):
+        raise GuestEndRefused(GUEST_HOLDER_LIVE)
     if conflicting_address:
         return Pending('The Mac Linux guest address changed for this attempt.')
     if conflicting_retirement_proof and launch is not None:
@@ -2210,6 +2225,7 @@ def guest_cleanup_notice(episode: str, attempt: int) -> EndProofSaved | GuestCle
     """Give the alert detail when the journal has no end proof."""
     recovery = _read_guest_end(episode, attempt, for_alert=True)
     if isinstance(recovery, EndProofSaved):
+        _complete_guest_cleanup_action(execution_identity.attempt_key(episode, f'{attempt:032x}'))
         return recovery
     launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
     missing = launch is None or isinstance(launch, GuestLaunchUnrecorded)
@@ -2220,18 +2236,117 @@ def guest_cleanup_notice(episode: str, attempt: int) -> EndProofSaved | GuestCle
     return GuestCleanupAlert(' The Mac hardware UUID is unknown for this route.' if missing else '')
 
 
+GUEST_CLEANUP_REQUESTER = 'build-queue'
+
+
+def _guest_cleanup_action_id(key: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f'guest-cleanup-{key}'))
+
+
+def guest_cleanup_action(episode: str, key: str, reason: str) -> str:
+    """File the hand command once for this attempt and link its action."""
+    from scripts.for_you import action
+
+    row_id = episode[:8]
+    command = '~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest ' + shlex.quote(row_id)
+    record = action.ActionStore().add(title=f'End Mac Linux guest row {row_id}', command=command,
+        machine=store.host_name(), cwd=str(Path.home()), requested_by=GUEST_CLEANUP_REQUESTER, reason=reason,
+        waits='The Mac Linux guest slot', concerns='Mac Linux', dedupe_key=f'guest-cleanup-{key}',
+        key=_guest_cleanup_action_id(key), completion='automatic')
+    return action.card_url(record.key)
+
+
+def _complete_guest_cleanup_action(key: str) -> None:
+    """Complete an existing action after the journal contains proof."""
+    from scripts.for_you import action
+
+    with suppress(OSError, ValueError):
+        actions = action.ActionStore()
+        record = actions.get(_guest_cleanup_action_id(key))
+        if (record.status == 'open' and record.completion == 'automatic'
+                and record.requested_by == GUEST_CLEANUP_REQUESTER and record.dedupe_key == f'guest-cleanup-{key}'):
+            _ = actions.mark_done(record.key, evidence='The journal contains end proof for this Mac Linux guest.')
+
+
 def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False) -> Settled | Pending:
     """Read the proof or use the queue's holder check for a legacy attempt."""
     from scripts.build_queue.placement import Pending, Settled
 
     result = _read_guest_end(episode, attempt)
     if isinstance(result, EndProofSaved):
+        _complete_guest_cleanup_action(execution_identity.attempt_key(episode, f'{attempt:032x}'))
         return Settled()
     if isinstance(result, GuestLaunchUnrecorded):
         return Settled() if legacy_holder_ended else Pending('The legacy Mac Linux launch holder can still be live.')
     if isinstance(result, (GuestEndRecovery, GuestLaunchRecovery)):
         return Pending('The Mac Linux guest end remains unproven')
     return result
+
+
+def end_guest(row_id: str) -> int:
+    """Save hand proof for the unique held guest with this short ID."""
+    from scripts.build_queue.placement import (
+        ClaimHolderIdentity, DispatchPathPending, ProviderClaimReference, TerminalAttemptReport, scaler_attempt_number,
+    )
+    service = import_module('scripts.build_queue.admission_service')
+    saved_guest_attempts = cast(Callable[[Path], tuple[admission_records.SavedPlacementAssignment, ...]],
+                                getattr(service, 'saved_guest_attempts'))
+
+    def find_guest() -> admission_records.SavedPlacementAssignment:
+        try:
+            held = saved_guest_attempts(store.root() / 'admission')
+        except FileNotFoundError:
+            held = ()
+        matches = [saved for saved in held if saved.assignment.episode[:8] == row_id
+                   and not isinstance(_read_guest_end(saved.assignment.episode,
+                       scaler_attempt_number(saved.assignment.attempt), for_alert=True), EndProofSaved)]
+        if not matches:
+            raise GuestEndRefused('No held, unproven Mac Linux guest has that row ID.')
+        if len(matches) > 1:
+            raise GuestEndRefused('More than one held, unproven Mac Linux guest has that row ID.')
+        return matches[0]
+
+    try:
+        if len(row_id) != 8:
+            raise GuestEndRefused('Use the eight-character Mac Linux row ID.')
+        saved = find_guest()
+        assignment = saved.assignment
+        claim = saved.provider
+        if (not isinstance(claim, ProviderClaimReference)
+                or (claim.episode, claim.attempt) != (assignment.episode, assignment.attempt)):
+            raise GuestEndRefused('The Mac Linux guest row has no exact claim.')
+        attempt = scaler_attempt_number(assignment.attempt)
+
+        def require_ended() -> None:
+            host = store.host_name()
+            holder = saved.holder
+            if isinstance(holder, ClaimHolderIdentity) and (
+                    holder.host != host or GuestLaunchHolder(holder.pid, holder.start_time).may_be_live()):
+                raise GuestEndRefused(GUEST_HOLDER_LIVE)
+            owner = assignment.owner
+            report = saved.terminal_report
+            pending = isinstance(report, TerminalAttemptReport) and isinstance(report.path, DispatchPathPending)
+            if (not pending or not isinstance(holder, ClaimHolderIdentity)) and (
+                    owner.host != host or GuestLaunchHolder(owner.pid, owner.start_time).may_be_live()):
+                raise GuestEndRefused(GUEST_HOLDER_LIVE)
+            _ = _read_guest_end(assignment.episode, attempt, require_holder_ended=True)
+
+        def check() -> None:
+            if find_guest() != saved:
+                raise GuestEndRefused('The Mac Linux guest row changed. Try again.')
+            require_ended()
+
+        require_ended()
+        _write_guest_end(execution_identity.attempt_key(assignment.episode, assignment.attempt), claim.claim_id,
+                         GuestEndProven(), 'The user ended the guest row by hand.', check=check)
+    except GuestEndRefused as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RecursionError):
+        print('Cannot read the Mac Linux guest row or save its end proof.', file=sys.stderr)
+        return 1
+    print('The Mac Linux guest slot is free. The queue will update its status.')
+    return 0
 
 
 def _warn_guest_reconcile(unit: str, detail: str, *, reason: str | None = None) -> None:
@@ -4157,6 +4272,8 @@ def run_copy(request_path: Path, reply: int) -> None:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['end-guest']:
+        raise SystemExit(end_guest(sys.argv[2] if len(sys.argv) == 3 else ''))
     if sys.argv[1:2] == ['--reconcile-end']:
         reconcile_guest_end(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[2:3] == [RUN_COPY]:

@@ -5419,16 +5419,23 @@ class AdmissionServer:
 
     def _send_guest_cleanup_alert(self, assignment: placement.PlacementAssignment, key: str, message: str) -> bool:
         """Check saved end proof before sending the alert."""
-        from scripts.build_targets.mac_linux import EndProofSaved
+        from scripts.build_targets.mac_linux import EndProofSaved, guest_cleanup_action
 
+        provider = mac_linux_provider()
+        attempt = placement.scaler_attempt_number(assignment.attempt)
         try:
-            notice = mac_linux_provider().guest_cleanup_notice(
-                assignment.episode, placement.scaler_attempt_number(assignment.attempt))
-        except OSError:
+            notice = provider.guest_cleanup_notice(assignment.episode, attempt)
+            if isinstance(notice, EndProofSaved):
+                return True
+            link = guest_cleanup_action(assignment.episode, key, message + notice.detail)
+            # The journal can receive end proof while the action store creates the action.
+            notice = provider.guest_cleanup_notice(assignment.episode, attempt)
+        except (OSError, ValueError, subprocess.SubprocessError):
             return False
         if isinstance(notice, EndProofSaved):
             return True
-        return self.settlement_alert_send.send("builds", message + notice.detail, once_key=f"guest-cleanup-{key}")
+        return self.settlement_alert_send.send(
+            "builds", f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}
@@ -10559,11 +10566,17 @@ def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
 
 
+def saved_guest_attempts(directory: Path) -> tuple[records.SavedPlacementAssignment, ...]:
+    """Read the saved attempts that still hold the guest slot."""
+    return tuple(row for row in read_state(directory).assignments.values() if _holds_consumed_guest_slot(row))
+
+
 def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
     """Read the consume time and name of each slot that still holds the guest."""
     saved = read_state(directory)
     return tuple(
-        (permission.consumed_at, _guest_slot_name(row.assignment, saved.placement_requests.get(row.assignment.episode)))
+        (permission.consumed_at, _guest_slot_name(row.assignment, saved.placement_requests.get(row.assignment.episode))
+         + f" [{row.assignment.episode[:8]}]")
         for row in saved.assignments.values() if _holds_consumed_guest_slot(row)
         and isinstance(permission := row.permission, placement.PermissionConsumed))
 
