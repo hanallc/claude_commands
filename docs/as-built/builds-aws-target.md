@@ -1917,12 +1917,17 @@ A checksum in the new object name lets the worker keep the old upload until it s
 A failed substitute ends bootstrap and prints the last Nix output lines.
 Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
-After reboot, the run script starts `guest.py` and captures its stderr.
-If the guest exits with an error before it publishes progress, the script reports `start failed` with the last stderr line.
+After reboot, the run script installs a failure reporter before it loads the runtime environment.
+The guest writes a marker before its first progress upload attempt.
+A marker write failure stops the guest before the upload.
+If setup or the guest fails before the marker exists, the script reports `start failed` with the last stderr line.
 The script uses the same progress record and signed URL as the bootstrap.
-The worker assembles `guest.py` from the source that it reads at import.
-It compiles the guest before it uploads the payload.
-If compilation fails, the worker refuses the trial with `GpuGuestCompileError` before it uploads inputs or launches a box.
+The worker keeps a private copy of the source that it reads at import.
+Before it assembles `guest.py`, the worker compiles that source and checks it against the imported code.
+If the code differs, the worker refuses the trial with `GpuGuestSourceMismatch`.
+It compiles the guest before upload and checks the guest in any saved payload that it reuses.
+The worker refuses a saved guest without the progress marker.
+Compilation and marker refusals report `GpuGuestCompileError` before launch.
 The worker uploads the payload, source, and Cargo home to the box's regional bucket.
 The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
 The worker applies the home bucket's encryption, public access block, TLS policy, lifecycle, and tags.
