@@ -4661,13 +4661,21 @@ try {
                 }
                 columns.finishedRunCleared=costCell()===null && !runningRows.displays.has('cost-aws')
                   && !runningRows.origins.has('cost-aws');
-                await read(original);
-                const shownTable=document.querySelector('.walk-table');
-                const box=${comparisonImages} ? shownTable.getBoundingClientRect() : null;
-                const bottom=box ? shownTable.querySelector('tr[data-tip="row:cost-local"]').getBoundingClientRect().bottom : 0;
+                delete performance.now;
+                const precisionRow={...priced(original,'0.323').walk[0],key:'cost-precision',pid:53,
+                  name:'hana check',started_at:original.read_at-360,
+                  launch:{launch_id:'precision',elapsed_seconds:360}};
+                const roundingSeconds=119*60;
+                const roundingRow={...priced(original,'0.03').walk[0],key:'cost-rounding',pid:54,
+                  started_at:original.read_at-roundingSeconds,
+                  launch:{launch_id:'rounding',elapsed_seconds:roundingSeconds}};
+                await read({...original,walk:[...original.walk,precisionRow,roundingRow]});
+                result('cost rounds to three decimals','cost-precision');
+                result('cost rounds up at the midpoint','cost-rounding');
+                const box=${comparisonImages} ? document.querySelector('.walk-table').getBoundingClientRect() : null;
                 return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
                   clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
-                    width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
+                    width:Math.ceil(box.width)+8,height:Math.ceil(box.height)+8,scale:1} : undefined};
               } finally {
                 reportReply.resolve(new Response(null,{status:503}));
                 Date.now=dateNow;
@@ -4685,36 +4693,38 @@ try {
             assert.equal(runColumns.hourly,'$0.60 / hr');
             assert.deepEqual(runColumns.costLabels,['Spot price']);
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
-            assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.30','$0.31','$0.32']);
+            assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
             for (const [name,state,machine,cost] of [
-              ['queue draws while the report waits','Live','c7a.4xlarge','$0.30'],
-              ['report arrives after several queue reads','Live','c7a.4xlarge','$0.30'],
-              ['delayed Live sample','Live','c7a.4xlarge','$0.32'],
-              ['Live rate decrease','Live','c7a.4xlarge','$0.16'],
+              ['queue draws while the report waits','Live','c7a.4xlarge','$0.300'],
+              ['report arrives after several queue reads','Live','c7a.4xlarge','$0.300'],
+              ['delayed Live sample','Live','c7a.4xlarge','$0.320'],
+              ['Live rate decrease','Live','c7a.4xlarge','$0.160'],
               ['Live price missing','Live','c7a.4xlarge','—'],
-              ['Live price returns','Live','c7a.4xlarge','$0.17'],
-              ['Late rate change','Late','c7a.4xlarge','$0.17'],
-              ['Late replacement without a price','Late','c7a.4xlarge','$0.17'],
-              ['Late replacement','Late','c7a.4xlarge','$0.17'],
-              ['first row while Late','Late','c7a.2xlarge','$0.20'],
+              ['Live price returns','Live','c7a.4xlarge','$0.170'],
+              ['Late rate change','Late','c7a.4xlarge','$0.170'],
+              ['Late replacement without a price','Late','c7a.4xlarge','$0.170'],
+              ['Late replacement','Late','c7a.4xlarge','$0.170'],
+              ['first row while Late','Late','c7a.2xlarge','$0.200'],
               ['first untimed row while Late','Late','c7a.2xlarge','—'],
-              ['Live replacement at the same read_at','Live','c7a.8xlarge','$0.21'],
-              ['first Late launch returns to Live','Live','c7a.2xlarge','$0.21'],
+              ['Live replacement at the same read_at','Live','c7a.8xlarge','$0.210'],
+              ['first Late launch returns to Live','Live','c7a.2xlarge','$0.210'],
               ['Live row without elapsed time','Live','c7a.8xlarge','—'],
-              ['Live replacement tick','Live','c7a.8xlarge','$0.22'],
-              ['retained response with an error','Failed','c7a.8xlarge','$0.22'],
-              ['HTTP failure','Failed','c7a.8xlarge','$0.22'],
-              ['return to Live at the same read_at','Live','c7a.8xlarge','$0.23'],
-              ['tick after return to Live','Live','c7a.8xlarge','$0.24'],
-              ['Reading','Reading','c7a.8xlarge','$0.24'],
-              ['Paused','Paused','c7a.8xlarge','$0.25'],
-              ['Live replacement during a move','Live','c7a.12xlarge','$0.30'],
-              ['old queue preview','Live','c7a.12xlarge','$0.30'],
-              ['tick after the old queue preview','Live','c7a.12xlarge','$0.32'],
-              ['retained response during a move','Failed','c7a.12xlarge','$0.32'],
-              ['finished run during a move','Live','c7a.12xlarge','$0.32'],
-              ['finished run after a preview redraw','Live','c7a.12xlarge','$0.32'],
+              ['Live replacement tick','Live','c7a.8xlarge','$0.220'],
+              ['retained response with an error','Failed','c7a.8xlarge','$0.220'],
+              ['HTTP failure','Failed','c7a.8xlarge','$0.220'],
+              ['return to Live at the same read_at','Live','c7a.8xlarge','$0.230'],
+              ['tick after return to Live','Live','c7a.8xlarge','$0.240'],
+              ['Reading','Reading','c7a.8xlarge','$0.240'],
+              ['Paused','Paused','c7a.8xlarge','$0.250'],
+              ['Live replacement during a move','Live','c7a.12xlarge','$0.300'],
+              ['old queue preview','Live','c7a.12xlarge','$0.300'],
+              ['tick after the old queue preview','Live','c7a.12xlarge','$0.320'],
+              ['retained response during a move','Failed','c7a.12xlarge','$0.320'],
+              ['finished run during a move','Live','c7a.12xlarge','$0.320'],
+              ['finished run after a preview redraw','Live','c7a.12xlarge','$0.320'],
+              ['cost rounds to three decimals','Live','c7a.4xlarge','$0.032'],
+              ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
             assert.equal(runColumns.untimed,'$0.60 / hr');
