@@ -66,9 +66,9 @@ def message_state_directory() -> Path:
 
 
 @contextmanager
-def lock_message_state(directory: Path, *, wait_for_settlement: bool = False) -> Generator[None]:
+def lock_message_state(directory: Path) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
-    if _try_director_release_locks.get() and not wait_for_settlement:
+    if _try_director_release_locks.get():
         with _file_lock(directory / ".lock", fcntl.LOCK_EX):
             yield
         return
@@ -208,6 +208,10 @@ class NoDirectorBatchGeneration(Enum):
     UNPROVED = "the original process generation is unavailable"
 
 
+class NoDirectorBatchOwner(Enum):
+    UNSAVED = "the group has no saved staff ID"
+
+
 class NoBatchWait(Enum):
     DIRECT = "the recipient takes each message at once"
 
@@ -231,6 +235,7 @@ class RecipientBatchState:
     release_legacy: bool = False
     wait: BatchWait = BatchWait.GROUP
     generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
+    director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -330,6 +335,9 @@ def _read_state(path: Path) -> RecipientBatchState:
 
 
 def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
+    from scripts.production.staff import StaffId
+
+    owner = value.get("director_owner")
     typed = value.get("typed_at")
     typed_at: float | NoTypedPrompt = NoTypedPrompt.UNRECORDED
     if isinstance(typed, (int, float)):
@@ -370,7 +378,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               next((wait for wait in BatchWait if wait.value == value.get("wait")), BatchWait.GROUP),
                               DirectorBatchGeneration(pid, started)
                               if isinstance(pid, int) and isinstance(started, str)
-                              else NoDirectorBatchGeneration.UNPROVED)
+                              else NoDirectorBatchGeneration.UNPROVED,
+                              StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED)
 
 
 def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
@@ -398,6 +407,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               "wait": state.wait.value}
     if isinstance(state.generation, DirectorBatchGeneration):
         record["generation"] = asdict(state.generation)
+    if not isinstance(state.director_owner, NoDirectorBatchOwner):
+        record["director_owner"] = state.director_owner
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -966,6 +977,11 @@ def _start_release(command: list[str]) -> None:
         print(f"producer batch release: {error}", file=sys.stderr)
 
 
+def start_director_batch_release(session: str) -> None:
+    send = Path(__file__).resolve().with_name("send.py")
+    _start_release([sys.executable, str(send), "release-director-batch", session])
+
+
 def start_legacy_review_release(session: str) -> None:
     send = Path(__file__).resolve().with_name("send.py")
     _start_release([sys.executable, str(send), "release-legacy-review", session])
@@ -1055,12 +1071,15 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           urgent: bool, replace_reserved_key: bool = False,
                           wait: BatchWait = BatchWait.GROUP,
-                          generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
+                          generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
+                          director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
                           ) -> AlreadyKeptForReview | ProducerReleaseTime:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
-        if wait is BatchWait.DIRECTOR and state.saved and state.generation != generation:
+        if (wait is BatchWait.DIRECTOR and state.saved
+                and (state.generation != generation or (
+                    not isinstance(state.director_owner, NoDirectorBatchOwner) and state.director_owner != director_owner))):
             raise DirectorTimerUnavailable()
         if message.key:
             if urgent and replace_reserved_key:
@@ -1071,7 +1090,7 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                 return AlreadyKeptForReview()
         pending = tuple(item for item in state.messages if not message.key or item.key != message.key)
         updated = replace(state, messages=(*pending, message), ready=state.ready or urgent, wait=wait,
-                          generation=generation)
+                          generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
         if urgent:
@@ -1095,6 +1114,23 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
 def director_batch_generation(key: BatchRecipientKey) -> DirectorBatchGeneration | NoDirectorBatchGeneration:
     with _locked(key.state_path):
         return _read_state(key.state_path).generation
+
+
+def director_batch_owner(key: BatchRecipientKey) -> StaffId | NoDirectorBatchOwner:
+    with _locked(key.state_path):
+        return _read_state(key.state_path).director_owner
+
+
+def saved_director_batch_owners() -> dict[str, StaffId]:
+    owners: dict[str, StaffId] = {}
+    for path in sorted(_batch_directory().glob(f"{DIRECTOR_BATCH_PREFIX}*.json")):
+        try:
+            state = _read_state(path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if not isinstance(state.director_owner, NoDirectorBatchOwner) and state.saved:
+            owners[path.stem.removeprefix(DIRECTOR_BATCH_PREFIX)] = state.director_owner
+    return owners
 
 
 def reserve_producer_batch(key: BatchRecipientKey, at: float, *,

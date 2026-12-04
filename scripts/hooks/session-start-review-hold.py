@@ -37,6 +37,10 @@ def main() -> None:
         except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
             pass
     review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
+    row = record.by_current_session(session)
+    if (row is not None and row.kind in ("unit", "showrunner")
+            and row.id in review_hold.saved_director_batch_owners().values()):
+        review_hold.start_director_batch_release(session)
     key = review_hold_delivery.key_in(record, session)
     if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:
         key = review_hold_delivery.key_in(record, previous_session)
