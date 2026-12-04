@@ -6382,8 +6382,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_a_stopped_session_receives_both_studio_orders_in_queue_order_at_start(self) -> None:
         identity = "stopped-thread"
         self.staff_member(identity, "Stopped unit")
-        member = replace(self.staff_rows[identity], worktree=staff.PresentWorktree("natedev", self.root))
-        self.staff_rows[identity] = member
+        original = self.staff_rows[identity]
 
         def send_in_process(address: str, sender: str, text: str, *route: str,
                             deadline: float) -> subprocess.CompletedProcess[str]:
@@ -6397,40 +6396,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with (mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster([], [])),
               mock.patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
               mock.patch.object(broadcast, "_run_send", side_effect=send_in_process)):
-            for key in ("", shutdown.STUDIO_ORDER_QUEUE_KEY):
-                with self.subTest(key=key):
-                    for message in messages:
-                        result = broadcast.broadcast_all("nate", message, staff.StaffSnapshot((member,)),
-                                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
-                                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=key)
-                        self.assertEqual([(row.session, row.outcome) for row in result],
-                                         [("Stopped unit [staff:stopped-thread]", "kept")])
-                    output = send.pending(send.CodexQueueOwner(identity), output=send.CodexHookContext("SessionStart"))
-                    if key:
-                        self.assertIn(messages[1], output)
-                        self.assertNotIn(messages[0], output)
-                    else:
-                        self.assertLess(output.index(messages[0]), output.index(messages[1]))
-                    self.assertEqual(send.pending(send.CodexQueueOwner(identity)), "")
-
-    def test_studio_broadcast_excludes_the_live_and_saved_caller(self) -> None:
-        identity = "fixture-caller"
-        self.staff_member(identity, "Caller")
-        member = replace(self.staff_rows[identity], worktree=staff.PresentWorktree("natedev", self.root))
-        entry = roster.RosterEntry("natedev", "codex", "unit director", "Caller", "running",
-                                   roster.Messageable(f"codex:{identity}"), str(self.root), roster.NoShowrunner(),
-                                   roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(identity))
-        for entries in ([], [entry]):
-            with (self.subTest(live=bool(entries)),
-                  mock.patch.object(roster, "sender_identity", return_value=roster.CodexThread(identity)),
-                  mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster(entries, [])),
-                  mock.patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
-                  mock.patch.object(broadcast, "_run_send") as deliver):
-                self.assertEqual(broadcast.broadcast_all("nate", "Pause.", staff.StaffSnapshot((member,)),
-                                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
-                                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS,
-                                                         queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY), ())
-                deliver.assert_not_called()
+            for worktree in (staff.PresentWorktree("natedev", self.root), staff.WorktreeUnfilled()):
+                member = replace(original, worktree=worktree)
+                self.staff_rows[identity] = member
+                for key in ("", shutdown.STUDIO_ORDER_QUEUE_KEY):
+                    with self.subTest(key=key):
+                        for message in messages:
+                            result = broadcast.broadcast_all("nate", message, staff.StaffSnapshot((member,)),
+                                                             review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                                                             deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=key)
+                            self.assertEqual([(row.session, row.outcome) for row in result],
+                                             [("Stopped unit [staff:stopped-thread]", "kept")])
+                        output = send.pending(send.CodexQueueOwner(identity), output=send.CodexHookContext("SessionStart"))
+                        if key:
+                            self.assertIn(messages[1], output)
+                            self.assertNotIn(messages[0], output)
+                        else:
+                            self.assertLess(output.index(messages[0]), output.index(messages[1]))
+                        self.assertEqual(send.pending(send.CodexQueueOwner(identity)), "")
 
     def test_codex_pending_follows_the_stable_owner_after_a_thread_change(self) -> None:
         member = staff.StaffRow(staff.StaffId("fixed"), "producer", "Agent", staff.StaffRoot(),
@@ -10483,54 +10466,56 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertNotIn(pause, queued)
         self.assertEqual(send.pending(director), "")
 
-    def test_studio_order_does_not_forward_to_the_callers_session(self) -> None:
+    def test_studio_order_reaches_the_director_once_and_queues_for_stopped_workers(self) -> None:
         from scripts.herdr import worker_panes
 
-        worker = self.row
         director = self.fixture.parent
-        caller = roster.CodexThread(str(director.current_session))
-        stopped = worker_panes.StoppedWorker(worker, "w1:p1", "terminal-w1:p1")
-        observed = roster.Roster([roster.RosterEntry(
-            "natedev", "codex", "worker", worker.name, "stopped", roster.Messageable(f"staff:{worker.id}"),
-            str(self.fixture.root), roster.NoShowrunner(), roster.NoDirector(),
-            roster.WorkerAssignment("impl", str(self.fixture.root)), thread=roster.CodexThread(str(worker.current_session)),
-        )], [])
+        first = self.row
+        second = fixture_worker("impl2", director.id)
+        stopped = [worker_panes.StoppedWorker(row, "w1:p1", "terminal-w1:p1") for row in (first, second)]
+        membership = staff.StaffSnapshot((director, first, second))
+        director_address = f"staff:{director.id}"
+        messages = [shutdown.studio_role_message(action, "workers") for action in ("pause", "resume")]
+        addresses: list[str] = []
+        deliveries_to_director: list[str] = []
+        original_send = send._send  # pyright: ignore[reportPrivateUsage]
+        _ = write_config_fixture(self.fixture.root / "conf/machines.conf")
 
         def run_send(address: str, sender: str, text: str, *route: str,
                      deadline: float) -> subprocess.CompletedProcess[str]:
             self.assertGreater(deadline, time.monotonic())
+            addresses.append(address)
             args = ["--to", address, "--from", sender, *route, "--text", text]
             result = send.send(send.parse(args))
             return subprocess.CompletedProcess(args, send.EXIT[result.outcome],
                                                f"{result.outcome.upper()}: {result.detail}\n", "")
 
-        def run_ssh(command: list[str], stdin: str, timeout: float) -> tuple[int, str, str]:
-            self.assertGreater(timeout, 0)
-            self.assertEqual(command[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            args = shlex.split(command[-1])[2:]
-            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture", "CODEX_THREAD_ID": "peer-runtime"}):
-                result = send.send(send.parse([*args, "--text", stdin]))
-            return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
+        def send_to_recipient(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            if options.to == director_address or isinstance(options.selection, send.WorkerHolderRecipient):
+                deliveries_to_director.append(options.text or "")
+                return send.Result("sent", "socket receipt")
+            return original_send(options, membership=membership)
 
-        _ = write_config_fixture(self.fixture.root / "conf/machines.conf")
-        for is_peer in (False, True):
-            with (self.subTest(is_peer=is_peer),
-                  mock.patch.object(roster, "machine_name", return_value="natedev"),
-                  mock.patch.object(roster.remote, "other_machine", return_value="mac"),
-                  mock.patch.object(worker_panes, "observe", return_value=[stopped]),
-                  mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster([], []) if is_peer else observed),
-                  mock.patch.object(broadcast, "_peer_recipients", return_value=observed if is_peer else roster.Roster([], [])),
-                  mock.patch.object(broadcast, "_run_send", side_effect=run_send),
-                  mock.patch.object(send, "run", side_effect=run_ssh) as ssh):
-                deliveries = broadcast.broadcast_all("nate", "Pause.", staff.StaffSnapshot((director,)),
-                    review_hold.SessionMessageKind.USER_ANNOUNCEMENT, caller=caller,
-                    deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
-                self.assertEqual(ssh.call_count, int(is_peer))
-                delivery, = deliveries
-                assert isinstance(delivery, broadcast.SessionDelivery)
-                self.assertEqual(delivery.outcome, "skipped", delivery.detail)
-                self.assertIn(f"{director.name} is the caller", delivery.detail)
-                self.assertEqual(send.pending(f"staff:{director.id}"), "")
+        with (mock.patch.object(roster, "machine_name", return_value="natedev"),
+              mock.patch.object(roster.remote, "other_machine", return_value="mac"),
+              mock.patch.object(roster, "sender_identity", return_value=roster.CodexThread(director.current_session)),
+              mock.patch.object(worker_panes, "observe", return_value=stopped),
+              mock.patch.object(broadcast, "_read_roster", return_value=roster.Roster([], [])),
+              mock.patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
+              mock.patch.object(broadcast, "_run_send", side_effect=run_send),
+              mock.patch.object(send, "_send", side_effect=send_to_recipient)):
+            for message in messages:
+                receipts = broadcast.broadcast_all("nate", message, membership,
+                    review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                    deadline=time.monotonic() + TEST_HANG_GUARD_SECS, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY,
+                    studio_order=True)
+                self.assertCountEqual([row.outcome for row in receipts], ["sent", "kept", "kept"])
+        self.assertEqual(addresses.count(director_address), 2)
+        self.assertEqual(deliveries_to_director, messages)
+        for row in (first, second):
+            pending = send.pending(send.CodexQueueOwner(row.current_session))
+            self.assertIn(messages[1], pending)
+            self.assertNotIn(messages[0], pending)
 
     def test_roster_problem_is_silent_while_a_usable_worker_still_succeeds(self) -> None:
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([], ["one run was unreadable"])),

@@ -46,7 +46,6 @@ import argparse
 import json
 import os
 import re
-import selectors
 import shlex
 import signal
 import subprocess
@@ -55,13 +54,12 @@ from collections.abc import Generator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from io import StringIO
-from math import inf
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Literal, TypedDict, NamedTuple, NotRequired, cast, final
+from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
@@ -75,10 +73,10 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import process_group, process_start, process_stop, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
-from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
+from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
-from scripts.message import review_hold, roster, sessions, session_send, send_budget, send_result
+from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.production import (
     broadcast,
     staff,
@@ -100,7 +98,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import finished_output, merged_branch, operation_deadline, origin_deletion, scratch, time_limit
+from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
@@ -155,7 +153,6 @@ class CommandLine(argparse.Namespace):
     model: str = ""
     effort: str = ""
     job: str = ""
-    studio_role: str = ""
     pause_reason: str | None = None
 
 
@@ -165,7 +162,6 @@ STUDIO_ROLES: tuple[tuple[str, staff.Kind], ...] = (
 STUDIO_ROLE_NAMES = tuple(name for name, _ in STUDIO_ROLES)
 STUDIO_PAUSE_REASON = "studio role order"
 STUDIO_ORDER_QUEUE_KEY = "studio-role-order"
-ROLE_ORDER_CHANGED = 2
 
 
 @dataclass(frozen=True)
@@ -239,27 +235,24 @@ def _role_order_path() -> Path:
     return staff.record_path().with_name("studio-role-order.json")
 
 
-def current_role_order(*, local: bool = False, deadline: float | None = None) -> RoleOrder | None:
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("The studio role order read timed out.")
-    if not local and not staff.is_owner():
-        seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
-        if deadline is not None:
-            seconds = min(seconds, deadline - time.monotonic())
-        if seconds <= 0:
-            raise TimeoutError("The studio role order read timed out.")
-        code, output = run_remote(["_role-order-current"], limit={"kind": "time limit", "seconds": seconds})
+def current_role_order() -> RoleOrder | None:
+    if not staff.is_owner():
+        code, output = run_remote(["_role-order-current"])
         if code:
             raise OSError("Cannot read the current studio role order.")
         return RoleOrder.decode(output) if output else None
+    return _local_role_order()
+
+
+def _local_role_order() -> RoleOrder | None:
     try:
         return RoleOrder.decode(_role_order_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
 
 
-def studio_workers_paused(local: bool) -> bool:
-    order = current_role_order(local=local)
+def studio_workers_paused() -> bool:
+    order = _local_role_order()
     return order is not None and order.action == "pause"
 
 
@@ -323,52 +316,6 @@ class RoleWorkerResult:
     failures: list[str]
 
 
-def _stop_blind_reviewer(reviewer: roster.BlindReviewer) -> None:
-    pid, started = reviewer.process.pid, reviewer.process.start
-    same_process = stop_resume._same_process  # pyright: ignore[reportPrivateUsage]
-    if pid <= 1 or not same_process(pid, started):
-        return
-    settings = conf.read("shutdown")
-    try:
-        with process_group.watch_process_exit(pid, "blind reviewer") as wait_for_exit:
-            for number, seconds in ((signal.SIGTERM, stop_resume.stop_grace_seconds()),
-                                    (signal.SIGKILL, float(settings.text("kill_grace_seconds")))):
-                if not same_process(pid, started):
-                    return
-                if not reviewer.is_current():
-                    raise OSError("The blind reviewer changed before the stop.")
-                stop_resume._signal_process(pid, number)  # pyright: ignore[reportPrivateUsage]
-                try:
-                    wait_for_exit(seconds)
-                except subprocess.TimeoutExpired:
-                    continue
-                return
-    except ProcessLookupError:
-        return
-    raise OSError("The blind reviewer still runs after SIGKILL.")
-
-
-def _pause_blind_reviewers(record: staff.StaffSnapshot) -> list[str]:
-    observed = roster.roster(os.environ, roster.ThisMachine(), membership=record)
-    failures = [f"Roster: {problem}" for problem in observed.problems]
-    stopped: set[process_stop.ProcessLifetime] = set()
-    for entry in observed.entries:
-        if (entry.role != "worker" or entry.status != "running" or
-                not isinstance(entry.reach, roster.CannotReceiveMessages) or entry.reach.reason != "blind reviewer"):
-            continue
-        name = entry.name or entry.cwd or "Blind reviewer"
-        reviewer = entry.blind_reviewer
-        if reviewer is None:
-            failures.append(f"{name}: the reviewer process identity is unavailable.")
-        elif reviewer.process not in stopped:
-            stopped.add(reviewer.process)
-            try:
-                _stop_blind_reviewer(reviewer)
-            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-                failures.append(f"{name}: {error}")
-    return failures
-
-
 def _role_worker_groups(record: staff.StaffSnapshot, selected: frozenset[staff.StaffId],
                         order: RoleOrder) -> RoleWorkerResult:
     groups: dict[staff.StaffId, set[staff.StaffId]] = {}
@@ -406,8 +353,6 @@ def _role_worker_groups(record: staff.StaffSnapshot, selected: frozenset[staff.S
                     failures.append(f"{parent}: worker resume is incomplete.")
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             failures.append(f"{parent}: {error}")
-    if not resuming:
-        failures.extend(_pause_blind_reviewers(record))
     return RoleWorkerResult(pending, failures)
 
 
@@ -423,13 +368,10 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
         machine = stop_resume.member_machine(parent) if parent is not None else ""
         (peer if machine and not unit_machine_is_local(machine) else here).add(identity)
     result = _role_worker_groups(record, frozenset(here), order)
-    if peer or order.action == "pause":
+    if peer or not os.environ.get("STAFF_FILE"):
         try:
-            seconds = operation_deadline.remaining(remote.STANDARD_TIME_LIMIT["seconds"])
-            arguments = ["_role-order-workers", order.key, *sorted(peer)]
-            code, output = (run_remote(arguments) if seconds == remote.STANDARD_TIME_LIMIT["seconds"] else
-                            run_remote(arguments, limit={"kind": "time limit", "seconds": seconds}))
-        except TimeoutError:
+            code, output = run_remote(["_role-order-workers", *sorted(peer)], stdin=order.encode())
+        except (OSError, subprocess.SubprocessError):
             code, output = 255, ""
         if code:
             result.failures.append(output or f"Worker {order.action} is incomplete on {other_machine()}.")
@@ -450,312 +392,54 @@ def _apply_role_workers(order: RoleOrder, record: staff.StaffSnapshot,
     return result
 
 
-def _remote_role_workers(key: str, identities: list[str]) -> int:
-    order = current_role_order()
-    if order is None or order.key != key:
-        print("The studio role order changed.")
-        return 1
-    with redirect_stdout(sys.stderr):
+def _remote_role_workers(identities: list[str]) -> int:
+    order = RoleOrder.decode(sys.stdin.read())
+    path = _role_order_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive(path.with_suffix(".lock")), redirect_stdout(sys.stderr):
+        previous = _local_role_order()
+        if previous is not None and previous.since > order.since:
+            raise ValueError("The Mac has a newer studio role order.")
+        write_text_atomic(path, order.encode() + "\n")
         result = _role_worker_groups(staff.initial_snapshot(), frozenset(map(staff.StaffId, identities)), order)
     print(json.dumps({"pending": sorted(result.pending), "failures": result.failures}))
     return 0
 
 
-def _decode_role_order_reply(output: bytes) -> RoleOrderResult:
-    text = output.decode("utf-8")
-    line, newline, remainder = text.partition("\n")
-    if not newline or remainder:
-        raise ValueError("The studio role order reply must be one complete line.")
-    decoded = cast(object, json.loads(line))
+def _decode_role_order_reply(output: str) -> RoleOrderResult:
+    decoded = cast(object, json.loads(output))
     if not isinstance(decoded, dict):
         raise ValueError("The studio role order reply is invalid.")
     result = cast(dict[str, object], decoded)
-    code, detail, saved = result.get("code"), result.get("detail"), result["order"]
-    if type(code) is not int or not isinstance(detail, str):
+    code, detail, saved = result.get("code"), result.get("detail"), result.get("order")
+    if type(code) is not int or not isinstance(detail, str) or "order" not in result:
         raise ValueError("The studio role order reply is invalid.")
     deliveries = broadcast.decode_session_deliveries(result.get("deliveries"))
     order = None if saved is None else RoleOrder.decode(json.dumps(saved))
     return RoleOrderResult(code, detail, order, deliveries)
 
 
-ROLE_ORDER_READY = "studio-order-ready"
-
-
-class StudioOrderNotSent(Exception):
-    """The Mac did not write a complete order to SSH."""
-
-
-class StudioOrderUnconfirmed(TimeoutError):
-    """The Mac wrote the complete order and has no report from the owner."""
-
-    def __init__(self) -> None:
-        super().__init__("The studio role order is unconfirmed. It may have been applied.")
-
-
-def _wait_for_role_order_ready(output_fd: int, deadline: float) -> bool:
-    ready = (ROLE_ORDER_READY + "\n").encode()
-    received = b""
-    with selectors.DefaultSelector() as selector:
-        _ = selector.register(output_fd, selectors.EVENT_READ)
-        while len(received) < len(ready):
-            if not selector.select(max(0, deadline - time.monotonic())):
-                return False
-            chunk = os.read(output_fd, len(ready) - len(received))
-            if not chunk:
-                return False
-            received += chunk
-            if not ready.startswith(received):
-                return False
-    return True
-
-
-def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
-    os.set_blocking(input_fd, False)
-    with selectors.DefaultSelector() as selector:
-        _ = selector.register(input_fd, selectors.EVENT_WRITE)
-        # The owner only accepts a complete line.
-        for part in (payload, b"\n"):
-            pending = memoryview(part)
-            while pending:
-                remaining = deadline - time.monotonic()
-                if remaining < 0 or not selector.select(remaining) or time.monotonic() > deadline:
-                    return False
-                try:
-                    pending = pending[os.write(input_fd, pending):]
-                except BlockingIOError:
-                    continue
-    return True
-
-
-def _log_studio_order_ssh_error(action: str, error: Exception) -> None:
-    with suppress(Exception):
-        print(f"Studio order SSH {action}: {error}", file=sys.stderr)
-
-
-class _StudioOrderReplyBuffers(NamedTuple):
-    stdout: bytearray
-    stderr: bytearray
-
-
-@final
-class StudioOrderSSH:
-    """Read the owner report and keep the group leader until cleanup."""
-
-    read_deadline: float = inf
-
-    def __init__(self, command: list[str], *, pass_fds: tuple[int, ...] = ()) -> None:
-        self.process: subprocess.Popen[bytes] = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True, pass_fds=pass_fds,
-        )
-        self.stdin, self.stdout = self.process.stdin, self.process.stdout
-        self._reply_output = _StudioOrderReplyBuffers(stdout=bytearray(), stderr=bytearray())
-
-    def kill(self) -> None:
-        # Keep the leader's PID until group cleanup.
-        if self.process.returncode is None:
-            with suppress(ProcessLookupError):
-                os.kill(self.process.pid, signal.SIGKILL)
-
-    def communicate(self, *, timeout: float) -> tuple[bytes, bytes]:
-        stderr = self.process.stderr
-        assert self.stdout is not None and stderr is not None
-        output, errors = self._reply_output
-        pipes = {self.stdout.fileno(): output, stderr.fileno(): errors}
-        # Send EOF after the complete request.
-        if self.stdin is not None and not self.stdin.closed:
-            try:
-                self.stdin.close()
-            except OSError as error:
-                _log_studio_order_ssh_error("close input", error)
-        try:
-            with selectors.PollSelector() as reader:
-                for fd in pipes:
-                    _ = reader.register(fd, selectors.EVENT_READ)
-                while reader.get_map():
-                    remaining = self.read_deadline - time.monotonic()
-                    events = reader.select(max(0, remaining))
-                    if not events or remaining <= 0:
-                        raise subprocess.TimeoutExpired(self.process.args, timeout)
-                    for key, _ in events:
-                        data = os.read(key.fd, 65536)
-                        if data:
-                            pipes[key.fd].extend(data)
-                        else:
-                            _ = reader.unregister(key.fd)
-        except subprocess.TimeoutExpired as error:
-            raise subprocess.TimeoutExpired(self.process.args, timeout, bytes(output), bytes(errors)) from error
-        except OSError as error:
-            _log_studio_order_ssh_error("collect report", error)
-        return bytes(output), bytes(errors)
-
-    def signal_group(self) -> None:
-        if self.process.returncode is not None:
-            return
-        for _ in range(2):
-            try:
-                process_group.send_process_group(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            except Exception as error:
-                _log_studio_order_ssh_error("signal group", error)
-            else:
-                return
-
-    def close(self, *, deadline: float, stop_requested: bool) -> None:
-        """Stop SSH and close every pipe without changing the report."""
-        if self.process.returncode is None:
-            if not stop_requested:
-                _stop_studio_order_ssh(self)
-            for _ in range(2):
-                try:
-                    _ = self.process.wait(timeout=max(0, deadline - time.monotonic()))
-                except Exception as error:
-                    _log_studio_order_ssh_error("reap leader", error)
-                else:
-                    break
-        for name, stream in (("stdin", self.stdin), ("stdout", self.stdout), ("stderr", self.process.stderr)):
-            if stream is not None:
-                try:
-                    if not stream.closed:
-                        stream.close()
-                except Exception as error:
-                    _log_studio_order_ssh_error(f"close {name}", error)
-
-
-def _stop_studio_order_ssh(child: StudioOrderSSH) -> None:
-    try:
-        child.signal_group()
-    except Exception as error:
-        _log_studio_order_ssh_error("signal group", error)
-    try:
-        child.kill()
-    except Exception as error:
-        _log_studio_order_ssh_error("kill leader", error)
-
-
-def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
-                    reply_seconds: float) -> bytes:
-    owner = 'exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/shutdown.py"'
-    command = ["ssh", "-T", "-o", "BatchMode=yes", other_machine(), f"{owner} {shlex.quote(arguments[0])}"]
-    payload = json.dumps(arguments[1:]).encode()
-    startup_deadline = started + startup_seconds
-    work_deadline = started + seconds
-    deadline = work_deadline + reply_seconds
-    try:
-        child = StudioOrderSSH(command)
-    except OSError as error:
-        raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
-    stop_requested = False
-    try:
-        assert child.stdin is not None and child.stdout is not None
-        try:
-            ready = _wait_for_role_order_ready(child.stdout.fileno(), startup_deadline)
-        except OSError as error:
-            raise StudioOrderNotSent("The studio role order was not sent. Cannot read the SSH reply.") from error
-        if not ready or time.monotonic() > startup_deadline:
-            raise StudioOrderNotSent(
-                "The studio role order was not sent. The staff owner did not become ready within the SSH startup allowance.")
-        try:
-            sent = _write_role_order(child.stdin.fileno(), payload, startup_deadline)
-        except OSError as error:
-            raise StudioOrderNotSent("The studio role order was not sent. Cannot write to SSH.") from error
-        if not sent:
-            raise StudioOrderNotSent(
-                "The studio role order was not sent. The write exceeded the SSH startup allowance.")
-        try:
-            child.read_deadline = work_deadline
-            try:
-                return child.communicate(timeout=work_deadline - time.monotonic())[0]
-            except subprocess.TimeoutExpired:
-                stop_requested = True
-                _stop_studio_order_ssh(child)
-                child.read_deadline = deadline
-                remaining = max(0, min(reply_seconds, deadline - time.monotonic()))
-                try:
-                    return child.communicate(timeout=remaining)[0]
-                except subprocess.TimeoutExpired as error:
-                    return error.stdout or b""
-        except OSError as error:
-            raise StudioOrderUnconfirmed() from error
-    except StudioOrderNotSent:
-        stop_requested = True
-        _stop_studio_order_ssh(child)
-        raise
-    finally:
-        try:
-            child.close(deadline=deadline, stop_requested=stop_requested)
-        except Exception as error:
-            _log_studio_order_ssh_error("close", error)
-
-
-def _forward_role_order(action: str, role: str, expected: str | None, key: str | None,
-                        caller: roster.SenderIdentity) -> RoleOrderResult:
-    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-    budget = studio_order_budget(settings)
-    started = time.monotonic()
-    seconds = operation_deadline.remaining(budget.ssh_seconds)
-    owner_seconds = min(budget.owner_seconds, seconds - budget.ssh_start_seconds - budget.reply_seconds)
-    if owner_seconds <= 0:
-        raise TimeoutError("The studio role order could not be confirmed before the time limit.")
-    arguments = ["_role-order-confirm", action, role, expected if expected is not None else "-", key or "",
-                 str(owner_seconds), roster.sender_address(caller)]
-    try:
-        output = _role_order_ssh(arguments, started=started, seconds=seconds, startup_seconds=budget.ssh_start_seconds,
-                                 reply_seconds=budget.recovery_seconds)
-    except StudioOrderNotSent as error:
-        return RoleOrderResult(1, str(error))
-    try:
-        return _decode_role_order_reply(output)
-    except (ValueError, TypeError, KeyError) as error:
-        raise StudioOrderUnconfirmed() from error
-
-
-def _confirm_role_order() -> int:
-    print(ROLE_ORDER_READY, flush=True)
-    request = sys.stdin.readline()
-    started = time.monotonic()
-    if not request.endswith("\n"):
-        return 1
-    exit_code = 0
-    try:
-        action, role, expected, key, duration, sender = _order_strings(cast(object, json.loads(request)))
-        seconds = float(duration)
-        if not 0 < seconds <= remote.STANDARD_TIME_LIMIT["seconds"]:
-            raise ValueError("The studio role order time limit is invalid.")
-        identity = roster.sender_from_address(sender)
-        with redirect_stdout(sys.stderr), worker_lifecycle.operation_deadline(deadline=started + seconds):
-            operation_deadline.check()
-            result = run_role_order(action, role, expected=None if expected == "-" else expected,
-                                    key=key or None, caller=identity)
-    except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
-        detail = "The studio role order expired." if isinstance(error, TimeoutError) else str(error)
-        result = RoleOrderResult(1, detail)
-        exit_code = 1
+def _remote_role_order(action: str, role: str) -> int:
+    with redirect_stdout(sys.stderr):
+        result = run_role_order(action, role)
     print(json.dumps({"code": result.code, "detail": result.detail,
                       "order": result.order.fields() if result.order is not None else None,
-                      "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
-    return exit_code
+                      "deliveries": [delivery._asdict() for delivery in result.deliveries]}))
+    return 0
 
 
-def run_role_order(action: str, role: str, *, expected: str | None = None, key: str | None = None,
-                   caller: roster.SenderIdentity | None = None) -> RoleOrderResult:
+def run_role_order(action: str, role: str) -> RoleOrderResult:
     if action not in ("pause", "resume") or role not in STUDIO_ROLE_NAMES:
         raise ValueError("Choose pause or resume and one studio role.")
-    if key is not None and (expected is None or not re.fullmatch(r"[0-9a-f]{32}", key)):
-        raise ValueError("The studio role order key is invalid.")
-    if caller is None:
-        caller = roster.sender_identity(os.environ)
     if not staff.is_owner():
-        return _forward_role_order(action, role, expected, key, caller)
+        code, output = run_remote(["_role-order-apply", action, role], limit=remote.WhileLinkAlive(kind="while link alive"))
+        if code:
+            return RoleOrderResult(1, "The studio role order is unconfirmed. It may have been applied.")
+        return _decode_role_order_reply(output)
     path = _role_order_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive(path.with_suffix(".lock"), wait=False) as held:
-        if held is LockResult.BUSY:
-            return RoleOrderResult(1, "Another studio role order is running.")
-        previous = current_role_order()
-        if expected is not None and expected != (previous.key if previous is not None else ""):
-            return RoleOrderResult(ROLE_ORDER_CHANGED, "The studio role order changed. Close this dialog and review the new order.")
+    with exclusive(path.with_suffix(".lock")):
+        previous = _local_role_order()
         record = staff.initial_snapshot()
         selected = _role_order_rows(role, record)
         affected = {row.id for row in selected}
@@ -763,19 +447,30 @@ def run_role_order(action: str, role: str, *, expected: str | None = None, key: 
         if action == "resume":
             resume_workers.update(row.id for row in selected if row.kind == "worker"
                                   and isinstance(row.paused, staff.Paused) and not isinstance(row.exited, staff.Exited))
-        order = RoleOrder(action, role, key or uuid4().hex, datetime.now(timezone.utc).isoformat(),
+        order = RoleOrder(action, role, uuid4().hex, datetime.now(timezone.utc).isoformat(),
                           tuple(sorted(resume_workers)), applying=True)
-        operation_deadline.check()
-        write_text_atomic(path, order.encode() + "\n")
         rows = {row.id: row for row in selected}
         rows.update((row.id, row) for row in record.rows if _has_studio_hold(row))
-        return _finish_role_order(path, order, rows, selected, affected, caller)
+        return _finish_role_order(path, order, record, rows, selected, affected)
 
 
-def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, staff.StaffRow],
-                       selected: tuple[staff.StaffRow, ...], affected: set[staff.StaffId],
-                       caller: roster.SenderIdentity) -> RoleOrderResult:
+def _finish_role_order(path: Path, order: RoleOrder, record: staff.StaffSnapshot,
+                       rows: dict[staff.StaffId, staff.StaffRow], selected: tuple[staff.StaffRow, ...],
+                       affected: set[staff.StaffId]) -> RoleOrderResult:
     failures: list[str] = []
+    deliveries: tuple[broadcast.SessionDelivery, ...] = ()
+    try:
+        seconds = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("studio_order_seconds")
+        receipts = broadcast.broadcast_all("nate", order.message(), record,
+                                           review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                                           deadline=time.monotonic() + seconds, queue_key=STUDIO_ORDER_QUEUE_KEY,
+                                           studio_order=True)
+        deliveries = tuple(_studio_order_delivery(receipt, record) for receipt in receipts)
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        failures.append(f"Studio announcement: {error}")
+    failures.extend(delivery.line() for delivery in deliveries
+                    if delivery.outcome not in ("sent", "forwarded", "kept", "skipped"))
+    write_text_atomic(path, order.encode() + "\n")
     failed_holds: dict[staff.StaffId, str] = {}
     for row in rows.values():
         try:
@@ -810,19 +505,8 @@ def _finish_role_order(path: Path, order: RoleOrder, rows: dict[staff.StaffId, s
                            incomplete_roles=tuple(role for role in STUDIO_ROLE_NAMES if role in incomplete))
         write_text_atomic(path, finished.encode() + "\n")
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused, subprocess.SubprocessError) as error:
-        return RoleOrderResult(1, f"The studio role order is incomplete. {error}", order)
-    deliveries: tuple[broadcast.SessionDelivery, ...] = ()
-    if not finished.incomplete_roles or finished.action == "pause":
-        try:
-            seconds = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("studio_order_seconds")
-            deadline = worker_lifecycle.effective_deadline(time.monotonic() + seconds)
-            receipts = broadcast.broadcast_all("nate", finished.message(), current,
-                                              review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=deadline,
-                                              caller=caller, queue_key=STUDIO_ORDER_QUEUE_KEY)
-            deliveries = tuple(_studio_order_delivery(receipt, current) for receipt in receipts)
-        except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
-            failures.append(f"Studio announcement: {error}")
-    failures.extend(delivery.line() for delivery in deliveries if delivery.outcome not in ("sent", "kept"))
+        failures.append(f"The studio role order is incomplete. {error}")
+        finished = order
     return RoleOrderResult(int(bool(failures)), "\n".join(failures), finished, deliveries)
 
 
@@ -832,41 +516,6 @@ def _studio_order_delivery(receipt: broadcast.BroadcastSessionDelivery, membersh
         holder = membership.by_id(receipt.holder_id)
         return broadcast.SessionDelivery(receipt.session, "forwarded", holder.name if holder is not None else "its director")
     return receipt
-
-
-@dataclass(frozen=True)
-class StudioOrderBudget:
-    owner_seconds: float
-    ssh_start_seconds: float
-    reply_seconds: float
-
-    @property
-    def ssh_seconds(self) -> float:
-        return self.owner_seconds + self.ssh_start_seconds + self.reply_seconds
-
-    @property
-    def recovery_seconds(self) -> float:
-        return self.reply_seconds
-
-
-def studio_order_budget(settings: conf.ConfigRead) -> StudioOrderBudget:
-    seconds = settings.whole("studio_order_seconds")
-    return StudioOrderBudget(seconds, settings.whole("studio_order_ssh_start_seconds"),
-                             min(seconds / 2, settings.number("studio_order_reply_seconds")))
-
-
-def _role_order_command(action: str, role: str, *, expected: str | None = None) -> int:
-    try:
-        result = run_role_order(action, role, expected=expected)
-    except TimeoutError as error:
-        print(error)
-        return 1
-    for delivery in result.deliveries:
-        if delivery.outcome in ("sent", "kept"):
-            print(delivery.line())
-    if result.detail:
-        print(result.detail)
-    return result.code
 
 
 def wait_for_workers(record: staff.StaffSnapshot) -> None:
@@ -1562,9 +1211,6 @@ def _parse_command(arguments: list[str]) -> CommandLine:
         selection = command.add_mutually_exclusive_group(required=True)
         _ = selection.add_argument("session", nargs="?")
         _ = selection.add_argument("--production", default="")
-        if verb != "exit":
-            _ = selection.add_argument("--role", dest="studio_role", choices=STUDIO_ROLE_NAMES,
-                                       help="Apply a studio order to this role and the roles below it.")
         if verb == "resume":
             _ = command.add_argument("--here", action="store_true", help=argparse.SUPPRESS)
             _ = command.add_argument("--resend-opening-prompt", action="store_true")
@@ -1619,10 +1265,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
-    if options.studio_role and (options.finish_step or options.keep_workers or options.excluded or options.to
-                               or options.resend_opening_prompt or options.pause_reason is not None):
-        parser.error("--role takes no other lifecycle options")
-    if options.command == "pause" and not options.studio_role:
+    if options.command == "pause":
         if options.pause_reason is None:
             parser.error("pause requires --why")
         options.why = options.pause_reason
@@ -1795,11 +1438,11 @@ def main(argv: list[str] | None = None) -> int:
         if order is not None:
             print(order.encode())
         return 0
-    if arguments == ["_role-order-confirm"] and staff.is_owner():
-        return _confirm_role_order()
-    if len(arguments) >= 2 and arguments[0] == "_role-order-workers":
+    if len(arguments) == 3 and arguments[0] == "_role-order-apply" and staff.is_owner():
+        return _remote_role_order(arguments[1], arguments[2])
+    if arguments[0] == "_role-order-workers" and not staff.is_owner():
         try:
-            return _remote_role_workers(arguments[1], arguments[2:])
+            return _remote_role_workers(arguments[1:])
         except (OSError, ValueError, staff.StaffRefused) as error:
             print(error)
             return 2
@@ -1811,8 +1454,6 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
-        if options.studio_role:
-            return _role_order_command(options.command, options.studio_role)
         if options.command in ("resume", "restart", "add-producer", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":

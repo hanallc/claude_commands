@@ -1506,8 +1506,23 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(len(self.fixture.world.launches), launches)
 
 
+    def test_restore_checks_the_mac_order_copy_without_ssh(self) -> None:
+        from scripts.agents import shutdown
+
+        parent = self.fixture.parent.id
+        record = staff.snapshot()
+        order = shutdown.RoleOrder("pause", "workers", "test-order", "2026-12-03T16:00:00+00:00")
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(sys, "stdin", io.StringIO(order.encode())),
+              patch.object(shutdown, "run_remote") as ssh,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["_role-order-workers"]), 0)
+            self.assertIs(worker.restore(parent, record=record), worker.ExitCode.BUSY)
+        self.assertIn("The studio role order pauses workers.", errors.getvalue())
+        ssh.assert_not_called()
+
     def test_restore_continues_an_active_pass_after_production_pause_and_resume(self) -> None:
-        # Only this test runs shutdown; its import costs about 0.8 s for each module that loads this file.
         from scripts.agents import shutdown
         from scripts.agents.test_support import write_machine_config
 

@@ -1904,32 +1904,6 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
     return SaveFailed("The login dates could not be read.")
 
 
-@dataclass(frozen=True)
-class StudioOrderRequestBudget:
-    order: shutdown.StudioOrderBudget
-    authentication_seconds: float
-    request_start_seconds: float
-
-    @property
-    def work_seconds(self) -> float:
-        return self.authentication_seconds + self.order.ssh_seconds
-
-    @property
-    def server_seconds(self) -> float:
-        return self.work_seconds + self.order.recovery_seconds + self.order.reply_seconds
-
-    @property
-    def browser_seconds(self) -> float:
-        return self.request_start_seconds + self.server_seconds
-
-
-def studio_order_request_budget(settings: conf.ConfigRead) -> StudioOrderRequestBudget:
-    # Tailscale can check both the request peer and the local node owner.
-    return StudioOrderRequestBudget(shutdown.studio_order_budget(settings),
-                                    2 * settings.number("tailscale_timeout_seconds"),
-                                    settings.whole("page_request_timeout_seconds"))
-
-
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
     reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
@@ -1958,8 +1932,6 @@ def page() -> bytes:
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
-    order_settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
-    role_order_timeout = studio_order_request_budget(order_settings).browser_seconds
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -1967,7 +1939,6 @@ def page() -> bytes:
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
             + f' data-move-refresh-seconds="{move_refresh_seconds}"'
             + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
-            + f' data-role-order-timeout-seconds="{role_order_timeout}"'
             + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
@@ -2530,24 +2501,22 @@ roleOrderGo.addEventListener('click',async ()=>{
  if(!roleOrderButton || roleOrderSaving) return;
  const button=roleOrderButton;
  const role_order=button.getAttribute('aria-checked')==='true' ? 'resume' : 'pause';
- const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest,
-  previous_order:button.closest('[data-role-pause-card]').dataset.roleOrder});
+ const body=new URLSearchParams({role_order,role:button.dataset.rolePauseRequest});
  const buttons=roleOrderDialog.querySelectorAll('button');
- const seconds=Number(button.closest('main').dataset.roleOrderTimeoutSeconds);
  showActionFailure(roleOrderError);
  roleOrderSaving=true;
  buttons.forEach(control=>control.disabled=true);
  updates.changed();
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',body,signal:AbortSignal.timeout(seconds*1000)});
+  const response=await fetch(location.pathname,{method:'POST',body});
   const result=await response.json();
   if(!response.ok || result.state!=='saved' || !result.order?.key)
    throw new Error(result.reason || 'The studio role order could not be confirmed.');
   roleOrderWarning={key:result.order.key,text:result.warning || ''};
   saved=true;
  }catch(error){
-  showActionFailure(roleOrderError,saveTimeoutWords(error,seconds) || error.message);
+  showActionFailure(roleOrderError,error.message);
  }finally{
   roleOrderSaving=false;
   buttons.forEach(control=>control.disabled=false);

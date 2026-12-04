@@ -2,27 +2,23 @@
 
 from __future__ import annotations
 
-import errno
 import fcntl
 import io
 import json
 import math
 import os
-import resource
-import selectors
 import shlex
 import signal
 import subprocess
 import sys
 import time
 import unittest
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, MagicMock, Mock, call, patch
+from unittest.mock import ANY, call, patch
 
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
@@ -30,7 +26,7 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, finished_output, git_exclude, operation_deadline, process_group, process_stop, waiting_rows
+from scripts.lib import atomic_file, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, sessions
@@ -62,7 +58,6 @@ class StudioRoleOrderTests(StaffTestCase):
         director = fixture_member("unit", name="fixture-director", parent=leader.id,
                                   worktree=staff.PresentWorktree("natedev", self.root))
         member = fixture_worker("impl", director.id)
-        caller = roster.ClaudeSession(leader.current_session)
         worker_address = f"staff:{member.id}"
 
         def run_send(address: str, _sender: str, _text: str, *route: str,
@@ -70,7 +65,8 @@ class StudioRoleOrderTests(StaffTestCase):
             self.assertGreater(deadline, time.monotonic())
             self.assertIn("--report-recipient", route)
             receipt = f"SEND_WORKER_HOLDER: {director.id}\n" if address == worker_address else ""
-            return subprocess.CompletedProcess([], 0, "SENT: socket receipt\n", receipt)
+            status = "SKIPPED: receipt already present\n" if address == f"staff:{leader.id}" else "SENT: socket receipt\n"
+            return subprocess.CompletedProcess([], 0, status, receipt)
 
         with (patch.object(roster, "machine_name", return_value="natedev"),
               patch.object(roster.remote, "other_machine", return_value="mac"),
@@ -78,475 +74,33 @@ class StudioRoleOrderTests(StaffTestCase):
               patch.object(broadcast, "_read_roster", return_value=roster.Roster([], [])),
               patch.object(broadcast, "_peer_recipients", return_value=roster.Roster([], [])),
               patch.object(broadcast, "_run_send", side_effect=run_send)):
-            result = shutdown.run_role_order("pause", "workers", expected="", caller=caller)
+            result = shutdown.run_role_order("pause", "workers")
         session = f"{member.name} [{worker_address}]"
         self.assertIn(broadcast.SessionDelivery(session, "forwarded", director.name), result.deliveries)
-        self.assertEqual(result.detail, f"{session} - sent to {director.name}")
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.detail, "")
+        self.assertIn(broadcast.SessionDelivery(f"{leader.name} [staff:{leader.id}]", "skipped",
+                                                "receipt already present"), result.deliveries)
 
-    def test_mac_sends_the_order_only_within_the_ssh_startup_allowance(self) -> None:
-        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
-                                 + "studio_order_reply_seconds=1\n")
-        ready = self.root / "ready"
-        _ = ready.write_text("studio-order-ready\n", encoding="utf-8")
-        caller = roster.CodexThread("mac-caller")
-
-        for startup in (10, 13):
-            input_read, input_write = os.pipe()
-            with (self.subTest(startup=startup), ready.open("rb") as stream,
-                  os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin):
-                os.set_blocking(input_read, False)
-                started = 100.0
-                now = started
-                clock = SimpleNamespace(monotonic=lambda: now)
-                child = MagicMock(stdin=stdin, stdout=stream)
-                poll = Mock(return_value=None)
-                kill = Mock()
-                apply = Mock(return_value=shutdown.RoleOrderResult(0, ""))
-
-                def select_ready(timeout: float) -> bool:
-                    nonlocal now
-                    self.assertEqual(timeout, 10)
-                    now = started + startup
-                    return True
-
-                def owner(payload: bytes) -> tuple[int, bytes]:
-                    output = io.StringIO()
-                    with (patch.object(staff, "is_owner", return_value=True),
-                          patch.object(shutdown, "run_role_order", apply),
-                          patch.object(sys, "stdin", io.StringIO(payload.decode())),
-                          redirect_stdout(output)):
-                        code = shutdown.main(["_role-order-confirm"])
-                    ready_line, _, report = output.getvalue().partition("\n")
-                    self.assertEqual(ready_line, shutdown.ROLE_ORDER_READY)
-                    return code, report.encode()
-
-                def exchange(*, timeout: float) -> tuple[bytes, bytes]:
-                    self.assertEqual(timeout, 61)
-                    code, output = owner(os.read(request.fileno(), 4096))
-                    child.returncode = code
-                    poll.return_value = code
-                    return output, b""
-
-                def send_before_ready(arguments: list[str], *, limit: remote.TimeLimit,
-                                      propagate_timeout: bool) -> tuple[int, str]:
-                    self.assertEqual(limit["seconds"], 71)
-                    self.assertTrue(propagate_timeout)
-                    apply(arguments[1], arguments[2], expected=arguments[3], key=None, caller=caller)
-                    return 0, '{"code": 0, "detail": "", "deliveries": []}'
-
-                communicate = Mock(side_effect=exchange)
-                child.configure_mock(**{"__enter__.return_value": child, "poll": poll,
-                                        "kill": kill, "communicate": communicate})
-                ready_selector = MagicMock()
-                ready_selector.configure_mock(**{"__enter__.return_value": Mock(select=Mock(side_effect=select_ready))})
-                with (patch.object(shutdown, "time", clock),
-                      patch.object(operation_deadline, "time", clock),
-                      patch.object(staff, "is_owner", return_value=False),
-                      patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(selectors, "DefaultSelector", side_effect=[ready_selector, MagicMock()]),
-                      patch.object(shutdown, "StudioOrderSSH", return_value=child),
-                      patch.object(shutdown, "run_remote", side_effect=send_before_ready)):
-                    result = shutdown.run_role_order("pause", "units", expected="", caller=caller)
-                if startup == 10:
-                    self.assertEqual(result.code, 0, result.detail)
-                    apply.assert_called_once_with("pause", "units", expected="", key=None, caller=caller)
-                    kill.assert_not_called()
-                else:
-                    apply.assert_not_called()
-                    self.assertEqual(result.code, 1)
-                    self.assertIn("The studio role order was not sent.", result.detail)
-                    communicate.assert_not_called()
-                    kill.assert_called_once_with()
-                    self.assertEqual(owner(b""), (1, b""))
-                    apply.assert_not_called()
-
-    def test_mac_rejects_an_order_write_that_finishes_after_the_startup_deadline(self) -> None:
-        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
-                                 + "studio_order_reply_seconds=1\n")
-        started = 100.0
-        now = started
-        clock = SimpleNamespace(monotonic=lambda: now)
-        input_read, input_write = os.pipe()
-        with os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin:
-            os.set_blocking(input_read, False)
-            ready_descriptor = 17
-            child = MagicMock(stdin=stdin, stdout=Mock(fileno=Mock(return_value=ready_descriptor)),
-                              poll=Mock(return_value=None))
-
-            def owner_ready(descriptor: int, deadline: float) -> bool:
-                nonlocal now
-                self.assertEqual(descriptor, ready_descriptor)
-                self.assertEqual(deadline, started + 10)
-                now = started + 9
-                return True
-
-            def slow_write(descriptor: int, payload: bytes | memoryview[int]) -> int:
-                nonlocal now
-                now = started + 11
-                return os.write(descriptor, payload)
-
-            def exchange(payload: bytes, *, timeout: float) -> tuple[bytes, bytes]:
-                self.assertGreater(timeout, 2)
-                _ = slow_write(input_write, payload)
-                return b'{"code": 0, "detail": "", "deliveries": []}', b""
-
-            communicate = Mock(side_effect=exchange)
-            kill = Mock()
-            child.configure_mock(**{"__enter__.return_value": child, "communicate": communicate,
-                                    "returncode": 0, "kill": kill})
-            with (patch.object(shutdown, "time", clock),
-                  patch.object(staff, "is_owner", return_value=False),
-                  patch.object(shutdown, "other_machine", return_value="natedev"),
-                  patch.object(shutdown, "_wait_for_role_order_ready", side_effect=owner_ready),
-                  patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=slow_write))),
-                  patch.object(shutdown, "StudioOrderSSH", return_value=child)):
-                result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-            self.assertEqual(result.code, 1)
-            self.assertIn("The write exceeded the SSH startup allowance", result.detail)
-            received = os.read(request.fileno(), 4096)
-            self.assertTrue(received.startswith(b'["pause", "units",'))
-            self.assertNotIn(b"\n", received)
-            communicate.assert_not_called()
-            kill.assert_called_once_with()
-
-    def _mac_order_report(self, report: Callable[[float, bytes], tuple[int, bytes]], *,
-                          newline_seconds: float) -> shutdown.RoleOrderResult:
-        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
-                                 + "studio_order_reply_seconds=1\n")
-        started = 100.0
-        now = started
-        clock = SimpleNamespace(monotonic=lambda: now)
-        input_read, input_write = os.pipe()
-        with os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin:
-            os.set_blocking(input_read, False)
-            poll = Mock(return_value=None)
-            kill = Mock()
-            child = MagicMock(stdin=stdin, poll=poll, kill=kill)
-            captured = b""
-
-            def write(descriptor: int, payload: memoryview[int]) -> int:
-                nonlocal now
-                if payload.tobytes() == b"\n":
-                    now = started + newline_seconds
-                return os.write(descriptor, payload)
-
-            def exchange(*, timeout: float) -> tuple[bytes, bytes]:
-                nonlocal captured
-                if kill.called:
-                    self.assertEqual(timeout, 1)
-                    kill.assert_called_once_with()
-                    poll.return_value = -signal.SIGKILL
-                    return captured, b""
-                payload = os.read(request.fileno(), 4096)
-                self.assertTrue(payload.endswith(b"\n"))
-                try:
-                    code, output = report(timeout, payload)
-                except subprocess.TimeoutExpired as error:
-                    if isinstance(error.stdout, bytes):
-                        captured = error.stdout
-                    raise
-                child.returncode = code
-                poll.return_value = code
-                return output, b""
-
-            child.configure_mock(**{"__enter__.return_value": child, "communicate": Mock(side_effect=exchange)})
-            with (patch.object(shutdown, "time", clock),
-                  patch.object(staff, "is_owner", return_value=False),
-                  patch.object(shutdown, "other_machine", return_value="natedev"),
-                  patch.object(shutdown, "_wait_for_role_order_ready", return_value=True),
-                  patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=write))),
-                  patch.object(shutdown, "StudioOrderSSH", return_value=child)):
-                return shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-
-    def _expired_owner_report(self, payload: bytes) -> tuple[int, bytes]:
-        output = io.StringIO()
-        with (patch.object(staff, "is_owner", return_value=True),
-              patch.object(operation_deadline, "check", side_effect=TimeoutError("deadline passed")),
-              patch.object(shutdown, "run_role_order") as apply,
-              patch.object(sys, "stdin", io.StringIO(payload.decode())), redirect_stdout(output)):
-            code = shutdown.main(["_role-order-confirm"])
-        apply.assert_not_called()
-        ready, _, report = output.getvalue().partition("\n")
-        self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
-        return code, report.encode()
-
-    def test_mac_returns_the_owner_report_when_only_the_final_newline_is_late(self) -> None:
-        def expired_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
-            self.assertEqual(timeout, 60)
-            return self._expired_owner_report(payload)
-
-        result = self._mac_order_report(expired_report, newline_seconds=11)
-        self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
-
-    def test_mac_accepts_an_expired_order_report_before_ssh_returns_its_exit_status(self) -> None:
-        def expired_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
-            _, report = self._expired_owner_report(payload)
-            raise subprocess.TimeoutExpired("ssh", timeout, output=report)
-
-        result = self._mac_order_report(expired_report, newline_seconds=9)
-        self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
-
-    def test_mac_recovers_an_expired_order_report_after_ssh_closes_both_output_pipes(self) -> None:
-        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=3\n"
-                                 + "studio_order_reply_seconds=0.1\n")
-        report = b'{"code": 1, "detail": "The studio role order expired.", "order": null, "deliveries": []}\n'
-        program = ("import os, signal, sys\n"
-                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
-                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
-                   + f"os.write(1, {report!r})\n"
-                   + "os.close(1)\nos.close(2)\nsignal.pause()\n")
-        launch = shutdown.StudioOrderSSH
-
-        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
-            self.assertEqual(command[0], "ssh")
-            return launch([sys.executable, "-c", program])
-
-        with (patch.object(staff, "is_owner", return_value=False),
-              patch.object(shutdown, "other_machine", return_value="natedev"),
-              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
-            result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-        self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
-
-    def test_mac_recovers_the_owner_report_while_an_ssh_helper_holds_stderr(self) -> None:
-        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
-                                 + "studio_order_reply_seconds=0.2\n")
-        report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
-        program = ("import os, signal, sys\n"
-                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
-                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
-                   + "if os.fork() == 0:\n"
-                   + "    os.close(1)\n"
-                   + "    os.write(2, b'Helper diagnostic.\\n')\n"
-                   + "    signal.alarm(7)\n"
-                   + "    signal.pause()\n"
-                   + "    os._exit(0)\n"
-                   + f"os.write(1, {report!r})\n"
-                   + "signal.pause()\n")
-        processes: list[subprocess.Popen[bytes]] = []
-        launch = shutdown.StudioOrderSSH
-
-        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
-            self.assertEqual(command[0], "ssh")
-            child = launch([sys.executable, "-c", program])
-            processes.append(child.process)
-            return child
-
-        with (patch.object(staff, "is_owner", return_value=False),
-              patch.object(shutdown, "other_machine", return_value="natedev"),
-              patch.object(process_group, "send_process_group", wraps=process_group.send_process_group) as stop_group,
-              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
-            started = time.monotonic()
-            result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-            self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
-        child, = processes
-        stop_group.assert_called_once_with(child.pid, signal.SIGKILL)
-        self.assertEqual(child.returncode, -signal.SIGKILL)
-        for stream in (child.stdin, child.stdout, child.stderr):
-            assert stream is not None
-            self.assertTrue(stream.closed)
-
-    def test_mac_stops_an_ssh_helper_that_closes_its_output_pipes(self) -> None:
-        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
-                                 + "studio_order_reply_seconds=0.2\n")
-        report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
-        program = ("import os, signal, sys\n"
-                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
-                   + "assert sys.stdin.buffer.readline().endswith(b'\\n')\n"
-                   + "if os.fork() == 0:\n"
-                   + "    os.close(0)\n    os.close(1)\n    os.close(2)\n"
-                   + "    signal.alarm(8)\n    signal.pause()\n    os._exit(0)\n"
-                   + "os.close(int(sys.argv[1]))\n"
-                   + f"os.write(1, {report!r})\n"
-                   + "signal.pause()\n")
-        launch = shutdown.StudioOrderSSH
-        send_group = process_group.send_process_group
-        wait = subprocess.Popen[bytes].wait
-        kill = launch.kill
-        close_selector = selectors.PollSelector.close
-        for fault in ("none", "report selector", "exit watch", "group signal", "pipe close", "reap",
-                      "closed diagnostics", "leader kill"):
-            read_fd, write_fd = os.pipe()
-            with (self.subTest(fault=fault), os.fdopen(read_fd, "rb") as lifeline,
-                  os.fdopen(write_fd, "wb") as helper_end, ExitStack() as faults):
-                children: list[subprocess.Popen[bytes]] = []
-
-                def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
-                    self.assertEqual(command[0], "ssh")
-                    child = launch([sys.executable, "-c", program, str(write_fd)], pass_fds=(write_fd,))
-                    children.append(child.process)
-                    helper_end.close()
-                    if fault == "pipe close":
-                        assert child.stdout is not None
-                        close = child.stdout.close
-
-                        def fail_close() -> None:
-                            close()
-                            raise OSError(errno.EIO, "Cannot close the SSH output pipe")
-
-                        _ = faults.enter_context(patch.object(child.stdout, "close", side_effect=fail_close))
-                    return child
-
-                group_error = fault in ("group signal", "closed diagnostics")
-                reap_error = fault == "reap"
-                group_signaled = False
-                reap_allowances: list[float] = []
-
-                def signal_group(pid: object, signum: int) -> None:
-                    nonlocal group_error, group_signaled
-                    if group_error:
-                        group_error = False
-                        raise OSError(errno.EIO, "Cannot signal SSH")
-                    send_group(pid, signum)
-                    group_signaled = True
-
-                def fail_leader_kill(child: shutdown.StudioOrderSSH) -> None:
-                    if group_signaled:
-                        raise OSError(errno.EIO, "Cannot kill SSH")
-                    kill(child)
-
-                def reap(child: subprocess.Popen[bytes], timeout: float | None = None) -> int:
-                    nonlocal reap_error
-                    if reap_error:
-                        reap_error = False
-                        raise OSError(errno.EIO, "Cannot reap SSH")
-                    if timeout is not None:
-                        reap_allowances.append(timeout)
-                    if fault == "leader kill" and timeout == 0:
-                        # The leader can still be exiting after the group signal.
-                        raise subprocess.TimeoutExpired(child.args, timeout)
-                    return wait(child, timeout=timeout)
-
-                def fail_selector_close(selector: selectors.PollSelector) -> None:
-                    close_selector(selector)
-                    raise OSError(errno.EMFILE, "Too many open files")
-
-                open_exit_watch = Mock(side_effect=OSError(errno.EMFILE, "Too many open files"))
-                if fault == "exit watch":
-                    _ = faults.enter_context(patch.object(process_group, "watch_group_leader_exit", open_exit_watch))
-                if fault == "report selector":
-                    _ = faults.enter_context(patch.object(selectors.PollSelector, "close", fail_selector_close))
-                if group_error or fault == "leader kill":
-                    _ = faults.enter_context(patch.object(process_group, "send_process_group", side_effect=signal_group))
-                if fault in ("reap", "leader kill"):
-                    _ = faults.enter_context(patch.object(subprocess.Popen, "wait", reap))
-                if fault == "leader kill":
-                    _ = faults.enter_context(patch.object(launch, "kill", fail_leader_kill))
-                with io.StringIO() as diagnostics:
-                    if fault == "closed diagnostics":
-                        diagnostics.close()
-                    with (redirect_stderr(diagnostics),
-                          patch.object(staff, "is_owner", return_value=False),
-                          patch.object(shutdown, "other_machine", return_value="natedev"),
-                          patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh)):
-                        started = time.monotonic()
-                        result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-                    elapsed = time.monotonic() - started
-                    self.assertEqual(result, shutdown.RoleOrderResult(0, "Applied."))
-                    child, = children
-                    self.assertEqual(child.returncode, -signal.SIGKILL)
-                    for stream in (child.stdin, child.stdout, child.stderr):
-                        assert stream is not None
-                        self.assertTrue(stream.closed)
-                    # Allow for scheduling after the 3.4-second deadline.
-                    self.assertLess(elapsed, 3.8)
-                    with selectors.DefaultSelector() as selector:
-                        _ = selector.register(lifeline, selectors.EVENT_READ)
-                        self.assertTrue(selector.select(1), "The SSH helper still holds its lifeline.")
-                        self.assertEqual(lifeline.read(1), b"")
-                    if fault == "exit watch":
-                        open_exit_watch.assert_not_called()
-                    elif fault not in ("none", "closed diagnostics"):
-                        expected = {"report selector": "collect report", "group signal": "signal group",
-                                    "pipe close": "close stdout", "reap": "reap leader", "leader kill": "kill leader"}
-                        self.assertIn(f"Studio order SSH {expected[fault]}:", diagnostics.getvalue())
-                    if fault == "leader kill":
-                        self.assertTrue(group_signaled)
-                        allowance, = reap_allowances
-                        self.assertGreater(allowance, 0)
-                        self.assertLessEqual(allowance, 0.2)
-
-    def test_mac_reports_unconfirmed_when_a_complete_report_has_invalid_fields(self) -> None:
-        for reply in (b'{"code": false, "detail": "", "order": null, "deliveries": []}\n',
-                      b'{"code": 0, "detail": "", "order": [], "deliveries": []}\n',
-                      b'{"code": 0, "detail": "", "deliveries": []}\n'):
-            def invalid_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
-                self.assertEqual(timeout, 62)
-                self.assertTrue(payload.startswith(b'["pause", "units",'))
-                return 0, reply
-
-            with self.subTest(reply=reply), self.assertRaises(shutdown.StudioOrderUnconfirmed):
-                _ = self._mac_order_report(invalid_report, newline_seconds=9)
-
-    def test_mac_reports_unconfirmed_for_an_incomplete_json_line(self) -> None:
-        def incomplete_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
-            self.assertEqual(timeout, 62)
-            self.assertTrue(payload.startswith(b'["pause", "units",'))
-            raise subprocess.TimeoutExpired("ssh", timeout, output=b'{"code": 0, "detail": "", "deliveries": []}')
-
-        with self.assertRaises(shutdown.StudioOrderUnconfirmed):
-            _ = self._mac_order_report(incomplete_report, newline_seconds=9)
-
-    def test_mac_reports_unconfirmed_when_no_owner_report_arrives(self) -> None:
-        def no_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
-            self.assertEqual(timeout, 62)
-            self.assertTrue(payload.startswith(b'["pause", "units",'))
-            raise subprocess.TimeoutExpired("ssh", timeout)
-
-        with self.assertRaisesRegex(TimeoutError, r"The studio role order is unconfirmed\. It may have been applied\."):
-            _ = self._mac_order_report(no_report, newline_seconds=9)
-
-    def test_mac_reads_the_ready_line_above_file_descriptor_1023(self) -> None:
-        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-        soft, hard = limits
-        if hard != resource.RLIM_INFINITY and hard < 1025:
-            self.skipTest("The file descriptor limit is below 1025.")
-        output_read, output_write = os.pipe()
-        input_read, input_write = os.pipe()
-        with (os.fdopen(output_read, "rb") as stream, os.fdopen(output_write, "wb") as ready,
-              os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin):
-            if soft != resource.RLIM_INFINITY and soft < 1025:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (1025, hard))
-            try:
-                descriptor = fcntl.fcntl(stream, fcntl.F_DUPFD_CLOEXEC, 1024)
-            finally:
-                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
-            with os.fdopen(descriptor, "rb") as high_stream:
-                _ = os.write(ready.fileno(), (shutdown.ROLE_ORDER_READY + "\n").encode())
-                child = MagicMock(stdin=stdin, stdout=high_stream, returncode=0,
-                                  communicate=Mock(return_value=(b'{"code": 0, "detail": "", "order": null, "deliveries": []}\n', b"")))
-                child.configure_mock(**{"__enter__.return_value": child})
-                with (patch.object(staff, "is_owner", return_value=False),
-                      patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(shutdown, "StudioOrderSSH", return_value=child)):
-                    result = shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
-                self.assertEqual(result.code, 0, result.detail)
-                os.set_blocking(request.fileno(), False)
-                self.assertTrue(os.read(request.fileno(), 4096).endswith(b"\n"))
-
-    def test_pause_covers_staff_and_a_blind_reviewer_with_no_staff_row(self) -> None:
+    def test_pause_announces_before_it_holds_staff_and_stops_workers(self) -> None:
         leader = fixture_member("showrunner", name="fixture")
         unit = local_unit("tile", leader.id)
         member = fixture_worker("impl", unit.id)
-        reviewer = roster.BlindReviewer(process_stop.ProcessLifetime(84129, "fixture-start"),
-                                       process_stop.ProcessLifetime(84128, "fixture-launch"), "codex")
-        entry = roster.RosterEntry(
-            "natedev", "codex", "worker", "review", "running", roster.CannotReceiveMessages("blind reviewer"),
-            str(self.root), roster.NoShowrunner(), roster.NoDirector(),
-            roster.WorkerAssignment("review", str(self.root), "review", "review"), blind_reviewer=reviewer)
-        with (patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
-              patch.object(roster.BlindReviewer, "is_current", return_value=True),
-              patch.object(stop_resume, "_same_process", return_value=True),
-              patch.object(process_group, "watch_process_exit", return_value=nullcontext(Mock(return_value=None))),
-              patch.object(stop_resume, "_signal_process") as stop_review,
-              patch.object(stop_resume, "stop_unit_workers", return_value=[]) as stop_workers,
-              patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')) as peer,
-              patch.object(broadcast, "broadcast_all", return_value=())):
-            result = shutdown.run_role_order("pause", "showrunners", expected="")
+
+        def announce(_sender: str, message: str, record: staff.StaffSnapshot,
+                     _kind: review_hold.SessionMessageKind, **_options: object) -> tuple[()]:
+            self.assertEqual(message, shutdown.studio_role_message("pause", "showrunners"))
+            self.assertIsNone(shutdown.current_role_order())
+            for row in record.rows:
+                self.assertIsInstance(row.paused, staff.Active)
+            return ()
+
+        with (patch.object(stop_resume, "stop_unit_workers", return_value=[]) as stop_workers,
+              patch.object(broadcast, "broadcast_all", side_effect=announce) as send_order):
+            result = shutdown.run_role_order("pause", "showrunners")
         self.assertEqual(result.code, 0, result.detail)
         assert result.order is not None
-        self.assertEqual(peer.call_args.args, (["_role-order-workers", result.order.key],))
-        stop_review.assert_called_once_with(reviewer.process.pid, signal.SIGTERM)
+        send_order.assert_called_once()
         self.assertEqual(stop_workers.call_args.args[0], unit.id)
         for row in (leader, unit, member):
             current = staff.initial_snapshot().by_id(row.id)
@@ -562,25 +116,29 @@ class StudioRoleOrderTests(StaffTestCase):
               patch.object(shutdown, "run_remote", side_effect=[(255, "Mac did not answer."),
                            (0, '{"pending": [], "failures": []}')]) as peer,
               patch.object(broadcast, "broadcast_all", return_value=()) as announce):
-            first = shutdown.run_role_order("resume", "workers", expected="")
+            first = shutdown.run_role_order("resume", "workers")
             assert first.order is not None
             self.assertEqual(first.order.resume_workers, (member.id,))
             self.assertEqual(first.order.incomplete_roles, ("workers",))
             current = staff.by_id(member.id)
             assert current is not None
             self.assertIsInstance(current.paused, staff.Active)
-            announce.assert_not_called()
-            second = shutdown.run_role_order("resume", "units", expected=first.order.key)
+            announce.assert_called_once()
+            second = shutdown.run_role_order("resume", "units")
         assert second.order is not None
         self.assertEqual(second.code, 0, second.detail)
         self.assertEqual(second.order.resume_workers, ())
-        self.assertEqual(peer.call_args_list, [call(["_role-order-workers", order.key, member.id])
+        self.assertEqual(peer.call_args_list, [call(["_role-order-workers", member.id],
+                                                   stdin=replace(order, applying=True, resume_workers=(member.id,),
+                                                                 incomplete_roles=()).encode())
                                                for order in (first.order, second.order)])
-        announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
-                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY,
-                                         caller=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
+        self.assertEqual(announce.call_args_list, [
+            call("nate", order.message(), ANY, review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                 deadline=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY, studio_order=True)
+            for order in (first.order, second.order)])
 
-    def test_rejected_continuation_leaves_the_director_paused_and_suppresses_the_announcement(self) -> None:
+
+    def test_rejected_continuation_leaves_the_director_paused(self) -> None:
         leader = fixture_member("showrunner", name="fixture")
         unit = local_unit("tile", leader.id)
         pause = staff.Paused("2026-12-03T16:00:00+00:00", "nate", shutdown.STUDIO_PAUSE_REASON)
@@ -589,19 +147,21 @@ class StudioRoleOrderTests(StaffTestCase):
               patch.object(shutdown, "_message", side_effect=[{"kind": "rejected", "reason": "Fixture"},
                                                               {"kind": "accepted"}]),
               patch.object(broadcast, "broadcast_all", return_value=()) as announce):
-            first = shutdown.run_role_order("resume", "units", expected="")
+            first = shutdown.run_role_order("resume", "units")
             assert first.order is not None
             self.assertEqual(first.order.incomplete_roles, ("units",))
             current = staff.by_id(unit.id)
             assert current is not None
             self.assertEqual(current.paused, pause)
-            announce.assert_not_called()
-            second = shutdown.run_role_order("resume", "units", expected=first.order.key)
+            announce.assert_called_once()
+            second = shutdown.run_role_order("resume", "units")
         assert second.order is not None
         self.assertEqual(second.code, 0, second.detail)
-        announce.assert_called_once_with("nate", second.order.message(), staff.initial_snapshot(),
-                                         review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=ANY,
-                                         caller=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
+        self.assertEqual(announce.call_args_list, [
+            call("nate", order.message(), ANY, review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
+                 deadline=ANY, queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY, studio_order=True)
+            for order in (first.order, second.order)])
+
 
 
 class EnrolledProductionShutdownTests(StaffTestCase):

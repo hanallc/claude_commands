@@ -386,10 +386,10 @@ def _session_delivery(recipient: Recipient, sender: str, text: str, route: tuple
     return SessionDelivery(label, "not reached", detail)
 
 
-def _saved_recipients(membership: staff.StaffSnapshot, sender_native: str) -> dict[str, dict[str, Recipient]]:
+def _saved_recipients(membership: staff.StaffSnapshot) -> dict[str, dict[str, Recipient]]:
     targets: dict[str, dict[str, Recipient]] = {}
     for row in membership.find():
-        if (not row.current_session or row.current_session == sender_native or isinstance(row.exited, staff.Exited)
+        if (not row.current_session or isinstance(row.exited, staff.Exited)
                 or isinstance(row.worktree, staff.RemovedWorktree)):
             continue
         parent = membership.parent_of(row) if row.kind == "worker" else None
@@ -405,14 +405,10 @@ def _peer_recipients(membership: staff.StaffSnapshot) -> roster.Roster:
 
 
 def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, message_kind: SessionMessageKind,
-                  *, deadline: float, caller: roster.SenderIdentity | None = None,
-                  queue_key: str = "") -> tuple[BroadcastSessionDelivery, ...]:
+                  *, deadline: float, queue_key: str = "", studio_order: bool = False) -> tuple[BroadcastSessionDelivery, ...]:
     """Send messages and report every known recipient within the time limit."""
     here, peer = roster.machine_name(), roster.remote.other_machine()
-    identity = roster.sender_identity(os.environ) if caller is None else caller
-    caller_address = roster.sender_address(identity)
-    sender_native = caller_address.partition(":")[2]
-    saved = _saved_recipients(membership, sender_native)
+    saved = _saved_recipients(membership)
     saved_addresses = {native: recipient.address for targets in saved.values() for native, recipient in targets.items()}
     deliveries: list[BroadcastSessionDelivery] = []
     pool = ThreadPoolExecutor(max_workers=AT_ONCE)
@@ -420,6 +416,19 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
         rosters = {pool.submit(_read_roster, roster.ThisMachine(), membership): here,
                    pool.submit(_peer_recipients, membership): peer}
         sends: dict[Future[BroadcastSessionDelivery], Recipient] = {}
+
+        def send_targets(machine: str, targets: dict[str, Recipient]) -> None:
+            route = ("--here",) if machine == here else ("--machine", machine)
+            if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
+                route = (*route, "--announcement")
+            if studio_order:
+                route = (*route, "--studio-order")
+            for native, recipient in targets.items():
+                address = saved_addresses.get(native, recipient.address) if queue_key else recipient.address
+                message_key = f"{queue_key}:{address}" if queue_key else ""
+                sends[pool.submit(_session_delivery, recipient, sender, text, route, deadline,
+                                  address=address, message_key=message_key)] = recipient
+
         while rosters or sends:
             pending = cast(list[Future[object]], [*rosters, *sends])
             ready, _ = wait(pending, timeout=max(0, deadline - time.monotonic()),
@@ -435,26 +444,19 @@ def broadcast_all(sender: str, text: str, membership: staff.StaffSnapshot, messa
                 deliveries.extend(SessionDelivery(f"{machine} roster", "not confirmed", problem) for problem in found.problems)
                 targets = saved.pop(machine, {})
                 for entry in found.entries:
-                    if roster.is_sender(entry, identity):
-                        continue
                     shown = roster.shown_name(entry)
                     native = _native_id(entry)
-                    _ = saved.get("", {}).pop(native, None)
+                    unknown = saved.get("", {}).pop(native, None)
                     if isinstance(entry.reach, roster.Messageable):
                         targets[native or entry.reach.address] = Recipient(shown.render(), entry.reach.address)
+                    elif unknown is not None:
+                        targets[native] = unknown
                     elif native not in targets:
                         label = Recipient(shown.render(), shown.address).label()
                         deliveries.append(SessionDelivery(label, "not reached", entry.reach.reason))
-                route = ("--here",) if machine == here else ("--machine", machine)
-                if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
-                    route = (*route, "--announcement")
-                if caller_address:
-                    route = (*route, "--exclude-session", caller_address)
-                for native, recipient in targets.items():
-                    address = saved_addresses.get(native, recipient.address) if queue_key else recipient.address
-                    message_key = f"{queue_key}:{address}" if queue_key else ""
-                    sends[pool.submit(_session_delivery, recipient, sender, text, route, deadline,
-                                      address=address, message_key=message_key)] = recipient
+                send_targets(machine, targets)
+            if not rosters:
+                send_targets(here, saved.pop("", {}))
             for sending in sends.keys() & ready:
                 del sends[sending]
                 deliveries.append(sending.result())

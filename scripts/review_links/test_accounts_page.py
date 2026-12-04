@@ -2603,24 +2603,13 @@ window.fetch=(url,options)=>{
         replacement = shutdown.RoleOrder("pause", "units", "c" * 32, AT.isoformat())
         with (patch.object(accounts, "read_status", return_value=sort_reading()),
               patch.object(shutdown, "current_role_order", side_effect=(paused, incomplete, replacement))):
-            _ = write_config_fixture(conf.path("review_links"),
-                                     "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
-                                     + "studio_order_reply_seconds=1\npage_request_timeout_seconds=15\n"
-                                     + "tailscale_timeout_seconds=10\n")
             page = accounts_page.page().decode()
-            _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=120\n")
             fresh = accounts_page.AccountsRender(accounts_page.page(), .1, 200).with_recent_times((.1,)).decode()
             later = accounts_page.AccountsRender(accounts_page.page(), .1, 200).with_recent_times((.1,)).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(page).replace("</", "<\\/"))
         setup = setup.replace("const realFetch=fetch;", "const realFetch=fetch;const nextPage="
                               + json.dumps(fresh).replace("</", "<\\/") + ";const replacementPage="
                               + json.dumps(later).replace("</", "<\\/") + ";")
-        setup = setup.replace("</script>", """
-const orderBudgets=new WeakMap(), signalTimeout=AbortSignal.timeout;
-AbortSignal.timeout=ms=>{
- const signal=signalTimeout.call(AbortSignal,ms);orderBudgets.set(signal,ms);return signal;
-};
-</script>""")
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -2628,7 +2617,6 @@ AbortSignal.timeout=ms=>{
  const button=role=>document.querySelector('[data-role-pause-request="'+role+'"]');
  const dialog=document.querySelector('#role-pause-confirm');
  const go=dialog.querySelector('[data-role-pause-go]'), cancel=dialog.querySelector('[data-role-pause-cancel]');
- const previous=index=>new URLSearchParams(saves[index].options.body).get('previous_order');
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
   check(button('workers').disabled,'A pause of units applies to workers.');
@@ -2640,8 +2628,8 @@ AbortSignal.timeout=ms=>{
   check(!dialog.open && saves.length===0,'Cancel sends no order.');
   reads=0;
   button('units').click();go.click();
-  check(saves.length===1 && previous(0)==='a'.repeat(32),'Go confirms the displayed order.');
-  check(orderBudgets.get(saves[0].options.signal)===108000,'The first order uses the initial budget.');
+  check(saves.length===1 && new URLSearchParams(saves[0].options.body).get('role_order')==='resume',
+   'Go confirms the displayed order.');
   const warning='The director could not receive the continuation.';
   freshPage=nextPage;
   const key='b'.repeat(32);
@@ -2656,10 +2644,9 @@ AbortSignal.timeout=ms=>{
    'The role with a remaining hold shows that its resume is incomplete.');
   check(document.querySelector('#role-order-result').textContent===warning,'The failure stays visible after refresh.');
   button('units').click();go.click();
-  check(saves.length===2 && previous(1)==='b'.repeat(32) &&
-   new URLSearchParams(saves[1].options.body).get('role_order')==='resume','Retry uses the new order key.');
-  check(orderBudgets.get(saves[1].options.signal)===168000,'The next order uses the refreshed budget.');
-  saves[1].resolve({ok:false,json:async()=>({reason:'The studio role order changed.'})});
+  check(saves.length===2 && new URLSearchParams(saves[1].options.body).get('role_order')==='resume',
+   'Retry sends the resume order.');
+  saves[1].resolve({ok:false,json:async()=>({reason:'The studio role order could not be confirmed.'})});
   await flush();
   freshPage=replacementPage;
   cancel.click();await flush();await flush();

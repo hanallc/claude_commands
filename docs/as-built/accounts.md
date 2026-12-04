@@ -980,30 +980,17 @@ Each role has a pause switch. A paused role turns on the switches for all roles 
 The lower switches are dimmed and disabled. Their tooltip names the role that paused them.
 Select an available switch to preview the exact studio message. Select Cancel to close the preview.
 Select Go to apply the order. The dialog shows any failure.
-Only the console operator can apply an order. A newer order requires a new preview.
-The current order sets the switches. Broadcast sends each order through the ordinary message queue and excludes the caller.
-A newer order replaces an older order in the same recipient's queue. Codex reads the queue at startup.
-Claude reads pending messages through the ordinary message checks. A stopped worker's director can receive its order.
-After rollout, set `CODEX_HOME` to each affected home and run `~/.claude/scripts/lib/py ~/.claude/scripts/hooks/codex_hooks.py install`.
-The POST returns each known send result. At the time limit it reports unfinished results as `not confirmed`.
-The owner prints a ready line before it reads the order.
-The Mac uses the SSH startup allowance to receive the ready line. It checks that allowance before each write.
-If the Mac stops before it writes the complete line, it closes SSH and reports the order as unsent.
-The owner starts its order timer when it reads the order.
-The owner sends each report as one JSON line, including when the order expires.
-The Mac limits the first wait to the startup allowance plus the owner time and the reply reserve.
-If that wait expires, the Mac signals the SSH process group and uses one reply reserve for recovery.
-The Mac uses the same deadline to collect remaining output and reap SSH.
-The console waits for the Mac's recovery limit before it reports a timeout.
-The Mac attempts to clean up the SSH process group before it returns.
-A persistent operating system error can prevent cleanup by the deadline even when the owner report is valid.
-The Mac accepts a complete report before SSH returns its exit status.
-After sending the complete order, the Mac reports it as unconfirmed if it receives no complete report in time.
-The owner may have applied an unconfirmed order.
-Each page refresh supplies the browser timeout for the next order.
-The Roles warning stays with the order that produced it. A server code reload waits for the order and its response.
+The staff owner waits for the previous order to finish.
+The owner sends the message before it applies holds or changes worker state.
+The announcement has its own time limit. The response lists each known delivery result.
+A director receives one announcement. A stopped worker receives its own queued copy when it starts.
+A newer order replaces the older order in the same recipient's queue.
+Codex reads the queue at startup. Claude reads the queue through its message checks.
+The Mac sends the order to the staff owner through the shared SSH command.
+The owner sends a local order copy to the Mac with the worker update.
+Mac workers use this copy when they check for a studio pause.
+The Roles warning stays with its order. A server code reload waits for the order and its response.
 The order changes session state and preserves all List items.
-`agents pause --role ROLE` and `agents resume --role ROLE` apply the same order from a terminal.
 
 The Models table groups session counts by model ID and effort.
 

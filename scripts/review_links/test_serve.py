@@ -44,7 +44,7 @@ from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, Mock, ThreadingMock, call, patch
+from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
 from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, Self, TextIO, TypedDict, cast, override
@@ -57,11 +57,11 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings, moves
 from scripts.alerts import switch
-from scripts.agents import remote, shutdown, worker_lifecycle
+from scripts.agents import remote, shutdown
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
 from scripts.for_you.action import ActionStore, review_place
-from scripts.message import review_hold, roster, send_result, session_send
+from scripts.message import roster, send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
@@ -83,7 +83,7 @@ from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, operation_deadline, process_group, process_start, scratch, session_folder
+from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -17687,18 +17687,17 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post(accounts_page.PAGE_PATH, form)[0], 200)
         self.assertEqual(json.loads(state.read_text()), receipt)
 
-    def test_accounts_order_keeps_known_outcomes_at_the_post_limit(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=2\nstudio_order_reply_seconds=0.5\n")
+    def test_accounts_order_keeps_known_outcomes_at_the_announcement_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "studio_order_seconds=2\n")
         _ = write_config_fixture(conf.path("machines"))
         holder = fixture_member("showrunner", name="tile")
-        caller = roster.ClaudeSession(holder.current_session)
         send = self.root / "send.py"
         _ = send.write_text(
             "import signal, sys\n"
             + "assert '--announcement' in sys.argv\n"
             + "address = sys.argv[sys.argv.index('--to') + 1]\n"
             + "if address == 'codex:slow': signal.pause()\n"
-            + "status, code = {'codex:ok': ('SENT: fixture', 0), 'codex:queue': ('QUEUED: offline', 1),\n"
+            + f"status, code = {{'staff:{holder.id}': ('SENT: fixture', 0), 'codex:queue': ('QUEUED: offline', 1),\n"
             + "                'codex:repeat': ('SKIPPED: repeat window', 0),\n"
             + "                'codex:refused': ('REFUSED: no route', 2),\n"
             + "                'codex:stopped': ('SENT: socket receipt', 0)}[address]\n"
@@ -17708,11 +17707,11 @@ addEventListener('DOMContentLoaded', async () => {
             + "print(status)\nraise SystemExit(code)\n", encoding="utf-8")
         entries = [roster.RosterEntry("natedev", "codex", "freestanding", name, "running",
                                     roster.Messageable(f"codex:{name}"), str(self.root), roster.NoShowrunner(),
-                                    roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(name))
+                                    roster.NoDirector(), roster.NotAWorker(), thread=roster.CodexThread(holder.current_session if name == "ok" else name))
                    for name in ("ok", "queue", "repeat", "refused", "slow")]
         entries.append(roster.RosterEntry(
             "natedev", "codex", "worker", "stopped", "stopped", roster.Messageable("codex:stopped"),
-            str(self.root), roster.UnderShowrunner("tile", "tile", roster.sender_address(caller)), roster.NoDirector(),
+            str(self.root), roster.UnderShowrunner("tile", "tile", f"session:{holder.current_session}"), roster.NoDirector(),
             roster.WorkerAssignment("impl", str(self.root)), thread=roster.CodexThread("stopped")))
         peer_done = threading.Event()
 
@@ -17723,8 +17722,6 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve, "builds_operator", return_value=True),
-              patch.object(roster, "sender_identity", return_value=caller),
               patch.object(roster, "roster", return_value=roster.Roster(entries, [])),
               patch.object(shutdown, "run_remote", return_value=(0, '{"pending": [], "failures": []}')),
               patch.object(broadcast, "_peer_recipients", side_effect=slow_roster),
@@ -17750,196 +17747,26 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("codex:refused - not reached: refused: no route", str(payload["warning"]))
         self.assertIn("codex:slow - not confirmed", str(payload["warning"]))
         self.assertIn("mac roster - not confirmed: Roster read timed out.", str(payload["warning"]))
-        self.assertIn("tile [codex:stopped] - sent to tile", str(payload["warning"]))
+        self.assertIn("tile [codex:stopped] - sent to tile", [row.line() for row in deliveries])
+        self.assertNotIn("sent to tile", str(payload["warning"]))
 
-    def test_mac_accounts_order_returns_the_owner_report_after_ssh_start(self) -> None:
-        owner_seconds = 4
-        ssh_start_seconds = 3
-        reply_seconds = 0.5
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=4\nstudio_order_reply_seconds=0.5\n"
-                                 + "studio_order_ssh_start_seconds=3\n")
-        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
-        origin = f"http://127.0.0.1:{self.port}"
+    def test_mac_accounts_order_returns_the_owner_report(self) -> None:
+        order = shutdown.RoleOrder("pause", "units", "a" * 32, "2026-12-03T16:00:00+00:00")
         deliveries = (broadcast.SessionDelivery("ready", "sent"), broadcast.SessionDelivery("slow", "not confirmed"))
-        for startup, exit_status_delayed in ((0, False), (ssh_start_seconds, False), (ssh_start_seconds, True)):
-            request_fd, input_fd = os.pipe()
-            with (self.subTest(startup=startup, exit_status_delayed=exit_status_delayed),
-                  os.fdopen(request_fd, "rb") as request_pipe, os.fdopen(input_fd, "wb") as stdin):
-                started = time.monotonic()
-                mac_clock = Mock(wraps=time, monotonic=lambda: started)
-                stdout_fd = 17
-                kill = Mock()
-                child = MagicMock(stdin=stdin, stdout=Mock(fileno=Mock(return_value=stdout_fd)), kill=kill)
-                popen = Mock(return_value=child)
-                captured = b""
-
-                def exchange(*, timeout: float) -> tuple[bytes, bytes]:
-                    nonlocal captured
-                    if kill.called:
-                        self.assertEqual(timeout, reply_seconds)
-                        return captured, b""
-                    command = cast(list[str], popen.call_args.args[0])
-                    request = request_pipe.readline().decode()
-                    self.assertTrue(request.endswith("\n"))
-                    payload = cast(list[str], json.loads(request))
-                    arguments = [shlex.split(command[-1])[-1], *payload]
-                    self.assertEqual(arguments[:4], ["_role-order-confirm", "pause", "units", ""])
-                    self.assertEqual(arguments[5:], [str(owner_seconds), "codex:mac-caller"])
-                    self.assertGreater(timeout, owner_seconds + startup)
-                    self.assertEqual(timeout, owner_seconds + ssh_start_seconds + reply_seconds)
-                    owner_started = started + startup
-                    owner_clock = Mock(wraps=time, monotonic=lambda: owner_started,
-                                       time=lambda: time.time() + startup - 2)
-                    output_buffer = io.StringIO()
-                    with (patch.object(staff, "is_owner", return_value=True),
-                          patch.object(shutdown, "time", owner_clock),
-                          patch.object(worker_lifecycle, "time", owner_clock),
-                          patch.object(operation_deadline, "time", owner_clock),
-                          patch.object(shutdown, "_apply_role_workers", return_value=shutdown.RoleWorkerResult(set(), [])),
-                          patch.object(broadcast, "broadcast_all", return_value=deliveries) as deliver,
-                          patch.object(sys, "stdin", io.StringIO(request)),
-                          redirect_stdout(output_buffer), ThreadPoolExecutor(max_workers=1) as owner):
-                        code = owner.submit(shutdown.main, arguments[:1]).result(timeout=TEST_HANG_GUARD_SECS)
-                    self.assertEqual(code, 0, output_buffer.getvalue())
-                    deliver.assert_called_once_with("nate", shutdown.studio_role_message("pause", "units"), ANY,
-                        review_hold.SessionMessageKind.USER_ANNOUNCEMENT, deadline=owner_started + owner_seconds,
-                        caller=roster.CodexThread("mac-caller"), queue_key=shutdown.STUDIO_ORDER_QUEUE_KEY)
-                    ready, _, output = output_buffer.getvalue().partition("\n")
-                    self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
-                    captured = output.encode()
-                    if exit_status_delayed:
-                        raise subprocess.TimeoutExpired("ssh", timeout)
-                    return captured, b""
-
-                child.configure_mock(**{"__enter__.return_value": child, "communicate.side_effect": exchange})
-                with (patch.object(staff, "is_owner", return_value=False),
-                      patch.object(shutdown, "_role_order_path", return_value=self.root / f"order-{startup}-{exit_status_delayed}.json"),
-                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                      patch.object(serve, "builds_operator", return_value=True),
-                      patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
-                      patch.object(shutdown, "other_machine", return_value="natedev"),
-                      patch.object(shutdown, "time", mac_clock),
-                      patch.object(shutdown, "_wait_for_role_order_ready", return_value=True) as ready,
-                      patch.object(shutdown, "StudioOrderSSH", popen)):
-                    status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
-                ready.assert_called_once_with(stdout_fd, started + ssh_start_seconds)
-                self.assertEqual(kill.call_count, int(exit_status_delayed))
-                self.assertEqual(status, 200, content)
-                payload = cast(dict[str, object], json.loads(content))
-                self.assertEqual(payload["state"], "saved")
-                self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
-
-    def test_mac_accounts_order_returns_the_complete_report_while_a_helper_holds_stderr(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=2\nstudio_order_ssh_start_seconds=2\n"
-                                 + "studio_order_reply_seconds=1\ntailscale_timeout_seconds=0.01\n")
-        deliveries = (broadcast.SessionDelivery("ready", "sent"),)
-        program = ("import json, os, signal, sys\n"
-                   + f"print({shutdown.ROLE_ORDER_READY!r}, flush=True)\n"
-                   + "action, role, _, key, _, _ = json.loads(sys.stdin.readline())\n"
-                   + "if os.fork() == 0:\n"
-                   + "    os.close(1)\n    os.write(2, b'Helper diagnostic.\\n')\n"
-                   + "    signal.alarm(9)\n    signal.pause()\n    os._exit(0)\n"
-                   + "fields = {'action': action, 'role': role, 'key': key, 'since': '2026-12-03T16:00:00+00:00'}\n"
-                   + f"deliveries = {[row._asdict() for row in deliveries]!r}\n"
-                   + "print(json.dumps({'code': 0, 'detail': '', 'order': fields, 'deliveries': deliveries}), flush=True)\n"
-                   + "signal.pause()\n")
-        launch = shutdown.StudioOrderSSH
-        finished = threading.Event()
-        run_order = shutdown.run_role_order
-
-        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
-            self.assertEqual(command[0], "ssh")
-            return launch([sys.executable, "-c", program])
-
-        def apply_order(action: str, role: str, *, expected: str, key: str) -> shutdown.RoleOrderResult:
-            try:
-                return run_order(action, role, expected=expected, key=key)
-            finally:
-                finished.set()
-
-        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
-        origin = f"http://127.0.0.1:{self.port}"
+        report = json.dumps({"code": 1, "detail": deliveries[1].line(), "order": order.fields(),
+                             "deliveries": [row._asdict() for row in deliveries]})
+        body = urlencode({"role_order": "pause", "role": "units"})
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve, "builds_operator", return_value=True),
-              patch.object(roster, "sender_identity", return_value=roster.CodexThread("mac-caller")),
-              patch.object(shutdown, "current_role_order", return_value=None),
-              patch.object(shutdown, "other_machine", return_value="natedev"),
-              patch.object(shutdown, "StudioOrderSSH", side_effect=start_ssh),
-              patch.object(shutdown, "run_role_order", side_effect=apply_order) as apply):
-            status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
-            apply.assert_called_once()
-            self.assertTrue(finished.wait(6))
-        self.assertEqual(status, 200, content)
-        payload = cast(dict[str, object], json.loads(content))
-        self.assertEqual(payload["state"], "saved")
-        self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
-
-    def test_accounts_browser_budget_includes_both_operator_checks_and_the_mac_report(self) -> None:
-        from scripts.accounts import accounts
-
-        _ = write_config_fixture(conf.path("accounts"))
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=4\nstudio_order_reply_seconds=0.5\n"
-                                 + "studio_order_ssh_start_seconds=3\npage_request_timeout_seconds=1\n"
-                                 + "tailscale_timeout_seconds=2\noperator_login=local-node-owner\n")
-        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
-        with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(shutdown, "current_role_order", return_value=None)):
-            page = accounts_page.page()
-        timeout = re.search(rb'data-role-order-timeout-seconds="([0-9.]+)"', page)
-        assert timeout is not None
-        browser_seconds = float(timeout.group(1))
-        elapsed = 0.0
-        checks: list[str] = []
-        request_started = time.monotonic()
-        clock = Mock(wraps=time, monotonic=lambda: request_started + elapsed)
-        deliveries = (broadcast.SessionDelivery("ready", "sent"), broadcast.SessionDelivery("offline", "kept"))
-
-        def tailscale_check(args: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
-            nonlocal elapsed
-            self.assertGreaterEqual(timeout, 1.9)
-            elapsed += 1.9
-            if "whois" in args:
-                checks.append("whois")
-                result = {"Node": {}, "UserProfile": {"ID": 52}}
-            else:
-                self.assertIn("status", args)
-                checks.append("status")
-                result = {"Self": {"UserID": 52}}
-            return subprocess.CompletedProcess(args, 0, json.dumps(result))
-
-        def relay(arguments: list[str], *, started: float, seconds: float, startup_seconds: float,
-                  reply_seconds: float) -> bytes:
-            nonlocal elapsed
-            self.assertEqual(checks, ["whois", "status"])
-            self.assertEqual(started, request_started + elapsed)
-            self.assertEqual(seconds, 7.5)
-            self.assertEqual(startup_seconds, 3)
-            self.assertEqual(reply_seconds, 0.5)
-            elapsed += seconds
-            order = shutdown.RoleOrder("pause", "units", arguments[4], "2026-12-03T16:00:00+00:00")
-            report = json.dumps({"code": 0, "detail": "", "order": order.fields(),
-                                 "deliveries": [row._asdict() for row in deliveries]})
-            return (report + "\n").encode()
-
-        body = urlencode({"role_order": "pause", "role": "units", "previous_order": ""})
-        with (patch.object(staff, "is_owner", return_value=False),
-              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale_check)),
-              patch.object(serve, "time", clock),
-              patch.object(shutdown, "time", clock),
-              patch.object(worker_lifecycle, "time", clock),
-              patch.object(operation_deadline, "time", clock),
-              patch.object(shutdown, "_role_order_ssh", side_effect=relay)):
+              patch.object(shutdown, "run_remote", return_value=(0, report)) as relay):
             status, content = self.post(accounts_page.PAGE_PATH, body, origin=f"http://127.0.0.1:{self.port}")
         self.assertEqual(status, 200, content)
         payload = cast(dict[str, object], json.loads(content))
         self.assertEqual(payload["state"], "saved")
+        self.assertEqual(payload["order"], json.loads(order.encode()))
+        self.assertEqual(payload["warning"], deliveries[1].line())
         self.assertEqual(broadcast.decode_session_deliveries(payload["deliveries"]), deliveries)
-        self.assertGreaterEqual(browser_seconds - elapsed, 1.5)
+        relay.assert_called_once_with(["_role-order-apply", "pause", "units"], limit={"kind": "while link alive"})
 
     def test_accounts_post_saves_and_clears_a_producers_next_move(self) -> None:
         from scripts.accounts import accounts, next_moves
@@ -19612,11 +19439,10 @@ class ServerCodeHealthTests(unittest.TestCase):
             replying.set()
             self.assertTrue(responded.wait(TEST_HANG_GUARD_SECS))
 
-        with (patch.object(serve, "builds_operator", return_value=True),
-              patch.object(shutdown, "run_role_order", side_effect=apply),
+        with (patch.object(shutdown, "run_role_order", side_effect=apply),
               patch.object(handler, "json_response", side_effect=respond),
               ThreadPoolExecutor(max_workers=1) as pool):
-            post = pool.submit(handler.accounts_role_order, "pause", "units", "", started=time.monotonic())
+            post = pool.submit(handler.accounts_role_order, "pause", "units")
             try:
                 self.assertTrue(applying.wait(TEST_HANG_GUARD_SECS))
                 self.module_file.unlink()
