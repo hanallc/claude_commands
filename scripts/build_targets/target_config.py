@@ -189,6 +189,15 @@ def lane_repository_name(repository: str) -> str:
 
 
 @dataclass(frozen=True)
+class MissingLane:
+    key: str
+
+    def reason(self, *, local: bool = False) -> str:
+        lane = "local lane" if local else "lane"
+        return f"The {lane} is missing. Set {self.key} in build_targets.conf."
+
+
+@dataclass(frozen=True)
 class ClosedLane:
     pass
 
@@ -221,6 +230,11 @@ def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
     """Name the lane for the target and repository."""
     key = f"lanes.{target}.{lane_repository_name(repository)}"
     return f"{key}.gpu_tests" if gpu_tests else key
+
+
+def lane_key_is_missing(registry: conf.ConfigRead, key: str) -> bool:
+    """Check for an absent key in the readable live registry."""
+    return isinstance(registry.settings, dict) and registry.effective_key(key) not in registry.settings
 
 
 def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_tests: bool = False,

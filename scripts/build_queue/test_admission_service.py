@@ -8510,6 +8510,60 @@ class CloudAdmissionTests(unittest.TestCase):
             self.assertIn(waiting.episode, fixture.server.reservations)
             self.assertEqual(len(fixture.server.reservations), 2)
 
+    def test_a_missing_aws_lane_refuses_new_and_waiting_gates(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure_cloud_lanes(1)
+            running = self.cloud_request(fixture)
+            _ = only_admitted(fixture.server.handle_request(running))
+            waiting = self.cloud_request(fixture)
+            peer = fixture.connect(waiting)
+            reply, = peer.replies()
+            assert isinstance(reply, wire.Wait), reply
+            self.assertEqual(reply.reason, wire.CloudSlotWait(1, 1))
+            fixture.clock.advance(1)
+            group = self.cloud_group(fixture, "trial", 1)
+            member = fixture.connect(self.cloud_request(fixture, group=group))
+            grouped_wait, = member.replies()
+            assert isinstance(grouped_wait, wire.Wait), grouped_wait
+            self.assertEqual(grouped_wait.reason, wire.CloudSlotWait(1, 1))
+
+            registry = fixture.root / "build_targets.conf"
+            _ = registry.write_text("\n".join(line for line in registry.read_text().splitlines()
+                if not line.startswith("lanes.claude-aws.claude_commands=")) + "\n")
+            _ = fixture.run_pass()
+
+            refusal = wire.Refused("The lane is missing. Set lanes.claude-aws.claude_commands in build_targets.conf.")
+            self.assertEqual(peer.replies(), [refusal])
+            self.assertEqual(member.replies(), [refusal])
+            self.assertEqual(fixture.connect(self.cloud_request(fixture)).replies(), [refusal])
+            self.assertFalse(fixture.server.waiters)
+            self.assertFalse(fixture.server.pending_cloud_groups)
+            self.assertEqual(set(fixture.server.reservations), {running.episode})
+
+    def test_an_aws_gate_keeps_waiting_when_its_lane_changes_to_zero(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure_cloud_lanes(1)
+            blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            waiting = self.cloud_request(fixture)
+            peer = fixture.connect(waiting)
+            reply, = peer.replies()
+            assert isinstance(reply, wire.Wait), reply
+            self.assertEqual(reply.reason, wire.CloudSlotWait(1, 1))
+
+            fixture.configure_cloud_lanes(0)
+            fixture.release(blocker)
+            _ = fixture.run_pass()
+
+            replies = peer.replies()
+            self.assertTrue(replies)
+            for reply in replies:
+                self.assertIsInstance(reply, wire.Wait)
+            last = replies[-1]
+            assert isinstance(last, wire.Wait), last
+            self.assertEqual(last.reason, wire.CloudSlotWait(0, 0))
+            self.assertIn(waiting.episode, fixture.server.waiters)
+            self.assertFalse(fixture.server.reservations)
+
     def test_cloud_lane_reload_admits_a_waiter_and_preserves_an_active_claim(self) -> None:
         with AdmissionFixture() as fixture:
             grant = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))

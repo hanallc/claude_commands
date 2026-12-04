@@ -4988,7 +4988,7 @@ class AdmissionServer:
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
         self.last_diagnostics = config.diagnostics
-        self._refuse_missing_local_lanes(policy.repository_runs)
+        self._refuse_missing_lanes(self.configuration)
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
@@ -7537,8 +7537,8 @@ done
         known = bool(name) and name != "unknown" and not Path(name).is_absolute()
         if known:
             key = target_config.lane_key(destination.target, name)
-            if isinstance(registry.settings, dict) and registry.effective_key(key) not in registry.settings:
-                return placement.FixedExclusion(f"The lane is missing. Set {key} in build_targets.conf.")
+            if target_config.lane_key_is_missing(registry, key):
+                return placement.FixedExclusion(target_config.MissingLane(key).reason())
         try:
             if (not target_config.target_enabled(registry, destination.target,
                     missing=conf.UseConfiguredValue.CURRENT, recover_missing=recover_switch)
@@ -10417,19 +10417,29 @@ done
         if connection.parent_gate is not None:
             self._schedule_pass()
 
-    def _refuse_missing_local_lanes(self, limits: records.RepositoryRunLimits) -> None:
-        """End a local wait when the registry has no lane for its repository."""
+    def _refuse_missing_lanes(self, configuration: gate.UsableAdmissionConfiguration) -> None:
+        """End waits for lanes that the registry does not name."""
+        limits = configuration.config.policy.repository_runs
+        cloud_lane = configuration.cloud_gate_lane
         refused = False
         for episode, waiting in tuple(self.waiters.items()):
-            if episode in self.placement_requests or (isinstance(waiting.request, wire.AdmitRequest)
-                    and isinstance(waiting.request.place, wire.CloudPlace)):
+            if episode in self.placement_requests:
                 continue
+            cloud = isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace)
             repository_name = waiting.row.get("repository_name", "")
-            if gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
-                key = limits.local_lane_key(repository_name)
-                self._end_admission_wait(waiting, wire.Refused(
-                    f"The local lane is missing. Set lanes.{key} in build_targets.conf."))
-                refused = True
+            if cloud:
+                if not isinstance(cloud_lane, target_config.MissingLane):
+                    continue
+                missing = cloud_lane
+            elif gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
+                missing = target_config.MissingLane(target_config.lane_key("natedev", repository_name))
+            else:
+                continue
+            self._end_admission_wait(waiting, wire.Refused(missing.reason(local=not cloud)))
+            refused = True
+        if isinstance(cloud_lane, target_config.MissingLane) and self.pending_cloud_groups:
+            self.pending_cloud_groups.clear()
+            refused = True
         if refused:
             self._prune_watches()
 

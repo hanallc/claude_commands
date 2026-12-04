@@ -627,13 +627,18 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 @dataclass(frozen=True)
 class UsableAdmissionConfiguration:
     config: MemoryConfig
-    cloud_gate_slots: int | None
+    cloud_gate_lane: target_config.LaneLimit | target_config.MissingLane
     hana_gpu_slots: int | None
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
     progress_profile_sweep_seconds: float
     remote_start_hold_seconds: int
+
+    @property
+    def cloud_gate_slots(self) -> int | None:
+        lane = self.cloud_gate_lane
+        return 0 if isinstance(lane, target_config.MissingLane) else target_config.lane_count(lane)
 
 
 @dataclass(frozen=True)
@@ -647,7 +652,10 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
         with conf.diagnostics(report=False) as messages:
             settings = conf.read("build_admission")
             registry = conf.read("build_targets")
-            cloud_gate_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands"))
+            cloud_limit = target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands")
+            cloud_key = target_config.lane_key("claude-aws", "claude_commands")
+            cloud_gate_lane = (target_config.MissingLane(cloud_key) if target_config.lane_key_is_missing(registry, cloud_key)
+                               else cloud_limit)
             hana_gpu_slots = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
@@ -657,7 +665,7 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
         config = records.read_memory_config(report=False, settings=settings, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
-            cloud_gate_slots, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
+            cloud_gate_lane, hana_gpu_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
             progress_profile_sweep_seconds, remote_start_hold_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
