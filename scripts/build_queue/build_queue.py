@@ -52,31 +52,22 @@ def waiting_positions(reading: admission_records.QueueRead) -> dict[int, admissi
 def select_step(directory: Path, selector: str
                 ) -> SelectedStep | admission_records.HeldPlace | admission_records.NoWaiter | admission_protocol.Refused:
     numeric = selector.isdecimal()
-    floor_waiters: list[admission_records.Waiter] = []
     try:
         reading = queue_snapshot.read_view_snapshot(directory).reading
     except admission_protocol.AdmissionUnavailable:
         if numeric:
             raise admission_protocol.AdmissionUnavailable("a numeric selector requires the published queue view") from None
-        snapshot = queue_snapshot.read_queue_snapshot(directory)
-        if isinstance(snapshot, queue_snapshot.NoQueueSnapshot):
-            raise admission_protocol.AdmissionUnavailable("no published queue order") from None
-        rows = memory_admit.ranked_queue_waiters(snapshot.inputs)
-        kept = {}
-        positions = {place: SelectedStep(row, place) for place, (_, row) in enumerate(rows, 1)}
-    else:
-        rows = reading.ordered
-        kept = {place.position: place for place in reading.numbered_held_places(memory_admit.waiter_order)}
-        ranked = {(row["pid"], row["since"]): row for _, row in rows}
-        positions = {place: SelectedStep(row, place) for place, step in waiting_positions(reading).items()
-                     if (row := ranked.get((step.pid, step.since))) is not None}
-        if not numeric:
-            floor_waiters = [ranked[key] for key in memory_admit.gpu_floor_waits(reading)]
+        raise admission_protocol.AdmissionUnavailable("a named selector requires the complete published queue view") from None
+    kept = {place.position: place for place in reading.numbered_held_places(memory_admit.waiter_order)}
+    ranked = {(row["pid"], row["since"]): row for _, row in reading.ordered}
+    positions = {place: SelectedStep(row, place) for place, step in waiting_positions(reading).items()
+                 if (row := ranked.get((step.pid, step.since))) is not None}
     # A kept place is found by the same number, session and folder as a waiting step (List 835).
     entries: dict[int, SelectedStep | admission_records.HeldPlace] = {**positions, **kept}
     if numeric:
         return entries.get(int(selector), admission_records.NoWaiter())
     ordered = [entries[place] for place in sorted(entries)]
+    floor_waiters = [ranked[key] for key in memory_admit.gpu_floor_waits(reading)]
     sessions = [caller_session(entry) for entry in ordered]
     sessions.extend(row.get("session_id", "") for row in floor_waiters)
     labels = unit_labels.unit_labels_for(sessions, os.environ)
