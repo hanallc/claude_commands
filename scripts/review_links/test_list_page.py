@@ -1035,10 +1035,27 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             list_page.item_link(MORTY.id, number) + ("&reveal=1" if number == 210 else "") for number in numbers])
         self.assertTrue(all(anchor.attrib.get("aria-haspopup") == "dialog" for anchor in anchors[:-1]))
 
+    def test_sequence_card_shows_only_its_own_link_into_a_related_web(self) -> None:
+        hub = self.add("Connect the related items", number=1)
+        source = self.add("Open this item", number=2)
+        source = the_list.update(MORTY.id, source.id, {"related_to": (hub.number,)}, source="morty")
+        for number in range(3, 35):
+            item = self.add(f"Related item {number}", number=number)
+            _ = the_list.update(MORTY.id, item.id, {"related_to": (hub.number,)}, source="morty")
+        snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = snapshot.split(f'data-number="{source.number}"', 1)[1].split('</tbody>', 1)[0]
+        sequence = sequence_section(markup)
+        self.assertEqual(sequence_numbers(sequence), [[hub.number, source.number]])
+        self.assertEqual(json.loads(sequence.attrib["data-sequence-links"]),
+                         [[source.number, hub.number, "related"]])
+        hub_markup = snapshot.split(f'data-number="{hub.number}"', 1)[1].split('</tbody>', 1)[0]
+        self.assertEqual(sequence_numbers(sequence_section(hub_markup)), [list(range(1, 35))])
+
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
         linked = self.add("Check the second item")
-        linked = the_list.update(MORTY.id, linked.id, {"related_to": (base.number,)}, source="morty")
+        self.add_after(linked, base.number)
+        linked = the_list.load(MORTY.id, linked.id)
         path = the_list.list_folder_identity(MORTY.id)
         links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
         with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
@@ -1085,7 +1102,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.add_after(waiting, before.number)
         _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         paused = self.add("Check the third item", next_check=overdue, marks=frozenset({the_list.ItemMark.PAUSED}))
-        _ = the_list.update(MORTY.id, paused.id, {"related_to": (waiting.number,)}, source="morty")
+        _ = the_list.update(MORTY.id, paused.id, {"related_to": (before.number,)}, source="morty")
         new = self.add("Check the fourth item", the_list.ItemState.NEW, next_check=overdue)
         self.add_after(new, before.number)
         self.assertIs(the_list.load(MORTY.id, new.id).state, the_list.ItemState.NEW)
@@ -1724,7 +1741,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         for entry, current in ((first, 1), (middle, 2)):
             with self.subTest(current=entry.number):
                 sequence = sequence_section(self.render_sequence_detail(entry))
-                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4, 5]])
+                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4] if current == 1 else [3, 4, 5]])
                 heading = sequence.find("h3")
                 assert heading is not None
                 self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")

@@ -2682,7 +2682,8 @@ The ETA column fits `No ETA yet` on one line.
 The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
 A Paused item shows a dash in each of these places.
 
-The **Sequence** shows the same linked group in each member's detail (List 2257).
+The **Sequence** follows the full chain of After links from the open item (List 2257).
+It shows Related links that directly involve the open item.
 Each step has a left line and a **Step N** header.
 A step with two or more items adds **In parallel** to its header.
 A box shows the type icon, number, title, state, ETA, and owner.
@@ -2699,13 +2700,14 @@ On a narrow page, the steps go down the page.
 The plus at the right adds After links from the selected item to the selected step.
 The plus below adds a Related link to a readable member of the step.
 The List checks that the selected item will share the step with all its members.
+Open the linked member to see the new Related link if it does not involve the open item.
 Both controls open a search field for item numbers or words.
 The field searches page rows and excludes items in the group.
 The Unlink control hides a box at once.
 The page sends the unlink to the server at once.
 The server holds it for `undo_seconds.remove`, which is five seconds by default.
 The general Undo setting does not change this time.
-Each member page hides the box until the server writes the unlink or refuses it.
+Each item page that shows a link affected by the unlink hides the box until the server answers.
 A second tab that requests the same unlink joins the existing hold.
 Undo in either tab cancels the hold and restores the box.
 A retry with the same request ID reads the same result after Undo.

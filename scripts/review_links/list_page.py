@@ -1951,34 +1951,40 @@ class ListLinks:
     read: Callable[[int], the_list.ListItem | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
-    _sequences: dict[int, SequenceGroup] = field(default_factory=dict, init=False)
+    _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
 
     @cached_property
-    def _held_by_member(self) -> dict[int, tuple[HeldSequenceUnlink, ...]]:
-        groups: dict[int, list[HeldSequenceUnlink]] = {}
+    def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
+        holds: dict[the_list.SequenceLink, list[HeldSequenceUnlink]] = {}
         for unlink in self.held_unlinks:
-            for number in {number for edge in unlink.target.links for number in (edge.item, edge.target)}:
-                groups.setdefault(number, []).append(unlink)
-        return {number: tuple(holds) for number, holds in groups.items()}
+            for edge in unlink.target.links:
+                if edge.involves(unlink.target.number):
+                    holds.setdefault(edge, []).append(unlink)
+        return holds
+
+    @cached_property
+    def _sequence_with_holds(self) -> the_list.SequenceLinkIndex:
+        # Keep the removed links in the view until the server finishes the write.
+        return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
     def group(self, item: the_list.ListItem, today: datetime) -> SequenceGroup:
-        cached = self._sequences.get(item.number)
+        index = self._sequence_with_holds
+        edges = index.group(item.number)
+        key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
+        cached = self._sequences.get(key)
         if cached is not None and cached.today == today:
             return cached
-        held = self._held_by_member.get(item.number, ())
-        edges = held[0].target.links if held else self.sequence.group(item.number)
-        index = the_list.SequenceLinkIndex(edges) if held else self.sequence
+        held = tuple(dict.fromkeys(unlink for edge in edges for unlink in self._held_by_edge.get(edge, [])))
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
         group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
                               edges, held, today)
-        for step in steps:
-            self._sequences.update(dict.fromkeys(step, group))
+        self._sequences[key] = group
         return group
 
     def has_sequence(self, number: int) -> bool:
-        return number in self._held_by_member or bool(self.sequence.group(number))
+        return bool(self._sequence_with_holds.touching((number,)))
 
     @staticmethod
     def of_records(entries: Iterable[ListRecord],
@@ -2087,7 +2093,7 @@ type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
 
 @dataclass(frozen=True)
 class SequenceGroup:
-    """The layout, records and version shared by the members of a linked group."""
+    """The layout, records and version of the Sequence shown for an item."""
 
     steps: tuple[tuple[int, ...], ...]
     items: Mapping[int, the_list.ListItem]
@@ -10105,9 +10111,12 @@ function projectSequenceRemoval(group,number,hidden){
  for(const section of document.querySelectorAll('[data-sequence][data-linked-items]'))
   if(sequenceKey(section)===group) showSequenceRemoval(section,number,hidden);
 }
-function showSequenceHoldFailure(group,message,restoreFailed){
- for(const section of document.querySelectorAll('[data-sequence][data-linked-items]')){
-  if(sequenceKey(section)!==group) continue;
+function sequenceHoldSections(group,hold){
+ return [...document.querySelectorAll('[data-sequence][data-linked-items]')].filter(section=>
+  sequenceKey(section)===group || (hold && sequenceHolds(section).some(([id])=>id===hold)));
+}
+function showSequenceHoldFailure(group,hold,message,restoreFailed){
+ for(const section of sequenceHoldSections(group,hold)){
   if(restoreFailed) section.querySelector('.sequence-line').hidden=true;
   sequenceError(section,message);
  }
@@ -10120,17 +10129,19 @@ async function readSequenceHold(response){
 }
 function sequenceUndoLabel(number){return 'Undo unlink of #'+number;}
 function sequenceUndoText(number,seconds){return 'Unlinked #'+number+'. '+Math.ceil(seconds)+' seconds left.';}
-function clearSequenceHold(group,hold){
- for(const section of document.querySelectorAll('[data-sequence][data-linked-items]')){
-  if(sequenceKey(section)===group)
-   section.dataset.sequenceHolds=JSON.stringify(sequenceHolds(section).filter(([id])=>id!==hold));
+function clearSequenceHold(group,hold,number,restore){
+ for(const section of sequenceHoldSections(group,hold)){
+  const remaining=sequenceHolds(section).filter(([id])=>id!==hold);
+  section.dataset.sequenceHolds=JSON.stringify(remaining);
+  if(restore && !remaining.some(([,target])=>String(target)===String(number)))
+   showSequenceRemoval(section,number,false);
  }
 }
 function installSequenceHolds(section){
  const group=sequenceKey(section),own=pendingSequenceRemovals.get(group);
  if(own) showSequenceRemoval(section,own.number,true);
  for(const [hold,number,until] of sequenceHolds(section)){
-  if(hold===own?.id || observedSequenceHolds.has(hold)) continue;
+  if(observedSequenceHolds.has(hold) || [...pendingSequenceRemovals.values()].some(({id})=>id===hold)) continue;
   observedSequenceHolds.add(hold);
   void followSequenceHold(group,hold,number,until);
  }
@@ -10145,11 +10156,10 @@ async function followSequenceHold(group,hold,number,until){
   saved=true;
  }catch(error){
   restoreFailed=error.sequenceRestoreFailed;
-  if(!(error instanceof SendUndone)) showSequenceHoldFailure(group,error.message,restoreFailed);
+  if(!(error instanceof SendUndone)) showSequenceHoldFailure(group,hold,error.message,restoreFailed);
  }finally{
   undo?.close?.();
-  clearSequenceHold(group,hold);
-  if(!saved && !restoreFailed) projectSequenceRemoval(group,number,false);
+  clearSequenceHold(group,hold,number,!saved && !restoreFailed);
   if(saved) void pageRefresh.refresh(true);
  }
 }
@@ -10165,7 +10175,7 @@ async function unlinkListItem(button){
  let restoreFailed=false;
  const saved=await saveLinkedItem(key,signed,'sequence-unlink',words,request,(message,failed)=>{
   restoreFailed=failed;
-  showSequenceHoldFailure(group,message,failed);
+  showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
   const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
    joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
@@ -10174,8 +10184,7 @@ async function unlinkListItem(button){
  });
  const hold=pendingSequenceRemovals.get(group)?.id ?? id;
  pendingSequenceRemovals.delete(group);
- clearSequenceHold(group,hold);
- if(!saved && !restoreFailed) projectSequenceRemoval(group,number,false);
+ clearSequenceHold(group,hold,number,!saved && !restoreFailed);
 }
 function toggleSequencePicker(button){
  const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');

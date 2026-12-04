@@ -7030,29 +7030,9 @@ def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[t
     A step holds the items that run in parallel. An item sits in the latest step it can,
     so the items just before one item share its step before.
     """
-    followers: dict[int, list[int]] = {}
-    for follower, numbers in befores.items():
-        for before in numbers:
-            followers.setdefault(before, []).append(follower)
-    part, waiting = {number}, [number]
-    while waiting:
-        current = waiting.pop()
-        for neighbour in (*befores.get(current, ()), *followers.get(current, ())):
-            if neighbour not in part:
-                part.add(neighbour)
-                waiting.append(neighbour)
-    if len(part) == 1:
-        return ()
-    heights: dict[int, int] = {}
-
-    def height(current: int, path: frozenset[int]) -> int:
-        if current not in heights:
-            later = [after for after in followers.get(current, ()) if after not in path]
-            heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-        return heights[current]
-
-    top = max(height(member, frozenset()) for member in part)
-    return tuple(tuple(sorted(member for member in part if heights[member] == level)) for level in range(top, -1, -1))
+    index = SequenceLinkIndex(SequenceLink(item, before, LinkOrder.AFTER)
+                              for item, numbers in befores.items() for before in numbers)
+    return index.after_steps(number)
 
 
 class LinkOrder(StrEnum):
@@ -7089,79 +7069,115 @@ class SequenceLink:
 
 
 class SequenceLinkIndex:
-    """Index the saved links by member and read each connected group once."""
+    """Index direct links and share each After group among its members."""
 
     def __init__(self, links: Iterable[SequenceLink]) -> None:
         self._by_member: dict[int, set[SequenceLink]] = {}
-        self._groups: dict[int, tuple[SequenceLink, ...]] = {}
+        self._after_groups: dict[int, tuple[SequenceLink, ...]] = {}
         self._steps: dict[int, tuple[tuple[int, ...], ...]] = {}
         for link in links:
             self._by_member.setdefault(link.item, set()).add(link)
             self._by_member.setdefault(link.target, set()).add(link)
 
-    def group(self, number: int) -> tuple[SequenceLink, ...]:
-        if number in self._groups:
-            return self._groups[number]
+    def _after_group(self, number: int) -> tuple[SequenceLink, ...]:
+        if number in self._after_groups:
+            return self._after_groups[number]
         members, links, pending = {number}, set[SequenceLink](), [number]
         while pending:
             for link in self._by_member.get(pending.pop(), ()):
+                if link.order is not LinkOrder.AFTER:
+                    continue
                 links.add(link)
                 for member in (link.item, link.target):
                     if member not in members:
                         members.add(member)
                         pending.append(member)
         group = tuple(sorted(links))
-        self._groups.update(dict.fromkeys(members, group))
+        self._after_groups.update(dict.fromkeys(members, group))
         return group
+
+    def group(self, number: int) -> tuple[SequenceLink, ...]:
+        """Follow the full After chain and include this item's direct Related links."""
+        after = self._after_group(number)
+        related = tuple(link for link in self._by_member.get(number, ()) if link.order is LinkOrder.RELATED)
+        return tuple(sorted((*after, *related))) if related else after
 
     def members(self, number: int) -> set[int]:
         return {number, *(member for link in self.group(number) for member in (link.item, link.target))}
+
+    def after_steps(self, number: int) -> tuple[tuple[int, ...], ...]:
+        group = self._after_group(number)
+        if not group:
+            return ()
+        followers: dict[int, list[int]] = {}
+        for link in group:
+            followers.setdefault(link.target, []).append(link.item)
+        members = {member for link in group for member in (link.item, link.target)}
+        heights: dict[int, int] = {}
+
+        def height(current: int, path: frozenset[int]) -> int:
+            if current not in heights:
+                later = [after for after in followers.get(current, ()) if after not in path]
+                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
+            return heights[current]
+
+        top = max(height(member, frozenset()) for member in sorted(members))
+        return tuple(tuple(sorted(member for member in members if heights[member] == level))
+                     for level in range(top, -1, -1))
 
     def steps(self, number: int) -> tuple[tuple[int, ...], ...]:
         if number in self._steps:
             return self._steps[number]
         group = self.group(number)
-        if not group:
-            return ((number,),)
-        members = {member for link in group for member in (link.item, link.target)}
-        befores: dict[int, list[int]] = {}
-        related: dict[int, set[int]] = {}
-        followed: set[int] = set()
-        for link in group:
-            if link.order is LinkOrder.AFTER:
-                befores.setdefault(link.item, []).append(link.target)
-                followed.add(link.target)
-            else:
-                related.setdefault(link.item, set()).add(link.target)
-                related.setdefault(link.target, set()).add(link.item)
-        levels: dict[int, int] = {}
-        # Keep the order of After links. Put an item with no followers in its first available step.
-        for member in sorted(followed):
-            if member not in levels:
-                for level, step in enumerate(sequence_steps(befores, member)):
-                    levels.update(dict.fromkeys(step, level))
-        for member, prior in befores.items():
-            if member not in followed:
-                levels[member] = 1 + max(levels.get(before, 0) for before in prior)
-        # A Related-only item takes the step of its nearest ordered item.
-        pending = sorted(levels)
-        if not pending:
-            pending = [min(members)]
-            levels[pending[0]] = 0
-        for member in pending:
-            for neighbour in sorted(related.get(member, ())):
-                if neighbour not in levels:
-                    levels[neighbour] = levels[member]
-                    pending.append(neighbour)
-        columns: dict[int, list[int]] = {}
-        for member in sorted(members):
-            columns.setdefault(levels[member], []).append(member)
-        steps = tuple(tuple(columns[level]) for level in sorted(columns))
-        self._steps.update(dict.fromkeys(members, steps))
+        steps = _sequence_layout(group, number, self.after_steps)
+        self._steps[number] = steps
         return steps
 
     def touching(self, members: Iterable[int]) -> set[SequenceLink]:
         return {link for member in members for link in self._by_member.get(member, ())}
+
+    def with_links(self, links: Iterable[SequenceLink]) -> SequenceLinkIndex:
+        return SequenceLinkIndex(self.touching(self._by_member).union(links))
+
+
+def _sequence_layout(group: Sequence[SequenceLink], number: int,
+                     after_steps: Callable[[int], tuple[tuple[int, ...], ...]]) -> tuple[tuple[int, ...], ...]:
+    if not group:
+        return ((number,),)
+    members = {member for link in group for member in (link.item, link.target)}
+    befores: dict[int, list[int]] = {}
+    related: dict[int, set[int]] = {}
+    followed: set[int] = set()
+    for link in group:
+        if link.order is LinkOrder.AFTER:
+            befores.setdefault(link.item, []).append(link.target)
+            followed.add(link.target)
+        else:
+            related.setdefault(link.item, set()).add(link.target)
+            related.setdefault(link.target, set()).add(link.item)
+    levels: dict[int, int] = {}
+    # Put an item with no followers in its first available step.
+    for member in sorted(followed):
+        if member not in levels:
+            for level, step in enumerate(after_steps(member)):
+                levels.update(dict.fromkeys(step, level))
+    for member, prior in befores.items():
+        if member not in followed:
+            levels[member] = 1 + max(levels.get(before, 0) for before in prior)
+    # A Related item with no After links takes its neighbour's step.
+    pending = sorted(levels)
+    if not pending:
+        pending = [min(members)]
+        levels[pending[0]] = 0
+    for member in pending:
+        for neighbour in sorted(related.get(member, ())):
+            if neighbour not in levels:
+                levels[neighbour] = levels[member]
+                pending.append(neighbour)
+    columns: dict[int, list[int]] = {}
+    for member in sorted(members):
+        columns.setdefault(levels[member], []).append(member)
+    return tuple(tuple(columns[level]) for level in sorted(columns))
 
 
 def _shown_link(words: str) -> tuple[int, list[object]]:
@@ -7385,12 +7401,12 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             for before in column:
                 changed = _wait_after(keeper, changed, before)
         else:
-            anchor = _readable_sequence_member(keeper, column)
+            anchor = _readable_sequence_member(keeper, sorted(column, key=lambda member: member != item.number))
             if anchor is None:
                 raise ListError("This step has no readable item to link to.")
             changed = replace(added, related_to=(*added.related_to, anchor))
-            combined = SequenceLinkIndex((*links.group(item.number), *links.group(number), *SequenceLink.of(changed)))
-            proposed = combined.steps(number)
+            combined = sorted({*links.group(item.number), *links.group(number), *SequenceLink.of(changed)})
+            proposed = _sequence_layout(combined, number, SequenceLinkIndex(combined).after_steps)
             step = steps.index(column)
             if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
                 raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
@@ -7399,21 +7415,17 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
 
 
 def _detach_sequence_member(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
-                            number: int) -> set[SequenceLink]:
-    """Drop the member's links and keep the remaining members in one group."""
+                            source: int, number: int) -> set[SequenceLink]:
+    """Drop the shown links to the member and reconnect the remaining members."""
     kept = {link for link in group if not link.involves(number)}
     remaining = {member for link in group for member in (link.item, link.target)} - {number}
     if len(remaining) < 2:
         return kept
-    anchor = _readable_sequence_member(keeper, sorted(remaining))
+    anchor = _readable_sequence_member(keeper, sorted(remaining, key=lambda member: (member != source, member)))
     if anchor is None:
         return kept
     index = SequenceLinkIndex(kept)
-    remaining.difference_update(index.members(anchor))
-    while remaining:
-        member = min(remaining)
-        kept.add(SequenceLink(anchor, member, LinkOrder.RELATED))
-        remaining.difference_update(index.members(member))
+    kept.update(SequenceLink(anchor, member, LinkOrder.RELATED) for member in remaining - index.members(anchor))
     return kept
 
 
@@ -7440,13 +7452,20 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
     source = int(identity.removeprefix("L"))
     with _LockedListStore.hold(keeper) as store:
         current, _ = folder_sequence_links(keeper)
-        kept = _detach_sequence_member(keeper, group, number)
-        owners = {link.item for link in kept.symmetric_difference(group)}
+        kept = _detach_sequence_member(keeper, group, source, number)
+        changed_links = kept.symmetric_difference(group)
+        owners = {link.item for link in changed_links}
         items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}
         saved = {owner for owner, item in items.items()
                  if _previous_page_request(item, request) is not NoPageRequest.ABSENT}
-        expected = {link for link in group if link.item not in saved} | {link for link in kept if link.item in saved}
-        if current.touching(before.members(source)) != expected:
+        if saved:
+            # Check saved changes, then restore the previous view for the stale request check.
+            saved_links = {link for link in changed_links if link.item in saved}
+            actual = current.touching(before.members(source))
+            if actual & saved_links != kept & saved_links:
+                raise ListError("The Sequence changed. Open the item again.")
+            current = SequenceLinkIndex((actual - saved_links) | (set(group) & saved_links))
+        if current.group(source) != group:
             raise ListError("The Sequence changed. Open the item again.")
         new_links = kept.difference(group)
         edits: list[ListItem] = []
@@ -7460,7 +7479,8 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
             for link in dropped:
                 if link.order is LinkOrder.AFTER:
                     changed = _drop_after(keeper, changed, link.target)
-            added = tuple(sorted(link.target for link in new_links if link.item == owner))
+            added = tuple(sorted(link.target for link in new_links
+                                 if link.item == owner and link.target not in changed.related_to))
             changed = replace(changed, related_to=(*changed.related_to, *added))
             _require_question_move(item, QuestionMove.OTHER, changed.state)
             _validate(changed)
