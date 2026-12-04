@@ -66,7 +66,7 @@ from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.mac_test import mac_cpu
-from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
+from scripts.lib import atomic_file, build_folders, conf, process_start, test_hang_guard, waits
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
@@ -2766,16 +2766,27 @@ document.getElementById("result").textContent =
         since = int(datetime(2026, 10, 31, 18, 2, tzinfo=UTC).timestamp())
         wait = {"action": "copy", "region": region, "key": key, "since": since + 30}
         shown = "waits for trial holder-trial (upload since 14:02)"
+        unknown = "waits for an unknown holder"
         with (mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "VERIFY_PROC_ROOT": "/proc"}),
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
               mock.patch.object(time, "time", return_value=reading.explanation.now)):
-            for name, pid, expected in (("live", os.getpid(), shown),
-                                        ("stale", 2**31 - 1, "waits for an unknown holder"),
-                                        ("finished", os.getpid(), "")):
+            identity = process_start.process_start(os.getpid())
+            assert isinstance(identity, process_start.Started)
+            pid = os.getpid()
+            dead_pid = 2**31 - 1
+            for name, holder_pid, holder_start, waiter_pid, expected in (
+                ("live", pid, identity.start, pid, shown),
+                ("stale", dead_pid, identity.start, pid, unknown),
+                ("reused PID", pid, "earlier-start", pid, unknown),
+                ("missing start", pid, "", pid, unknown),
+                ("dead waiter", pid, identity.start, dead_pid, ""),
+                ("finished", pid, identity.start, pid, ""),
+            ):
                 with self.subTest(name=name):
                     _ = holder.write_text(json.dumps({**wait, "action": "upload", "since": since,
-                                                      "trial": "holder-trial", "pid": pid}))
-                    _ = waiter.write_text(json.dumps(wait))
+                                                      "trial": "holder-trial", "pid": holder_pid,
+                                                      **({"start": holder_start} if holder_start else {})}))
+                    _ = waiter.write_text(json.dumps({**wait, "pid": waiter_pid, "start": identity.start}))
                     states = (shown, expected) if name == "finished" else (expected,)
                     actual: list[str] = []
                     for index, text in enumerate(states):
@@ -2803,19 +2814,27 @@ document.getElementById("result").textContent =
                 "round": number, "offers": [], "outcome": "no eligible offer", "ended_at": now - 4 + number,
             }))
         online = trial / "online.json"
-        retry = {"trial": claim.claim_id, "capacity_round": 3, "capacity_retry_at": now + 60}
+        retry = {"trial": claim.claim_id, "capacity_round": 3, "capacity_retry_at": now + 60, "stop_at": now + 120}
         launch = box / "launch.json"
         text = "GPU capacity round 3: no eligible offer"
         actual: list[str] = []
-        for state in ("no selection", "expired retry", "launch location", "launched"):
+        for state in ("no selection", "expired retry", "launch location", "launched", "expired stop time",
+                      "stop time reached", "budget stop", "launch receipt"):
             with self.subTest(state=state):
-                evidence = retry if state in ("no selection", "expired retry") else {
+                evidence = {
                     **retry, "types": [size], "selected_attempt": attempt,
-                }
+                } if state in ("launch location", "launched") else retry
                 if state == "launch location":
                     _ = launch.write_text(json.dumps({"region": region, "zone": region + "a"}))
                 elif state == "launched":
                     _ = launch.write_text(json.dumps({"region": region, "instance": "i-gpu"}))
+                elif state == "expired stop time":
+                    evidence = {**evidence, "stop_at": now - 1}
+                elif state in ("stop time reached", "budget stop", "launch receipt"):
+                    outcome = "launched" if state == "launch receipt" else state
+                    _ = latest.write_text(json.dumps({
+                        "round": 3, "offers": [], "outcome": outcome, "ended_at": now - 1,
+                    }))
                 _ = online.write_text(json.dumps(evidence))
                 page = self.read_aws_rows_without_processes(reading, snapshot_age=60 if state == "expired retry" else 0)
                 row, = (row for row in page["walk"] if row.get("machine") == "hana-gpu")
@@ -2823,7 +2842,7 @@ document.getElementById("result").textContent =
                 actual.append(value["text"] if value else "")
                 if value:
                     self.assertIn(str(latest), value["details"])
-        self.assertEqual(actual, [text, "", text, ""])
+        self.assertEqual(actual, [text, "", text, "", "", "", "", ""])
 
     def test_running_gpu_cost_uses_the_selected_trial_box(self) -> None:
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
