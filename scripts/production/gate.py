@@ -89,7 +89,7 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs
+from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -3145,34 +3145,45 @@ def restore_rollback_files(repo: Path, merged: str) -> None:
                         "--staged", "--worktree", "--", *tracked)
 
 
+@contextmanager
+def hold_checkout_code(mode: int) -> Generator[int]:
+    """Use the lock that protects live checkout moves."""
+    lock_path = waiting_rows.journal_path().with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, mode)
+        yield lock.fileno()
+
+
 def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_merge: str = "",
                    recovery: GateRecovery | NoGateRecovery = NO_GATE_RECOVERY) -> None:
-    head = checked_git(repo, "rev-parse", "HEAD")
-    if head not in (baseline, recorded_merge):
-        if recorded_merge or (checkpoint and checked_git(repo, "rev-list", "--parents", "-n", "1", head).split()[1:]
-                              != [baseline, checkpoint]):
-            raise GateRefused(f"rollback kept HEAD {head}: it differs from the gate merge")
-    merged = recorded_merge or head
-    # Keep the source tree in the record until the ref transaction ends.
-    if head != baseline and isinstance(recovery, GateRecovery) and recovery.rollback_head != merged:
-        recovery.rollback_head = merged
-        recovery.save()
-    with hold_rollback_head(repo, baseline, head):
-        pending = git(repo, "rev-parse", "--verify", "MERGE_HEAD")
-        if pending.returncode == 0:
-            if pending.stdout.strip() != checkpoint or git(repo, "rev-parse", "--verify", "MERGE_AUTOSTASH").returncode == 0:
-                raise GateRefused("rollback kept the pending merge: the gate cannot undo it")
-            restore_rollback_files(repo, merged)
-        result = git(repo, "read-tree", "-m", "-u", merged, baseline)
-        if result.returncode:
-            # Remove tracked edits from the gate before Git tries the tree update again.
-            restore_rollback_files(repo, merged)
+    with hold_checkout_code(fcntl.LOCK_EX):
+        head = checked_git(repo, "rev-parse", "HEAD")
+        if head not in (baseline, recorded_merge):
+            if recorded_merge or (checkpoint and checked_git(repo, "rev-list", "--parents", "-n", "1", head).split()[1:]
+                                  != [baseline, checkpoint]):
+                raise GateRefused(f"rollback kept HEAD {head}: it differs from the gate merge")
+        merged = recorded_merge or head
+        # Keep the source tree in the record until the ref transaction ends.
+        if head != baseline and isinstance(recovery, GateRecovery) and recovery.rollback_head != merged:
+            recovery.rollback_head = merged
+            recovery.save()
+        with hold_rollback_head(repo, baseline, head):
+            pending = git(repo, "rev-parse", "--verify", "MERGE_HEAD")
+            if pending.returncode == 0:
+                if pending.stdout.strip() != checkpoint or git(repo, "rev-parse", "--verify", "MERGE_AUTOSTASH").returncode == 0:
+                    raise GateRefused("rollback kept the pending merge: the gate cannot undo it")
+                restore_rollback_files(repo, merged)
             result = git(repo, "read-tree", "-m", "-u", merged, baseline)
-        if result.returncode:
-            raise rollback_failure(repo, merged, failure_detail(result))
-        _ = checked_git(repo, "read-tree", "--reset", baseline)
-        if pending.returncode == 0:
-            _ = checked_git(repo, "merge", "--quit")
+            if result.returncode:
+                # Remove tracked edits from the gate before Git tries the tree update again.
+                restore_rollback_files(repo, merged)
+                result = git(repo, "read-tree", "-m", "-u", merged, baseline)
+            if result.returncode:
+                raise rollback_failure(repo, merged, failure_detail(result))
+            _ = checked_git(repo, "read-tree", "--reset", baseline)
+            if pending.returncode == 0:
+                _ = checked_git(repo, "merge", "--quit")
 
 
 def notify_style(repo: Path, branch: str, tip: str) -> None:
@@ -3210,11 +3221,12 @@ def check_local_doc_commits(repo: Path, origin: str, merge_base: str) -> None:
 
 
 def merge_for_gate(repo: Path, checkpoint: str, message: str) -> str:
-    result = git(repo, "merge", "--no-overwrite-ignore", "--no-ff", "-m", message, checkpoint)
-    if result.returncode:
-        conflicts = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip()
-        raise GateRefused(f"merge failed; conflicts: {conflicts or '(none)'}; {result.stderr.strip()}")
-    return checked_git(repo, "rev-parse", "HEAD")
+    with hold_checkout_code(fcntl.LOCK_EX):
+        result = git(repo, "merge", "--no-overwrite-ignore", "--no-ff", "-m", message, checkpoint)
+        if result.returncode:
+            conflicts = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip()
+            raise GateRefused(f"merge failed; conflicts: {conflicts or '(none)'}; {result.stderr.strip()}")
+        return checked_git(repo, "rev-parse", "HEAD")
 
 
 def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:

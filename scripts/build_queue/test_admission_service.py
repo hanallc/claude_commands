@@ -2306,7 +2306,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 expected = mock.call("builds",
                     f"Mac Linux cleanup unconfirmed for devtools: test named (attempt {row_id}). "
                     + f"The guest slot is still held after {limit} seconds. The Mac hardware UUID is unknown for this route."
-                    + f" Hand step: {action.card_url(record.key)}",
+                    + f" Hand step: {action.card_url()}",
                     once_key=f"guest-cleanup-{attempt}")
                 self.assertEqual(alert.call_args_list, [expected])
                 fixture.clock.advance(limit)

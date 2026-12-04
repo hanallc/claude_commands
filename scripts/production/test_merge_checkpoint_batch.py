@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 import os
 from pathlib import Path
+from queue import Queue
 import select
 import shlex
 import shutil
@@ -19,10 +22,10 @@ from unittest.mock import Mock, patch
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.buildlog import record as build_record
-from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
-from scripts.production.production_doc import ProductionDocument
+from scripts.production import change_review, checkpoint_gate, land_runs, merge_checkpoint, staff
+from scripts.production.production_doc import ProductionDocument, read_production
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
-from scripts.lib import atomic_file, code_pin, git_files, main_push_lock
+from scripts.lib import atomic_file, code_pin, git_files, main_push_lock, process_group
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -101,6 +104,18 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
         self.executable(self.origin / "hooks/post-receive", f"#!/bin/sh\nexec cat >> {pushed}\n")
         return self.invoke(["--production", "example", "--batch", str(batch), *arguments])
 
+    def at_publisher_start(self, action: Callable[[subprocess.Popen[str]], subprocess.Popen[str]]) -> AbstractContextManager[object]:
+        watch = process_group.watch_group_leader_exit
+        observed: set[int] = set()
+
+        def watch_publisher(child: subprocess.Popen[str]) -> AbstractContextManager[Callable[[float], None]]:
+            if child.pid in observed or not isinstance(child.args, list) or "--publish-review" not in child.args:
+                return watch(child)
+            observed.add(child.pid)
+            return watch(action(child))
+
+        return patch.object(process_group, "watch_group_leader_exit", side_effect=watch_publisher)
+
     def assert_landed(self, start: str, checkpoints: list[str]) -> list[str]:
         tip = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
@@ -122,6 +137,8 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
             "one unit push failure", "unmatched push failure",
             "earlier step push failure", "separate lists", "second list fails",
             "second directory sync fails", "unrelated branch renamed", "unpublished main integration",
+            "promotion changes review code", "review code already moved", "stop during review publication",
+            "publisher exits before writing", "stop before staff delivery",
         )
         for outcome in self.batch_cases(outcomes):
             with self.subTest(outcome=outcome):
@@ -160,13 +177,60 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
                     record = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-batches/production")
                     self.assertFalse(record.exists())
-                first = self.checkpoint(subject="checkpoint(alpha): batch change\n\n"
+                alpha_path, alpha_content = "src/alpha.txt", "alpha change\n"
+                code_checkout = code_pin.CODE_ROOT
+                moved_during_batch = outcome in ("promotion changes review code", "stop during review publication")
+                updated_reader = moved_during_batch or outcome == "review code already moved"
+                if updated_reader or outcome == "second directory sync fails":
+                    source = Path(change_review.__file__).resolve()
+                    code_checkout = self.promote if moved_during_batch else self.root / "review-code"
+                    scripts = code_checkout / "scripts"
+                    (scripts / "production").mkdir(parents=True)
+                    for entry in source.parents[1].iterdir():
+                        if entry.name != "production":
+                            (scripts / entry.name).symlink_to(entry)
+                    for entry in source.parent.glob("*.py"):
+                        if entry != source:
+                            (scripts / "production" / entry.name).symlink_to(entry)
+                    reader = "scripts/production/change_review.py"
+                    content = source.read_text()
+                    if updated_reader:
+                        content = content.replace("\nSHORT = 8\n", "\nSHORT = 9\n", 1)
+                    else:
+                        content += f"""
+
+from scripts.lib import atomic_file as fixture_atomic_file
+
+fixture_sync_folder = fixture_atomic_file.sync_folder
+
+
+def fail_beta_directory_sync(folder):
+    review = Path({str(beta_review)!r})
+    if folder == review.parent and review.is_file() and "Beta changes" in review.read_text():
+        raise OSError("fixture directory sync failed")
+    fixture_sync_folder(folder)
+
+
+fixture_atomic_file.sync_folder = fail_beta_directory_sync
+"""
+                    if moved_during_batch:
+                        alpha_path, alpha_content = reader, content
+                    else:
+                        self.write(code_checkout, reader, content)
+                        _ = self.git("init", "-b", "main", cwd=code_checkout)
+                        _ = self.git("add", reader, cwd=code_checkout)
+                        _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=test@example.invalid",
+                                     "commit", "-m", "Install the review reader", cwd=code_checkout)
+                first = self.checkpoint(alpha_path, alpha_content, subject="checkpoint(alpha): batch change\n\n"
                                         + "Change-Review: Alpha changes | Open alpha | The alpha change appears | image 012345abcdef")
                 file_diagnostic = outcome in ("one unit push failure", "unmatched push failure", "earlier step push failure")
                 beta_path = "src/beta.toml" if file_diagnostic else "src/beta.txt"
                 second = self.beta_checkpoint(beta_path, "beta batch change\n", visible=True)
                 push_failed = outcome.endswith("push failure")
-                published_with_follow_error = outcome in ("stop after publication", "stop after CI follow", "follow fails")
+                published_with_follow_error = outcome in (
+                    "stop after publication", "stop after CI follow", "follow fails", "stop during review publication",
+                    "stop before staff delivery",
+                )
                 if published_with_follow_error:
                     self.push = "validate_and_push"
                     self.production_doc(change_review=review)
@@ -191,17 +255,34 @@ print("!!! VALIDATION FAILED at step: taplo !!!", flush=True)
 print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
 """
                     write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + failure_command + "raise SystemExit(1)\n")
-                sync_folder = atomic_file.sync_folder
-
-                def sync(folder: Path) -> None:
-                    if (folder == beta_review.parent and beta_review.is_file()
-                            and "Beta changes" in beta_review.read_text()):
-                        raise OSError("fixture directory sync failed")
-                    sync_folder(folder)
-
                 batch = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
                 showrunner = self.showrunner_state()
                 stop_sent = False
+                reviews_at_stop: list[str] = []
+
+                def stop_publisher(child: subprocess.Popen[str]) -> subprocess.Popen[str]:
+                    nonlocal stop_sent
+                    if isinstance(child.args, list) and "--publish-review" in child.args:
+                        stop_sent = True
+                        if outcome == "publisher exits before writing":
+                            child.kill()
+                        elif outcome == "stop before staff delivery":
+                            staff_file = Path(self.env["STAFF_FILE"])
+                            saved = staff_file.read_bytes()
+                            _ = staff_file.write_text("invalid staff JSON")
+
+                            def stop(*delivery: object) -> None:
+                                self.assertEqual(delivery[0], signal.SIGTERM)
+                                reviews_at_stop.append(review.read_text() if review.exists() else "")
+                                _ = staff_file.write_bytes(saved)
+
+                            _ = signal.signal(signal.SIGTERM, stop)
+                            signal.raise_signal(signal.SIGTERM)
+                        else:
+                            signal.raise_signal(signal.SIGTERM)
+                            child.terminate()
+                    return child
+
                 if outcome == "stop after publication":
                     validation_push = merge_checkpoint.run_validation_push
 
@@ -236,8 +317,25 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         result = self.land_batch(batch)
                     self.assertTrue(stop_sent)
                 elif outcome == "second directory sync fails":
-                    with patch.object(atomic_file, "sync_folder", side_effect=sync):
+                    with patch.object(code_pin, "CODE_ROOT", code_checkout):
                         result = self.land_batch(batch)
+                elif updated_reader or outcome in ("publisher exits before writing", "stop before staff delivery"):
+                    try:
+                        with patch.object(code_pin, "CODE_ROOT", code_checkout):
+                            if outcome in ("stop during review publication", "publisher exits before writing",
+                                           "stop before staff delivery"):
+                                with self.at_publisher_start(stop_publisher):
+                                    result = self.land_batch(batch)
+                            else:
+                                result = self.land_batch(batch)
+                            if outcome == "publisher exits before writing":
+                                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                                self.assertIn(f"change review: failed — {review}:", result.stdout)
+                                self.assertFalse(review.exists())
+                                result = self.land_batch(batch)
+                    finally:
+                        sys.meta_path[:] = [finder for finder in sys.meta_path
+                                            if not isinstance(finder, code_pin.PinnedCode) or finder.root != code_checkout]
                 else:
                     result = self.land_batch(batch)
                 if push_failed:
@@ -279,6 +377,12 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertEqual(result.stdout.count(f"send {unit}: phase 2 merged and pushed as {merge};"), 1)
                     self.assertEqual([call[call.index("--unit") + 1] for call in self.events("review_regime.py")],
                                      ["alpha", "beta"])
+                    if outcome in ("stop during review publication", "publisher exits before writing",
+                                   "stop before staff delivery"):
+                        self.assertTrue(stop_sent)
+                        self.assertTrue(review.is_file(), result.stdout + result.stderr)
+                    if outcome == "stop before staff delivery":
+                        self.assertEqual(reviews_at_stop, [review.read_text()])
                     self.assertIn("Alpha changes", review.read_text())
                     if outcome == "second list fails":
                         self.assertEqual(beta_review.read_text(), "# Incomplete list\n")
@@ -287,6 +391,8 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertNotIn(f"{review} not written", result.stdout)
                     else:
                         self.assertIn("Beta changes", beta_review.read_text())
+                    if updated_reader:
+                        self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
                     if outcome == "second directory sync fails":
@@ -299,6 +405,127 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
                             self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
                                                 for line in lines), lines)
+
+    def test_checkout_moves_wait_for_review_publication(self) -> None:
+        for use_installed_code in self.batch_cases((True, False)):
+            with self.subTest(use_installed_code=use_installed_code), patch.dict(os.environ, self.env, clear=True):
+                self.production_doc()
+                production = merge_checkpoint.open_gate_checkout(read_production("example"))
+                start = self.git("rev-parse", "HEAD")
+                tip = self.checkpoint()
+                mover_root = self.checkout if use_installed_code else self.root / "numbered-copy"
+                blocked: Queue[bool] = Queue()
+                flock = fcntl.flock
+
+                def observe_lock(descriptor: int, operation: int) -> None:
+                    if operation == fcntl.LOCK_EX:
+                        try:
+                            flock(descriptor, operation | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            blocked.put(True)
+                        else:
+                            blocked.put(False)
+                            return
+                    flock(descriptor, operation)
+
+                def move_checkout() -> None:
+                    with patch.object(code_pin, "CODE_ROOT", mover_root), patch.object(code_pin, "pin_before_move"):
+                        merge_checkpoint.advance_showrunner_checkout(production, tip)
+
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    moves: list[Future[None]] = []
+                    observations: list[tuple[bool, str]] = []
+
+                    def start_mover(child: subprocess.Popen[str]) -> subprocess.Popen[str]:
+                        if isinstance(child.args, list) and "--publish-review" in child.args:
+                            move = worker.submit(move_checkout)
+                            moves.append(move)
+                            move.add_done_callback(lambda future: blocked.put(False))
+                            observations.append((blocked.get(timeout=TEST_HANG_GUARD_SECS),
+                                                 self.git("rev-parse", "HEAD")))
+                        return child
+
+                    with patch.object(fcntl, "flock", observe_lock), self.at_publisher_start(start_mover):
+                        merge_checkpoint.publish_review_after_promotion(production)
+                    move, = moves
+                    move.result(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(observations, [(True, start)])
+                self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+
+    def test_failed_review_publication_leaves_the_git_batch_pending(self) -> None:
+        for outcome in self.batch_cases(("deadline", "git stop")):
+            with self.subTest(outcome=outcome):
+                self.push = "git"
+                self.promotions = str(self.promote)
+                review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+                self.production_doc(change_review=review)
+                start = self.git("rev-parse", "HEAD")
+                first = self.checkpoint(subject="checkpoint(alpha): batch change\n\n"
+                                        + "Change-Review: Alpha changes | Open alpha | Result | image 012345abcdef")
+                second = self.beta_checkpoint("src/beta.txt", "beta change\n", visible=True)
+                batch = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+                code = self.root / "publisher"
+                fetch_lock = self.root / "fetch.lock"
+                config = Path(self.env["CONF_DIR"]) / "merge_checkpoint.conf"
+                script = """\
+import subprocess
+import sys
+
+assert sys.stdin.read()
+print("publisher output", flush=True)
+print("publisher diagnostic", file=sys.stderr, flush=True)
+"""
+                if outcome == "deadline":
+                    _ = config.write_text("# whole: 1..\nreview_publication_timeout_seconds=2\n")
+                    fetch = """\
+import fcntl
+import signal
+import sys
+with open(sys.argv[1], "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("fetch blocked", flush=True)
+    signal.pause()
+"""
+                    script += f"subprocess.run([sys.executable, '-c', {fetch!r}, {str(fetch_lock)!r}], check=True)\n"
+                else:
+                    script += "raise SystemExit(23)\n"
+                self.write(code, "scripts/production/merge_checkpoint.py", script)
+                stops: list[int] = []
+
+                def send_stop(child: subprocess.Popen[str]) -> subprocess.Popen[str]:
+                    if outcome == "git stop":
+                        self.assertFalse(merge_checkpoint.CHECKPOINT_PUBLISHED.get())
+                        stops.append(child.pid)
+                        signal.raise_signal(signal.SIGTERM)
+                    return child
+
+                with patch.object(code_pin, "CODE_ROOT", code), self.at_publisher_start(send_stop):
+                    failed = self.land_batch(batch)
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("publisher diagnostic", failed.stderr)
+                reason = ("publication exceeded its 2-second deadline" if outcome == "deadline"
+                          else "publication exited 23")
+                report = f"change review: failed — {review}: {reason}"
+                self.assertIn(report, failed.stdout)
+                self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
+                self.assertFalse(review.exists())
+                completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")
+                self.assertEqual(list(completed.glob("*/promotion")), [])
+                if outcome == "deadline":
+                    self.assertIn("fetch blocked", failed.stdout)
+                    with fetch_lock.open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    config.unlink()
+                else:
+                    self.assertEqual(len(stops), 1)
+                    self.assertIn("batch: stopped", failed.stdout)
+                    self.assertLess(failed.stdout.index(report), failed.stdout.index("batch: stopped"))
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin),
+                                 self.git("rev-parse", "main", cwd=self.origin))
+                resumed = self.land_batch(batch)
+                self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                _ = self.assert_landed(start, [first, second])
+                self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Alpha changes", "Beta changes"])
 
     def test_rerun_resumes_promotion_of_merged_items_before_new_items_land(self) -> None:
         self.promotions = str(self.promote) + " — live checkout"

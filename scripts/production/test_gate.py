@@ -30,7 +30,7 @@ import tempfile
 from textwrap import dedent
 import time
 from collections.abc import Generator, Sequence
-from typing import cast, final, override
+from typing import IO, cast, final, override
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
@@ -40,7 +40,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders
+from scripts.lib import build_folders, conf, finished_output, process_group, scratch, testing_folders, waiting_rows
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
@@ -1060,6 +1060,54 @@ Path({str(marker)!r}).write_text(merge)
                         result = self.run_gate()
                     self.assertEqual(result.returncode == 0, outcome == "pass", result.stdout + result.stderr)
                     self.assertEqual(restored, [previous])
+
+    def test_legacy_checkout_merge_and_rollback_wait_for_review_publication(self) -> None:
+        flock = fcntl.flock
+        for operation in ("merge", "rollback"):
+            state = self.state / operation
+            with self.subTest(operation=operation), mock.patch.dict(self.environment, XDG_STATE_HOME=str(state)):
+                checkout = self.root / f"legacy-{operation}"
+                _ = self.git(self.root, "clone", "-q", "--branch", "integration", str(self.origin), str(checkout))
+                with mock.patch.dict(os.environ, self.environment, clear=True):
+                    lock_path = waiting_rows.journal_path().with_suffix(".lock")
+                lock_path.parent.mkdir(parents=True)
+                with lock_path.open("a") as publisher:
+                    inode = os.fstat(publisher.fileno())
+                    blocked_at: list[str] = []
+                    expected = self.base
+                    if operation == "merge":
+                        flock(publisher, fcntl.LOCK_SH)
+
+                    def fail_suites(repo: Path, **options: object) -> gate.GateRun:
+                        nonlocal expected
+                        self.assertEqual(options["source"], "checkpoint")
+                        if operation == "rollback":
+                            expected = self.git(repo, "rev-parse", "HEAD")
+                            self.assertNotEqual(expected, self.base)
+                            flock(publisher, fcntl.LOCK_SH)
+                        raise GateRefused("fixture suite failure")
+
+                    def observe_lock(lock: int | IO[str], mode: int) -> None:
+                        descriptor = lock if isinstance(lock, int) else lock.fileno()
+                        if mode == fcntl.LOCK_EX and os.path.samestat(os.fstat(descriptor), inode):
+                            try:
+                                flock(descriptor, mode | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                blocked_at.append(self.git(checkout, "rev-parse", "HEAD"))
+                                flock(publisher, fcntl.LOCK_UN)
+                            else:
+                                return
+                        flock(descriptor, mode)
+
+                    with (mock.patch.object(gate, "run_gate_suites", side_effect=fail_suites),
+                          mock.patch.object(fcntl, "flock", observe_lock)):
+                        result = self.run_gate("--repo", str(checkout))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("fixture suite failure; merge undone, not pushed", result.stderr)
+                self.assertEqual(blocked_at, [expected])
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.base)
+                self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
+                self.assert_not_pushed()
 
     def test_rollback_and_recovery_keep_a_commit_made_during_the_suites(self) -> None:
         for change in ("commit", "amend"):

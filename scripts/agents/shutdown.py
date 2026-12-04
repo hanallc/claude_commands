@@ -32,8 +32,8 @@ def _usage() -> str:
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
   agents remove-stray NAME SESSION
-  agents transfer NAME [--model MODEL --effort EFFORT]
-  agents add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]
+  agents transfer NAME
+  agents add-producer NAME [--job TEXT]
   agents {set_model.COMMAND} {set_model.ARGUMENTS}   (example: {example})
 """
 
@@ -832,12 +832,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     _ = command.add_argument("--job", default="")
     example = SET_MODEL_EXAMPLE.format(command=set_model.COMMAND)
     command = commands.add_parser(set_model.COMMAND, description=f"Example: {example}")
@@ -1084,9 +1080,9 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "remove-stray":
             return remove_stray_producer(options.producer, options.session)
         if options.command == "transfer":
-            return producer_transfer.transfer(options.producer, model=options.model, effort=options.effort)
+            return producer_transfer.transfer(options.producer)
         if options.command == "add-producer":
-            return producer_lifecycle.add(options.producer, model=options.model, effort=options.effort, job=options.job)
+            return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
             from scripts.agents import reboot
 

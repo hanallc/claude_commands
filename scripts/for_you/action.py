@@ -2,25 +2,36 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from scripts.lib import atomic_file, file_lock
 
+if TYPE_CHECKING:
+    from scripts.notify import review
+
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
+FOR_YOU_QUERY = "?page=for-you"
 PRICE_READ_REQUESTER = "aws-unit"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
+_TAB_DIRECTIONS = re.compile(
+    r"\b(?:in|into)\s+(?:the\s+)?[\w-]+(?:\s+[\w-]+)?\s+tab\b",
+    re.IGNORECASE,
+)
 
 
 class ActionStoreError(ValueError):
@@ -29,6 +40,11 @@ class ActionStoreError(ValueError):
 
 class ActionNotFound(ActionStoreError):
     """The action file does not exist."""
+
+
+class ActionClearCheck(Enum):
+    UNCHANGED_SINCE_CREATION = "unchanged since creation"
+    CURRENT_ACTION = "current action"
 
 
 class _RequesterMismatch(ActionStoreError):
@@ -56,6 +72,30 @@ def action_id(key: str) -> str:
 
 
 @dataclass(frozen=True)
+class WordDecision:
+    """The three sentences that explain a request for the user's word."""
+
+    approves: str
+    after_go: str
+    if_nothing: str
+
+    def __post_init__(self) -> None:
+        if not all(sentence.strip() for sentence in (self.approves, self.after_go, self.if_nothing)):
+            raise ActionStoreError("Each word decision sentence requires text.")
+
+    @classmethod
+    def decode(cls, value: object) -> WordDecision:
+        """Read a complete decision from a stored action."""
+        if not isinstance(value, dict):
+            raise ActionStoreError("decision: expected an object.")
+        fields = cast(dict[str, object], value)
+        approves, after_go, if_nothing = (fields.get(name) for name in ("approves", "after_go", "if_nothing"))
+        if not isinstance(approves, str) or not isinstance(after_go, str) or not isinstance(if_nothing, str):
+            raise ActionStoreError("decision: expected three text sentences.")
+        return cls(approves, after_go, if_nothing)
+
+
+@dataclass(frozen=True)
 class UserAction:
     """One user action with its requester, command, and retained completion evidence."""
 
@@ -77,14 +117,18 @@ class UserAction:
     completion: ActionCompletion = "manual"
     evidence: str = ""
     withdraw_reason: str = ""
+    decision: WordDecision | None = None
+    tab: str = ""
 
     def __post_init__(self) -> None:
         identifier = action_id(self.key)
         if self.key != f"action/{identifier}" or type(self.version) is not int or self.version != 1:
             raise ActionStoreError("Unsupported action key or version.")
         for name, value in cast(dict[str, object], asdict(self)).items():
-            if name != "version" and not isinstance(value, str):
+            if name not in ("version", "decision") and not isinstance(value, str):
                 raise ActionStoreError(f"{name}: expected text.")
+        if self.decision is not None and not isinstance(cast(object, self.decision), WordDecision):
+            raise ActionStoreError("decision: expected a word decision.")
         for name in ("title", "command", "machine", "cwd", "requested_by", "reason", "waits", "concerns", "dedupe_key"):
             if not cast(str, getattr(self, name)).strip():
                 raise ActionStoreError(f"{name}: provide a value.")
@@ -102,6 +146,10 @@ class UserAction:
             raise ActionStoreError("Only a done action can hold completion evidence.")
         if (self.status == "withdrawn") != bool(self.withdraw_reason.strip()):
             raise ActionStoreError("Only a withdrawn action requires a withdrawal reason.")
+
+    def clear_revision(self) -> str:
+        """Identify the saved action that the user saw."""
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
 
     @staticmethod
     def _time(value: str) -> datetime:
@@ -123,16 +171,19 @@ class UserAction:
         text_fields: dict[str, str] = {}
         for name in ("key", "title", "command", "machine", "cwd", "requested_by", "reason", "waits", "concerns",
                      "dedupe_key", "status", "created_at", "updated_at", "completed_at", "completion", "evidence",
-                     "withdraw_reason"):
-            item = fields.get(name)
+                     "withdraw_reason", "tab"):
+            item = fields.get(name, "" if name == "tab" else None)
             if not isinstance(item, str):
                 raise ActionStoreError(f"{name}: expected text.")
             text_fields[name] = item
+        decision = fields.get("decision")
         return cls(text_fields["key"], version, text_fields["title"], text_fields["command"], text_fields["machine"],
                    text_fields["cwd"], text_fields["requested_by"], text_fields["reason"], text_fields["waits"],
                    text_fields["concerns"], text_fields["dedupe_key"], cast(ActionStatus, text_fields["status"]),
                    text_fields["created_at"], text_fields["updated_at"], text_fields["completed_at"],
-                   cast(ActionCompletion, text_fields["completion"]), text_fields["evidence"], text_fields["withdraw_reason"])
+                   cast(ActionCompletion, text_fields["completion"]), text_fields["evidence"],
+                   text_fields["withdraw_reason"], WordDecision.decode(decision) if decision is not None else None,
+                   text_fields["tab"])
 
 
 @dataclass(frozen=True)
@@ -174,16 +225,28 @@ class ActionStore:
         atomic_file.write_text_atomic(path, json.dumps(asdict(record), indent=2) + "\n", new_file_mode=0o600)
         return record
 
+    def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:
+        """Update the text of an open action under the store lock."""
+        revised = replace(existing, title=request.title, command=request.command, machine=request.machine,
+                          cwd=request.cwd, reason=request.reason, waits=request.waits, concerns=request.concerns,
+                          decision=request.decision, tab=request.tab)
+        if revised == existing:
+            return existing
+        updated = max(datetime.now(timezone.utc),
+                      datetime.fromisoformat(existing.updated_at) + timedelta(microseconds=1))
+        return self._write(replace(revised, updated_at=updated.isoformat()))
+
     def add(self, *, title: str, command: str, machine: str, cwd: str, requested_by: str,
             reason: str, waits: str, concerns: str, dedupe_key: str, key: str = "",
             completion: ActionCompletion = "manual",
-            refresh_open_command: bool = False,
+            decision: WordDecision | None = None, tab: str = "",
             requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
-        """Create one action or return an existing action for the request."""
+        """Create an action or update the text of its open match."""
         now = datetime.now(timezone.utc).isoformat()
         identifier = action_id(key) if key else str(uuid4())
         record = UserAction(f"action/{identifier}", 1, title, command, machine, cwd, requested_by,
-                            reason, waits, concerns, dedupe_key, "open", now, now, completion=completion)
+                            reason, waits, concerns, dedupe_key, "open", now, now, completion=completion,
+                            decision=decision, tab=tab)
         requester_keys = requester_aliases | {requested_by}
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
@@ -192,14 +255,11 @@ class ActionStore:
                 if existing.key == record.key:
                     if existing.requested_by not in requester_keys or existing.dedupe_key != dedupe_key:
                         raise ActionStoreError("Another request uses this action key.")
-                    if (refresh_open_command and existing.status == "open"
-                            and (existing.title, existing.command) != (title, command)):
-                        return self._write(replace(existing, title=title, command=command, updated_at=now))
-                    return existing
+                    return self._refile_open(existing, record) if existing.status == "open" else existing
             for existing in records:
                 if (existing.status == "open" and existing.requested_by in requester_keys
                         and existing.dedupe_key == dedupe_key):
-                    return existing
+                    return self._refile_open(existing, record)
             return self._write(record)
 
     def get(self, key: str) -> UserAction:
@@ -231,7 +291,8 @@ class ActionStore:
             return self._write(replace(record, status="withdrawn", withdraw_reason=reason,
                                        updated_at=datetime.now(timezone.utc).isoformat()))
 
-    def mark_done(self, key: str, *, evidence: str) -> UserAction:
+    def mark_done(self, key: str, *, evidence: str,
+                  clear_revision: str | ActionClearCheck = ActionClearCheck.CURRENT_ACTION) -> UserAction:
         """Record manual completion after the signed route authorizes the user."""
         if not evidence.strip():
             raise ActionStoreError("Provide completion evidence.")
@@ -242,6 +303,10 @@ class ActionStore:
                 return record
             if record.status != "open":
                 raise ActionStoreError("Only an open action can be completed.")
+            if (isinstance(clear_revision, str) and clear_revision != record.clear_revision()
+                    or clear_revision is ActionClearCheck.UNCHANGED_SINCE_CREATION
+                    and record.created_at != record.updated_at):
+                raise ActionStoreError("This action card changed. Refresh For you.")
             now = datetime.now(timezone.utc).isoformat()
             return self._write(replace(record, status="done", updated_at=now, completed_at=now, evidence=evidence))
 
@@ -254,13 +319,12 @@ def review_place(key: str = "") -> str:
     return REVIEW_PATH + "?" + urlencode(fields)
 
 
-def card_url(key: str) -> str:
-    """Use the existing Review origin and path without creating a console page."""
+def card_url() -> str:
+    """Return the absolute URL of the For you page."""
     from scripts.review_links import review_link
 
     root = review_link.review_root()
-    url = review_link.snapshot_url(root, root / REVIEW_PATH.lstrip("/"))
-    return url + review_place(key).removeprefix(REVIEW_PATH)
+    return review_link.snapshot_url(root, root / "console") + "/" + FOR_YOU_QUERY
 
 
 @dataclass(frozen=True)
@@ -305,11 +369,50 @@ class Arguments(argparse.Namespace):
     waits: str = ""
     concerns: str = ""
     dedupe_key: str = ""
+    approves: str = ""
+    after_go: str = ""
+    if_nothing: str = ""
+    tab: str = ""
     id: str = ""
     json: bool = False
 
 
-def main(argv: list[str]) -> int:
+def _check_word_card(args: Arguments, runner: review.ProcessRunner | None) -> WordDecision:
+    """Refuse tab directions and check each sentence before saving the action."""
+    from scripts.console_text import check as console_text
+    from scripts.notify import review
+
+    if _TAB_DIRECTIONS.search(args.command):
+        raise ActionStoreError("Put the tab in --tab, not in the command.")
+
+    errors: list[str] = []
+    for option, sentence in (("--you-approve", args.approves), ("--after-go", args.after_go),
+                             ("--if-nothing", args.if_nothing)):
+        if not sentence.strip():
+            errors.append(f"{option}: provide a sentence.")
+            continue
+        if failures := console_text.fast_check(sentence, "reply"):
+            errors.extend(f"{option}: {failure.rule}: {failure.quote}" for failure in failures)
+            continue
+        result = review.review_question(review.QuestionKey(f"for-you/{option}", sentence), sentence,
+                                        runner=review.run_process if runner is None else runner, console_kind="reply")
+        match result:
+            case review.QuestionAccepted():
+                continue
+            case review.QuestionReviewUnavailable(reason=reason):
+                errors.append(f"{option}: text check unavailable: {reason}")
+            case (review.QuestionReviewFailed(details=details, failures=failures)
+                  | review.QuestionAwaitingFacts(questions=details, failures=failures)):
+                errors.extend(f"{option}: {detail}" for detail in details)
+                errors.extend(f"{option}: {failure.rule}: {failure.quote}" for failure in failures)
+                if not (details or failures):
+                    errors.append(f"{option}: text check failed.")
+    if errors:
+        raise ActionStoreError("\n".join(errors))
+    return WordDecision(args.approves, args.after_go, args.if_nothing)
+
+
+def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
     """File, list, or withdraw an action without running its command."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
@@ -317,6 +420,10 @@ def main(argv: list[str]) -> int:
     add = commands.add_parser("add")
     for name in ("title", "command", "machine", "cwd", "reason", "waits", "concerns", "dedupe-key"):
         _ = add.add_argument("--" + name, required=True)
+    _ = add.add_argument("--you-approve", dest="approves", required=True)
+    _ = add.add_argument("--after-go", required=True)
+    _ = add.add_argument("--if-nothing", required=True)
+    _ = add.add_argument("--tab", default="", help="Use the tab name as the user sees it.")
     _ = add.add_argument("--requested-by", required=True, help=requester_help)
     listing = commands.add_parser("list")
     _ = listing.add_argument("--json", action="store_true")
@@ -330,12 +437,15 @@ def main(argv: list[str]) -> int:
     store = ActionStore()
     try:
         if args.operation == "add":
+            decision = _check_word_card(args, runner)
             requester = resolve_requester(args.requested_by)
             record = store.add(title=args.title, command=args.command, machine=args.machine, cwd=args.cwd,
                                requested_by=requester.key, reason=args.reason, waits=args.waits,
-                               concerns=args.concerns, dedupe_key=args.dedupe_key, requester_aliases=requester.aliases)
+                               concerns=args.concerns, dedupe_key=args.dedupe_key, requester_aliases=requester.aliases,
+                               decision=decision,
+                               tab=re.sub(r"(?:^|\s+)tab$", "", args.tab.strip(), flags=re.IGNORECASE))
             print(record.key)
-            print(card_url(record.key))
+            print(card_url())
         elif args.operation == "withdraw":
             try:
                 record = store.withdraw(args.id, requested_by=args.requested_by, reason=args.reason)

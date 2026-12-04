@@ -2291,11 +2291,11 @@ def guest_cleanup_action(key: str, reason: str) -> str:
 
     row_id = guest_row_id(key)
     command = '~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest ' + shlex.quote(row_id)
-    record = action.ActionStore().add(title=f'End Mac Linux guest row {row_id}', command=command,
+    _ = action.ActionStore().add(title=f'End Mac Linux guest row {row_id}', command=command,
         machine=store.host_name(), cwd=str(Path.home()), requested_by=GUEST_CLEANUP_REQUESTER, reason=reason,
         waits='The Mac Linux guest slot', concerns='Mac Linux', dedupe_key=f'guest-cleanup-{key}',
-        key=_guest_cleanup_action_id(key), completion='automatic', refresh_open_command=True)
-    return action.card_url(record.key)
+        key=_guest_cleanup_action_id(key), completion='automatic')
+    return action.card_url()
 
 
 def complete_guest_cleanup_action(key: str) -> bool:
