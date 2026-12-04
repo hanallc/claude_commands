@@ -2899,6 +2899,9 @@ Each new start sets the next start time through `start_spacing_after`.
 The interval is `recovery_start_seconds`, currently 5 seconds, for launches and build steps alike.
 A completed step leaves a slot when the run has more planned steps.
 The queue releases a planned hold when its memory lets an earlier local step start.
+When the successor waits in the queue, the queue uses its current place, including queue moves.
+The queue releases the smallest single hold that lets the step start.
+If one hold is insufficient, the queue tests holds from largest to smallest until the step can start.
 After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
 Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.

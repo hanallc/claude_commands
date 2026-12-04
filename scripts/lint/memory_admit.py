@@ -2198,7 +2198,18 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
     if not planned:
         return set()
     positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
+    captured = inputs.planned_hold_order
     context = QueueOrderContext(inputs.priority, {})
+
+    def admits_after_release(position: int, released: set[str]) -> bool:
+        remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
+        room = inputs_room(remaining, policy)
+        if not isinstance(room, MemoryRoom):
+            return False
+        walk = admission_walk(remaining, ordered, room, now, policy, room.kept, room.used,
+                              policy.safety_bytes, next_start)
+        return walk[position].decision.state == "admit"
+
     for entry in admissions:
         row, decision = entry.waiter, entry.decision
         owner = records.waiter_owner(row)
@@ -2206,26 +2217,33 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
                 or not isinstance(decision.order_hold, NoOrderHold) or owner in inputs.stopped_clients
                 or not can_use_natedev(row) or owner in inputs.pending_remote_starts):
             continue
-        released: set[str] = set()
+        eligible: list[BetweenStepsSlot] = []
         for state in planned:
             slot = between_steps(state)
-            if isinstance(state, ContinuationSlot) and state.owner in positions:
+            successor = captured.successor_positions.get(slot.reservation)
+            if successor is not None and owner in captured.waiter_positions:
+                earlier = captured.waiter_positions[owner] < successor
+            elif isinstance(state, ContinuationSlot) and state.owner in positions:
                 earlier = positions[owner] < positions[state.owner]
             elif isinstance(place := slot.queue_place, records.HoldQueuePlace):
                 order = unit_order(place.unit, "", context, run=slot.run)
                 earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
             else:
                 earlier = row.get("order_since", row["since"]) < slot.expires_at
-            if not earlier:
-                continue
-            released.add(slot.reservation)
-            remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
-            room = inputs_room(remaining, policy)
-            if isinstance(room, MemoryRoom):
-                walk = admission_walk(remaining, ordered, room, now, policy, room.kept, room.used,
-                                      policy.safety_bytes, next_start)
-                if walk[positions[owner]].decision.state == "admit":
-                    return released
+            if earlier:
+                eligible.append(slot)
+
+        position = positions[owner]
+        eligible.sort(key=lambda slot: slot.bytes)
+        for slot in eligible:
+            released = {slot.reservation}
+            if admits_after_release(position, released):
+                return released
+        combined: set[str] = set()
+        for slot in reversed(eligible):
+            combined.add(slot.reservation)
+            if len(combined) > 1 and admits_after_release(position, combined):
+                return combined
     return set()
 
 

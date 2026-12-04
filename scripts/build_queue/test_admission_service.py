@@ -8218,6 +8218,59 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.planned_slots)
             self.assertNotIn(successor.episode, fixture.server.reservations)
 
+    def test_a_queue_move_releases_the_hold_while_the_successor_waits_for_mac(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+        from scripts.build_queue.test_queue_order import move_line
+
+        with PlacementFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            successor = replace(placement_request(fixture), run=run, plan=records.StepPlan(2, 2))
+            _ = publish_candidate(fixture, successor, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(successor).replies()[0], wire.PlacementWait)
+
+            local = fixture.request(need=8 * GIB, since=successor.since + 1)
+            self.assertIsInstance(fixture.server.handle_request(local)[0], wire.Wait)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+            line = move_line(fixture)
+            remote_row, local_row = line.members
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest("move-local-ahead", local_row.row_id,
+                line.revision, wire.QueueDrop(remote_row.row_id, "before")))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual(moved.line.members, (local_row, remote_row))
+
+            _ = fixture.run_pass()
+            self.assertIn(local.episode, fixture.server.reservations)
+            self.assertNotIn(grant.reservation, fixture.server.planned_slots)
+            self.assertNotIn(successor.episode, fixture.server.reservations)
+
+    def test_an_earlier_waiter_releases_only_the_planned_hold_it_needs(self) -> None:
+        cases = ((14, (2, 6), (2,)), (18, (2, 6), (6,)), (15, (2, 4, 6), (2,)))
+        for available, holds, retained in cases:
+            with self.subTest(available=available, holds=holds), AdmissionFixture() as fixture:
+                grants: dict[int, str] = {}
+                for need in holds:
+                    request = replace(fixture.request(run=fixture.run_owner(), need=need * GIB),
+                                      plan=records.StepPlan(1, 2))
+                    grant = only_admitted(fixture.server.handle_request(request))
+                    fixture.release(grant)
+                    fixture.allow_next_start()
+                    grants[need] = grant.reservation
+                _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+                fixture.allow_next_start()
+                fixture.free(available * GIB)
+                self.assertEqual(set(fixture.server.planned_slots), set(grants.values()))
+
+                head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+                _ = only_admitted(fixture.server.handle_request(head))
+                self.assertEqual(set(fixture.server.planned_slots), {grants[need] for need in retained})
+
     def test_restart_finishes_a_saved_release_with_its_planned_hold(self) -> None:
         with AdmissionFixture() as fixture:
             request = replace(fixture.request(run=fixture.run_owner()), plan=records.StepPlan(1, 2))

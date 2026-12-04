@@ -1748,6 +1748,14 @@ class QueueExplanation:
 
 
 @dataclass(frozen=True)
+class PlannedHoldOrder:
+    """Give waiter and successor positions before the local pass filters the queue."""
+
+    waiter_positions: dict[str, int] = field(default_factory=dict[str, int])
+    successor_positions: dict[str, int] = field(default_factory=dict[str, int])
+
+
+@dataclass(frozen=True)
 class QueueInputs:
     """Keep queue evidence separate from the admission policy."""
     ordered: Sequence[tuple[Path, Waiter]]
@@ -1762,6 +1770,7 @@ class QueueInputs:
     waiter_orders: dict[str, PriorityUnit | NormalOrder] = field(default_factory=dict, kw_only=True)
     order_captured: bool = field(default=False, kw_only=True)
     slots: tuple[RunSlot, ...] = field(default=(), kw_only=True)
+    planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)

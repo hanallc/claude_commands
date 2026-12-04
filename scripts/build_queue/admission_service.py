@@ -2697,12 +2697,12 @@ def without_owners(inputs: records.QueueInputs, owners: set[str]) -> records.Que
 def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
                              deferred: set[str], policy: records.AdmissionPolicy
                              ) -> tuple[records.QueueInputs, frozenset[str]]:
-    """Use only earlier local contenders to return claims from guest waits."""
+    """Use only earlier local contenders to return legacy claims from guest waits."""
     if not deferred or not inputs.ordered:
         return inputs, frozenset()
     claims = {slot.owner: slot.slot for slot in inputs.slots
               if isinstance(slot, records.ContinuationSlot) and slot.owner in deferred
-              and slot.owner not in inputs.waiter_orders}
+              and slot.owner not in inputs.waiter_orders and isinstance(slot.slot.plan, records.NoStepPlan)}
     if not claims:
         return inputs, frozenset()
 
@@ -2714,8 +2714,6 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
     kept, used = (room.kept, room.used) if isinstance(room, records.MemoryRoom) else (0, 0)
     decisions = gate.admission_walk(inputs, local_rows + guest_waits, room, inputs.now, policy,
                                    kept, used, policy.safety_bytes, gate.start_spacing_after(inputs.now, policy))
-    short = {records.waiter_owner(entry.waiter) for entry in decisions[:len(local_rows)]
-             if isinstance(entry.decision.room.basis, records.DoesNotFit)}
     returned: set[str] = set()
     for entry in decisions[len(local_rows):]:
         hold = entry.decision.order_hold
@@ -2723,10 +2721,8 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
             head = records.waiter_owner(hold.waiter)
             owner = records.waiter_owner(entry.waiter)
             # Use the original order to check that the local contender is earlier than the guest wait.
-            claim = claims[owner]
-            if (head in inputs.waiter_orders and positions[head] < positions[owner]
-                    and (isinstance(claim.plan, records.NoStepPlan) or head in short)):
-                returned.add(claim.reservation)
+            if head in inputs.waiter_orders and positions[head] < positions[owner]:
+                returned.add(claims[owner].reservation)
     if returned:
         inputs = replace(inputs, slots=gate.return_slot_claims(inputs.slots, returned))
     return inputs, frozenset(returned)
@@ -3318,7 +3314,40 @@ class AdmissionServer:
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
                     self._return_slot(key)
         return replace(remaining, slots=tuple(self.slots.values()), cargo_folders=folders,
-                       occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners())
+                       occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners(),
+                       planned_hold_order=self._planned_hold_order(ordered))
+
+    def _planned_hold_order(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> records.PlannedHoldOrder:
+        """Find each planned successor in the same order that the admission pass uses."""
+        planned = self.planned_slots
+        if not planned:
+            return records.PlannedHoldOrder()
+        positions: dict[str, int] = {}
+        steps: dict[LiveBuildRun, list[tuple[int, int]]] = {}
+        for position, (_, row) in enumerate(ordered):
+            positions[records.waiter_owner(row)] = position
+            place = self.places.get(_place_key(wire.Owner(row["pid"], row["start_time"]), row["since"]))
+            if place is None:
+                continue
+            submitted = self.placement_requests.get(place.episode)
+            if submitted is not None and isinstance(submitted.purpose, placement.SpeculativeCopy):
+                continue
+            waiting = self.waiters.get(place.episode)
+            request = waiting.request if submitted is None and waiting is not None else submitted
+            if (isinstance(request, (wire.AdmitRequest, wire.PlacementRequest))
+                    and isinstance(request.run, wire.RunIdentity) and isinstance(request.plan, records.StepPlan)):
+                steps.setdefault(_live_run(request.run), []).append((request.plan.number, position))
+        successors: dict[str, int] = {}
+        for reservation, slot in planned.items():
+            state = self.slots[reservation]
+            if isinstance(state, records.ContinuationSlot) and state.owner in positions:
+                successors[reservation] = positions[state.owner]
+            elif isinstance(slot.plan, records.StepPlan):
+                successor = next((position for number, position in steps.get(slot.run, ())
+                                  if number >= slot.plan.number), None)
+                if successor is not None:
+                    successors[reservation] = successor
+        return records.PlannedHoldOrder(positions, successors)
 
     def _refresh_pass_slots(self, inputs: records.QueueInputs,
                             ordered: list[tuple[Path, records.RankedWaiter]]) -> records.QueueInputs:
