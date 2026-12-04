@@ -576,7 +576,7 @@ def _recover_run(repo: str, run: GhRun, budget: _RerunBudget, state: dict[str, _
     elif not first_request:
         # Check a later attempt only to log its loss.
         _log_rerun(repo, run_id, _rerun_evidence(attempt, jobs), "already_requested")
-        requested[key] = attempt
+        requested[key] = max(requested[key], attempt)
     else:
         if not _jobs_in_rerun_window(jobs) or not budget.warm():
             return
