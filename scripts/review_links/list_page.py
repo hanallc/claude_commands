@@ -2194,7 +2194,7 @@ class LinkedChangeReply:
 
 @dataclass(frozen=True)
 class UnreadItemReplies:
-    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(default_factory=dict)
+    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(default_factory=dict[the_list.UnreadAnswerId, datetime])
     linked: tuple[LinkedChangeReply, ...] = ()
 
     def __bool__(self) -> bool:
@@ -3193,8 +3193,8 @@ class SavedActionState(TypedDict):
     check_html: str
     waiting_for_answer: str
     open_question: str
-    reply_chip: NotRequired[str]
-    reply_pill: NotRequired[str]
+    reply_chip: str
+    reply_pill: str
     unpark_reply_chip: NotRequired[str]
     unpark_reply_pill: NotRequired[str]
     open_followup: NotRequired[str]
@@ -3202,12 +3202,12 @@ class SavedActionState(TypedDict):
     open_ask: str
     agent_question: NotRequired[str]
     unread_delivery: NotRequired[str]
-    unread_answer: NotRequired[str]
+    unread_answer: str
     waiting_details_html: NotRequired[str]
     review_summary_html: NotRequired[str]
     park_request_saved: NotRequired[bool]
     not_fixed_receipt: NotRequired[NotFixedReceipt]
-    change_answer_time: NotRequired[float]
+    change_answer_time: float
     detail_html: NotRequired[str]
     detail_revision: NotRequired[str]
     detail_closed: NotRequired[bool]
@@ -4765,13 +4765,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     producer_color = names.label_color("producer")
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
-        f'{" data-list-eta" if label == eta_label else ""}>'
+        + f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
         + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
     )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
-                             f'{colored_producer if label == producer_label else label}</th>'
+                             + f'{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
