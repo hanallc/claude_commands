@@ -4489,6 +4489,42 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
+        from scripts.agents import clone_session
+        from scripts.lib import models_registry
+
+        client = self.herdr
+        pane, identity = "w1:p1", "clone-source"
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture-start", {})
+        launch = herdr.ForegroundLaunch(process, 42, str(self.root), ["codex"])
+        source = clone_session.CloneSource(identity, pane, "codex", launch, staff.NotAClone())
+        screen = "› A short draft\n\n  gpt-6.2-astra xhigh"
+        with (patch.object(client, "run", side_effect=[screen]),
+              patch.object(client, "command_terminal", return_value="fixture-terminal"),
+              patch.object(client, "native_session", return_value=identity)):
+            live = clone_session._live_settings(source, client, self.root)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(live, models_registry.LaunchSettings("codex", "gpt-6.2-astra", "xhigh", ""))
+
+    def test_reverse_transcript_read_starts_at_the_last_complete_record(self) -> None:
+        class MeasuredTranscript(io.BytesIO):
+            bytes_read: int = 0
+
+            @override
+            def read(self, size: int | None = -1) -> bytes:
+                block = super().read(size)
+                self.bytes_read += len(block)
+                return block
+
+        prefix = b"older\n" * 65536
+        long_record = b"x" * 150000
+        stream = MeasuredTranscript(prefix + long_record + b"\nlatest\nunfinished")
+        records = herdr.complete_transcript_lines_from_end(stream)
+        self.assertEqual(next(records), b"latest")
+        self.assertLess(stream.bytes_read, len(prefix))
+        self.assertEqual(next(records), long_record)
+        self.assertEqual(next(records), b"older")
+        records.close()
+
     def test_answer_question_checks_the_target_with_the_expected_composer_before_each_key(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."

@@ -1415,8 +1415,10 @@ def _can_recover(progress: MoveProgress) -> bool:
 
 
 def _failed_claude_targets(progress: MoveProgress, owners: dict[str, staff.StaffRow]) -> dict[str, ClaudeMoveTarget]:
-    from scripts.accounts import accounts
+    class AccountDirectories(Protocol):
+        def account_dir(self, label: str) -> Path: ...
 
+    accounts = cast(AccountDirectories, cast(object, import_module("scripts.accounts.accounts")))
     targets: dict[str, ClaudeMoveTarget] = {}
     for row in progress.members:
         target = _failed_claude_account(row)

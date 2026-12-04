@@ -810,17 +810,25 @@ A second schedule caller prints `already claimed by <id>` and exits with code 0.
 The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
-Model and effort come from the footer on the live screen of each session.
+The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
+If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
 `Herdr.footer()` reads the lines below the composer on that screen.
-`scripts/lib/session_footer.py` parses the footer. `set_model` and `clone_session` use the same parser.
+`scripts/lib/session_footer.py` parses the footer.
+`set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-Each status read that includes models reads each footer again. No cache holds a model or an effort.
-A `/model` or `/effort` change shows at the next read. The Accounts page reads at each refresh.
+If the footer is unavailable, the reader checks complete transcript records from the end of the file.
+For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
+For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
+If launch arguments supply the only model and effort, the table shows the pair with the label `launch settings`.
+The reader verifies the conversation before it uses either source.
+Each status read that includes models reads each footer again.
+A `/model` or `/effort` change shows at the next read with a readable footer.
+The Accounts page reads at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
-A session gives `unknown` when it has no pane, no footer, or a footer without one model and one effort.
+A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
 The Models table puts the remainder of each role count in the `unknown` row.
