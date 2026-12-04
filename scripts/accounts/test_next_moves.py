@@ -140,6 +140,23 @@ class NextMovesTests(unittest.TestCase):
                 self.assertIn("auto: " + entry.id, accounts.roles_history_file().read_text())
                 self.assertEqual(fixture.notifications, [])
 
+    def test_zero_percent_entry_waits_until_the_source_has_no_quota(self) -> None:
+        with self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            _ = fixture.owner("unit", host="unit")
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0.5)
+            fixture.reading(watch_tests.TARGET_LOGIN, 80)
+            entry = next_moves.set_first_next_move("units", 0, "claude2")
+
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(fixture.moves.calls, [])
+
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0)
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual([call.target for call in fixture.moves.calls], ["claude2"])
+            self.assertEqual(next_moves.read_next_moves(), ())
+
     def test_due_entry_uses_else_for_each_blocked_first_target(self) -> None:
         for cause in ("low", "zero", "stale", "missing reading", "refusal", "login", "missing account"):
             with self.subTest(cause=cause), self.watch_fixture() as fixture:

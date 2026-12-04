@@ -13,10 +13,10 @@ worktree with:
 ```
 
 Use the parent showrunner row's `name` for `--production`.
-Read the doc from that row's `doc.path`. Its `Promote:` field names the installation targets. Name only the fix's files, including new files. The
-command takes their changes against HEAD; it refuses paths outside the repo,
-no change, conflicts with main, and the `refused_paths` in
-`config/fast_track.conf`; Python files that import a refused repo module, directly or through other repo modules, are also refused.
+Read the doc from that row's `doc.path`. Its `Promote:` field names the installation targets.
+Name only the fix's files, including new files.
+The command takes their changes against HEAD and refuses paths outside the repo, empty patches, and conflicts with main.
+The command refuses changed paths that match `refused_paths` in `config/fast_track.conf`.
 
 That file alone sets `max_changed_lines`, `max_files`,
 `check_time_limit_seconds`, `max_push_attempts`, `fetch_lock_attempts`, and
