@@ -345,6 +345,22 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
+The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
+This also applies when the start report is missing.
+The queue releases the slot after it settles the attempt with end proof.
+The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
+Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
+It saves these values when the managed process serves the recorded guest.
+The arm request checks the Mac UUID and checks the process before and after SSH.
+If a different machine ID answers, retirement proof requires the saved Mac UUID and QEMU process identity.
+Recovery checks the recorded Mac route and hardware UUID.
+Launchd must own the only current QEMU process, and the saved process must have ended.
+If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
+Recovery records each warning reason once per attempt across service starts.
+The guest on the current process's loopback port must report a different machine ID.
+The manager and process must stay the same during this check.
+The end proof journal records retirement as a proven end, including when recovery has only the launch record.
+Recovery uses the existing run lock checks when the original machine ID answers.
 The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
@@ -730,7 +746,7 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 The feed uses `head_facts.priority_text()` for the page's `priority_text` line.
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `can run on`.
 `can run on` is one line that names the targets that can take the step now.
-A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
+A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
@@ -1377,10 +1393,14 @@ The selector uses the ranked test-phase peak from matching repository, scope, pa
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
-After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`.
+On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
+It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
+After tests start, need equals `max(test peak so far, test-phase estimate) × stored margin`, rounded up to a whole byte.
+The estimate uses the stored test-phase need by default.
+A matching `test:1` progress window with a current swap-backed reading uses its window peak as the estimate.
 Without a stored need or observed test window, need remains the full step estimate.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
-For a 12 GiB step, 3 GiB test use, and 3 GiB history need, margin 1.2 gives 3.6 GiB need.
+With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
 That run keeps 0.6 GiB aside instead of 9 GiB.
 The Builds page uses the keep-aside from the last admission pass.
 Build-why explains the selection: `tests started: need X (test peak Y, history N x 1.2)`.
@@ -1964,16 +1984,27 @@ Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
-After a local step starts, the run keeps its natedev slot until the outer Verify process exits.
-The run keeps the slot between steps and during later Mac or AWS steps.
-Later local steps of the run reuse the slot.
+The run keeps its slot between local steps.
+When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
+If a local grant still uses the slot, the queue checks again when that grant ends.
+The slot becomes free when the last local grant ends during the remote step.
+This also applies when the remote step starts before the local grant.
+At remote authorization, the service saves the resolved slot owner.
+If the service cannot select a slot owner, it saves the verified process chain for the later local grant.
+The service uses the saved owner or process chain after restart.
+Once the service selects an owner, it keeps that owner for the remote step.
+A speculative copy keeps the slot with its local step.
+A later local step takes a slot through the queue with its memory grant.
+After the outer Verify process exits, the service keeps the slot until all local grants that use it end.
 A child Verify uses a live ancestor Verify's slot for the same repository.
 A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits only for its repository limit holds back no step of another repository.
-The service saves slots with their local grant and restores the owner watches after restart.
+The service saves the resolved slot owner with each local grant.
+The service uses this owner after a child exits and restores the owner watches after restart.
+If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
 Local `gate` and `test-affected` runs count while they hold a reservation.
 `max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
@@ -2972,7 +3003,10 @@ The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (
 The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
 The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
-A running `Machine` cell is one icon wide, so `vCPU` sits close to `Machine`.
+The first running `Machine` cell shows the target icon.
+The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+The row tooltip uses `mac` and `mac-linux` in `Runs on`.
+Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
 A value under 10 shows one decimal; a larger value shows a whole percent.
 - A natedev step shows the change in its CPU seconds since the previous feed read, over all natedev CPUs.
@@ -3035,7 +3069,7 @@ The machine colors apply to SVG symbols and to machine names outside the tooltip
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
-Every match in the map ignores case, so the hover words `Mac` and `AWS` match their machines.
+Every match in the map ignores case, so `AWS` uses the color for `aws`.
 The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
 The bar keeps the chart scale. The table moves right when there is room for more heading text.
 When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.

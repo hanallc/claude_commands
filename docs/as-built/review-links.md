@@ -2130,16 +2130,20 @@ Each item must have every selected tag.
 Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
 Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
-The Tags cell of each row also holds the tag field. The open item has no Tags section.
-The field binds at its first focus, and a click in the field does not open or close the row.
+When the item view is closed, the tag field stays in the Tags cell.
+On an open item, the tag editor shows below the title. The pencil stays beside the last word.
+Focus the editor to see existing tags. Type to filter the suggestions and mark the matching letters.
+Use the arrow keys to move the highlight. Press Enter or select a suggestion to add the tag.
+Selecting a tag clears the query.
+The suggestions offer Create for a new tag and scroll when they exceed the available space.
+Select the × on a pill, or press Backspace in the empty field, to remove a tag at once.
+The editor keeps focus after each edit. The suggestions move under the cursor when a pill leaves.
+
+A click in either tag field does not open or close the item.
 The editor reuses signed List action data when the item has it.
 Otherwise, it requests signed data for the keeper and item when the field gets focus.
-Type a tag in the field and press Enter, or select a suggestion.
-The suggestions show matching tags first and offer Create for a new tag.
-The field keeps focus after a save.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -2147,6 +2151,7 @@ The same signed List action path uses `the_list.add_tag` and `the_list.remove_ta
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
+If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
 Each item shows under one Show chip.
@@ -2244,10 +2249,20 @@ The `--review-key` option selects only an exact key.
 The commands resolve shown IDs through `review_items.read` before changing the record.
 An ambiguous shown ID refuses the command and lists the matching keys and their types.
 The link command refuses unknown IDs and keys.
-Closed items refuse both commands.
-Repeated links and absent links cause no write or log entry.
+The unlink command refuses unknown shown IDs and shown IDs that the item does not hold.
+Use `--review-key` to remove a saved key when Review cannot resolve its shown ID.
+Closed items refuse `link`.
+On a Closed item, `unlink --review-key` removes the review link and keeps the item Closed.
+On a Closed item, `unlink --review` refuses the request and names `--review-key`.
+Repeated links and unlink requests for absent exact keys cause no write or log entry.
 Each changed record gets one log entry with the resolved keys.
 Old records without the reviews field load with no links.
+
+Use `change_review.py clear-item --list PATH --row C3 --item L42` to clear a wrong Item cell.
+The command clears the cell only when it contains the given List number.
+An empty cell causes no write.
+The command refuses tables with more than one `Item` column.
+The command changes only the Review table.
 
 Each List record stores a `producer`: the fixed staff ID of a staff row with the producer role.
 `the_list.py add` and `update` take `--producer <name or staff id>`.
@@ -3352,11 +3367,13 @@ Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+An **Answered** Question offers **Mark read** after its unread mark clears.
 **Ask a follow-up** names the item producer when available and the record keeper otherwise.
 The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
+Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
@@ -3804,10 +3821,31 @@ An unregistered unit writes an empty cell and one named note.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
 Publication saves the row with an empty `Item` cell.
-Publication uses a direct `ListItem.reviews` key when it identifies one item.
+Put `| item L123` before `| image` to name the work item for one `Change-Review` row.
+Put `Change-Review-Item: L123` on a checkpoint to set the default for its rows.
+If neither field names an item, publication uses a recorded phase ID such as `l123` or `l123b`.
+For a manual row, pass `change_review.py add --item L123`.
+With `--merged`, `add` uses the matching change row's item before the commit default.
+Fast-track writes `Change-Review-Item: L123` when its reason starts with `List 123:` or `List item 123:`.
+Publication also reads these prefixes in older fast-track commits.
+Publication attaches each review key to the named work item and saves that number in the row.
+The work item can contain many review keys and can be Closed.
+The link preserves the unread state of a Closed item.
+If the named item is unavailable or another item already holds the key, publication leaves the cell empty and reports the reason.
+When work has no named item, publication uses a direct `ListItem.reviews` key that identifies one item.
 If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
-If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+This also applies when the named item already holds the old key.
+If an existing link is ambiguous, publication leaves the Item cell empty and reports the conflict.
+Publication creates a separate item when the work has no named item and no item holds its key.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789`.
+The command moves the link to the work item and updates the Review Item cell.
+The command preserves the work item's state and unread flag.
+The command removes the separate item only if it still matches its original publication and no other record refers to it.
+The command checks the configured Review folder and the Review files named by registered productions.
+The command refuses the move if it cannot read or validate a discovered Review file.
+A failed write restores the original files.
+A repeat of the same command keeps a completed move.
 A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
