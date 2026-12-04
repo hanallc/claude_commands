@@ -2193,6 +2193,7 @@ class FakeGpuAws:
         self.expensive: set[str] = set()
         self.fail_price_read = False
         self.refused_upload = ''
+        self.refused_upload_keys: list[str] = []
         self.live_prices: dict[tuple[str, str], Decimal] = {}
         self.zone_prices: dict[tuple[str, str], dict[str, Decimal]] = {}
         self.subnet_zones: dict[str, str] = {}
@@ -2326,6 +2327,7 @@ class FakeGpuAws:
         objects = self.regional_objects.get(bucket, self.objects)
         self.events.append(operation)
         if operation == self.refused_upload:
+            self.refused_upload_keys.append(arguments[arguments.index('--key') + 1])
             aws_operation = ''.join(part.capitalize() for part in operation.split('-'))
             return subprocess.CompletedProcess(arguments, 1, '',
                 f'An error occurred (AccessDenied) when calling the {aws_operation} operation: fixture')
@@ -4905,33 +4907,45 @@ print('\n200', end='')
                     url = next(word for word in shlex.split(download) if word.startswith('https://'))
                     self.assertEqual(urlsplit(url).path, '/' + key)
 
-        with self.subTest(case='another worker publishes all shared inputs before the payload deadline'):
-            claim = self.prepare_assigned_trial()
-            cargo_key = cargo_keys['different crate']
-            shared = {key: self.fake.objects.pop(key) for key in (closure_key, source_key, cargo_key)}
-            for key in shared:
-                _ = self.fake.expirations.pop(key, None)
-            stop_at = int(self.fake.now) + 600
-            online: dict[str, object] = {'trial': claim, 'bucket': 'fixture-bucket', 'bucket_region': self.fake.region,
-                'region': self.fake.region, 'types': [size], 'lifetime_minutes': 90, 'stop_at': stop_at}
+        claim = self.prepare_assigned_trial()
+        cargo_key = cargo_keys['different crate']
+        for case, shared_uploads, publish_after, put_seconds, seconds_left in (
+            ('another worker publishes all shared inputs', (), (cargo_key, 1), 2, 35),
+            ('another worker publishes source and Cargo home', (closure_key,), (closure_key, 2), 1, 36),
+        ):
+            with self.subTest(case=case):
+                shared = {key: self.fake.objects.pop(key) for key in (closure_key, source_key, cargo_key)}
+                for key in shared:
+                    _ = self.fake.expirations.pop(key, None)
+                stop_at = int(self.fake.now) + 600
+                online: dict[str, object] = {'trial': claim, 'bucket': 'fixture-bucket', 'bucket_region': self.fake.region,
+                    'region': self.fake.region, 'types': [size], 'lifetime_minutes': 90, 'stop_at': stop_at}
+                missing_checks = 0
 
-            def publish_shared_inputs(key: str) -> None:
-                if key == cargo_key:
+                def publish_shared_inputs(key: str) -> None:
+                    nonlocal missing_checks
+                    if key != publish_after[0]:
+                        return
+                    missing_checks += 1
+                    if missing_checks != publish_after[1]:
+                        return
                     for input_key, contents in shared.items():
-                        with self.book.gpu_input_uploads(self.fake.region, input_key, trial='another-worker',
-                                                         action='upload', clock=self.fake.clock):
-                            self.fake.objects[input_key] = contents
+                        if input_key not in shared_uploads:
+                            with self.book.gpu_input_uploads(self.fake.region, input_key, trial='another-worker',
+                                                             action='upload', clock=self.fake.clock):
+                                self.fake.objects[input_key] = contents
                     # Leave 35 seconds for API calls and four seconds for the uploads.
                     self.fake.now = stop_at - 39
 
-            self.fake.on_missing_head = publish_shared_inputs
-            self.fake.put_seconds = 2
-            put_start = len(self.fake.put_keys)
-            self.worker.artifacts(self.folder, online)
-            self.assertEqual(self.fake.clock(), stop_at - 35)
-            prefix = trial.GPU_TRIAL_REQUEST_PREFIX + claim + '/'
-            self.assertEqual(self.fake.put_keys[put_start:], [prefix + 'payload.tar', prefix + 'manifest.json'])
-            self.assertIs(trial.read_json(self.folder / 'online.json')['uploaded'], True)
+                self.fake.on_missing_head = publish_shared_inputs
+                self.fake.put_seconds = put_seconds
+                put_start = len(self.fake.put_keys)
+                self.worker.artifacts(self.folder, online)
+                self.assertEqual(self.fake.clock(), stop_at - seconds_left)
+                prefix = trial.GPU_TRIAL_REQUEST_PREFIX + claim + '/'
+                self.assertEqual(self.fake.put_keys[put_start:],
+                                 [*shared_uploads, prefix + 'payload.tar', prefix + 'manifest.json'])
+                self.assertIs(trial.read_json(self.folder / 'online.json')['uploaded'], True)
 
     def test_saved_legacy_upload_keeps_its_trial_payload_link(self) -> None:
         prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
@@ -6208,14 +6222,12 @@ sys.exit(status)
         self.assertEqual(hashes['closure.export'], checksum)
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
         wait_file = self.folder / 'input-wait.json'
-        for phase in ('start', 'retry'):
-            with self.subTest(phase=phase):
-                trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
-                    'key': trial.gpu_shared_input_key('closure.export', checksum), 'since': int(self.fake.now),
-                    'pid': os.getpid(), 'start': 'earlier process'})
-                self.execute()
-                with self.assertRaises(FileNotFoundError):
-                    _ = trial.read_json(wait_file)
+        trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
+            'key': trial.gpu_shared_input_key('closure.export', checksum), 'since': int(self.fake.now),
+            'pid': os.getpid(), 'start': 'earlier process'})
+        self.execute()
+        with self.assertRaises(FileNotFoundError):
+            _ = trial.read_json(wait_file)
         self.assertEqual(trial.read_json(self.folder / 'online-result.json')['status'], 'complete')
         for name in trial.RUN_INPUT_NAMES:
             self.assertFalse((self.folder / name).exists())
@@ -6321,7 +6333,14 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             self.assertFalse((self.folder / 'inputs-removed.json').exists())
             self.assertFalse(trial.cleanup_receipt(self.folder).exists())
             payload.rmdir()
-            self.assertEqual(trial.online_main(arguments), 0)
+            with self.subTest(case='the input wait record cannot be removed'):
+                wait_file.mkdir()
+                kept = wait_file / 'kept'
+                _ = kept.write_text('fixture content')
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(trial.online_main(arguments), 0)
+                self.assertIn(f'Cannot remove the input wait record {wait_file}', errors.getvalue())
+                self.assertEqual(kept.read_text(), 'fixture content')
         self.assertEqual(cleanup.call_args_list, [mock.call(self.folder)] * 3)
         self.assertIn('before it saved a final result', str(trial.read_json(self.folder / 'run-error.json')['reason']))
         for name in trial.RUN_INPUT_NAMES:
@@ -6622,15 +6641,28 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                     self.fake.allow_regional_buckets = True
                 closure = folder / 'closure.export'
                 closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                available: dict[str, bytes] = {}
+                if name == 'payload-put':
+                    cargo = self.root / 'cargo-home.tar'
+                    trial.archive_cargo_home(folder / 'cargo-home', cargo)
+                    for path in (closure, folder / 'source.tar', cargo):
+                        available[trial.gpu_shared_input_key(path.name, trial.digest(path))] = path.read_bytes()
+                    self.fake.objects.update(available)
                 if name == 'regional-copy':
                     self.fake.objects[closure_key] = closure.read_bytes()
                 event_start = len(self.fake.events)
+                refusal_start = len(self.fake.refused_upload_keys)
                 self.fake.refused_upload = operation
                 with (redirect_stdout(StringIO()),
                       self.assertRaisesRegex(AwsUnavailable, f'{operation}: AccessDenied')):
                     self.worker.execute(folder, self.deployment)
                 uploads = {'put-object', 'cp', 'create-multipart-upload', 'upload-part-copy', 'complete-multipart-upload'}
                 self.assertEqual([event for event in self.fake.events[event_start:] if event in uploads], [operation])
+                refused_key = (trial.GPU_TRIAL_REQUEST_PREFIX + folder.name + '/payload.tar'
+                               if name == 'payload-put' else closure_key)
+                self.assertEqual(self.fake.refused_upload_keys[refusal_start:], [refused_key])
+                for key in available:
+                    del self.fake.objects[key]
                 for input_name in trial.RUN_INPUT_NAMES:
                     self.assertFalse((folder / input_name).exists())
                 self.fake.refused_upload = ''
@@ -7217,7 +7249,16 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                         self.assertTrue(uploads.isdisjoint(self.fake.events[event_start:]))
                         self.fake.fail_price_read = False
                     self.assertEqual(self.fake.launches[launch_start:], [])
+                    wait_file = folder / 'input-wait.json'
+                    if name == 'price-read':
+                        closure = folder / 'closure.export'
+                        trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
+                            'key': trial.gpu_shared_input_key(closure.name, trial.digest(closure)),
+                            'since': int(self.fake.now), 'pid': os.getpid(), 'start': 'earlier process'})
                     self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
+                    if name == 'price-read':
+                        with self.assertRaises(FileNotFoundError):
+                            _ = trial.read_json(wait_file)
 
                 self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
                                  list(self.fake.types))

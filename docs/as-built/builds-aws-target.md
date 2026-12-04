@@ -2457,6 +2457,7 @@ The worker checks the regional bucket before it takes the bucket setup lock.
 Before the first upload, the worker validates each shared input that needs transfer.
 The worker completes the shared transfers before it calculates the timeout for the payload upload.
 That timeout counts only the remaining request uploads.
+Each shared upload timeout counts that upload and the remaining request uploads.
 For an input that needs transfer, the worker takes one lock for its region and S3 key.
 It checks S3 again after it also takes the shared controller lock.
 A wait for the shared controller lock reports `an older worker` as the holder.
@@ -2474,7 +2475,8 @@ The fields are `action` (`copy` or `upload`), `region`, `key`, `since` in epoch 
 The `start` field has the process start identity or null if the worker cannot read it.
 Readers can ignore records whose PID and start identity do not match a live process.
 The worker removes the file when it acquires the lock or when an error or interrupt ends the wait.
-The stop cleanup removes the file under the controller lock.
+The stop cleanup tries to remove the file under the controller lock.
+If removal fails, it logs the error and continues the cleanup.
 The worker removes any remaining file under the controller lock when it starts or retries the trial.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.

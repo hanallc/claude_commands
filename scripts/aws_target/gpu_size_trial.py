@@ -3909,7 +3909,7 @@ class GpuTrialWorker:
         bucket = gpu_input_bucket(online)
         owner = ledger.text(online, 'trial')
         before_upload = partial(record_upload_attempt, folder / 'online.json', online)
-        for index, entry in enumerate(uploads):
+        for entry in uploads:
             evidence = self.input_availability(bucket, entry.key)
             if isinstance(evidence, GpuInputAvailable) and evidence.expires_at > last_stop_at:
                 self.log_reused_input(entry, evidence)
@@ -3921,7 +3921,7 @@ class GpuTrialWorker:
                 if isinstance(current, GpuInputAvailable) and current.expires_at > last_stop_at:
                     self.log_reused_input(entry, current)
                     continue
-                timeout = self.trial_upload_timeout(online, lifetime_s, len(uploads) - index + transfers_after)
+                timeout = self.trial_upload_timeout(online, lifetime_s, 1 + transfers_after)
                 self.upload_trial_input(bucket, entry.key, entry.path, timeout, lifetime_s, before_upload)
 
     @staticmethod
@@ -5309,7 +5309,11 @@ def online_main(arguments: Sequence[str]) -> int:
                 or uses_regional_gpu_claim(folder.name))
             with (regional_gpu_controller(controller, folder.name) if regional else control_lock(controller),
                   held_trial(folder)):
-                (folder / GPU_INPUT_WAIT_NAME).unlink(missing_ok=True)
+                wait_file = folder / GPU_INPUT_WAIT_NAME
+                try:
+                    wait_file.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f'Warning: Cannot remove the input wait record {wait_file}: {error}', file=sys.stderr)
                 trial_id = cleanup_trial_id(folder)
                 try:
                     confirmed = worker.cleanup(folder)
