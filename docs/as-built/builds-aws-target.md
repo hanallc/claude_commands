@@ -1215,7 +1215,8 @@ Outside the lookback, the latest valid amount qualifies.
 The spend days and the AWS page show the settled bill after this rule applies.
 Until then, they show the ledger estimate with the label “estimate”.
 The Yesterday card is the only exception and shows the AWS bill so far when a read is available.
-The adjustment preserves query fees and any open gate allowances or reservations already in the total.
+The adjustment preserves open gate allowances and reservations.
+The bill replaces the saved request fees that its Cost Explorer usage covers for the same UTC day.
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
@@ -1233,7 +1234,8 @@ A refresh saves the returned bill before it saves the reconciliation.
 If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
 A separate lock serializes the refresh and the probe.
 The ledger releases its lock during the Cost Explorer read and notice sends.
-A failed count write prevents the read.
+A failed reservation write prevents the read.
+If a directory sync fails after the write, the ledger writes a rollback under the same lock.
 The cap resets at 00:00 UTC.
 The count that reaches the cap also saves alert 25 as pending.
 A later tick retries a pending cap notice with the original UTC day key.

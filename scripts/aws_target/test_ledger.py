@@ -28,7 +28,7 @@ from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, override_fixture_settings,
 )
 from scripts.buildlog import aws_costs, store
-from scripts.lib import conf, process_stop, user_zone
+from scripts.lib import atomic_file, conf, process_stop, user_zone
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 from scripts.message import send
 
@@ -2466,6 +2466,44 @@ class LedgerTests(CostFixture):
         saved = self.book.read_snapshot()
         self.assertEqual(saved.cost_explorer_reads, [])
         self.assertEqual(saved.cost_explorer_request_fees, [])
+
+    def test_failed_reservation_sync_releases_the_slot_and_fee_before_launch(self) -> None:
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1', 'cost_explorer_read_usd': '0.01'})
+        at = self.start + 60
+        sync_folder = atomic_file.sync_folder
+        for source in ('refresh', 'probe'):
+            with self.subTest(source=source):
+                book = ledger.CostLedger(self.state / source)
+                execute = mock.Mock(return_value=subprocess.CompletedProcess[str]([], 0, '', ''))
+                api = aws_target.AwsCli('fixture', 'us-east-2', 5, execute)
+                account = aws_target.AccountRefresh(self.settings, book.directory, clock=lambda: at)
+                sync_failed = False
+
+                def fail_once(folder: Path) -> None:
+                    nonlocal sync_failed
+                    if folder == book.directory and not sync_failed:
+                        sync_failed = True
+                        raise OSError('fixture directory sync failure')
+                    sync_folder(folder)
+
+                with (mock.patch.object(atomic_file, 'sync_folder', side_effect=fail_once),
+                      mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice,
+                      self.assertRaisesRegex(AtomicDurabilityUnconfirmed, 'fixture directory sync failure')):
+                    if source == 'probe':
+                        book.probe_charges(self.settings, lambda: at, lambda start, end, now, fee:
+                            aws_target.fetch_account_charges(api, start, end, now, fee))
+                    else:
+                        _ = account.refresh_charges(api, at)
+
+                execute.assert_not_called()
+                notice.assert_not_called()
+                saved = book.read_snapshot()
+                self.assertEqual(saved.cost_explorer_reads, [])
+                self.assertEqual(saved.cost_explorer_request_fees, [])
+                self.assertEqual(saved.charge_read_limit_notices, {})
+                with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True):
+                    book.probe_charges(self.settings, lambda: at + 1, lambda _start, _end, _now, _fee: ())
+                self.assertEqual(book.read_snapshot().cost_explorer_reads, [at + 1])
 
     def test_the_read_limit_notice_names_the_count_the_limit_and_the_last_good_read(self) -> None:
         settings = config.read_settings(self.settings)

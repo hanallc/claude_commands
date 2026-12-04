@@ -207,6 +207,27 @@ def _classic_s3_config(argv: list[str], env: dict[str, str]) -> RawConfigParser:
     return config
 
 
+def _run_counted_cost_explorer(argv: list[str], attempts: paid_calls.CostExplorerAttempts, *,
+                               capture_output: bool, text: bool, timeout: float, check: bool,
+                               env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pipe = subprocess.PIPE if capture_output else None
+    try:
+        child: subprocess.Popen[str] = subprocess.Popen(argv, stdout=pipe, stderr=pipe, text=text, env=env)
+    except BaseException:
+        attempts.count -= 1
+        raise
+    with child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            child.kill()
+            raise
+        result = subprocess.CompletedProcess(argv, child.wait(), stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
@@ -215,6 +236,9 @@ def execute_command(arguments: Sequence[str], *, capture_output: bool, text: boo
         env = dict(os.environ if env is None else env, AWS_MAX_ATTEMPTS='1')
         if '--no-paginate' not in argv:
             argv.append('--no-paginate')
+        if (attempts := paid_calls.cost_explorer_attempts.get()) is not None and attempts.count:
+            return _run_counted_cost_explorer(argv, attempts, capture_output=capture_output, text=text,
+                                              timeout=timeout, check=check, env=env)
     if command is None or (command[0] != 's3api' and command != ('s3', 'cp')):
         return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
     # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.

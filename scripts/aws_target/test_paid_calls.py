@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from contextlib import redirect_stderr
 from datetime import date
 from decimal import Decimal
+from errno import EMFILE
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 import json
@@ -383,11 +384,12 @@ class PaidCallsTest(unittest.TestCase):
         settings = folder / 'aws_target.conf'
         install_cost_settings(settings)
         at = DAY + 60
-        for path in ('refresh', 'probe', 'retry', 'next page'):
-            with self.subTest(path=path):
-                sent = int(path in ('retry', 'next page'))
+        for path, failure, sent in (('refresh', FileNotFoundError, 0), ('probe', FileNotFoundError, 0),
+                                    ('retry', FileNotFoundError, 1), ('next page', FileNotFoundError, 1),
+                                    ('retry', OSError, 1), ('after launch', OSError, 1)):
+            with self.subTest(path=path, failure=failure):
                 override_fixture_settings(settings, f'cost_explorer_read_usd=0.01\npaid_calls.cost_explorer.daily_limit={sent + 1}')
-                book = ledger.CostLedger(folder / path)
+                book = ledger.CostLedger(folder / f'{path}-{failure.__name__}')
                 account = aws_target.AccountRefresh(settings, book.directory, clock=lambda: at)
                 calls = 0
 
@@ -402,14 +404,24 @@ class PaidCallsTest(unittest.TestCase):
                     if path == 'next page' and calls == 1:
                         reply = {**account_reply(arguments), 'NextPageToken': 'next'}
                         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+                    if path == 'after launch':
+                        with (mock.patch.object(aws_cli, 'command_arguments', return_value=[sys.executable, '-c', 'pass']),
+                              mock.patch.object(subprocess.Popen, 'communicate',
+                                                side_effect=OSError(EMFILE, 'fixture read failed', 'aws'))):
+                            return execute_command(arguments, capture_output=capture_output, text=text,
+                                                   timeout=timeout, check=check, env=env)
+                    if failure is OSError:
+                        with mock.patch.object(os, 'pipe', side_effect=OSError(EMFILE, 'too many open files')):
+                            return execute_command(arguments, capture_output=capture_output, text=text,
+                                                   timeout=timeout, check=check, env=env)
                     return execute_command(arguments, capture_output=capture_output, text=text, timeout=timeout,
                                            check=check, env=dict(env or {}, PATH=str(folder)))
 
                 api = AwsCli('fixture', 'us-east-2', 5, start_cli)
                 with (mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice,
                       mock.patch.object(ledger, 'send_read_failure_notice', return_value=True),
-                      mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(folder / path / 'xdg')})):
-                    with self.assertRaises(ledger.ChargeReadError if path == 'next page' else FileNotFoundError):
+                      mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(book.directory / 'xdg')})):
+                    with self.assertRaises(ledger.ChargeReadError if path == 'next page' else failure):
                         if path == 'probe':
                             book.probe_charges(settings, lambda: at, lambda start, end, now, fee:
                                 aws_target.fetch_account_charges(api, start, end, now, fee))
