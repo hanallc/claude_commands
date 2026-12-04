@@ -20,7 +20,7 @@ from unittest import mock
 
 from scripts.agents.remote import local_machine
 from scripts.lib import build_copies, build_folders, conf, finished_output, machines, removal_guard
-from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config
+from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep, tmp_sweep
@@ -80,6 +80,7 @@ class FinishedFolderTests(unittest.TestCase):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-finished-"))).resolve()
         self.worktrees = self.base / "worktrees"
         environment = config_environment(self.base / "config")
+        environment["WORKTREES_STATE_DIR"] = str(self.base / "assignment-state")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.worktrees}\nremoval.mode=report\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment, "HOME": str(self.base)})))
@@ -257,6 +258,47 @@ class FinishedFolderTests(unittest.TestCase):
         (home / "target").symlink_to(path)
         self.register_home(home, local_machine())
         _ = self.sweep()
+        self.assertEqual(self.assessed, [])
+
+    def use_legacy_assignment(self, home: Path, path: Path) -> None:
+        record = record_legacy_worktree(self.base, home, path)
+        self.assertEqual(record.path, str(home))
+        self.register_home(home, local_machine())
+
+    def test_legacy_home_without_target_keeps_recorded_output(self) -> None:
+        source, path = self.old_output()
+        (source / "target").unlink()
+        source.rmdir()
+        home = self.base / "legacy-home"
+        self.use_legacy_assignment(home, path)
+        self.assertFalse((home / "target").exists())
+        self.assertNotIn(str(path), self.sweep())
+        self.assertEqual(self.assessed, [])
+
+    def test_stale_assignment_keeps_output(self) -> None:
+        source, path = self.old_output()
+        (source / "target").unlink()
+        source.rmdir()
+        home = self.base / "legacy-home"
+        self.use_legacy_assignment(home, path)
+        self.assertEqual(home.rename(self.base / "unregistered-location"), self.base / "unregistered-location")
+        home.mkdir()
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertNotIn(str(path), self.sweep())
+        self.assertIn("kept, not listed", errors.getvalue())
+        self.assertEqual(self.assessed, [])
+
+    def test_wrong_repo_assignment_keeps_both_outputs(self) -> None:
+        paths: list[Path] = []
+        for repo in ("proof", "other"):
+            source, path = self.old_output(repo=repo)
+            (source / "target").unlink()
+            source.rmdir()
+            paths.append(path)
+        self.use_legacy_assignment(self.base / "legacy-home", paths[1])
+        report = self.sweep()
+        for path in paths:
+            self.assertNotIn(str(path), report)
         self.assertEqual(self.assessed, [])
 
     def test_output_adopted_after_listing_stays(self) -> None:

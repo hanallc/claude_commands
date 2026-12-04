@@ -32,6 +32,7 @@ IMAGE_SOURCE_HASH = ROOT / 'scripts/aws_target/hana_image.sha256'
 REMOVE_RENDERED_COPY = """
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -64,6 +65,40 @@ with (patch.object(tmp_sweep, 'PROC_DIR', str(proc)),
     build_copies.remove_numbered_copy(path, unused_before=time.time() - 86400)
 assert not path.exists(), path
 assert not record.git_directory.exists(), record.git_directory
+
+with build_copies.take_copy(source, commit, showrunner='hana', unit='aws-hana', work='fixture',
+                            purpose='hana-source', selection=build_copies.ExactCopyRequest(1)):
+    pass
+rename = build_folders._rename_without_replacing
+
+def stop_after_staging(directory, source, destination):
+    rename(directory, source, destination)
+    if source == path.name and destination.startswith('.removing-'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+with patch.object(tmp_sweep, 'removal_process_paths', return_value=tmp_sweep.ProcessUsesKnown([])):
+    child = os.fork()
+    if child == 0:
+        with patch.object(build_folders, '_rename_without_replacing', stop_after_staging):
+            build_copies.remove_numbered_copy(path)
+        os._exit(1)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL, status
+    pending = build_folders.numbered_copy_record(path)
+    assert isinstance(pending, build_folders.NumberedCopyRemovalPending), pending
+    assert pending.stage is not None
+    stage = path.with_name(pending.stage.name)
+    assert stage.is_dir() and not path.exists(), stage
+    with build_folders.git_directory_lock(pending.copy.git_directory, exclusive=False):
+        kept, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(kept, build_copies.KeptCopy), kept
+        assert stage.is_dir(), stage
+        assert build_folders.numbered_copy_record(path) == pending
+    released, = build_copies.release_unit_copies(path.parent)
+    assert released == build_copies.ReleasedCopy(path, 0), released
+    assert not path.exists() and not stage.exists(), (path, stage)
+    assert not pending.copy.git_directory.exists(), pending.copy.git_directory
+    assert not build_folders.lease_path(path).exists(), path
 """
 
 # The guest does not ship these imports for host operations, tests, and type annotations.
@@ -362,7 +397,7 @@ class HanaRenderTests(unittest.TestCase):
                 + '"scripts.aws_target.hana_placement", "scripts.buildlog.transfer_bytes"))',
                 str(runtime)], cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
-            with self.subTest('Remove an idle copy with the rendered runtime'):
+            with self.subTest('Remove an idle copy and recover a saved stage with the rendered runtime'):
                 guest = Path(temporary).resolve() / 'guest'
                 private = private_copy_config(guest)
                 removed = subprocess.run(

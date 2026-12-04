@@ -118,9 +118,9 @@ def _workspace(argv: list[str], cwd: Path, environment: Mapping[str, str]) -> Ca
 
 def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWorkspace:
     """The build output folder that the build folder model gives for the checkout."""
-    layout = worktrees.worktree_output(checkout)
-    if isinstance(layout, worktree_records.RecordedWorktreeOutput):
-        return LinkedOutput(worktrees.checked_output(layout))
+    output = worktree_records.checked_assignment(checkout)
+    if isinstance(output, Path):
+        return LinkedOutput(output)
     form = build_folders.parse_form(checkout)
     if isinstance(form, build_folders.UnverifiedFolderPath):
         raise form.error
