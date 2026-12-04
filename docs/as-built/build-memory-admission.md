@@ -355,9 +355,14 @@ The alert names a missing Mac hardware UUID when the journal does not identify t
 The alert links to one For-you action for the attempt.
 The action shows `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/mac_linux.py end-guest <row-id>`.
 Use the eight-character attempt ID from the alert or `build_targets.py status`.
+The ID must match exactly one saved attempt, including closed attempts in the search.
+The matching attempt must hold the guest slot.
 The command checks that the launch holder ended.
-It reads QEMU processes on the saved Mac route and compares the hardware UUID when the journal has one.
-It saves end proof only if all running QEMU processes started after the arm time.
+It reads QEMU processes on the saved Mac route.
+If the journal identifies the Mac and the QEMU process, the Mac UUID must match and the saved process must have ended.
+For a legacy row, all running QEMU processes must start after the arm time.
+The Mac UUID must match if the legacy row has one.
+If the legacy row has no Mac identity, the end proof rests on Nate's hand check.
 The queue uses the proof when the pending start marker clears.
 The command reports whether the saved queue state still holds the slot.
 The queue completes the action after it saves slot closure.

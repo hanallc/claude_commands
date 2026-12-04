@@ -2062,7 +2062,6 @@ class GuestLaunchRecovery:
     holders: tuple[GuestLaunchHolder, ...] = ()
     retirement_evidence: ManagedGuest | LegacyGuestRetirement | GuestRetirementEvidenceUnavailable = MISSING_MAC_IDENTITY
     awaiting_arm_at: float = 0
-    mac_hardware_uuid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2221,8 +2220,6 @@ def _read_guest_end(episode: str, attempt: int, *, for_alert: bool = False, requ
         if any(holder.may_be_live() for _, holder in holders):
             return Pending('The Mac Linux launch holder can still report the result.')
         return EndProofSaved()
-    if launch is not None and require_holder_ended:
-        launch = replace(launch, mac_hardware_uuid=next(iter(mac_ids), None))
     if isinstance(result, GuestEndRecovery):
         return replace(result, launch=launch if launch is not None and launch.claim == result.claim else None)
     if not recorded:
@@ -2307,8 +2304,11 @@ def settlement(episode: str, attempt: int, *, legacy_holder_ended: bool = False)
     return result
 
 
-def _prove_guest_end_by_hand(launch: GuestLaunchRecovery) -> None:
-    """Refuse hand proof while an older QEMU process runs on the saved route."""
+def _prove_guest_end_by_hand(launch: GuestLaunchRecovery) -> bool:
+    """Check the saved route and return whether proof relies on the user's Mac check."""
+    evidence = launch.retirement_evidence
+    if isinstance(evidence, GuestRetirementEvidenceUnavailable):
+        raise GuestEndRefused(f'Cannot prove the guest ended because {evidence.reason}.')
     shell = MANAGED_GUEST_PROCESS + '''\
 TZ=UTC0
 export TZ
@@ -2328,14 +2328,21 @@ printf '%s\\n' "$processes" | /usr/bin/awk '
     mac_uuid = claim_state.mac_machine_id(header.removeprefix('mac ')) if header.startswith('mac ') else None
     if reply.returncode != 0 or mac_uuid is None or not reply.stdout.endswith('\n'):
         raise GuestEndRefused(unavailable)
-    if launch.mac_hardware_uuid is not None and mac_uuid != launch.mac_hardware_uuid:
+    expected_mac = (evidence.mac_hardware_uuid if isinstance(evidence, ManagedGuest)
+                    else evidence.mac_identity.hardware_uuid if isinstance(evidence.mac_identity, LegacyMacIdentityKnown)
+                    else None)
+    if expected_mac is not None and mac_uuid != expected_mac:
         raise GuestEndRefused('The Mac hardware UUID differs from the saved UUID.')
     for line in processes.splitlines():
         process = ManagedGuestProcess.read(line)
         if process is None:
             raise GuestEndRefused(unavailable)
-        if process.started_at <= launch.awaiting_arm_at:
+        if isinstance(evidence, ManagedGuest):
+            if process == evidence.process:
+                raise GuestEndRefused('The saved QEMU process still runs on the Mac.')
+        elif process.started_at <= launch.awaiting_arm_at:
             raise GuestEndRefused('A QEMU process that started at or before the arm time still runs on the Mac.')
+    return isinstance(evidence, LegacyGuestRetirement) and isinstance(evidence.mac_identity, LegacyMacIdentityUnknown)
 
 
 def end_guest(row_id: str) -> int:
@@ -2344,22 +2351,23 @@ def end_guest(row_id: str) -> int:
         ClaimHolderIdentity, DispatchPathPending, ProviderClaimReference, TerminalAttemptReport, scaler_attempt_number,
     )
     service = import_module('scripts.build_queue.admission_service')
-    saved_guest_attempts = cast(Callable[[Path], tuple[admission_records.SavedPlacementAssignment, ...]],
+    saved_guest_attempts = cast(Callable[[Path], tuple[tuple[admission_records.SavedPlacementAssignment, bool], ...]],
                                 getattr(service, 'saved_guest_attempts'))
 
     def find_guest() -> admission_records.SavedPlacementAssignment:
         try:
-            held = saved_guest_attempts(store.root() / 'admission')
+            attempts = saved_guest_attempts(store.root() / 'admission')
         except FileNotFoundError:
-            held = ()
-        matches = [saved for saved in held if guest_row_id(execution_identity.attempt_key(
+            attempts = ()
+        matches = [(saved, held) for saved, held in attempts if guest_row_id(execution_identity.attempt_key(
             saved.assignment.episode, saved.assignment.attempt)) == row_id]
-        if not matches:
-            raise GuestEndRefused('No held Mac Linux guest has that row ID.')
         if len(matches) > 1:
-            raise GuestEndRefused('More than one held Mac Linux guest has that row ID.')
-        return matches[0]
+            raise GuestEndRefused('More than one Mac Linux guest attempt has that row ID.')
+        if not matches or not matches[0][1]:
+            raise GuestEndRefused('No held Mac Linux guest has that row ID.')
+        return matches[0][0]
 
+    relies_on_mac_check = False
     try:
         if re.fullmatch(r'[0-9a-f]{8}', row_id) is None:
             raise GuestEndRefused('Use the eight-character Mac Linux row ID.')
@@ -2387,7 +2395,8 @@ def end_guest(row_id: str) -> int:
             if isinstance(recovery, EndProofSaved):
                 return recovery
             launch = recovery.launch if isinstance(recovery, GuestEndRecovery) else recovery
-            if not isinstance(launch, GuestLaunchRecovery) or launch.awaiting_arm_at <= 0:
+            if (not isinstance(launch, GuestLaunchRecovery) or (
+                    isinstance(launch.retirement_evidence, LegacyGuestRetirement) and launch.awaiting_arm_at <= 0)):
                 raise GuestEndRefused('The Mac Linux guest row has no saved Mac route or arm time.')
             return launch
 
@@ -2397,7 +2406,7 @@ def end_guest(row_id: str) -> int:
 
         launch = read_launch()
         if isinstance(launch, GuestLaunchRecovery):
-            _prove_guest_end_by_hand(launch)
+            relies_on_mac_check = _prove_guest_end_by_hand(launch)
             _write_guest_end(execution_identity.attempt_key(assignment.episode, assignment.attempt), claim.claim_id,
                              GuestEndProven(), 'The user ended the guest row by hand.', check=check)
     except GuestEndRefused as error:
@@ -2409,7 +2418,7 @@ def end_guest(row_id: str) -> int:
     try:
         paths = claim_state.StatePaths(target_config.ssh_target_state_directory(TARGET), TARGET, platform='linux')
         identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
-        held = saved_guest_attempts(store.root() / 'admission')
+        held = [row for row, holds_slot in saved_guest_attempts(store.root() / 'admission') if holds_slot]
         if not held:
             status = 'The Mac Linux guest slot is free.'
         elif all(row.assignment != assignment for row in held):
@@ -2420,6 +2429,8 @@ def end_guest(row_id: str) -> int:
             status = 'The queue still holds the Mac Linux guest slot for this attempt.'
     except (OSError, ValueError, RecursionError):
         status = 'Cannot confirm the Mac Linux guest slot state.'
+    if relies_on_mac_check:
+        print("The end proof rests on Nate's check because this row has no saved Mac identity.")
     print(f'End proof saved. {status}')
     return 0
 

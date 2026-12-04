@@ -1086,10 +1086,15 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertIsInstance(admitted, wire.LocalPlacementGranted)
                 self.assertIn(request.episode, fixture.server.reservations)
 
+    @staticmethod
+    def encode_status_state(fixture: AdmissionFixture) -> str:
+        state = {name: cast(object, getattr(fixture.server, name)) for name in service.ServiceState.__dataclass_fields__}
+        state["pending_guest_cleanup_actions"] = tuple(sorted(fixture.server.pending_guest_cleanup_actions))
+        return wire.encode_record(state)
+
     def read_only_status(self, fixture: AdmissionFixture, assignment: placement.PlacementAssignment
                          ) -> status_wire.KnownPlacementStatus | status_wire.UnknownPlacementStatus:
-        fields = tuple(service.ServiceState.__dataclass_fields__)
-        before = wire.encode_record({name: getattr(fixture.server, name) for name in fields})
+        before = self.encode_status_state(fixture)
         files = {str(path): (path.read_bytes(), path.stat().st_mtime_ns)
             for path in fixture.state_dir.rglob("*") if path.is_file()}
         next_pass = fixture.server.next_pass
@@ -1103,7 +1108,7 @@ class PlacementStatusTests(unittest.TestCase):
                 assignment.episode, assignment.attempt)), [reply])
             persist.assert_not_called()
             record_version.assert_not_called()
-        self.assertEqual(wire.encode_record({name: getattr(fixture.server, name) for name in fields}), before)
+        self.assertEqual(self.encode_status_state(fixture), before)
         self.assertEqual({str(path): (path.read_bytes(), path.stat().st_mtime_ns)
             for path in fixture.state_dir.rglob("*") if path.is_file()}, files)
         self.assertEqual(fixture.server.next_pass, next_pass)
@@ -1993,8 +1998,7 @@ class PlacementStatusTests(unittest.TestCase):
                         fixture.server.assignments[key] = saved
                         fixture.server.current_assignments[assignment.episode] = key
                         fixture.server.persist()
-                        fields = tuple(service.ServiceState.__dataclass_fields__)
-                        before = wire.encode_record({name: getattr(fixture.server, name) for name in fields})
+                        before = self.encode_status_state(fixture)
                         files = {str(path): (path.read_bytes(), path.stat().st_mtime_ns)
                             for path in fixture.state_dir.rglob("*") if path.is_file()}
                         peer, other = socket.socketpair()
@@ -2011,7 +2015,7 @@ class PlacementStatusTests(unittest.TestCase):
                                 self.assertEqual(reply, status_wire.PlacementStatusReply(expected))
                             persist.assert_not_called()
                             record_version.assert_not_called()
-                        self.assertEqual(wire.encode_record({name: getattr(fixture.server, name) for name in fields}), before)
+                        self.assertEqual(self.encode_status_state(fixture), before)
                         self.assertEqual({str(path): (path.read_bytes(), path.stat().st_mtime_ns)
                             for path in fixture.state_dir.rglob("*") if path.is_file()}, files)
 
@@ -2106,7 +2110,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 with (mock.patch.object(mac_linux, "guest_row_id", return_value=row_id),
                       redirect_stderr(errors := io.StringIO())):
                     self.assertEqual(mac_linux.end_guest(row_id), 1)
-                    self.assertEqual(errors.getvalue(), "More than one held Mac Linux guest has that row ID.\n")
+                    self.assertEqual(errors.getvalue(), "More than one Mac Linux guest attempt has that row ID.\n")
                     self.assertEqual(journal.read_bytes(), before)
             del fixture.server.assignments[duplicate_key]
             fixture.server.persist()
@@ -2128,6 +2132,51 @@ class GuestPlacementProbeTests(unittest.TestCase):
                     self.assertEqual((status, output.getvalue(), errors.getvalue()), (1, "", reason + "\n"))
                     self.assertEqual(journal.read_bytes(), before)
                     self.assertIn(mac, cast(tuple[str, ...], ssh.call_args.args[0]))
+
+            def hand_proof(reply: str) -> tuple[int, str, str]:
+                with (mock.patch.object(mac_linux, "run_guest_ssh", return_value=subprocess.CompletedProcess([], 0, reply, "")),
+                      redirect_stderr(errors := io.StringIO()), redirect_stdout(output := io.StringIO())):
+                    status = mac_linux.end_guest(row_id)
+                    return status, output.getvalue(), errors.getvalue()
+
+            with self.subTest("closed and held attempts share the ID"):
+                fixture.server.assignments[duplicate_key] = replace(
+                    original, assignment=duplicate, state=placement.ClosedAssignment("completed"))
+                fixture.server.persist()
+                try:
+                    with mock.patch.object(mac_linux, "guest_row_id", return_value=row_id):
+                        self.assertEqual(hand_proof(f"mac {uuid}\n"),
+                                         (1, "", "More than one Mac Linux guest attempt has that row ID.\n"))
+                    self.assertEqual(journal.read_bytes(), before)
+                finally:
+                    del fixture.server.assignments[duplicate_key]
+                    fixture.server.persist()
+                    _ = journal.write_bytes(before)
+
+            saved_arm = cast(dict[str, object], json.loads(before))
+            process = "2 Sun Nov 1 00:00:00 2026"
+            saved_line = "End proof saved. The queue still holds the Mac Linux guest slot for this attempt.\n"
+            for name, arm, reply, expected in (
+                ("the saved QEMU still runs", {**saved_arm, "managed_process": process}, f"mac {uuid}\n{process}\n",
+                 (1, "", "The saved QEMU process still runs on the Mac.\n")),
+                ("the same PID has a different start", {**saved_arm, "managed_process": process},
+                 f"mac {uuid}\n2 Sat Oct 31 12:00:00 2026\n", (0, saved_line, "")),
+                ("the managed Mac UUID differs", {**saved_arm, "managed_process": process},
+                 "mac 12345678-1234-1234-1234-123456789abd\n",
+                 (1, "", "The Mac hardware UUID differs from the saved UUID.\n")),
+                ("the legacy row has no Mac identity", {key: value for key, value in saved_arm.items() if key != "mac_hardware_uuid"},
+                 f"mac {uuid}\n", (0, "The end proof rests on Nate's check because this row has no saved Mac identity.\n"
+                                     + saved_line, "")),
+            ):
+                with self.subTest(name):
+                    arm_text = json.dumps(arm) + "\n"
+                    _ = journal.write_text(arm_text)
+                    try:
+                        self.assertEqual(hand_proof(reply), expected)
+                        if expected[0] == 1:
+                            self.assertEqual(journal.read_text(), arm_text)
+                    finally:
+                        _ = journal.write_bytes(before)
             paths = claim_state.StatePaths(journal.parent, assignment.destination.target, platform="linux")
             pending = claim_state.pending_start_path(paths,
                 claim_state.ClaimIdentity(grant.claim.claim_id, grant.claim.episode, grant.claim.attempt))

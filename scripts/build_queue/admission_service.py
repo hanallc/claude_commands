@@ -1411,8 +1411,8 @@ class ServiceState:
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
     placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
-    guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
+    guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -10590,9 +10590,10 @@ def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
 
 
-def saved_guest_attempts(directory: Path) -> tuple[records.SavedPlacementAssignment, ...]:
-    """Read the saved attempts that still hold the guest slot."""
-    return tuple(row for row in read_state(directory).assignments.values() if _holds_consumed_guest_slot(row))
+def saved_guest_attempts(directory: Path) -> tuple[tuple[records.SavedPlacementAssignment, bool], ...]:
+    """Read all saved Mac Linux attempts and whether each holds the guest slot."""
+    return tuple((row, _holds_consumed_guest_slot(row)) for row in read_state(directory).assignments.values()
+                 if is_mac_linux_guest(row.assignment.destination))
 
 
 def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
