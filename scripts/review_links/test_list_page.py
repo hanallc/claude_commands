@@ -3813,6 +3813,83 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(console.news(status.root, pages, 'review'), ())
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_row_has_three_verdict_icons_with_tooltips(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>change(1),'the change row');
+ const buttons=[...change(1).querySelectorAll('.change-verdicts button')];
+ const labels=['Works','Does not work','Showrunner checks'];
+ check(buttons.length===labels.length,'The Verdict column has three buttons.');
+ check(!change(1).querySelector('[data-change-open="feedback"],[data-change-open="question"]'),
+       'The change row has no feedback or question button.');
+ const colors=new Set(buttons.map(button=>getComputedStyle(button).color));
+ check(colors.size===1,'All unselected icons have the same color.');
+ for(const [index,button] of buttons.entries()){
+  const label=labels[index],tip=button.nextElementSibling;
+  check(button.getAttribute('aria-label')===label && button.getAttribute('aria-pressed')==='false' &&
+        button.querySelector('svg[aria-hidden="true"]'),'The button has an icon, label and unselected state.');
+  check(tip && tip.textContent===label && getComputedStyle(tip).display==='none','The tooltip starts hidden.');
+  button.focus();
+  check(tip && getComputedStyle(tip).display!=='none','Focus shows the tooltip.');
+ }
+ const itemForm=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ check(itemForm.querySelector('[value="tell"]') && itemForm.querySelector('[value="question"]'),
+       'Tell and Ask question stay on the item.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ itemWords().value='The window closes too soon.';
+ itemWords().dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(1,'not works').click();
+ await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the verdict');
+ check(itemWords().value==='','The confirmed verdict clears the item box.');
+ await openChange(2);
+ const changeWords=button(2,'not works').form.elements.feedback;
+ changeWords.value='This draft belongs to the review card.';
+ changeWords.dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(2,'not works').click();
+ await ready(()=>thumb(2,'not works').getAttribute('aria-pressed')==='true','the verdict with no item words');
+ await openChange(2);
+ check(itemWords().value==='','An empty item box stays empty.');
+ check(button(2,'not works').form.elements.feedback.value==='This draft belongs to the review card.',
+       'The review card keeps its draft.');
+""")
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C1', 'C2')], ['not works: The window closes too soon.', 'not works'])
+            fault, = [delivery for delivery in deliveries if 'The window closes too soon.' in delivery.message]
+            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
+        with self.studio_linked_changes_fixture() as (_item, page, status, deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const icon=(number,label)=>change(number).querySelector('button[aria-label="'+label+'"]');
+ check(icon(1,'Works') && icon(2,'Showrunner checks'),'Both actions have an icon button.');
+ if(!icon(1,'Works') || !icon(2,'Showrunner checks')) return failures;
+ icon(1,'Works').click();
+ await ready(()=>icon(1,'Works').getAttribute('aria-pressed')==='true','the Works verdict');
+ check(!change(1).querySelector('details').open,'Works keeps the row collapsed.');
+ icon(2,'Showrunner checks').click();
+ await ready(()=>button(2,'validate'),'the check form');
+ await paint();
+ check(button(2,'validate').form.elements.feedback===document.activeElement,'The check form receives focus.');
+ press(2,'validate','Check the recipient hint.');
+ await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
+ check(heading()==='Changes · 1 of 5 closed','Only Works counts as closed.');
+""")
+            self.assertTrue(status.slots(page, 'C2').validation_requested)
+            check, = [delivery for delivery in deliveries if 'Check the recipient hint.' in delivery.message]
+            self.assertEqual(check.recipients, (OWNER.id,))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_changes_use_review_actions(self) -> None:
         with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
             browser = self.chrome()
@@ -3824,7 +3901,7 @@ window.fetch=()=>new Promise(resolve=>{
  turn();await paint();
  check(!document.querySelector('.studio-change-card'),'Refreshing closed change rows does not render a card.');
  check([...change(4).querySelectorAll('[aria-pressed]')].every(button=>button.getAttribute('aria-pressed')==='false'),
-       'A change without a verdict has two unselected thumbs.');
+       'A change without a verdict has unselected icons.');
  thumb(1,'works').click();
  await ready(()=>heading()==='Changes · 1 of 5 closed','the Works verdict');
  check(thumb(1,'works').getAttribute('aria-pressed')==='true' && !change(1).querySelector('details').open,
@@ -3836,7 +3913,7 @@ window.fetch=()=>new Promise(resolve=>{
        'The change has the amber Open badge.');
  check(change(2).querySelector('.review-box-meta time')?.textContent==='6 d','The change shows its age.');
  check(change(2).textContent.includes('Your verdict') && !button(2,'later'),'The card has Your verdict and no Later.');
- const words=button(2,'not works').form.elements.feedback;
+ const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The recipient picker still closes.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  thumb(2,'not works').click();

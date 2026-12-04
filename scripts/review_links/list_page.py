@@ -2090,21 +2090,36 @@ def prepare_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Map
 
 
 CHANGE_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Change</span><span>On main</span>'
-                     + '<span>ETA</span><span>Verdict</span><span></span></li>')
-CHANGE_CARD_ACTIONS = (('validate', 'Ask showrunner to check'), ('question', 'Ask question'), ('feedback', 'Send feedback'))
+                     + '<span>ETA</span><span>Verdict</span></li>')
+VERDICT_THUMBS = {
+    'thumbs-up': ('<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>'),
+    'thumbs-down': ('<path d="M7 2v12"/><path d="M15 18.12 14 14h5.83a2 2 0 0 0 1.92-2.56l-2.33-8A2 2 0 0 0 17.5 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2.76a2 2 0 0 1 1.79 1.11L12 22a3.13 3.13 0 0 0 3-3.88Z"/>'),
+}
 
 
-def change_verdict_cell(state: review_items.ReviewState, verdict: str, open_actions: bool) -> str:
-    if state is review_items.ReviewState.DONE and verdict == 'works':
-        return ('<span class="change-verdict works" role="img" aria-label="Works" title="Works">'
-                + change_icon('thumbs-up') + '</span>')
-    if state is review_items.ReviewState.DONE and verdict == 'not works':
-        return ('<span class="change-verdict not-works" role="img" aria-label="Does not work" title="Does not work">'
-                + change_icon('thumbs-down') + '</span>')
-    if state is review_items.ReviewState.VALIDATING:
-        return ('<span class="change-verdict change-check-pending" role="img" aria-label="Showrunner check pending" '
-                + 'title="Showrunner check pending">' + change_icon('search-check') + '</span>')
-    return '<span class="change-verdict">' + ('Waiting for you' if open_actions else '—') + '</span>'
+def change_verdict_icon(name: str) -> str:
+    if name == 'clapperboard':
+        return page_frame.icon_svg(name)
+    return ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+            + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+            + VERDICT_THUMBS[name] + '</svg>')
+
+
+def change_verdict_cell(state: review_items.ReviewState, verdict: str, actions: tuple[str, ...],
+                        identity: str, fault_route: str) -> str:
+    selected = 'validate' if state is review_items.ReviewState.VALIDATING else verdict
+    buttons: list[str] = []
+    for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down'),
+                                ('validate', 'Showrunner checks', 'clapperboard')):
+        command = ('data-change-open="validate"' if action == 'validate' else f'data-change-verdict="{action}"')
+        pending = ' class="change-check-pending"' if action == selected == 'validate' else ''
+        route = fault_route if action == 'not works' else ''
+        disabled = ' disabled' if action not in actions else ''
+        buttons.append(f'<span class="change-verdict-choice"><button type="button" {command}{pending}{route}{disabled}'
+                       + f' id="change-{identity}-{icon}" aria-label="{label}"'
+                       + f' aria-pressed="{str(selected == action).lower()}">{change_verdict_icon(icon)}</button>'
+                       + f'<span class="change-verdict-tip" aria-hidden="true">{label}</span></span>')
+    return '<div class="change-verdicts">' + ''.join(buttons) + '</div>'
 
 
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -2130,47 +2145,22 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
-        open_change = bool(actions) and state is not review_items.ReviewState.DONE
-        buttons = ''.join(
-            f'<button type="button" data-change-verdict="{action}" id="change-{identity}-{icon}" '
-            + f'aria-pressed="{str(verdict == action).lower()}"'
-            + (fault_route if action == 'not works' else '')
-            + (' disabled' if action not in actions else '') + f'>{label}</button>'
-            for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down')))
-        buttons += ''.join(
-            f'<button type="button" data-change-open="{action}"' + (' disabled' if action not in actions else '')
-            + f'>{label}</button>' for action, label in CHANGE_CARD_ACTIONS)
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)
                   if browser is not None else '')
         title_class = ' class="change-closed"' if works else ''
-        done_attr = ' data-change-done=""' if state is review_items.ReviewState.DONE else ''
-        rows.append(f'<li data-studio-change="{key}"{done_attr}><details><summary id="change-{identity}">'
+        rows.append(f'<li data-studio-change="{key}"><details><summary id="change-{identity}">'
                     + f'<span class="list-chevron" aria-hidden="true">›</span><span{title_class}>'
                     + (f'<span class="change-id">{shown_id}</span> ' if shown_id else '')
                     + html.escape(change.title) + '</span>' + marker
-                    + '</summary></details>' + on_main + change_verdict_cell(state, verdict, open_change)
-                    + '<span></span><div data-change-card></div>'
+                    + '</summary></details>' + on_main + change_verdict_cell(state, verdict, actions, identity, fault_route)
+                    + '<div data-change-card></div>'
                     + f'<form hidden data-change-quick="{fields}"></form>'
-                    + f'<div class="change-verdicts"{"" if actions else " hidden"}>' + buttons + '</div>'
                     + '<span class="change-notice" role="status" data-change-notice hidden></span>'
                     + result + '</li>')
     body = '<ul class="link-table change-table">' + CHANGE_TABLE_HEAD + ''.join(rows) + '</ul>'
     revision = hashlib.sha256(body.encode()).hexdigest()[:16]
     return (f'<section class="list-changes" data-changes-revision="{revision}">'
             + f'<h3>Changes · {closed} of {len(rows)} closed</h3>' + body + '</section>')
-
-
-CHANGE_ICONS = {
-    'thumbs-up': ('<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>'),
-    'thumbs-down': ('<path d="M7 2v12"/><path d="M15 18.12 14 14h5.83a2 2 0 0 0 1.92-2.56l-2.33-8A2 2 0 0 0 17.5 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2.76a2 2 0 0 1 1.79 1.11L12 22a3.13 3.13 0 0 0 3-3.88Z"/>'),
-    'search-check': '<path d="m8 11 2 2 4-4"/><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
-}
-
-
-def change_icon(icon: str) -> str:
-    return ('<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-            + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
-            + CHANGE_ICONS[icon] + '</svg>')
 
 
 def item_changes(entry: ListRecord, changes: ReviewRecords) -> ItemChangesSection:
@@ -4865,6 +4855,7 @@ font-weight:700}
 .list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
 .item-links .link-table,.list-changes .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
+.list-changes .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 112px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
 border-top:1px solid var(--line);overflow-wrap:anywhere}
 .link-table>li[hidden]{display:none}
@@ -4940,23 +4931,28 @@ color:var(--accent)}
 .list-changes summary [data-new-answer]{white-space:nowrap;font-weight:400;margin-inline-start:auto}
 .list-changes summary [data-new-answer]::before{content:'';display:inline-block;width:8px;height:8px;
  border-radius:50%;background:currentColor;margin-inline-end:5px}
-.list-changes .link-table>li>:is([data-change-card],.change-verdicts,.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
-.list-changes .link-table>li:has(>details:not([open]))>[data-change-card],
-.list-changes .link-table>li[data-change-done]:has(>details:not([open]))>.change-verdicts{display:none}
-.change-verdict{display:inline-flex;align-items:center;font-size:13px;color:var(--ink-2)}
-.change-verdict.works{color:light-dark(#067847,#34bd91)}
-.change-verdict.not-works{color:light-dark(#b5222b,#ff747b)}
-.change-verdict.change-check-pending{color:var(--accent)}
-.change-verdicts:not([hidden]){display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 4px}
-.change-verdicts button{margin:0;padding:3px 9px;min-height:26px;border:1px solid var(--line);border-radius:5px;
-background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
-.change-verdicts button:first-child{border-color:var(--accent);color:var(--accent)}
-.change-verdicts button:hover:enabled{border-color:var(--ink-3)}
-.change-verdicts button:disabled{cursor:default;opacity:.5}
+.list-changes .link-table>li>:is([data-change-card],.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
+.list-changes .link-table>li:has(>details:not([open]))>[data-change-card]{display:none}
+.list-changes .link-head>:last-child{justify-self:start}
+.change-verdicts{display:flex;align-items:center;gap:5px}
+.change-verdict-choice{position:relative;display:inline-flex}
+.change-verdicts button{display:grid;place-items:center;width:30px;min-height:28px;margin:0;padding:0;
+ border:1px solid transparent;border-radius:5px;background:none;color:var(--ink-3);cursor:pointer}
+.change-verdicts button svg{width:18px;height:18px}
+.change-verdicts button:hover:enabled,.change-verdicts button:focus-visible{border-color:var(--line);background:var(--hover)}
+.change-verdicts button:disabled{cursor:default}
 .change-verdicts [aria-pressed=true][data-change-verdict=works]{color:light-dark(#067847,#34bd91)}
 .change-verdicts [aria-pressed=true][data-change-verdict="not works"]{color:light-dark(#b5222b,#ff747b)}
+.change-verdicts [aria-pressed=true][data-change-open=validate]{color:var(--accent)}
+.change-verdicts button[aria-pressed=true]{border-color:currentColor}
+.change-verdict-tip{display:none;position:absolute;bottom:calc(100% + 4px);right:0;z-index:4;pointer-events:none;
+ padding:4px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card);color:var(--ink);
+ font-size:12px;white-space:nowrap;box-shadow:0 3px 12px rgb(0 0 0 / .25)}
+.list-changes li:last-child .change-verdict-tip{top:calc(100% + 4px);bottom:auto}
+.change-verdict-choice:is(:hover,:focus-within)>.change-verdict-tip{display:block}
 @media(pointer:coarse){[data-unlink-item],.link-order,.change-verdicts button{min-height:44px}}
-@media(max-width:640px){.item-links .link-table,.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto auto}
+@media(max-width:640px){.item-links .link-table{grid-template-columns:minmax(0,1fr) auto auto}
+ .list-changes .link-table{grid-template-columns:minmax(0,1fr) auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
 .studio-change-card .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--ink-3);font-size:13px}
@@ -6672,7 +6668,10 @@ function bindLinkedChange(card,view){
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
-  const draft=form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
+  const thumbDown=control?.dataset.changeVerdict==='not works';
+  const itemWords=thumbDown ? recordDetails(item).querySelector('[data-feedback-form]')?.captureWords?.() : null;
+  if(thumbDown) data.set('feedback',itemWords?.words ?? '');
+  const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const hold=holdCard(card,undefined,{hideDuringUndo:false});
   const focus=control===document.activeElement ? control : null;
   let refresh=false;
@@ -6691,6 +6690,7 @@ function bindLinkedChange(card,view){
    },
    confirmedSave:result=>{
     refresh=true;
+    itemWords?.clear();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -6714,13 +6714,12 @@ function bindLinkedChange(card,view){
    : reviewActionData(form,action);
   void send(form,data,action==='not works' ? button : undefined,button);
  });
- // Each open button shows the change card at its matching send button, with the comment box ready.
- for(const button of card.querySelectorAll('[data-change-open]:enabled')) button.addEventListener('click',async()=>{
+ card.querySelector('[data-change-open="validate"]:enabled')?.addEventListener('click',async()=>{
   details.open=true;
   await load();
   const form=slot.querySelector('[data-review-form]');
   if(!form || !active()) return;
-  form.querySelector(`button[name="outcome"][value="${button.dataset.changeOpen}"]`)?.scrollIntoView({block:'nearest'});
+  form.querySelector('button[name="outcome"][value="validate"]')?.scrollIntoView({block:'nearest'});
   form.querySelector('textarea')?.focus({preventScroll:true});
  });
  void load();
@@ -7879,6 +7878,11 @@ function bindFeedbackForm(form,view=tableView){
    drafts.set(key,{...latest,words:''});
    clearSentDraftFields(stamp,sent);
    persistDraft();
+  };
+  form.captureWords=()=>{
+   retainDraft();
+   const stamp=draftStamp,sent=words.value;
+   return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
