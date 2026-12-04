@@ -535,9 +535,11 @@ The service retains the run's process watch between steps.
 If a run starts with a local gate request, the grant saves its queue row ID and repository name in `RunPlace`.
 Each later step receives its own queue row ID.
 The service uses the rank to sort queued steps of the run.
-A planned run keeps its memory hold until the next grant, even when another target grants the step.
+A planned run keeps its memory hold until the next grant, including a grant on another target.
+An earlier request can take the memory from a later continuation that claims a hold.
 The last step releases the hold when it ends.
-A caller can end its plan early. The caller's exit also releases the hold.
+A caller can end its plan early. Later releases from the active reservation create no hold.
+The caller's exit also releases the hold.
 Requests from older callers use the 10-second gap. The run holds no CPU token during the gap.
 A younger run that fits in memory can start during the gap.
 The service logs each such grant once with both run IDs, the earlier gate's repository, and the machine.
@@ -624,6 +626,7 @@ Readable host memory, clear readable pressure, and a current estimate remain nec
 New starts have five seconds of spacing through `recovery_start_seconds`.
 
 An ended step with another planned step retains its slot until the next grant.
+The service restores a planned slot when a restart completes a saved release.
 A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.

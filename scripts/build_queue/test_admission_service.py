@@ -8173,6 +8173,61 @@ class CloudAdmissionTests(unittest.TestCase):
 
 class RoomAndSlotTests(unittest.TestCase):
 
+    def test_an_earlier_waiter_uses_memory_from_a_planned_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.allow_next_start()
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.release(grant)
+            fixture.allow_next_start()
+            fixture.free(11 * GIB)
+            head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+            self.assertIsInstance(fixture.server.handle_request(head)[0], wire.Wait)
+
+            successor = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(2, 2))
+            _ = fixture.server.handle_request(successor)
+            self.assertIn(head.episode, fixture.server.reservations)
+            self.assertIn(successor.episode, fixture.server.waiters)
+            self.assertFalse(fixture.server.slots)
+
+    def test_restart_finishes_a_saved_release_with_its_planned_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = replace(fixture.request(run=fixture.run_owner()), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(request))
+            release = wire.ReleaseRequest("release-crash", grant.reservation, 0)
+            fixture.fault.stage = "after_finalization_intent"
+            with self.assertRaises(InjectedCrash):
+                _ = fixture.server.handle_request(release)
+            fixture.restart()
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            self.assertNotIn(request.episode, fixture.server.reservations)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+            self.assertEqual(fixture.server.planned_slots[grant.reservation].plan, request.plan)
+
+    def test_a_retry_release_after_plan_end_creates_no_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            request = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(request))
+            self.assertEqual(fixture.server.handle_request(wire.EndStepPlanRequest(run)), [wire.Ok()])
+            fixture.restart()
+            release = wire.ReleaseRequest("release-after-end", grant.reservation, 137)
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            self.assertFalse(fixture.server.slots)
+
+    def test_a_cloud_grant_ends_the_planned_local_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.release(grant)
+            self.assertIn(grant.reservation, fixture.server.slots)
+            cloud = replace(fixture.request(run=run), plan=records.StepPlan(2, 2), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(cloud))
+            self.assertFalse(fixture.server.slots)
+
     def test_planned_hold_lasts_until_the_next_grant_and_final_release_frees_it(self) -> None:
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()

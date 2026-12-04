@@ -484,6 +484,7 @@ class Reservation(TypedDict):
     run_origin: NotRequired[CallerRun | FoundRun]
     slot_staff: NotRequired[StaffId | NoEndedStepStaff]
     step_plan: NotRequired[StepPlan]
+    step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
 
 

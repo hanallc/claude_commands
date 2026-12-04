@@ -40,7 +40,7 @@ from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHA
 
 from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker,
                                mac_test, nextest_log, offload)
-from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_hold import override_guard
@@ -2088,6 +2088,13 @@ class OffloadCommandTests(OffloadCommandFixture):
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
 
+    @override
+    def start_admission(self) -> None:
+        # Let the private queue fixture name its caller.
+        for name in (*admission_records.OWNER_VARIABLES, "CLAUDE_SESSION_FOLDER", "BUILDLOG_RUN", "BUILDLOG_STEP_PLAN"):
+            _ = self.environment.pop(name, None)
+        super().start_admission()
+
     def install_real_fixed_folder_transport(self, *, hold_receiver: bool = False, delay_cleanup: bool = False) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
@@ -3053,6 +3060,7 @@ select.select([], [], [], 2)
 
         def submit(request: wire.PlacementRequest
                    ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus:
+            self.assertEqual(request.plan, admission_records.StepPlan(1, 1))
             self.assertEqual([candidate.settings for candidate in request.constraints.candidates
                               if candidate.destination.target == "mac"],
                              [placement.ExplicitProviderSettings(alternate.resolve())])

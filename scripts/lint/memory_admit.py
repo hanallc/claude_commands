@@ -1945,13 +1945,17 @@ class NoEndedStepSlot:
 
 
 def ended_step_slot(row: Reservation, ended_at: float,
-                    policy: AdmissionPolicy, *, retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
+                    policy: AdmissionPolicy | None, *, retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
     """Keep a live caller's accepted need during the gap after its step ends."""
+    if row.get("step_plan_ended"):
+        return NoEndedStepSlot()
     origin = row.get("run_origin", FoundRun(row.get("build_run", NoLiveBuildRun())))
     if not isinstance(origin, CallerRun) or not isinstance(origin.run, LiveBuildRun):
         return NoEndedStepSlot()
     plan = row.get("step_plan", records.NoStepPlan())
     if isinstance(plan, records.StepPlan) and plan.number == plan.count and not retry:
+        return NoEndedStepSlot()
+    if isinstance(plan, records.NoStepPlan) and policy is None:
         return NoEndedStepSlot()
     waiter = row.get("queue_waiter", {})
     identity = reservation_identity(row)
@@ -1963,8 +1967,8 @@ def ended_step_slot(row: Reservation, ended_at: float,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
     finalization = row.get("finalization")
-    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts,
+    expires_at = ended_at + policy.timing.slot_gap_seconds if policy is not None else ended_at
+    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], expires_at, facts,
                             ended_peak=finalization["peak"] if finalization is not None else 0, plan=plan)
 
 
@@ -1979,14 +1983,7 @@ def slot_in_force(slot: RunSlot, now: float) -> bool:
 
 
 def return_slot_claims(slots: tuple[RunSlot, ...], returned: set[str] | frozenset[str]) -> tuple[RunSlot, ...]:
-    remaining: list[RunSlot] = []
-    for state in slots:
-        slot = between_steps(state)
-        if slot.reservation not in returned:
-            remaining.append(state)
-        elif isinstance(slot.plan, records.StepPlan):
-            remaining.append(slot)
-    return tuple(remaining)
+    return tuple(state for state in slots if between_steps(state).reservation not in returned)
 
 
 def test_phase_charge(phase: TestPhaseStarted) -> int:
@@ -2192,14 +2189,19 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start)
         if not inputs.slots:
             break
-        held_owners = {records.waiter_owner(entry.waiter) for entry in admissions
+        held_owners = {records.waiter_owner(entry.waiter): records.waiter_owner(entry.decision.order_hold.waiter)
+                       for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
-        if not held_owners:
+        short = {records.waiter_owner(entry.waiter) for entry in admissions
+                 if isinstance(entry.decision.room.basis, DoesNotFit)}
+        returned = {slot.slot.reservation for slot in inputs.slots
+                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
+                    and (isinstance(slot.slot.plan, records.NoStepPlan) or held_owners[slot.owner] in short)}
+        if not returned:
             break
         # Return the claim before checking the earlier row's room again.
-        returned_claims.update(slot.slot.reservation for slot in inputs.slots
-                               if isinstance(slot, ContinuationSlot) and slot.owner in held_owners)
-        inputs = replace(inputs, slots=return_slot_claims(inputs.slots, returned_claims))
+        returned_claims.update(returned)
+        inputs = replace(inputs, slots=return_slot_claims(inputs.slots, returned))
     clear = (isinstance(room, MemoryRoom) and isinstance(inputs.pressure, NoPressureHold)
              and isinstance(inputs.build_space, records.NoBuildSpaceHold))
     totals = AdmissionDecision("admit" if clear else "hold",

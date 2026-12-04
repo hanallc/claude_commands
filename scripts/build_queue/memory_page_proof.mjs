@@ -1306,15 +1306,23 @@ try {
             const tip = 'row:' + ${JSON.stringify(held.key)};
             const row = walk.querySelector('tr[data-tip="' + CSS.escape(tip) + '"]');
             const bar = walk.querySelector('.wrow[data-tip="' + CSS.escape(tip) + '"]');
+            // Use the approved fixture values for the chart label and Done cell.
+            const name = bar.querySelector('.name');
+            name.append(${JSON.stringify(held.name.slice(held.unit.length))});
+            const done = row.querySelector('.done');
+            done.textContent = '15:14';
+            fitLabels();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const {left, top, right, bottom} = walk.closest('.running-card').getBoundingClientRect();
             const x = Math.floor(left + scrollX), y = Math.floor(top + scrollY);
             return {stage:row.querySelector('.place').textContent, reserve:bar.querySelector('.reserved-amount').textContent.trim(),
+              name:name.textContent, done:done.textContent, width:innerWidth,
               dark:matchMedia('(prefers-color-scheme: dark)').matches,
               clip:{x,y,width:Math.ceil(right+scrollX)-x,height:Math.ceil(bottom+scrollY)-y,scale:1}};
           })()`);
           assert.equal(result.stage, 'step 2 of 4');
           assert.equal(result.reserve, '10.0 GiB');
+          assert.deepEqual([result.name, result.done, result.width], ['queue: verify hana', '15:14', 1440]);
           assert.ok(result.dark);
           const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:result.clip});
           const path = comparison ? resolve(comparison) : join(folder, 'step-count.png');

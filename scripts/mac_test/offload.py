@@ -5405,8 +5405,10 @@ def submit_direct_placement(request: OffloadRequest, since: float,
     session = claim_state.submitting_session(claim_state.CALLING_SESSION)
     command = ("cargo", request.verb, *(("run",) if request.verb == "nextest" else ()), *request.nextest_words)
     episode = uuid.uuid4().hex
-    local = admission_client.step_request(list(command), str(request.repo_root),
-        wire.Owner(os.getpid(), start.start), since, "", episode)
+    plan = admission_client.caller_step_plan()
+    with admission_client.declared_step(plan if isinstance(plan, records.StepPlan) else records.StepPlan(1, 1)):
+        local = admission_client.step_request(list(command), str(request.repo_root),
+            wire.Owner(os.getpid(), start.start), since, "", episode)
     builder = cast(DirectPlacementConstraintBuilder, getattr(
         import_module("scripts.build_targets.build_targets"), "fixed_placement_constraints"))
     constraints = builder(request.repo_root, request.package,
@@ -5417,7 +5419,7 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
         since, local.profile, constraints, identity=local.identity, run=local.run,
-        prerequisite=placement.TokenNotRequired())
+        prerequisite=placement.TokenNotRequired(), plan=local.plan)
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):
