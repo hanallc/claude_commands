@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
 from scripts.hooks.showrunner_guard_writes import matched_tools
-from scripts.lib import git_files
+from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, showrunners
@@ -279,14 +279,22 @@ def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts,
                               enrolled_main=main)
 
 
+def _same_document_host(recorded: str, local: str) -> bool:
+    if recorded == local:
+        return True
+    try:
+        with conf.diagnostics(report=False):
+            return staff.worktree_host(recorded) == staff.worktree_host(local)
+    except (OSError, ValueError):
+        return False
+
+
 def local_production_documents() -> tuple[staff.StaffRow, ...]:
     """Read local showrunner rows with live production documents."""
     try:
         machine = remote.local_machine()
         return tuple(row for row in staff.local_snapshot().find(kind="showrunner")
-                     if isinstance(row.doc, staff.LiveDoc)
-                     and (row.doc.machine == machine
-                          or staff.worktree_host(row.doc.machine) == staff.worktree_host(machine)))
+                     if isinstance(row.doc, staff.LiveDoc) and _same_document_host(row.doc.machine, machine))
     except staff.StaffAbsent:
         return ()
     except (OSError, ValueError) as error:

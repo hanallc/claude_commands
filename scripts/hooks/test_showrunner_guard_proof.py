@@ -407,6 +407,21 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                     refusals.append(denial)
             self.assertEqual(refusals[:1], refusals[1:])
 
+    def test_exact_document_remains_protected_when_foreign_alias_lookup_fails(self) -> None:
+        owner_machine = staff.OWNER_MACHINE
+        with patch.dict(os.environ, self.environment, clear=True):
+            owner = staff.by_current_session(self.session_id)
+            other = staff.by_current_session(self.other_session)
+            assert owner is not None and other is not None and isinstance(other.doc, staff.LiveDoc)
+            _ = staff.set_doc(owner.id, staff.LiveDoc(owner_machine, self.owner_doc))
+            _ = staff.set_doc(other.id, staff.LiveDoc("mac", other.doc.path))
+        (Path(self.environment["CONF_DIR"]) / "machines.conf").mkdir()
+        target = self.main / "settings.json"
+        with patch.dict(self.environment, {"GUARD_PROOF_MACHINE": owner_machine}):
+            result = self.hook("Claude", "Edit", self.edit_input("Edit", target))
+        self.assertIn(str(target), self.assert_deny(result))
+        self.assertEqual(result.stderr, "")
+
     def test_source_registrations_guard_edits_and_compare_the_snapshot(self) -> None:
         _ = shutil.copyfile(ROOT / "settings.json", self.main / "settings.json")
         _ = write_config_fixture(self.main / "config/copies.conf")

@@ -19,7 +19,7 @@ They report an unknown identity or target.
 The Claude dispatcher also checks the scope after a PreToolUse child fault and applies the same rule.
 It uses the configured policy timeout for this check.
 Clients outside the staff host skip the guard when the machine configuration identifies the staff host.
-If the machine configuration is unreadable, the guard uses the full staff authority check.
+The quick check can report an identity fault if it cannot read or recover the machine configuration.
 Claude uses `hook_io_overhead_seconds` to bound its local enrollment check.
 Codex uses the same setting for one absolute deadline across enrollment and discovery.
 The local check reads the schema and scans the rows for a showrunner with the current session ID.
