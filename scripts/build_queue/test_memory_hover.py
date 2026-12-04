@@ -1308,7 +1308,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                          "waits for a machine choice")
         self.assertNotIn("job started", str(rendered))
         self.assertNotIn(started, str(rendered))
-        for key, note in (("wait:fixture-wait-0", None), ("wait:fixture-wait-1", held)):
+        for key, note in (("wait:fixture-wait-0", "free memory"), ("wait:fixture-wait-1", held)):
             with self.subTest(key=key):
                 self.assertEqual(root.findtext(f".//div[@data-tip='{key}']//span[@class='wait-note']"), note)
                 grid = ElementTree.fromstring(str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True)))

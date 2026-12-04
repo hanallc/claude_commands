@@ -11280,7 +11280,7 @@ class ServiceTests(unittest.TestCase):
                             self.assertIn("this build is the queue head", output.getvalue())
                         else:
                             self.assertEqual(waits[-1].snapshot.head_need, 0)
-                            self.assertIn("reason: behind #1 · head ordinary: nextest: memory pressure",
+                            self.assertIn("reason: behind ordinary: nextest, which waits for memory pressure",
                                           output.getvalue().split("; "))
                             self.assertNotIn("this build is the queue head", output.getvalue())
                 fixture.free((20 if owner_name == "continuation" else 60) * GIB)

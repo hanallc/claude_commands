@@ -5114,7 +5114,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
-            (admission_records.BehindHead("compiler", 2, "second-session"), "behind #2 · compiler: nextest", True),
+            (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -5136,6 +5136,19 @@ const refresh = createPageRefresh(tick);
                     self.assertNotIn("first step in line", row["reason"])
                 self.assertTrue(page["walk"])
                 self.assertGreater(page["room"], 0)
+
+    def test_a_wait_behind_another_follower_keeps_the_complete_reason(self) -> None:
+        head = admission_records.WaitingStep(201, "head-session", "builds", "test-affected", "/fixture", 1,
+            admission_records.GIB, admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()))
+        middle = replace(head, pid=202, session_id="middle-session", session_name="queue", step="verify hana", since=2,
+            reason=admission_records.BehindHead("builds", 1, "head-session"))
+        reading = with_wait_reason(reservation_reading(), admission_records.BehindHead("queue", 2, "middle-session"))
+        reading = replace(reading, view=replace(reading.view, waiting=(head, middle, *reading.view.waiting)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        reason = "behind builds: test-affected, which waits for retry after a memory stop: no room"
+        self.assertEqual([row["reason"] for row in page["waiters"]],
+            ["retry after a memory stop: no room", reason, f"behind queue: verify hana, which waits for {reason}"])
 
     def test_a_schema_install_during_import_restarts_a_fresh_interpreter(self) -> None:
         cases = (("scripts.build_queue", "snapshot_codec", "codec"), ("scripts.buildlog", "charts", "charts"))
@@ -5679,11 +5692,11 @@ const refresh = createPageRefresh(tick);
                         + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
                     _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
                     fixture.allow_next_start()
-                    expected = f"behind #1 · head builds: test-affected: 1 of 1 fixture runs on {fixture.server.host}"
+                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
                 else:
                     _ = fixture.occupy_host()
                     fixture.free(0)
-                    expected = "behind #1 · head builds: test-affected needs 8.0 GiB"
+                    expected = "behind builds: test-affected, which waits for free memory"
                 head = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
                 head = replace(head, identity=replace(head.identity, unit="builds"))
                 follower = fixture.request(step="test-affected", need=gib)
@@ -5726,7 +5739,7 @@ const refresh = createPageRefresh(tick);
                   mock.patch.object(admission_client, "CLOCK", fixture.clock), redirect_stderr(io.StringIO()) as output):
                 page = memory_feed.reading()
                 admission_client.WaitOutput()(decoded)
-            expected = "behind #2 · compiler: nextest needs 18.0 GiB"
+            expected = "behind compiler: nextest, which waits for free memory"
             row, = (row for row in page["waiters"] if row["pid"] == follower.owner.pid)
             with self.subTest(display="Builds"):
                 self.assertEqual(row["reason"], expected)

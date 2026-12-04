@@ -1662,6 +1662,7 @@ class MemoryWaitRow(WaitRow):
     order_since: float
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
+    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -4780,6 +4781,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
+    wait_reason_places: set[int] = set()
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
         check = checks.get(waiter.pid)
         need = check.need if check is not None else waiter.need
@@ -4794,16 +4796,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
+            wait_reason_places.add(place)
             order = order_holds.get(waiter.pid)
             blocker = (positions.get(order.waiter["pid"], 0) if isinstance(order, admission_records.HeldBehindHead)
                        else admission_records.behind_place(cause, waiting))
             if blocker:
+                wait_reason_places.add(blocker)
                 ahead = waiting[blocker - 1]
                 name = blocking_step_name(ahead, fallback_name=cause.head_name)
-                phrase = admission_records.blocking_wait_phrase(ahead.reason, waiting)
-                reason = admission_client.blocking_waiter_text(f"behind #{blocker}", name, ahead.need / GIB, phrase)
+                phrase = admission_records.blocking_wait_phrase(ahead.reason, waiting, before=blocker - 1)
+                reason = admission_records.blocking_waiter_text(name, phrase)
             else:
-                reason = f"behind {codec.select_queue_name(cause.head_name)}"
+                reason = admission_records.blocking_waiter_text(codec.select_queue_name(cause.head_name))
         else:
             reason = reason_phrase(waiter.reason, waiting)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -4849,6 +4853,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+    for place in wait_reason_places & waiters.keys():
+        waiters[place]["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:

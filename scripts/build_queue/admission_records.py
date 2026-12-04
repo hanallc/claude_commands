@@ -26,6 +26,7 @@ from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
+from scripts.build_queue.queue_lines import blocking_step_name
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, select_queue_name, snapshot_value
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
@@ -2607,10 +2608,22 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep]) -> int:
 FREE_MEMORY_WAIT = "free memory"
 
 
-def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
-    """Use the memory phrase for each blocker that waits for room."""
+def blocking_waiter_text(label: str, phrase: str = "") -> str:
+    """Name the blocking step and give its recorded wait reason."""
+    return f"behind {label}, which waits for {phrase}" if phrase else f"behind {label}"
+
+
+def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep], *, before: int | None = None) -> str:
+    """Use the same wait reason for the blocker and the follower."""
     cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
-    return FREE_MEMORY_WAIT if isinstance(cause, NeedsMemory) else reason_phrase(reason, waiting)
+    if isinstance(cause, BehindHead):
+        place = behind_place(cause, waiting[:before])
+        if place:
+            ahead = waiting[place - 1]
+            name = blocking_step_name(ahead, fallback_name=cause.head_name)
+            return blocking_waiter_text(name, blocking_wait_phrase(ahead.reason, waiting, before=place - 1))
+        return blocking_waiter_text(select_queue_name(cause.head_name))
+    return reason_phrase(reason, waiting)
 
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
