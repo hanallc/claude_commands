@@ -941,6 +941,16 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
     return canonical
 
 
+def _build_root_from_settings(settings: ConfigRead, configured: str) -> Path:
+    """Use a private build root when a test inherits the repository configuration."""
+    from scripts.lib import conf
+
+    if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
+            and settings.source == conf.repository_root() / "config" / "build_folders.conf"):
+        return run / "build"
+    return Path(configured).expanduser()
+
+
 def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
     """Return the build root and its configured text; a root that use_build_root selected has no text."""
     if isinstance(settings, UseConfiguredValue):
@@ -949,7 +959,7 @@ def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[P
             return root, None
         settings = _settings()
     configured = settings.text("roots.build")
-    return Path(configured).expanduser(), configured
+    return _build_root_from_settings(settings, configured), configured
 
 
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -969,7 +979,7 @@ def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue
         configured = settings.text("roots.build", recover_invalid=False)
     except (RuntimeError, Unusable) as error:
         raise InvalidFixedBuildRoot(f"roots.build: {error}") from error
-    root = Path(configured).expanduser()
+    root = _build_root_from_settings(settings, configured)
     _refuse_live_root_in_test(root, configured)
     return _check_fixed_build_root(root, settings)
 
@@ -1006,11 +1016,14 @@ def _root_for_paths(*paths: Path) -> Path:
     """
     root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
     resolved = root.resolve()
-    private = _private_test_folders(resolved)
-    if configured is not None and any((_claim_locations(path, resolved) or path.resolve() == resolved)
-                                      and not any(path.resolve().is_relative_to(folder) for folder in private)
-                                      for path in paths):
-        _refuse_live_root_in_test(root, configured)
+    if configured is not None:
+        # Keep the guard on the configured root after a test selects its private root.
+        configured_root = Path(configured).expanduser()
+        guard_root = resolved if configured_root == root else configured_root.resolve()
+        private = _private_test_folders(guard_root)
+        if any((_claim_locations(path, guard_root) or path.resolve() == guard_root)
+               and not any(path.resolve().is_relative_to(folder) for folder in private) for path in paths):
+            _refuse_live_root_in_test(configured_root, configured)
     return resolved
 
 

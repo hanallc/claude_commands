@@ -27,7 +27,8 @@ from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdo
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
-from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
+from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
+                         process_group, scratch, unit_runs)
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -3034,6 +3035,17 @@ assert not loaded, loaded
         _ = write_config_fixture(fallback, "prefixes.verify-hold=verify-hold.{owner}.\n", template="build_folders")
         write_private_build_roots(fallback, self.root.parent, host_name())
         config.unlink()
+        run = Path(self.root.anchor) / "outside-test-run"
+        with folders.mark_test_run_folder(run):
+            for shift_log in ("", str(self.root / "shift-reads")):
+                previous_log = conf_reads.set_shift_read_log(shift_log)
+                try:
+                    for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders(host_name())):
+                        with self.subTest(fixture_processing=bool(shift_log), form=form):
+                            root = folders.build_root(form=form).resolve()
+                            self.assertTrue(root.is_relative_to(run), f"{root} is outside {run}")
+                finally:
+                    _ = conf_reads.set_shift_read_log(previous_log)
         original_path = cast(Callable[[str], Path], getattr(conf, "_repository_path"))
 
         def repository_path(stem: str) -> Path:
