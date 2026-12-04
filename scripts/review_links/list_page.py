@@ -671,7 +671,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
         visible_fields = [(field, value) for field, value in fields.items()
-                          if field != "schedule" and not repeats_question(value, asked)]
+                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (the_list.ScheduledRun, the_list.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'

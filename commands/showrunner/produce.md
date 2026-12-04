@@ -328,9 +328,8 @@ Your text to nate while he is away follows this import:
   The count and `/next question` show the question.
   `update_registration.py answer` sends the answer to the unit (`/next` → question).
   A filed item stays on the list when `open_for_user` omits it.
-  It leaves only through `answer` or `withdraw`.
-  Use `update_registration.py withdraw --item <text>` when the cause of a filed item is gone.
-  It records no answer and relays nothing.
+  Answer the question or close it when its cause is gone.
+  Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
   A held item goes to the user only when it touches money, safety, product behavior the user sees, or an act that cannot be undone.
