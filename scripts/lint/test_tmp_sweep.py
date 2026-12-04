@@ -1040,10 +1040,15 @@ class ProcessUseTests(TmpSweepCase):
         fake_process(process / "task", 18, fds=(held,))
         (process / "task/18/root").symlink_to("/")
 
-        with mock.patch.object(tmp_sweep, "_kcmp_syscall") as kcmp:
-            uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp))
-        kcmp.assert_not_called()
-        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * 2))
+        for descriptors, count in (
+            (tmp_sweep.NoWorkerDescriptors.NONE, 2),
+            (tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})), 1),
+        ):
+            with (self.subTest(descriptors=descriptors),
+                  mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=None) as kcmp):
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), worker_fds=descriptors)
+            kcmp.assert_not_called()
+            self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * count))
 
     def test_process_scan_reports_a_cwd_link_owned_by_another_user(self) -> None:
         fake_caller_capabilities(self.proc)
@@ -1215,6 +1220,29 @@ class ProcessUseTests(TmpSweepCase):
             worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset((0,))),
         )
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(held, 18, tmp_sweep.HOLDS_FILE)]))
+
+    def test_only_threads_with_shared_descriptors_ignore_the_held_lease(self) -> None:
+        held = str(self.tmp / "lease")
+        other = str(self.tmp / "other")
+        leader = self.proc / "17"
+        fake_process(self.proc, 17, fds=(held,))
+        fake_process_status(leader, "S", threads=3)
+        fake_process(leader / "task", 18, fds=(held,))
+        fake_process(leader / "task", 19, fds=(other,))
+        for process in (leader, leader / "task/18", leader / "task/19"):
+            (process / "root").symlink_to("/")
+
+        def kcmp(number: int, pid: int, tid: int, resource: int, first: int, second: int) -> int:
+            self.assertEqual((number, pid, resource, first, second), (0, 17, tmp_sweep.KCMP_FILES, 0, 0))
+            return 0 if tid == 18 else 1
+
+        with (mock.patch.object(tmp_sweep, "_live_proc_table", return_value=True),
+              mock.patch.object(tmp_sweep, "_kcmp_syscall", return_value=(0, kcmp))):
+            used = tmp_sweep.process_paths(
+                str(self.proc), str(self.tmp),
+                worker_fds=tmp_sweep.WorkerRemovalDescriptors(17, frozenset({0})),
+            )
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(other, 17, tmp_sweep.HOLDS_FILE)]))
 
     def test_failed_proc_scan_and_partial_lsof_keep_every_entry(self) -> None:
         self.now = time.time() + 8 * DAY
