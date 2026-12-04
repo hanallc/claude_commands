@@ -2247,6 +2247,7 @@ class FakeGpuAws:
         self.put_keys: list[str] = []
         self.on_put: Callable[[str], None] | None = None
         self.put_times_out = False
+        self.put_seconds = 0
         self.refuse_manifest_upload = False
         self.nextest_sizes: dict[str, int] = {}
         self.on_put_path: Callable[[Path], None] | None = None
@@ -2406,9 +2407,11 @@ class FakeGpuAws:
             if self.refuse_manifest_upload and key.endswith('/manifest.json'):
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the PutObject operation: fixture')
-            if self.put_times_out:
+            if self.put_times_out or timeout < self.put_seconds:
                 self.pause(timeout)
                 raise subprocess.TimeoutExpired(arguments, timeout)
+            if self.put_seconds:
+                self.pause(self.put_seconds)
             path = Path(arguments[arguments.index('--body') + 1])
             if self.on_put_path is not None:
                 self.on_put_path(path)
@@ -4685,8 +4688,9 @@ print('\n200', end='')
         def transfer(owner: str, bucket: trial.GpuTrialBucket, *entries: trial.SharedGpuInput) -> None:
             online: dict[str, object] = {'trial': owner, 'bucket': bucket.name, 'bucket_region': bucket.region,
                 'result_bucket': home.name, 'result_bucket_region': home.region, 'upload_started': True}
-            self.worker.transfer_shared_inputs(self.folder, online, entries, last_stop_at=stop_at, lifetime_s=5,
-                                               daily_limit=COUNTED_IN_DAILY_LIMIT)
+            with ExitStack() as staging:
+                uploads, _ = self.worker.prepare_shared_transfers(self.folder, online, entries, staging, last_stop_at=stop_at)
+                self.worker.transfer_shared_inputs(self.folder, online, uploads, last_stop_at=stop_at, lifetime_s=5)
 
         stop_at = int(self.fake.now) + 3600
         since = datetime.fromtimestamp(self.fake.now, UTC)
@@ -4769,28 +4773,37 @@ print('\n200', end='')
                 retry.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(self.fake.put_locations.count(region_source), 1)
             self.assertIn('upload skipped', controller_log.getvalue())
+            self.assertIn(f'{label} controller waits for an older worker', controller_log.getvalue())
+            self.assertRegex(controller_log.getvalue(), rf'{re.escape(label)} controller waited \d+\.\d{{2}} s')
 
-            with self.subTest(case='ignore a stale holder record'):
-                lock_root = self.state / 'gpu-size-trial' / 'input-locks'
-                with self.book.gpu_input_uploads(home.region, shared.key, trial='stale', action='upload', clock=self.fake.clock):
-                    record, = lock_root.glob('*.holder')
-                    saved = trial.read_json(record)
-                    self.assertEqual(saved, {'trial': 'stale', 'action': 'upload', 'region': home.region, 'key': shared.key,
-                                             'since': int(self.fake.now), 'pid': os.getpid()})
-                with subprocess.Popen([sys.executable, '-c', 'pass']) as exited:
-                    self.assertEqual(exited.wait(timeout=TEST_HANG_GUARD_SECS), 0)
-                trial.write_json(record, {**saved, 'pid': exited.pid})
-                del self.fake.objects[shared.key]
-                stale_wait = Event()
-                with (ThreadPoolExecutor(max_workers=1) as workers,
-                      redirect_stderr(TransferWaitLog({' waits for ': stale_wait})) as stale_log):
-                    with exclusive(record.with_suffix('.lock'), wait=True) as locked:
-                        self.assertIs(locked, LockResult.ACQUIRED)
-                        retry = workers.submit(transfer, 'retry after crash', home, shared)
-                        self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
-                    retry.result(timeout=TEST_HANG_GUARD_SECS)
-                self.assertIn(f'{label} waits for an unknown holder', stale_log.getvalue())
-                self.assertEqual(self.fake.put_locations.count(region_source), 2)
+            lock_root = self.state / 'gpu-size-trial' / 'input-locks'
+            with self.book.gpu_input_uploads(home.region, shared.key, trial='stale', action='upload', clock=self.fake.clock):
+                record, = lock_root.glob('*.holder')
+                saved = trial.read_json(record)
+                pid = os.getpid()
+                identity = process_start.process_start(pid)
+                assert isinstance(identity, process_start.Started), identity
+                self.assertEqual(saved, {'trial': 'stale', 'action': 'upload', 'region': home.region, 'key': shared.key,
+                                         'since': int(self.fake.now), 'pid': pid, 'start': identity.start})
+            with subprocess.Popen([sys.executable, '-c', 'pass']) as exited:
+                self.assertEqual(exited.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            for case, changes, expected_puts in (
+                ('ended process', {'pid': exited.pid}, 2),
+                ('reused PID', {'start': identity.start + '-old'}, 3),
+            ):
+                with self.subTest(stale_holder=case):
+                    trial.write_json(record, {**saved, **changes})
+                    del self.fake.objects[shared.key]
+                    stale_wait = Event()
+                    with (ThreadPoolExecutor(max_workers=1) as workers,
+                          redirect_stderr(TransferWaitLog({' waits for ': stale_wait})) as stale_log):
+                        with exclusive(record.with_suffix('.lock'), wait=True) as locked:
+                            self.assertIs(locked, LockResult.ACQUIRED)
+                            retry = workers.submit(transfer, 'retry after crash', home, shared)
+                            self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
+                        retry.result(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertIn(f'{label} waits for an unknown holder', stale_log.getvalue())
+                    self.assertEqual(self.fake.put_locations.count(region_source), expected_puts)
 
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
@@ -4802,13 +4815,15 @@ print('\n200', end='')
         source_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'source/' + trial.digest(source) + '.tar'
         dependency = self.folder / 'cargo-home/dependency'
         cases = (
-            ('closure absent', None, True, 'crate', True),
-            ('closure present, far expiry', timedelta(days=5), False, 'crate', False),
-            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True, 'crate', False),
-            ('changed Cargo archive', timedelta(days=5), False, 'different crate', True),
+            ('closure absent', None, True, 'crate', True, 0),
+            ('closure present, far expiry', timedelta(days=5), False, 'crate', False, 0),
+            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True, 'crate', False, 0),
+            ('changed Cargo archive', timedelta(days=5), False, 'different crate', True, 0),
+            ('reused inputs near the stop time', timedelta(days=5), False, 'different crate', False, 12),
+            ('one shared upload near the stop time', timedelta(minutes=30), True, 'different crate', False, 10),
         )
         cargo_keys: dict[str, str] = {}
-        for name, time_until_expiry, upload_closure, contents, upload_cargo in cases:
+        for name, time_until_expiry, upload_closure, contents, upload_cargo, put_seconds in cases:
             with self.subTest(case=name):
                 _ = dependency.write_text(contents)
                 expiry = None
@@ -4820,7 +4835,19 @@ print('\n200', end='')
                 put_start = len(self.fake.put_keys)
                 launch_start = len(self.fake.launches)
 
-                code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                with ExitStack() as timing:
+                    if put_seconds:
+                        deadline = self.fake.now + trial.hana_nextest_limits(
+                            trial.HanaGpuRequest(('--test', 'shader_variants'), (size,))).lifetime_minutes * 60
+                        self.fake.live_prices[self.fake.region, size] = Decimal('1')
+                        self.fake.put_seconds = put_seconds
+
+                        def lower_price(_seconds: float) -> None:
+                            self.fake.live_prices[self.fake.region, size] = Decimal('.44')
+                            self.fake.now = deadline - 70
+
+                        _ = timing.enter_context(mock.patch.object(self.worker.gates, 'pause', new=lower_price))
+                    code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0, errors)
                 prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(self.fake.manifest, 'trial') + '/'
@@ -4965,6 +4992,7 @@ print('\n200', end='')
                                              ('first regional run', remote, True, True),
                                              ('next regional run', remote, True, False),
                                              ('concurrent create', remote, True, False),
+                                             ('refresh budget refusal', remote, True, False),
                                              ('copy budget refusal', remote, True, False),
                                              ('EC2 refusal after copy', remote, True, True),
                                              ('CPU old grant', cpu_region, False, False),
@@ -4978,6 +5006,53 @@ print('\n200', end='')
                 launches = len(self.fake.launches)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 charge_start = len(self.book.read_snapshot().gpu_closure_copies)
+                if case == 'refresh budget refusal':
+                    request = trial.HanaGpuRequest(('--test', 'shader_variants'), (size,), Pinned(region))
+                    folder = self.folder.with_name('regional-refresh')
+                    folder.mkdir()
+                    with self.hana_run_fixture(request.instance_types, request.arguments, region=request.region):
+                        trial.prepare_locked(self.root, 'a' * 40, folder, request)
+                    manifest = trial.read_json(folder / 'manifest.json')
+                    artifacts = self.worker.artifacts
+
+                    def interrupt_after_upload(folder: Path, online: dict[str, object]) -> None:
+                        artifacts(folder, online)
+                        raise InterruptedError('before input refresh')
+
+                    with (mock.patch.object(self.worker, 'artifacts', new=interrupt_after_upload),
+                          self.assertRaisesRegex(InterruptedError, 'before input refresh')):
+                        self.worker.run_trial(folder, self.deployment, manifest)
+                    path = folder / 'online.json'
+                    online = trial.read_json(path)
+                    self.assertIs(online['uploaded'], True)
+                    online['shared_inputs_valid_through'] = int(self.fake.now) - 1
+                    trial.write_json(path, online)
+                    closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                    regional_objects = self.fake.regional_objects[name]
+                    saved_closure = regional_objects.pop(closure_key)
+                    before_refresh = len(self.fake.events)
+                    before_puts = self.fake.put_keys.copy()
+                    override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=1000')
+                    try:
+                        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as diagnostic:
+                            self.worker.run_trial(folder, self.deployment, manifest)
+                    finally:
+                        override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=0.02')
+                        regional_objects[closure_key] = saved_closure
+                    self.assertEqual(self.fake.put_keys, before_puts)
+                    self.assertNotIn('create-multipart-upload', self.fake.events[before_refresh:])
+                    saved = self.book.read_snapshot()
+                    self.assertEqual(saved.gpu_closure_copies[charge_start:], [])
+                    self.assertEqual(saved.gate_reservations[booking_start:], [])
+                    receipt = trial.read_json(folder / 'online-result.json')
+                    self.assertEqual(receipt['status'], 'budget stop')
+                    self.assertEqual(receipt['reason'], 'gpu_size_trial_limit_usd')
+                    capacity = trial.read_json(folder / 'capacity-round-1.json')
+                    self.assertEqual(capacity['outcome'], receipt['status'])
+                    stamp = datetime.fromtimestamp(ledger.instant(capacity, 'ended_at'), UTC)
+                    line = f'{stamp:%Y-%m-%d %H:%M:%S UTC} GPU capacity round 1 ended with status budget stop.'
+                    self.assertIn(line + ' Offers tried none.', diagnostic.getvalue())
+                    continue
                 if case == 'copy budget refusal':
                     with closure.open('ab') as stream:
                         _ = stream.write(b'new closure')
@@ -6504,6 +6579,25 @@ sys.exit(status)
             _ = online.pop('upload_started')
             trial.save_online_trial(folder / 'online.json', online)
             artifacts(folder, online)
+
+        with self.subTest(case='shared input fails validation before upload'):
+            closure = self.folder / 'closure.export'
+            original = closure.read_bytes()
+            prepared = trial.validate_prepared(self.folder)
+
+            def changed_closure(folder: Path, online: dict[str, object]) -> None:
+                _ = closure.write_bytes(b'changed closure')
+                try:
+                    artifacts(folder, online)
+                finally:
+                    _ = closure.write_bytes(original)
+
+            with (mock.patch.object(self.worker, 'artifacts', new=changed_closure),
+                  self.assertRaisesRegex(ValueError, 'closure.export differs from its saved SHA-256')):
+                self.execute()
+            self.assertEqual(self.fake.put_keys, [])
+            self.assertIs(trial.read_json(self.folder / 'online.json')['upload_started'], False)
+            self.assertEqual(trial.validate_prepared(self.folder).identity, prepared.identity)
 
         for resumable in (True, False):
             with self.subTest(resumable=resumable):

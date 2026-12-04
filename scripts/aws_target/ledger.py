@@ -3026,7 +3026,8 @@ def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
         row = mapping(cast(object, json.loads(record.read_text())))
         if row.get('region') == region and row.get('key') == key:
             pid = nonnegative_integer(row, 'pid')
-            if pid > 0 and isinstance(process_start.process_start(pid), process_start.Started):
+            start = text(row, 'start')
+            if pid > 0 and process_start.process_start(pid) == process_start.Started(start):
                 since = datetime.fromtimestamp(instant(row, 'since'), UTC)
                 return f'trial {text(row, "trial")} ({text(row, "action")} since {since:%Y-%m-%d %H:%M:%S UTC})'
     except (OSError, ValueError, OverflowError):
@@ -3036,7 +3037,7 @@ def _gpu_wait_holder(record: Path, region: str, key: str) -> str:
 
 @contextmanager
 def _gpu_transfer_lock(path: Path, mode: int, label: str, clock: Callable[[], float],
-                       holder: Callable[[], str] = lambda: 'an unknown holder') -> Generator[None]:
+                       holder: Callable[[], str]) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as lock:
         try:
@@ -3058,8 +3059,10 @@ def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial
     record = path.with_suffix('.holder')
     with _gpu_transfer_lock(path, fcntl.LOCK_EX, label, clock, lambda: _gpu_wait_holder(record, region, key)):
         try:
-            row = {'trial': trial, 'action': action, 'region': region, 'key': key,
-                   'since': int(clock()), 'pid': os.getpid()}
+            pid = os.getpid()
+            identity = process_start.process_start(pid)
+            row = {'trial': trial, 'action': action, 'region': region, 'key': key, 'since': int(clock()),
+                   'pid': pid, 'start': identity.start if isinstance(identity, process_start.Started) else None}
             write_text_atomic(record, json.dumps(row) + '\n')
             yield
         finally:
@@ -3385,7 +3388,8 @@ class CostLedger:
     @contextmanager
     def gpu_bucket_writes(self, label: str, clock: Callable[[], float]) -> Generator[None]:
         """Keep teardown exclusive while workers write to buckets."""
-        with _gpu_transfer_lock(self._gpu_upload_directory / 'controller.lock', fcntl.LOCK_SH, label, clock):
+        with _gpu_transfer_lock(self._gpu_upload_directory / 'controller.lock', fcntl.LOCK_SH, label, clock,
+                                lambda: 'an older worker'):
             yield
 
     @contextmanager
