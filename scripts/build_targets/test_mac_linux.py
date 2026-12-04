@@ -443,6 +443,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 from time import sleep
 from unittest.mock import patch
 
@@ -500,6 +501,32 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
         assert probe.returncode == 128, probe
         parent_stat = parent.stat()
         (parent / 'mount-proof').write_text(f'{parent_stat.st_dev} {parent_stat.st_ino}')
+    if 'FIXTURE_REMOVAL_MODULE_PROOF' in os.environ:
+        assert Path(os.environ['GUEST_REMOVAL_ROOT']) == parent
+        module = parent / 'module.py'
+        module.write_text('import unittest\\nclass Proof(unittest.TestCase):\\n    def test_probe(self): pass\\n')
+        allocation = parent / 'module-output'
+        allocation.mkdir()
+        source = os.environ['FIXTURE_SOURCE_TREE']
+        program = ('import runpy, sys\\nfrom pathlib import Path\\n'
+                   'sys.path.insert(0, sys.argv.pop(1))\\n'
+                   'sys.path.insert(0, sys.argv[2])\\n'
+                   'from scripts.lib import build_folders\\n'
+                   'with build_folders.use_build_root(Path(sys.argv[2]).parent):\\n'
+                   '    sys.argv.pop(0)\\n'
+                   '    runpy.run_path(sys.argv[0], run_name="__main__")\\n')
+        runner = Path(source) / 'scripts/test_times/module_run.py'
+        command = [sys.executable, '-I', '-S', '-c', program, source, str(runner), str(parent), module.name]
+        environment = {**os.environ, 'MERGE_GATE_MODULE_DIR': str(allocation), 'PYTHONPATH': str(parent)}
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode == 0, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        identity = environment['GUEST_REMOVAL_IDENTITY'].rsplit(':', 1)[0]
+        environment['GUEST_REMOVAL_IDENTITY'] = identity + ':0'
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode != 0 and 'the guest gate parent changed' in answer.stderr, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        (parent / 'module-proof').write_text('checked')
     if 'FIXTURE_DIRECT_TEST_PARENT' in os.environ:
         parent = build_folders.test_runs_parent(repo)
         assert parent == Path(os.environ['FIXTURE_DIRECT_TEST_PARENT']), parent
@@ -901,6 +928,7 @@ class GuestEntryTests(unittest.TestCase):
     def test_sandboxed_gate_forwards_the_reply_pipe_and_keeps_the_exit_status(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         parent = root / 'gate'
+        parent.mkdir()
 
         def fixture_command(_jobs: int, _runner: Path, _request: Path, fd: int) -> list[str]:
             code = (f'import os, stat; assert stat.S_ISFIFO(os.fstat({fd}).st_mode); '
@@ -5541,6 +5569,18 @@ with (patch.object(conf, 'read', read_config),
         parent_stat = parent.stat()
         self.assertEqual((parent / 'mount-proof').read_text(), f'{parent_stat.st_dev} {parent_stat.st_ino}')
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_launch_passes_the_verified_gate_mount_to_module_subprocesses(self) -> None:
+        fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
+        real_bwrap = shutil.which('bwrap', path=fixture_path)
+        if real_bwrap is None:
+            self.fail('The guest gate mount test requires Bubblewrap.')
+        with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap, 'FIXTURE_REMOVAL_MODULE_PROOF': '1'}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        parent = self.gate_root / 'test-runs/claude/mac-linux'
+        self.assertEqual((parent / 'module-proof').read_text(), 'checked')
 
     def test_guest_copy_uses_the_account_build_root_with_a_different_checkout_setting(self) -> None:
         root = self.guest_home / 'configured-output'

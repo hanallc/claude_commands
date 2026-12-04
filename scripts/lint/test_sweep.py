@@ -1400,6 +1400,17 @@ class ReclamationTests(SweepCase):
         self.assertFalse(older.exists())
         self.assertFalse(newer.exists())
 
+    def test_an_approved_linux_list_removes_an_eligible_output(self) -> None:
+        folder = self.candidate("eligible", time.time() - DAY)
+        guard = self.guard(self.output_root)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        with mock.patch.object(sweep, "form_folder_use", return_value=""):
+            sweep.assess_form_folders(guard, plan)
+        self.assertEqual(list(plan.rows), [folder])
+        self.assertTrue((folder / "output").is_file())
+        self.assertEqual(self.approve(plan, guard).splitlines(), [f"removed {str(folder)!r}"])
+        self.assertFalse(folder.exists())
+
     def test_directory_swapped_for_symlink_is_not_followed_or_credited(self) -> None:
         root = self.candidate("candidate", time.time() - DAY)
         outside = write(self.build_home / "outside" / "keep")
@@ -3165,11 +3176,12 @@ class FloorTests(SweepCase):
         with scratch.removal_lock(tree.parent) as acquired:
             self.assertTrue(acquired)
             self.assertEqual(self.hold(base, 10 * GIB, [10 * GIB - 1, 10 * GIB], recorded=True)[0], 0)
+            measured = sweep.directory_blocks(str(outer))
         self.assertTrue(residue.exists())
         self.assertTrue(nested.exists())
         recorded = self.saved_record()
-        after = sweep.directory_blocks(str(outer))
-        self.assertEqual(recorded.build_cache_bytes, after)
+        self.assertEqual(recorded.build_cache_bytes, measured)
+        self.assertEqual(sweep.directory_blocks(str(outer)), before)
         scan_row, = [row for row in self.build_log_rows() if row.get("kind") == "floor_scan"]
         targets = cast(list[dict[str, object]], scan_row["idle_targets"])
         # Busy nested output is accounted outside the idle scan, never in its outer target.
