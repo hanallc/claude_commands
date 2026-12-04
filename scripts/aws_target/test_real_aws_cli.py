@@ -35,9 +35,10 @@ from typing import ParamSpec, TypeVar, cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import admin_secrets, deploy, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
+from scripts.aws_target import admin_secrets, cloud_gate, deploy, gpu_size_trial, ledger, plan_identity, plan_run, test_deploy, test_gpu_size_trial, test_plan_identity, test_test_identity
 from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
 from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
+from scripts.aws_target.ledger_test_support import CostFixture
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -63,6 +64,8 @@ SCENARIOS = {
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_resources_and_preserves_spend_and_other_profiles',
+        'test_down_removes_only_the_deployments_lazy_gpu_buckets',
+        'test_retire_gate_regions_deletes_verified_stacks_and_reports_storage',
         'test_create_saved_image_tags_the_image_and_snapshot',
         'test_a_limit_change_during_the_foundation_deploy_refuses_the_next_change',
         'test_create_reservation_failures_report_events_reason_status_and_redact',
@@ -111,7 +114,11 @@ SCENARIOS = {
         'test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles',
         'test_results_and_resolution_precede_next_launch',
         'test_hana_quota_counts_pending_and_running_instances_with_scaler_reads',
+        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
+        'test_archive_run_books_the_get_and_reports_the_archive_cost',
     ),
+    'test_real_aws_cli.GpuCliRecoveryTests': (
+        'test_archive_recovers_the_regional_bucket_and_aborts_when_plan_upload_fails',),
     'test_spot_end.SpotEndTests': (
         'test_a_failed_create_leaves_no_request_box_disk_bucket_or_stack',
         'test_end_boxes_finds_an_untagged_request_from_the_box',
@@ -703,6 +710,48 @@ def closed_endpoint() -> Generator[tuple[str, int]]:
     with socket.socket() as closed:
         closed.bind(('127.0.0.1', 0))
         yield cast(tuple[str, int], closed.getsockname())
+
+
+class GpuCliRecoveryTests(CostFixture):
+    def test_archive_recovers_the_regional_bucket_and_aborts_when_plan_upload_fails(self) -> None:
+        home = gpu_size_trial.GpuTrialBucket('fixture-bucket', 'us-east-2')
+        region = 'eu-central-1'
+        cloud = test_gpu_size_trial.FakeGpuAws({}, (), home.region)
+        cloud.allow_regional_buckets = True
+
+        def simulate_concurrent_create(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                                       timeout: float, check: bool, env: dict[str, str] | None = None
+                                       ) -> subprocess.CompletedProcess[str]:
+            result = cloud.execute(arguments, capture_output=capture_output, text=text, timeout=timeout,
+                                   check=check, env=env)
+            if arguments[operation_index(arguments) + 1] == 'create-bucket' and result.returncode == 0:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: fixture')
+            return result
+
+        def refuse_links(path: Path) -> None:
+            report = ledger.mapping(cast(object, json.loads(path.read_bytes())))
+            if 'parts' in report:
+                raise OSError('The fixture refuses the upload links.')
+
+        launch_times = gpu_size_trial.GpuLaunchTimeRecorder()
+        api = AwsCli('fixture-scaler', home.region, 5, gpu_size_trial.gpu_aws_executor(simulate_concurrent_create, launch_times))
+        gates = cloud_gate.GateWorker(api, ledger.CostLedger(self.state), self.settings, self.root / 'sidecar',
+                                     clock=cloud.clock)
+        worker = gpu_size_trial.GpuTrialWorker(gates, launch_times)
+        bucket = worker.prepare_input_bucket(home, 'fixture-deployment', region)
+        self.assertEqual(cloud.regional_buckets, {bucket.name: bucket.region})
+        self.assertEqual(cloud.events.count('head-bucket'), 2)
+
+        cloud.on_put_path = refuse_links
+        key = 'requests/gpu-size-trial/trial/hana-tests.tar.zst'
+        worker.offer_archive_multipart(self.root, {'archive_key': key, 'expires': int(cloud.now) + 60},
+                                       {'bucket': bucket.name, 'bucket_region': bucket.region},
+                                       str(gpu_size_trial.ARCHIVE_SINGLE_PUT_BYTES + 1))
+
+        self.assertEqual(cloud.events.count('abort-multipart-upload'), 1)
+        report = ledger.mapping(cast(object, json.loads(cloud.regional_objects[bucket.name][key + '.upload.json'])))
+        self.assertEqual(report['error'], 'Prepare the archive multipart upload: AwsUnavailable')
 
 
 class RealAwsCliTests(unittest.TestCase):
