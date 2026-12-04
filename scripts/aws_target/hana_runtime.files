@@ -131,6 +131,7 @@ scripts/lib/land_main.py
 scripts/lib/legacy_identity.py
 scripts/lib/limit_stops.py
 scripts/lib/lock_holder.py
+scripts/lib/mac_process_executable.py
 scripts/lib/machines.py
 scripts/lib/main_publish.py
 scripts/lib/main_push_lock.py

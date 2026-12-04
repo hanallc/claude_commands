@@ -17,8 +17,10 @@ import subprocess
 import sys
 import time
 from typing import Literal, TypeGuard, cast, overload, override
+from urllib.parse import unquote, urlsplit
 
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, machines, removal_guard
+from scripts.buildlog.repository import build_repository_name, checkout_git_environment
+from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_target_config import NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder
 from scripts.lib.conf import UseConfiguredValue
@@ -26,6 +28,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
+from scripts.worktree import worktree_records
 
 
 FINISHED_REASON = "finished build folder"
@@ -43,6 +46,116 @@ RUSTC_INFO = ".rustc_info.json"
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
+
+
+@dataclass(frozen=True)
+class AllSweepFolders:
+    """The sweep covers all managed repositories."""
+
+
+@dataclass(frozen=True)
+class RepositorySweep:
+    checkout: Path
+    word: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        word = build_folders.repo_word(self.checkout)
+        configured = worktree_records.main_checkout_path(word)
+        dot_git = self.checkout / ".git"
+        if (configured.is_symlink() or configured.resolve() != self.checkout or not dot_git.is_dir()
+                or git_files.at(self.checkout).common_dir != dot_git.resolve()):
+            raise ValueError(f"{self.checkout}: expected the configured main checkout")
+        object.__setattr__(self, "word", word)
+
+
+ALL_SWEEP_FOLDERS = AllSweepFolders()
+SweepScope = AllSweepFolders | RepositorySweep
+
+
+@dataclass(frozen=True)
+class SweepOrigin:
+    """The path in an origin URL and the destination it names."""
+
+    url_path: str
+    destination: Path | str
+
+    @classmethod
+    def from_url(cls, checkout: Path, url: str) -> SweepOrigin:
+        if "://" in url:
+            parsed = urlsplit(url)
+            if parsed.scheme == "file" and not parsed.netloc:
+                return cls(parsed.path, (checkout / unquote(parsed.path)).resolve())
+            return cls(parsed.path, url)
+        if remote := re.match(r"(?:[^/:]*\[[^\]]+\]|[^/:]+):", url):
+            return cls(url[remote.end():], url)
+        return cls(url, (checkout / Path(url).expanduser()).resolve())
+
+
+def origin_urls(checkout: Path, *, push: bool) -> list[str]:
+    """Read the effective origin URLs that Git uses for this checkout."""
+    arguments = ("--push", "--all") if push else ()
+    reply = subprocess.run(["git", "remote", "get-url", *arguments, "origin"],
+                           cwd=checkout, capture_output=True, text=True, check=True,
+                           env=None if push else checkout_git_environment(),
+                           timeout=build_folders.repository_git_timeout())
+    return reply.stdout.splitlines()
+
+
+def _submit_repository_sweep(repository: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
+    command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
+    if sys.platform == "linux":
+        _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
+                           check=True, timeout=build_folders.repository_git_timeout())
+    else:
+        folder = Path.home() / removal_guard.LIST_DIRECTORY
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
+            _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
+
+
+def submit_unused_folder_sweep(source: Path) -> None:
+    """Submit a sweep for each managed repository that an origin push URL names."""
+    try:
+        checkout = git_files.locate(source).toplevel
+        urls = origin_urls(checkout, push=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
+        return
+    submitted: set[Path] = set()
+    for url in urls:
+        try:
+            origin = SweepOrigin.from_url(checkout, url)
+            name = origin.url_path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            word = build_repository_name(name)
+            configured = worktree_records.main_checkout_path(word)
+            if not (configured / ".git").is_dir() or configured.is_symlink():
+                continue
+            repository = RepositorySweep(configured.resolve()).checkout
+            if repository in submitted or not any(
+                    origin.destination == SweepOrigin.from_url(repository, candidate).destination
+                    for candidate in origin_urls(repository, push=False)):
+                continue
+            _submit_repository_sweep(repository)
+            submitted.add(repository)
+        except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+            print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
+
+
+class SweepFailureKind(Enum):
+    GUARD_REFUSAL = "the removal guard refused the folder"
+    INCOMPLETE_REMOVAL = "removal did not complete"
+
+
+@dataclass(frozen=True)
+class SweepFailure:
+    kind: SweepFailureKind
+    detail: str = ""
+
+
+def ignore_sweep_failure(_path: Path, _failure: SweepFailure) -> None:
+    """Discard failure data when the caller makes no sweep notices."""
 
 
 @dataclass(frozen=True)
@@ -441,6 +554,24 @@ def lock_trees(trees: list[str]) -> TargetLocksAcquired | TargetLockBusy:
     return TargetLocksAcquired(held)
 
 
+def hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
+    """Hold the Cargo locks in the target folder or report a busy lock."""
+    # Skip output folders and stop at each Cargo build folder.
+    skipped = {*HASHED_DIRS, INCREMENTAL_DIR, DOC_DIR}
+    trees: list[str] = []
+    for folder, children, files in os.walk(target):
+        if any(name in files for name in LOCK_NAMES):
+            trees.append(folder)
+            children.clear()
+        else:
+            children[:] = [child for child in children if child not in skipped]
+    locks = lock_trees(sorted(trees))
+    if isinstance(locks, TargetLockBusy):
+        return f"kept: {locks.path} held"
+    _ = held.callback(release, locks.held)
+    return frozenset(locks.held)
+
+
 def release(held: list[int]) -> None:
     for fd in held:
         os.close(fd)
@@ -810,14 +941,18 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                         uses: Mapping[str, TargetUse] | None = None, *,
                         check_use: Callable[
                             [Path, removal_guard.RemovalGuard, Mapping[str, TargetUse] | None], str,
-                        ] = form_folder_use) -> None:
+                        ] = form_folder_use,
+                        on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> None:
     """List one whole folder that passes the guard, the folder locks and the use check."""
     try:
         result = check_whole_folder(
             guard, path, plan, reason, check_use=lambda target, guard: check_use(target, guard, uses),
         )
     except (OSError, removal_guard.Refused) as error:
-        print(f"kept {path}: {removal_guard.single_line(error)}")
+        detail = removal_guard.single_line(error)
+        print(f"kept {path}: {detail}")
+        if isinstance(error, removal_guard.Refused):
+            on_failure(path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
         return
     if isinstance(result, removal_guard.Kept):
         print(f"kept {str(path)!r}: {result.reason}")
@@ -828,9 +963,7 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
 @contextmanager
 def finished_output_removal_lock(path: Path, root: Path) -> Generator[None]:
     """Hold the lock that worktree make takes before it assigns output."""
-    from scripts.worktree.worktree_records import move_folder
-
-    move = move_folder().resolve() / "move"
+    move = worktree_records.move_folder().resolve() / "move"
     busy = BlockingIOError("another worktree move or make is in progress")
     changed = ValueError("the worktree move lock changed")
     with (build_folder_lock.hold_named_lock(move, Path(move.anchor), mode=fcntl.LOCK_EX, create=True,
@@ -846,6 +979,7 @@ def record_output_delete(path: str) -> None:
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
                          record_delete: Callable[[str], None] = record_output_delete,
+                         on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
@@ -885,8 +1019,11 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not account.failures:
                 detail = "cannot save the removal in the build log"
                 return removal_guard.Removed(f"{stamp_error}. {detail}" if stamp_error else detail)
-            return removal_guard.Kept("cannot save the partial removal in the build log")
+            detail = "cannot save the partial removal in the build log"
+            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+            return removal_guard.Kept(detail)
         if account.failures or not account.removed:
+            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL))
             return removal_guard.Kept("removal did not complete")
         return removal_guard.Removed(stamp_error)
 
@@ -1016,13 +1153,49 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     return tuple(candidates.values())
 
 
+def ignore_sweep_path(_path: Path) -> None:
+    """Discard path data when the caller makes no sweep notices."""
+
+
+def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
+    repository = root / scope.word
+    if (repository.name in build_folders.BUILD_ROOT_EXCEPTIONS or repository.name in removal_guard.PROTECTED_TOP
+            or repository.name.startswith("old-") or not removal_guard.is_real_directory(repository)):
+        return
+    yield from (entry for entry in sorted(repository.iterdir()) if removal_guard.is_real_directory(entry))
+
+
+def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.NumberedCopyRemovalPending]:
+    for unit in units:
+        if unit.name in ("main", "ci") or build_folders.is_temporary_build_folder(unit):
+            continue
+        try:
+            numbers = build_folders.copy_numbers(unit)
+        except OSError:
+            continue
+        for number in sorted(numbers):
+            record = build_folders.numbered_copy_record(unit / str(number))
+            if isinstance(record, build_folders.NumberedCopyRemovalPending):
+                yield record
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float) -> FinishedBuildFolders:
+                           cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
+                           on_assess: Callable[[Path], None] = ignore_sweep_path,
+                           on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output."""
+    if isinstance(scope, AllSweepFolders):
+        records = build_folders.numbered_copy_records()
+        forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
+    else:
+        units = tuple(scoped_build_units(root, scope))
+        records = saved_copy_removals(units)
+        forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
     saved: dict[Path, tuple[Path, ...]] = {}
-    for record in build_folders.numbered_copy_records():
+    for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            on_assess(path)
             if record.stage is None:
                 saved[path] = (path,)
             elif (stage := record.stage.path_for(path)) is not None:
@@ -1033,8 +1206,11 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     finished: list[Path] = []
     expiry_candidates: dict[Path, build_folders.FolderForm] = {}
     workspace = copy_record.worktree_root()
-    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
-        if path in saved or path in saved_locations:
+    for path, form in forms:
+        if path in saved:
+            continue
+        on_assess(path)
+        if path in saved_locations:
             continue
         if (isinstance(form, build_folders.WorktreeOutput)
                 and build_folders.worktree_removed(form, workspace)):
@@ -1086,33 +1262,56 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         try:
             guard = removal_guard.read()
         except removal_guard.Refused as error:
-            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
+            detail = removal_guard.single_line(error)
+            print(f"kept {len(finished)} finished build folders: {detail}")
+            for path in finished:
+                on_failure(path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
         else:
             check_use = partial(
                 form_folder_use, platform=sys.platform, process_paths_checked=True, check_hold=whole_folder_build_held,
             )
             for path in finished:
-                assess_whole_folder(guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use)
+                assess_whole_folder(
+                    guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
+                )
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
 
 
-def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float) -> int:
+def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:
+    """Run the removal claim checks without removing the copy."""
+    try:
+        with build_copies.claim_unused_build_folder(row.path):
+            pass
+    except build_copies.BuildFolderGuardRefusal as error:
+        on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
+    except build_copies.BuildFolderInUse:
+        pass
+
+
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
+                                  on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
-    status = 0
+    checkout_present = os.path.lexists(row.path)
+    size = 0
     try:
         size = _folder_file_bytes(path)
-        try:
-            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-        except build_copies.CopyGitFailure as error:
-            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
-            status = 1
-        else:
-            print(f"removed numbered copy {path!r}")
+        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
     except build_copies.CopyNoLongerExpired as error:
         print(f"kept {path!r}: {error}")
         return 0
-    except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
-        print(f"kept {path!r}: {removal_guard.single_line(error)}")
+    except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
+            subprocess.SubprocessError) as error:
+        detail = removal_guard.single_line(error)
+        prefix = "kept Git entry for" if isinstance(error, build_copies.CopyGitFailure) else "kept"
+        print(f"{prefix} {path!r}: {detail}")
+        if isinstance(error, build_copies.BuildFolderGuardRefusal):
+            on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
+        elif not isinstance(error, build_copies.BuildFolderInUse):
+            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+        if checkout_present and not os.path.lexists(row.path) and isinstance(
+                build_folders.numbered_copy_record(row.path), build_folders.NumberedCopyRemovalPending):
+            _ = record_sweep_removal(path, "copy release", size, "whole", time.time())
         return 1
-    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
+    print(f"removed numbered copy {path!r}")
+    return 0 if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1

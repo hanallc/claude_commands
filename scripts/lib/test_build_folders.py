@@ -351,6 +351,16 @@ class FolderFormTests(unittest.TestCase):
         marker.unlink()
         self.assertTrue(folders.remove_build_folder(copy.parent))
 
+    def test_removal_keeps_the_existing_keep_file_refusal_reasons(self) -> None:
+        copy = folders.copy_path("claude", "proof", 1)
+        copy.mkdir(parents=True)
+        _ = folders.copy_keep_file(copy).write_text("checkout exit is unconfirmed")
+        with self.assertRaisesRegex(PermissionError, "the folder is protected"):
+            folders.remove_folder(copy)
+        with self.assertRaisesRegex(PermissionError, "the cleanup kept the folder"):
+            folders.remove_folder(copy.parent)
+        self.assertTrue(copy.is_dir())
+
     def test_copy_with_an_unreadable_lock_is_unknown(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.mkdir(parents=True)
