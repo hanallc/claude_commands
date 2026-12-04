@@ -93,6 +93,11 @@ def run_aws_handoff_fixture(arguments: list[str], mode: gate.SuiteMode) -> None:
     assert (args.repo, actual_mode, target) == (str(Path.cwd()), mode, gate.AwsGateAssignment(assignment.assignment))
 
 
+def _skip_gate_signal_handlers(*, settle_sigint: bool = False) -> nullcontext[None]:
+    del settle_sigint
+    return nullcontext()
+
+
 def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
     """Enter the direct placement and stop before the build or guest launch."""
     def hold(*args: object, **options: object) -> int:
@@ -110,7 +115,7 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
         arguments.extend(("--nightly-copy-commit", gate.checked_git(source, "rev-parse", "HEAD")))
 
     # Test owner exit without the legacy SIGTERM handler.
-    with (mock.patch.object(gate, 'unwind_gate_on_sigterm', nullcontext),
+    with (mock.patch.object(gate, 'unwind_gate_on_sigterm', _skip_gate_signal_handlers),
           mock.patch.object(gate, 'run_tests_only', side_effect=hold),
           mock.patch.object(gate, 'gate_production', return_value=ready.parent),
           mock.patch.object(gate, 'merge_checkpoint', side_effect=hold_placed),
@@ -253,7 +258,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, 'test_run_folder', return_value=nullcontext()),
                       mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
                       mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
-                      mock.patch.object(gate, 'unwind_gate_on_sigterm', nullcontext),
+                      mock.patch.object(gate, 'unwind_gate_on_sigterm', _skip_gate_signal_handlers),
                       redirect_stderr(io.StringIO())):
                     command = arguments
                     if '--nightly' in arguments:
