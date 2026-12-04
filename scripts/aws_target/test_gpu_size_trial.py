@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, contextmanager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
@@ -23,7 +24,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
@@ -4304,7 +4305,14 @@ print('\n200', end='')
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
                         self.assertIn(f'{size} {zone} (InsufficientInstanceCapacity)', errors)
+                refused_labels = [f'{region}/{zone}/{size} InsufficientInstanceCapacity' for size, zone in refused_offers]
+                launched_labels = [f'{region}/{zone}/{size} Launched' for size, zone in launched_offers]
+                timestamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC'
+                self.assertEqual(errors.count(' GPU capacity round '), 2 if retry_round else 1)
                 if retry_round or not launched_offers:
+                    tried = re.escape(', '.join(refused_labels))
+                    outcome = 'GPU capacity round 1 ended with status no eligible offer'
+                    self.assertRegex(errors, rf'(?m)^{timestamp} {outcome}\. Offers tried {tried}\.$')
                     self.assertEqual(capacity_pauses, [expected_pause])
                     self.assertEqual(len({booking.expires for booking in bookings}), 1)
                     trial_folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
@@ -4321,6 +4329,11 @@ print('\n200', end='')
                     self.assertEqual([key for key in self.fake.put_keys if key.startswith(prefix)],
                                      [prefix + 'payload.tar', prefix + 'manifest.json'])
                     self.assertEqual(self.fake.events[event_start:first_launch].count('put-object'), 5)
+                if launched_offers:
+                    number = 2 if retry_round else 1
+                    tried = re.escape(', '.join(launched_labels if retry_round else refused_labels + launched_labels))
+                    outcome = f'GPU capacity round {number} ended with status launched'
+                    self.assertRegex(errors, rf'(?m)^{timestamp} {outcome}\. Offers tried {tried}\.$')
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
@@ -4650,6 +4663,64 @@ print('\n200', end='')
                 else:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
+    def test_hana_serializes_only_transfers_of_the_same_regional_input(self) -> None:
+        home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
+        remote = trial.GpuTrialBucket('fixture-remote-bucket', 'us-west-2')
+        self.fake.regional_objects[remote.name] = {}
+        wait_started = Event()
+
+        class UploadLog(StringIO):
+            @override
+            def flush(self) -> None:
+                if ' waits for trial holder ' in self.getvalue():
+                    wait_started.set()
+
+        def selection(owner: str, bucket: trial.GpuTrialBucket) -> dict[str, object]:
+            return {'trial': owner, 'bucket': bucket.name, 'bucket_region': bucket.region,
+                    'result_bucket': home.name, 'result_bucket_region': home.region}
+
+        def transfer(owner: str, bucket: trial.GpuTrialBucket, entry: trial.SharedGpuInput) -> tuple[str, ...]:
+            online = selection(owner, bucket)
+            with self.worker.verified_shared_uploads(self.folder, online, (entry,),
+                    last_stop_at=stop_at, timeout_s=5, daily_limit=COUNTED_IN_DAILY_LIMIT) as uploads:
+                self.worker.upload_trial_inputs(online, uploads, 5, before_upload=lambda: None)
+                return tuple(key for key, _ in uploads)
+
+        stop_at = int(self.fake.now) + 3600
+        since = datetime.fromtimestamp(self.fake.now, UTC)
+        with (tempfile.TemporaryDirectory(dir=self.root) as directory, ThreadPoolExecutor(max_workers=2) as workers,
+              redirect_stderr(UploadLog()) as log):
+            source = self.folder / 'source.tar'
+            shared = trial.SharedGpuInput('source.tar', source, trial.digest(source))
+            path = Path(directory) / 'source.tar'
+            _ = path.write_bytes(b'other source')
+            different = trial.SharedGpuInput('source.tar', path, trial.digest(path))
+            online = selection('holder', home)
+            with self.worker.verified_shared_uploads(self.folder, online, (shared,),
+                    last_stop_at=stop_at, timeout_s=5, daily_limit=COUNTED_IN_DAILY_LIMIT) as uploads:
+                for owner, bucket, entry in (('different key', home, different), ('different region', remote, shared)):
+                    with self.subTest(independent=owner):
+                        result = workers.submit(transfer, owner, bucket, entry).result(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertEqual(result, (entry.key,))
+                self.fake.pause(2)
+                waiting = workers.submit(transfer, 'same input', home, shared)
+                self.assertTrue(wait_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                self.assertFalse(waiting.done())
+                self.worker.upload_trial_inputs(online, uploads, 5, before_upload=lambda: None)
+                reusable = workers.submit(transfer, 'reusable input', home, shared)
+                self.assertEqual(reusable.result(timeout=TEST_HANG_GUARD_SECS), ())
+                self.assertFalse(waiting.done())
+            self.assertEqual(waiting.result(timeout=TEST_HANG_GUARD_SECS), ())
+            messages = log.getvalue().splitlines()
+
+        at = datetime.fromtimestamp(self.fake.now, UTC)
+        label = f'{at:%Y-%m-%d %H:%M:%S UTC} GPU input {shared.key} in {home.region}'
+        self.assertIn(f'{label} waits for trial holder (upload since {since:%Y-%m-%d %H:%M:%S UTC})', messages)
+        elapsed, = (line for line in messages if ' waited ' in line)
+        self.assertRegex(elapsed, rf'^{re.escape(label)} waited \d+\.\d{{2}} s$')
+        self.assertCountEqual(self.fake.put_locations, [(home.region, home.name, different.key),
+            (remote.region, remote.name, shared.key), (home.region, home.name, shared.key)])
+
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
@@ -4714,6 +4785,7 @@ print('\n200', end='')
                     skip_line = next((line for line in (output + errors).splitlines() if 'upload skipped' in line), '')
                     self.assertIn('upload skipped', skip_line)
                     self.assertIn(expiry.strftime('%Y-%m-%d %H:%M UTC'), skip_line)
+                    self.assertRegex(skip_line, r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC GPU trial')
                 self.assertCountEqual(self.fake.put_keys[put_start:], expected)
                 launch, = self.fake.launches[launch_start:]
                 user_data = ledger.text(launch, 'UserData')

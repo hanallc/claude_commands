@@ -1929,9 +1929,18 @@ On a regional closure cache miss, the worker seeds the home bucket if necessary 
 The worker checks the size and SHA-256 before it signs the regional download.
 Later runs reuse the verified closure in that region.
 The worker signs input links for the bucket's region and sends results to the home bucket.
+The worker checks shared inputs in S3 before it takes any input lock.
+If an input needs a copy or upload, the worker locks its region and object key.
+It checks S3 again under that lock and skips the transfer if it can reuse the input.
+The worker takes the locks in closure, source, and Cargo home order.
+Bucket writes use a shared lock that lets teardown take exclusive access.
+The worker logs the time and holder before it waits for an input lock.
+It logs the wait duration when it takes the lock.
+It also logs the time when it skips an upload.
 The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
-The reservation counts against the current spending periods while the worker holds the upload lock.
-Before a spending decision, the ledger settles reservations if the upload lock has no holder.
+The reservation counts against the current spending periods while the worker holds that input lock.
+Before a spending decision, the ledger checks the lock for each pending copy without waiting.
+It settles the copy only after its worker releases the lock or exits.
 It releases a reservation if the worker sent no parts.
 The ledger records the completed copy against the trial, even if EC2 refuses the launch.
 Another trial can verify the copied object and complete the original ledger record.
@@ -2439,6 +2448,7 @@ It limits each upload to the remaining time after that reserve.
 If a price or quota change makes an offer ineligible before launch, the worker tries the next offer or round.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
 Each `capacity-round-<number>.json` file records the offers and codes from one round.
+The worker logs the time, round number, offers tried, and outcome to stderr.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.

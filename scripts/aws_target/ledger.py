@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, time as day_time, timedelta
+from datetime import UTC, date, datetime, time as day_time, timedelta
 from decimal import Decimal
 from enum import Enum
 import fcntl
@@ -27,7 +27,6 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
-from scripts.aws_target.controller_lock import control_lock
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, user_zone
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
@@ -3334,30 +3333,70 @@ class CostLedger:
     def _gpu_upload_directory(self) -> Path:
         return self.directory / 'gpu-size-trial' / 'uploads'
 
+    def _gpu_input_lock_path(self, region: str, key: str) -> Path:
+        name = sha256(f'{region}\0{key}'.encode()).hexdigest()
+        return self._gpu_upload_directory.with_name('input-locks') / (name + '.lock')
+
     @contextmanager
-    def gpu_input_uploads(self, clock: Callable[[], float]) -> Generator[None]:
-        """Hold the upload lock before the account lock."""
-        with control_lock(self._gpu_upload_directory):
-            with self._locked() as state:
-                if self._settle_abandoned_gpu_closure_copies(state, int(clock())):
-                    self._save(state)
-            yield
+    def gpu_input_uploads(self, region: str, key: str, *, trial: str, action: Literal['copy', 'upload'],
+                          clock: Callable[[], float]) -> Generator[None]:
+        """Hold one input lock before the account lock."""
+        path = self._gpu_input_lock_path(region, key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = path.with_suffix('.holder')
+        label = f'GPU input {key} in {region}'
+        with path.open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                started = time.monotonic()
+                holder = 'an unknown holder'
+                with suppress(OSError):
+                    holder = record.read_text().strip() or holder
+                print(f'{datetime.fromtimestamp(clock(), UTC):%Y-%m-%d %H:%M:%S UTC} {label} waits for {holder}',
+                      file=sys.stderr, flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                elapsed = time.monotonic() - started
+                print(f'{datetime.fromtimestamp(clock(), UTC):%Y-%m-%d %H:%M:%S UTC} {label} waited {elapsed:.2f} s',
+                      file=sys.stderr, flush=True)
+            since = datetime.fromtimestamp(clock(), UTC)
+            try:
+                write_text_atomic(record, f'trial {trial} ({action} since {since:%Y-%m-%d %H:%M:%S UTC})\n')
+                if action == 'copy':
+                    with self._locked() as state:
+                        if self._settle_abandoned_gpu_closure_copies(state, int(clock()), held=(region, key)):
+                            self._save(state)
+                yield
+            finally:
+                record.unlink(missing_ok=True)
 
     def reconcile_gpu_closure_copies(self, state: LedgerEvidence, now: int) -> bool:
         """Settle abandoned copy reservations in the supplied evidence."""
-        if (any(isinstance(row.state, GpuClosureCopyPending) for row in state.gpu_closure_copies)
-                and probe_existing_exclusive(self._gpu_upload_directory / 'controller.lock') is LockAvailability.AVAILABLE):
-            return self._settle_abandoned_gpu_closure_copies(state, now)
-        return False
+        return self._settle_abandoned_gpu_closure_copies(state, now)
 
-    def _settle_abandoned_gpu_closure_copies(self, state: LedgerEvidence, now: int) -> bool:
-        abandoned = [(index, row) for index, row in enumerate(state.gpu_closure_copies)
-                     if isinstance(row.state, GpuClosureCopyPending) and row.reserved_at <= now]
-        if not abandoned:
+    def _settle_abandoned_gpu_closure_copies(self, state: LedgerEvidence, now: int, *,
+                                           held: tuple[str, str] | None = None) -> bool:
+        pending = [(index, row) for index, row in enumerate(state.gpu_closure_copies)
+                   if isinstance(row.state, GpuClosureCopyPending) and row.reserved_at <= now]
+        if not pending:
             return False
-        for index, row in reversed(abandoned):
+        # An older worker uses the controller lock in exclusive mode for every copy.
+        with suppress(FileNotFoundError):
+            with (self._gpu_upload_directory / 'controller.lock').open('r') as controller:
+                try:
+                    fcntl.flock(controller, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+        changed = False
+        for index, row in reversed(pending):
+            if isinstance(row.route, GpuClosureCopyRoute):
+                target = (row.route.destination, row.key)
+                # Under the account lock, probe other inputs without waiting.
+                if target != held and probe_existing_exclusive(self._gpu_input_lock_path(*target)) is LockAvailability.HELD:
+                    continue
             self._settle_interrupted_copy(state, index, row, now)
-        return True
+            changed = True
+        return changed
 
     @staticmethod
     def _gpu_closure_copy_index(state: LedgerEvidence, identity: GpuClosureCopyIdentity) -> int:
