@@ -316,7 +316,7 @@ async function checkRunningHeader(navigate, evaluate, call, shotPath) {
   assert.ok(start.dark && start.tableHeight > 600 && start.headerTop > start.frameBottom, JSON.stringify(start));
   assert.equal(start.rows, 15);
   assert.equal(start.bandContent, 'none');
-  assert.deepEqual(start.gpu, ['30m','g6.2xlarge','$0.10']);
+  assert.deepEqual(start.gpu, ['30m','g6.2xlarge','$0.096']);
   if (!shotPath) assert.deepEqual(await quietScroll(), {moved:true, reads:0, writes:0});
   const held = await inspect('held');
   assert.ok(Math.abs(held.headerTop - held.frameBottom) <= 1 && held.firstRowBottom < 0, JSON.stringify(held));
