@@ -1529,6 +1529,8 @@ class RunningStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
+    remote_claim: placement.ProviderClaimReference | placement.NoProviderClaim = field(
+        default_factory=placement.NoProviderClaim, kw_only=True)
     # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
     owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
 
