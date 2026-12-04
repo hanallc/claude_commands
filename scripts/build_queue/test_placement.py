@@ -183,7 +183,17 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.Assignment)
             over_total, reply = submit("us-west-2")
             assert isinstance(reply, wire.PlacementWait), reply
-            self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
+            self.assertEqual(reply.eligibility[0].eligibility,
+                             placement.TemporaryExclusion("All Hana GPU claims are in use"))
+            assert isinstance(reply.wait, wire.PlacementResourceWait), reply
+            self.assertEqual((reply.wait.resource, reply.wait.reason), ("hana-gpu", "All Hana GPU claims are in use"))
+            with redirect_stderr(io.StringIO()) as output:
+                client.WaitOutput().resource_wait(reply.wait)
+            self.assertEqual(output.getvalue().strip(), "waiting for hana-gpu: All Hana GPU claims are in use")
+            inputs = fixture.server.last_inputs
+            assert isinstance(inputs, records.QueueInputs)
+            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.waiter_orders)
+            self.assertNotIn(over_total.episode, fixture.server.reservations)
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
             fixture.clock.advance(1)
@@ -206,7 +216,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertEqual(service.hana_gpu_capacity(region, {"automatic": UNPINNED}, 2, evidence),
                              placement.AllowedHost())
             self.assertEqual(service.hana_gpu_capacity(UNPINNED, {"automatic": UNPINNED}, 1, evidence),
-                             placement.TemporaryExclusion("busy"))
+                             placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT))
 
     def test_a_retained_hana_gpu_claim_leaves_other_runs_eligible(self) -> None:
         with PlacementFixture() as fixture:
