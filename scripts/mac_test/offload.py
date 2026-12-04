@@ -43,6 +43,7 @@ from scripts.aws_target import hana_protocol
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state
 from scripts.mac_test.claim_state import WAIT_CLAIM_CHECK_PREFIX, ClaimReleaseDeadline, WaitClaimCheck, claim_worktree_path
+from scripts.mac_test.claim_state import MacRestartNotConfirmed
 from scripts.mac_test.claim_state import pending_start_key as pending_start_key
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records as records, placement
@@ -933,7 +934,9 @@ NO_COMMAND_TIME_LIMIT = NoCommandTimeLimit()
 def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, settle: bool = False,
                         scope_key: str = "run", report_holders: bool = False,
                         leftover_observation: tuple[str, float, str] | None = None,
-                        fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT) -> str:
+                        fence_wait: CommandTimeLimit | NoCommandTimeLimit = NO_COMMAND_TIME_LIMIT,
+                        restart: MacAttemptRestarted | MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
+                        ) -> str:
     """Use the prepared identity without permitting recreation after release."""
     key = pending_start_key(identity)
     relative = str(start_fence_relative(identity, target, scope_key=scope_key))
@@ -949,7 +952,11 @@ def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, set
         except OSError:
             pass
 '''
-        observation = MAC_MACHINE_ID_PROGRAM + '''import os, pathlib, re, sys, time
+        boot_program = MAC_BOOT_SESSION_PROGRAM if isinstance(restart, MacAttemptRestarted) else ""
+        boot_guard = '''if mac_boot_session_uuid(remaining()).lower() != sys.argv[6]:
+    sys.exit("the Mac boot changed before cleanup")
+''' if boot_program else ""
+        observation = MAC_MACHINE_ID_PROGRAM + boot_program + '''import os, pathlib, re, sys, time
 
 deadline = time.monotonic() + float(sys.argv[4])
 
@@ -960,6 +967,7 @@ machine_id = mac_machine_id(remaining())
 print("dispatch_mac_id=" + machine_id, flush=True)
 if machine_id != sys.argv[5]:
     sys.exit(0)
+''' + boot_guard + '''
 
 def check_leftovers():
     observation = bytes.fromhex(sys.argv[3]).decode()
@@ -1030,6 +1038,8 @@ with lock:
         if leftover_observation is not None:
             script, timeout, machine_id = leftover_observation
             arguments.extend((script.encode().hex(), str(timeout), machine_id))
+            if isinstance(restart, MacAttemptRestarted):
+                arguments.append(restart.boot.session_uuid)
         return shlex.join(arguments)
     acquire = '''import time
 deadline = time.monotonic() + float(sys.argv[3])
@@ -1506,10 +1516,6 @@ class MacAttemptRestarted:
     observed_at: float
 
 
-class MacRestartNotConfirmed:
-    """The attempt has no proof of a restart."""
-
-
 @dataclass(frozen=True)
 class MacReconnectIdentityUnavailable:
     """The reply cannot confirm the Mac boot for this attempt."""
@@ -1790,7 +1796,7 @@ class ProcessController:
         self.mac_repository: claim_state.SavedMacRepository = claim_state.NO_SAVED_MAC_REPOSITORY
         self.mac_attempt_boot: claim_state.MacAttemptBoot | claim_state.MacAttemptBootUnavailable = (
             claim_state.MacAttemptBootUnavailable())
-        self.mac_restart: MacAttemptRestarted | MacRestartNotConfirmed = MacRestartNotConfirmed()
+        self.mac_restart: MacAttemptRestarted | MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED
         self.mac_verdict_probe_refused: bool = False
         self.native_verdict: NativeMacVerdictChannel | None = None
 
@@ -4206,6 +4212,7 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
 
 class LeftoverCheckMode(Enum):
     OBSERVE = "observe"
+    OBSERVE_RESTARTED_MIRROR = "observe-restarted-mirror"
     SIGNAL_MIRROR_PROCESSES = "signal-mirror-processes"
     STOP_FENCE_GROUPS = "stop-fence-groups"
 
@@ -4246,6 +4253,10 @@ except OSError as error:
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
     checks += COUNT_LEFTOVERS
+    if mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR:
+        # Fence cleanup checks the recorded checkout separately before it clears the keep file.
+        return mac_mirror_selector_script(repository, NO_FIXED_OFFLOAD_FOLDER, mirror_root=mirror_root,
+                                          include_open_files=True) + "\n" + checks
     script = mirror_selector_script(repository, target, slot, mirror_root=mirror_root) + "\n" + checks
     if isinstance(saved_folder, SavedOffloadFolder) and isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
         program = """import sys
@@ -4430,8 +4441,10 @@ print("dispatch_reconnect_end=" + base.name, flush=True)
 '''
 
 
-def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, target: str, deadline: float, *,
-                          verdict_already_received: bool = False, allow_same_boot: bool = False
+def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig | eligibility.SshProbeSettings,
+                          target: str, deadline: float, *,
+                          verdict_already_received: bool = False, allow_same_boot: bool = False,
+                          watching_claim: bool = False,
                           ) -> MacAttemptSameBoot | MacAttemptRestarted | MacReconnectIdentityUnavailable:
     """Observe the original attempt without changing its remote fence."""
     identity = controller.claim_identity
@@ -4442,31 +4455,43 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
     if timeout <= 0:
         return MacReconnectIdentityUnavailable()
     relative = start_fence_relative(identity, target, scope_key=controller.claim_scope_key)
-    original_boot = boot.session_uuid if verdict_already_received else ""
+    original_boot = boot.session_uuid if verdict_already_received or watching_claim else ""
     command = shlex.join(["python3", "-c", MAC_RECONNECT_PROGRAM, original_boot,
                          str(relative), boot.machine_id, str(timeout)])
     probe_started_ns = time.time_ns()
     try:
-        reply = subprocess.run([*ssh_prefix(config), command], stdin=subprocess.DEVNULL,
-                               capture_output=True, check=False, timeout=timeout)
+        if watching_claim:
+            observed = mac_transport.run_mac_command(
+                ssh_prefix(config), command + " && printf 'rc=0\\n'",
+                lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                            check=False, timeout=timeout),
+                marker=mac_transport.MacStatusMarker.RC, final_marker=True)
+            refused = MacReconnectProbeRefused(detail="the boot probe did not confirm the saved Mac")
+            if not isinstance(observed, mac_transport.MacCommandExited) or observed.status != 0:
+                return refused
+            output = observed.output
+            transport_failed = False
+        else:
+            reply = subprocess.run([*ssh_prefix(config), command], stdin=subprocess.DEVNULL,
+                                   capture_output=True, check=False, timeout=timeout)
+            errors = reply.stderr
+            transport_failed = (reply.returncode == 255
+                                and any(map(eligibility.ssh_transport_failed, errors.decode(errors="replace").splitlines())))
+            refused = MacReconnectProbeRefused.from_ssh_exit(reply)
+            if any(map(eligibility.ssh_local_error, errors.decode(errors="replace").splitlines())):
+                return refused
+            output = reply.stdout.decode(errors="replace")
     except subprocess.TimeoutExpired as error:
         if verdict_already_received and not error.stdout and not error.stderr:
             return MacReconnectIdentityUnavailable(no_reply=True)
         return MacReconnectProbeRefused(detail="the boot probe timed out")
     except OSError as error:
         return MacReconnectProbeRefused(detail=f"the boot probe could not start: {error}")
-    errors = reply.stderr
-    transport_failed = (reply.returncode == 255
-                        and any(map(eligibility.ssh_transport_failed, errors.decode(errors="replace").splitlines())))
-
-    refused = MacReconnectProbeRefused.from_ssh_exit(reply)
-    if any(map(eligibility.ssh_local_error, errors.decode(errors="replace").splitlines())):
-        return refused
     if time.monotonic() >= deadline and not verdict_already_received:
         return refused
-    if not reply.stdout:
+    if not output:
         return MacReconnectIdentityUnavailable(no_reply=True) if transport_failed else refused
-    machine, _, rest = reply.stdout.decode(errors="replace").partition("\n")
+    machine, _, rest = output.partition("\n")
     session, _, rest = rest.partition("\n")
     body, end, tail = rest.partition(f"dispatch_reconnect_end={relative.name}\n")
     if not (machine == f"dispatch_mac_id={boot.machine_id}" and session.startswith("dispatch_mac_boot=")
@@ -4477,10 +4502,11 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
     current = claim_state.mac_attempt_boot(boot.machine_id, session.removeprefix("dispatch_mac_boot="))
     if isinstance(current, claim_state.MacAttemptBootUnavailable):
         return refused
-    if verdict_already_received and current != boot:
+    if (verdict_already_received or watching_claim) and current != boot:
         if body:
             return refused
-        record_reachable(target, probe_started_ns=probe_started_ns)
+        if not watching_claim:
+            record_reachable(target, probe_started_ns=probe_started_ns)
         return MacAttemptRestarted(current, MISSING_MAC_STATUS, time.time())
     prefix = f"dispatch_reconnect={relative.name} "
     fence, newline, status = body.partition("\n")
@@ -4490,10 +4516,11 @@ def reconnect_mac_attempt(controller: ProcessController, config: OffloadConfig, 
         fence_state = MacFenceState(fence.removeprefix(prefix))
     except ValueError:
         return refused
-    if verdict_already_received:
-        if not allow_same_boot:
+    if verdict_already_received or watching_claim:
+        if not (allow_same_boot or watching_claim):
             return refused
-        record_reachable(target, probe_started_ns=probe_started_ns)
+        if not watching_claim:
+            record_reachable(target, probe_started_ns=probe_started_ns)
         return MacAttemptSameBoot(fence_state, MISSING_MAC_STATUS)
     channel = NativeMacVerdictChannel(relative, pending_start_key(identity))
     verdict = keyed_mac_verdict(status, channel)
@@ -4708,7 +4735,7 @@ def claim_for_run(
     controller.mac_repository = claim_state.NO_SAVED_MAC_REPOSITORY
     controller.claim_identity = claim_state.NO_CLAIM_IDENTITY
     controller.mac_attempt_boot = claim_state.MacAttemptBootUnavailable()
-    controller.mac_restart = MacRestartNotConfirmed()
+    controller.mac_restart = claim_state.MAC_RESTART_NOT_CONFIRMED
     controller.mac_verdict_probe_refused = False
     controller.expected_claim = claim_state.NO_CLAIM_IDENTITY
     if isinstance(request.admission, MacClaimFromWait) and not retire_wait:
