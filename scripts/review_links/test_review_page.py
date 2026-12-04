@@ -413,6 +413,31 @@ class ReviewPageTests(unittest.TestCase):
     def question(self, title: str = 'Which layout should the page use?') -> str:
         return self.fixture.file_user_question(title)
 
+    def test_a_named_old_reply_uses_its_ask_id_when_two_asks_have_the_same_words(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+        record = update_registration.read_question_record(path)
+        prompt, reply = 'Which layout fits?', 'The wide layout fits.'
+        stamp = datetime.now(user_zone())
+        events = (
+            review_events.ReviewLog(stamp, 'nate', 'question: ' + prompt),
+            review_events.ReviewLog(stamp + timedelta(minutes=1), 'nate', 'question: ' + prompt, 'newer'),
+            review_events.ReviewLog(stamp + timedelta(minutes=2), record.asker, 'Answer: ' + reply),
+        )
+        record.item['followups'] = [update_registration.FollowupExchange(followup=prompt, reply=reply, question_id='earlier')]
+        record.item['reply_log_positions'] = {'0': 2}
+        for ask_id in ('', 'earlier'):
+            with self.subTest(ask_id=ask_id):
+                record.item['review_log'] = review_events.encode((replace(events[0], feedback_request_id=ask_id), *events[1:]))
+                update_registration.write_question_record(record)
+                snapshot = review_page.build_snapshot(self.root)
+                log = snapshot.records[key].log
+                earlier, newer = change_page.native_asks(log)
+                answer, = (index for index, event in enumerate(log) if event.words == 'Answer: ' + reply)
+                indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+                shown = [index for index in indices if index in (earlier, newer, answer)]
+                self.assertEqual(shown, [newer, earlier, answer])
+
     def test_legacy_question_names_the_answer_relay_in_both_views(self) -> None:
         self.fixture.start_review_server()
         asker = fixture_member('producer', name='question-asker')

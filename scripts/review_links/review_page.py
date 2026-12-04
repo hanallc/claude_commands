@@ -562,7 +562,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
     screenshot = review_submissions.PAGE_SCREENSHOT
     if isinstance(origin.page_state, new_item_dialog.BugPageState) and screenshot in images:
         page_data = origin.bug_page_data
-        title = origin.page_state.title or (page_data.title if page_data else origin.page)
+        title = origin.page_state.title or (page_data.title if page_data else origin.page_state.url)
         body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
     if images:
