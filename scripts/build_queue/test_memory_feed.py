@@ -5739,7 +5739,7 @@ const refresh = createPageRefresh(tick);
                 self.assertIsInstance(ended, admission_records.BetweenStepsSlot)
                 assert isinstance(ended, admission_records.BetweenStepsSlot)
                 legacy = admission_records.BetweenStepsSlot(LiveBuildRun(102, "102", run.started_at),
-                    "legacy", gib, ended.expires_at, admission_records.HoldPredatesStepFacts())
+                    "legacy", gib, ended.lifetime, admission_records.HoldPredatesStepFacts())
                 read = with_converted_executions(gate.queue_read_from(replace(inputs, slots=(ended, legacy)), policy))
                 read = with_wait_reason(read, admission_records.NeedsMemory())
                 wait = replace(read.view.waiting[0], step=step, project=repository, folder=folder)
@@ -9226,8 +9226,8 @@ def planned_hold_reading() -> admission_records.QueueRead:
     run = LiveBuildRun(101, "retained-run", inputs.now - 240)
     facts = admission_records.EndedStepFacts("test hana", admission_records.PackageNotRecorded(),
         "hana", "/fixture/hana", admission_records.NoEndedStepStaff(), caller_name="queue")
-    slot = admission_records.BetweenStepsSlot(run, "previous", 10 * admission_records.GIB, inputs.now - 20, facts,
-        plan=admission_records.StepPlan(1, 4))
+    lifetime = admission_records.PlannedHold(inputs.now - 20, admission_records.StepPlan(1, 4))
+    slot = admission_records.BetweenStepsSlot(run, "previous", 10 * admission_records.GIB, lifetime, facts)
     return gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
 
 

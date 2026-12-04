@@ -4616,7 +4616,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
-                                     key=lambda slot: (slot.expires_at, slot.reservation))}
+                                     key=lambda slot: (slot.order_time, slot.reservation))}
     held_run_rows: dict[str, RunRow] = {}
     walk: list[RunRow] = []
     cpu_records = local_cpu_records()
@@ -4634,7 +4634,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if slot is None or isinstance(slot.identity, admission_records.HoldPredatesStepFacts):
                 # Older holds contribute to the RAM totals without a separate row.
                 continue
-            plan = slot.plan
+            if isinstance(lifetime := slot.lifetime, admission_records.PlannedHold):
+                plan = lifetime.plan
             if isinstance(slot.identity.job, StepJob):
                 job = slot.identity.job
             labels_for_slot = members.ended_step_labels(slot.identity)

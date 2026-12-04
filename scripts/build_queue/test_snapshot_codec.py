@@ -1,7 +1,7 @@
 """Validate the tagged decoder with both Python union forms."""
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 import sys
@@ -170,6 +170,29 @@ class SnapshotCodecTests(unittest.TestCase):
             retained = replace(held, identity=recovered)
             expected = replace(slot, slot=retained) if isinstance(slot, records.ContinuationSlot) else retained
             self.assertEqual(parsed, replace(inputs, slots=(expected,)))
+
+    def test_slot_lifetimes_preserve_the_legacy_record(self) -> None:
+        for planned in (False, True):
+            with self.subTest(planned=planned):
+                saved: dict[str, object] = {"kind": "BetweenStepsSlot",
+                    "run": codec.snapshot_value(LiveBuildRun(42, "start", 90)),
+                    "reservation": "finished", "bytes": GIB, "expires_at": 100.0,
+                    "identity": {"kind": "HoldPredatesStepFacts"}}
+                if planned:
+                    saved["plan"] = {"kind": "StepPlan", "number": 1, "count": 2}
+                held = wire.parse_record(json.dumps(saved), records.BetweenStepsSlot)
+                self.assertNotIn("expires_at", [member.name for member in fields(held)])
+                expected = records.PlannedHold(100.0, records.StepPlan(1, 2)) if planned else records.TimedHold(100.0)
+                self.assertEqual(held.lifetime, expected)
+                encoded = codec.snapshot_value(held)
+                self.assertEqual(encoded, saved)
+                with pinned_snapshot_reader("7bcad06250") as (parse, _, _):
+                    older_schema = cast(type, getattr(sys.modules["_pinned_admission_records"], "BetweenStepsSlot"))
+                    older = parse(encoded, older_schema)
+                    self.assertEqual(cast(float, getattr(older, "expires_at")), 100.0)
+                self.assertTrue(memory_admit.slot_in_force(held, 99))
+                self.assertEqual(memory_admit.slot_in_force(held, 100), planned)
+                self.assertTrue(memory_admit.slot_in_force(records.ContinuationSlot(held, "successor"), 101))
 
     def test_older_hold_snapshot_recovers_the_caller_from_its_reservation(self) -> None:
         inputs = head_reading().explanation.decided_from

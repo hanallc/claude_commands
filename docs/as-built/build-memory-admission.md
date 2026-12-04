@@ -3010,6 +3010,8 @@ After `EndStepPlanRequest`, the service saves the end of the plan until the call
 Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.
 With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
+A timed hold records its expiry. A planned hold records the end time of the previous step.
+The codec keeps the old `expires_at` field and uses the saved plan to identify the lifetime.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
 The snapshot decoder restores a missing caller name from the matching reservation.
 If the reservation has no usable name, the decoder looks up the fixed staff ID in the supplied staff snapshot.

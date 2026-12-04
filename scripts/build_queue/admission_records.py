@@ -988,6 +988,9 @@ class HoldQueuePlaceNotRecorded(_FieldlessTag):
     """The saved hold has no queue place."""
 
 
+HOLD_QUEUE_PLACE_NOT_RECORDED = HoldQueuePlaceNotRecorded()
+
+
 @dataclass(frozen=True)
 class HoldQueuePlace:
     """The queue place of the step that left the hold."""
@@ -999,19 +1002,63 @@ class HoldQueuePlace:
 
 
 @dataclass(frozen=True)
+class TimedHold:
+    """The idle hold expires at the deadline."""
+
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class PlannedHold:
+    """The hold follows the plan and starts when the step ends."""
+
+    ended_at: float
+    plan: StepPlan
+
+
+@dataclass(frozen=True, init=False)
 class BetweenStepsSlot:
     """The run retains memory while it waits for its next step."""
+
     run: LiveBuildRun
     reservation: str
     bytes: int
-    expires_at: float
+    lifetime: TimedHold | PlannedHold
     identity: EndedStepFacts | HoldPredatesStepFacts
-    # The sampled peak of the step that ended, in bytes; 0 when no sample exists.
-    # A retry after a memory stop needs at least this much (List 888).
+    # The peak is zero when no sample exists.
+    # A retry after a memory stop needs at least the sampled peak (List 888).
     ended_peak: int = field(default=0, kw_only=True)
-    plan: StepPlan | NoStepPlan = field(default=NoStepPlan(), kw_only=True)
-    queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = field(default=HoldQueuePlaceNotRecorded(), kw_only=True)
+    queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = field(default=HOLD_QUEUE_PLACE_NOT_RECORDED, kw_only=True)
     first_step_handoff: bool = field(default=False, kw_only=True)
+
+    def __init__(self, run: LiveBuildRun, reservation: str, bytes: int, lifetime: TimedHold | PlannedHold | float,
+                 identity: EndedStepFacts | HoldPredatesStepFacts, *, ended_peak: int = 0,
+                 queue_place: HoldQueuePlace | HoldQueuePlaceNotRecorded = HOLD_QUEUE_PLACE_NOT_RECORDED,
+                 first_step_handoff: bool = False) -> None:
+        # Older Python callers pass the timed deadline directly.
+        object.__setattr__(self, "run", run)
+        object.__setattr__(self, "reservation", reservation)
+        object.__setattr__(self, "bytes", bytes)
+        if not isinstance(lifetime, (TimedHold, PlannedHold)):
+            lifetime = TimedHold(lifetime)
+        object.__setattr__(self, "lifetime", lifetime)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "ended_peak", ended_peak)
+        object.__setattr__(self, "queue_place", queue_place)
+        object.__setattr__(self, "first_step_handoff", first_step_handoff)
+
+    @property
+    def expires_at(self) -> float:
+        """Return the deadline for older Python callers of a timed hold."""
+        if isinstance(self.lifetime, TimedHold):
+            return self.lifetime.expires_at
+        raise AttributeError("a planned hold has no deadline")
+
+    @property
+    def order_time(self) -> float:
+        """Keep the existing order of timed and planned holds."""
+        lifetime = self.lifetime
+        return lifetime.ended_at if isinstance(lifetime, PlannedHold) else lifetime.expires_at
 
 
 @dataclass(frozen=True)

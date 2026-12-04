@@ -1967,9 +1967,9 @@ def ended_step_slot(row: Reservation, ended_at: float,
         since = waiter.get("since", ended_at)
         queue_place = records.HoldQueuePlace(waiter.get("unit", ""), waiter.get("order_since", since),
                                            since, row["pid"])
-        expires_at = ended_at
+        lifetime = records.PlannedHold(ended_at, plan)
     elif isinstance(timing, AdmissionPolicy):
-        expires_at = ended_at + timing.timing.slot_gap_seconds
+        lifetime = records.TimedHold(ended_at + timing.timing.slot_gap_seconds)
     else:
         return NoEndedStepSlot()
     identity = reservation_identity(row)
@@ -1981,8 +1981,8 @@ def ended_step_slot(row: Reservation, ended_at: float,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
         caller_name=identity["session_name"] or absent)
     finalization = row.get("finalization")
-    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], expires_at, facts,
-                            ended_peak=finalization["peak"] if finalization is not None else 0, plan=plan,
+    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], lifetime, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0,
                             queue_place=queue_place)
 
 
@@ -1993,7 +1993,10 @@ def between_steps(slot: RunSlot) -> BetweenStepsSlot:
 
 def slot_in_force(slot: RunSlot, now: float) -> bool:
     """Keep a claimed slot until its waiter leaves or its run ends."""
-    return isinstance(slot, ContinuationSlot) or isinstance(slot.plan, records.StepPlan) or now < slot.expires_at
+    if isinstance(slot, ContinuationSlot):
+        return True
+    lifetime = slot.lifetime
+    return isinstance(lifetime, records.PlannedHold) or now < lifetime.expires_at
 
 
 def return_slot_claims(slots: tuple[RunSlot, ...], returned: set[str] | frozenset[str]) -> tuple[RunSlot, ...]:
@@ -2194,7 +2197,8 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
                              admissions: list[WaiterAdmission], now: float, policy: AdmissionPolicy,
                              next_start: NextStartAt) -> set[str]:
     """Release the planned holds that let an earlier step start now."""
-    planned = [state for state in inputs.slots if isinstance(between_steps(state).plan, records.StepPlan)]
+    planned = [(state, slot, lifetime) for state in inputs.slots
+               if isinstance(lifetime := (slot := between_steps(state)).lifetime, records.PlannedHold)]
     if not planned:
         return set()
     positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
@@ -2218,8 +2222,7 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
                 or not can_use_natedev(row) or owner in inputs.pending_remote_starts):
             continue
         eligible: list[BetweenStepsSlot] = []
-        for state in planned:
-            slot = between_steps(state)
+        for state, slot, lifetime in planned:
             successor = captured.successor_positions.get(slot.reservation)
             if successor is not None and owner in captured.waiter_positions:
                 earlier = captured.waiter_positions[owner] < successor
@@ -2229,7 +2232,7 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
                 order = unit_order(place.unit, "", context, run=slot.run)
                 earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
             else:
-                earlier = row.get("order_since", row["since"]) < slot.expires_at
+                earlier = row.get("order_since", row["since"]) < lifetime.ended_at
             if earlier:
                 eligible.append(slot)
 
@@ -2265,7 +2268,7 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
         returned = {slot.slot.reservation for slot in inputs.slots
                     if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
-                    and isinstance(slot.slot.plan, records.NoStepPlan)}
+                    and isinstance(slot.slot.lifetime, records.TimedHold)}
         if not returned and isinstance(room, MemoryRoom):
             returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
         if not returned:

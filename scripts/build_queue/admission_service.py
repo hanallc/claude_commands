@@ -2807,7 +2807,7 @@ def with_guest_claim_returns(inputs: records.QueueInputs, ordered: list[tuple[Pa
         return inputs, frozenset()
     claims = {slot.owner: slot.slot for slot in inputs.slots
               if isinstance(slot, records.ContinuationSlot) and slot.owner in deferred
-              and slot.owner not in inputs.waiter_orders and isinstance(slot.slot.plan, records.NoStepPlan)}
+              and slot.owner not in inputs.waiter_orders and isinstance(slot.slot.lifetime, records.TimedHold)}
     if not claims:
         return inputs, frozenset()
 
@@ -3452,9 +3452,9 @@ class AdmissionServer:
             state = self.slots[reservation]
             if isinstance(state, records.ContinuationSlot) and state.owner in positions:
                 successors[reservation] = positions[state.owner]
-            elif isinstance(slot.plan, records.StepPlan):
+            elif isinstance(lifetime := slot.lifetime, records.PlannedHold):
                 successor = next((position for number, position in steps.get(slot.run, ())
-                                  if number >= slot.plan.number), None)
+                                  if number >= lifetime.plan.number), None)
                 if successor is not None:
                     successors[reservation] = successor
         return records.PlannedHoldOrder(positions, successors)
@@ -3469,7 +3469,7 @@ class AdmissionServer:
     @property
     def planned_slots(self) -> dict[str, records.BetweenStepsSlot]:
         return {key: slot for key, state in self.slots.items()
-                if isinstance((slot := gate.between_steps(state)).plan, records.StepPlan)}
+                if isinstance((slot := gate.between_steps(state)).lifetime, records.PlannedHold)}
 
     def persist(self) -> None:
         if self.stopped:
@@ -3925,7 +3925,7 @@ class AdmissionServer:
 
     def _return_slot(self, key: str) -> None:
         slot = gate.between_steps(self.slots[key])
-        if isinstance(slot.plan, records.StepPlan):
+        if isinstance(slot.lifetime, records.PlannedHold):
             self.slots[key] = slot
         else:
             del self.slots[key]
@@ -4077,12 +4077,12 @@ class AdmissionServer:
             candidates = [(key, slot) for key, slot in self.slots.items()
                           if isinstance(slot, records.BetweenStepsSlot) and slot.run.pid == request.run.pid
                           and slot.run.start_time == request.run.start_time
-                          and (isinstance(slot.plan, records.NoStepPlan) or isinstance(request.plan, records.StepPlan)
-                               and request.plan.number >= slot.plan.number
+                          and (isinstance(lifetime := slot.lifetime, records.TimedHold)
+                               or isinstance(request.plan, records.StepPlan) and request.plan.number >= lifetime.plan.number
                                or isinstance(request.plan, records.NoStepPlan) and slot.first_step_handoff)]
             if not candidates:
                 continue
-            key, slot = min(candidates, key=lambda item: (item[1].expires_at, item[0]))
+            key, slot = min(candidates, key=lambda item: (item[1].order_time, item[0]))
             claim = records.ContinuationSlot(slot, owner)
             self.slots[key] = claim
             waiting.continuation_claim = claim
@@ -6114,7 +6114,7 @@ class AdmissionServer:
                 retry=isinstance(ending, (FirstStepHandOff, TokenWaiting))
                     or isinstance(ending, ReleaseStatus) and ending.status == 137)
             if isinstance(slot, records.BetweenStepsSlot):
-                if isinstance(ending, FirstStepHandOff) and isinstance(slot.plan, records.StepPlan):
+                if isinstance(ending, FirstStepHandOff) and isinstance(slot.lifetime, records.PlannedHold):
                     slot = replace(slot, first_step_handoff=True)
                 self.slots[slot.reservation] = slot
         self._prune_watches()
@@ -7537,7 +7537,7 @@ done
         if not isinstance(run, wire.RunIdentity) or request.profile.step == "doc":
             return
         for key, slot in list(self.slots.items()):
-            if (isinstance(slot, records.BetweenStepsSlot) and isinstance(slot.plan, records.NoStepPlan)
+            if (isinstance(slot, records.BetweenStepsSlot) and isinstance(slot.lifetime, records.TimedHold)
                     and slot.run == _live_run(run)):
                 del self.slots[key]
 
@@ -7547,8 +7547,8 @@ done
             return
         for key, state in list(self.slots.items()):
             slot = gate.between_steps(state)
-            if (slot.run == _live_run(run) and isinstance(slot.plan, records.StepPlan)
-                    and (end or isinstance(plan, records.StepPlan) and plan.number >= slot.plan.number)):
+            if (slot.run == _live_run(run) and isinstance(lifetime := slot.lifetime, records.PlannedHold)
+                    and (end or isinstance(plan, records.StepPlan) and plan.number >= lifetime.plan.number)):
                 del self.slots[key]
 
     def _end_remote_start_hold(self, request: wire.PlacementRequest,

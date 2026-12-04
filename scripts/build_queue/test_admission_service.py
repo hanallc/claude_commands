@@ -8592,7 +8592,9 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
             self.assertNotIn(request.episode, fixture.server.reservations)
             self.assertIn(grant.reservation, fixture.server.planned_slots)
-            self.assertEqual(fixture.server.planned_slots[grant.reservation].plan, request.plan)
+            lifetime = fixture.server.planned_slots[grant.reservation].lifetime
+            assert isinstance(lifetime, records.PlannedHold)
+            self.assertEqual(lifetime.plan, request.plan)
 
     def test_a_retry_release_after_plan_end_creates_no_hold(self) -> None:
         with AdmissionFixture() as fixture:
@@ -8781,7 +8783,9 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.reservations)
             self.assertIsInstance(fixture.server.slots[first.reservation], records.ContinuationSlot)
 
-            fixture.clock.advance(other_slot.expires_at - fixture.clock.now())
+            lifetime = other_slot.lifetime
+            assert isinstance(lifetime, records.TimedHold)
+            fixture.clock.advance(lifetime.expires_at - fixture.clock.now())
             alone = fixture.run_pass()
             self.assertEqual(alone.rows[0].decision.room.basis, records.StartsAlone())
             self.assertEqual(fixture.server.reservations[head.episode].need, 16 * GIB)
