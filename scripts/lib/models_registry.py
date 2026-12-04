@@ -380,7 +380,8 @@ def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
         _ = checked_compact_windows(text)
         return registry_rows.replay(text, changes, False)
 
-    return save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}", edit_latest=edit)
+    return save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}",
+                         edit_latest=edit, read_after_failed_publish=True)
 
 
 def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> LaunchSettings:
@@ -707,7 +708,7 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, preserve_producer_rows: bool = False,
-                  edit_latest: Callable[[str], str] | None = None) -> SavedRegistry:
+                  edit_latest: Callable[[str], str] | None = None, read_after_failed_publish: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
@@ -766,7 +767,15 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-            _ = _publish(target.repository, path, description, replay)
+            try:
+                _ = _publish(target.repository, path, description, replay)
+            except (OSError, subprocess.SubprocessError):
+                if read_after_failed_publish:
+                    try:
+                        result = conf_reads.read_text(path)
+                    except (OSError, UnicodeError) as error:
+                        raise ValueError(f"Cannot read the registry after publication failed. {error}") from error
+                raise
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))

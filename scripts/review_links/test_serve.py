@@ -17865,8 +17865,9 @@ addEventListener('DOMContentLoaded', async () => {
             return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
 
         def reconcile(path: Path, before: str, after: str, description: str, *,
-                      edit_latest: Callable[[str], str] | None = None) -> models_registry.SavedRegistry:
-            del description, edit_latest
+                      edit_latest: Callable[[str], str] | None = None,
+                      read_after_failed_publish: bool = False) -> models_registry.SavedRegistry:
+            del description, edit_latest, read_after_failed_publish
             self.assertEqual((path, before, after), (registry, "[compact_windows]\nunit=308000\n",
                                                     "[compact_windows]\nunit=308000\n"))
             text = "[compact_windows]\nunit=333k\n"
@@ -17884,6 +17885,62 @@ addEventListener('DOMContentLoaded', async () => {
                                         origin=f"http://127.0.0.1:{self.port}")
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 333000, "notice": ""}))
             self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def post_context_after_failed_publication(self, publish: Callable[..., bool]) -> tuple[int, bytes]:
+        from scripts.accounts import accounts
+        from scripts.lib import main_push_lock, waiting_rows
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1"}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(models_registry, "DEFAULT_PATH", registry),
+              patch.object(models_registry, "_publish_repository", return_value=models_registry.SharedRegistry(self.root, self.root)),
+              patch.object(models_registry, "_on_main", return_value=False),
+              patch.object(main_push_lock, "merge_running", return_value=False),
+              patch.object(waiting_rows, "locked_journal"),
+              patch.object(models_registry, "_publish", side_effect=publish)):
+            self.assertIn(b'data-context-value="283800"', self.server.accounts_cache.get())
+            return self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                             origin=f"http://127.0.0.1:{self.port}")
+
+    def test_accounts_context_save_uses_the_registry_after_publication_fails(self) -> None:
+        def advance_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            self.assertEqual(models_registry.checked_compact_windows(path.read_text(encoding="utf-8"))["unit"], "308000")
+            _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        self.assertEqual((status, json.loads(content)), (200, {
+            "state": "saved", "window": 333000,
+            "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {"unit": 333000})
+        self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def test_accounts_context_save_confirms_no_window_if_the_registry_read_fails(self) -> None:
+        def remove_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            path.unlink()
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(remove_then_fail)
+        registry = self.root / "models.conf"
+        reason = "Max context could not be saved. Cannot read the registry after publication failed. "
+        self.assertEqual((status, json.loads(content)), (503, {
+            "reason": reason + f"[Errno 2] No such file or directory: '{registry}'",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {})
+        self.assertIn(b'data-context-value="283800"', cache.page)
 
     def test_accounts_keeps_a_confirmed_context_save_when_the_next_render_fails(self) -> None:
         from scripts.accounts import accounts
