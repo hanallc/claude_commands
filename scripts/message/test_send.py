@@ -2923,6 +2923,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(result.outcome, "kept", result.detail)
         with mock.patch.object(send, "now", return_value=at + timedelta(minutes=14, seconds=59)):
             self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+            with self.subTest(source="compact"):
+                key = review_hold.BatchRecipientKey.director("recipient")
+                before = key.state_path.read_bytes()
+                hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+                main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+                payload = {"session_id": "recipient", "source": "compact"}
+                with (mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
+                      mock.patch.object(review_hold, "_start_release") as launch):
+                    main()
+                    for invoked in launch.call_args_list:
+                        command = cast(list[str], invoked.args[0])
+                        self.assertEqual(send.main(command[2:]), 0)
+                self.assertEqual(key.state_path.read_bytes(), before)
+                self.assertEqual(self.relayed, [])
         self.assertEqual(self.relayed, [])
         with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
             callback = FakeProducerTimers(self.root).callbacks()[-1]
@@ -3263,7 +3277,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.read_queue(send.queue_for(original.address)), [])
 
         self.session("fixture", "fixture")
-        for release_path in ("timer", "stop"):
+        for release_path in ("timer", "stop", "reused", "handoff"):
             with self.subTest(release=release_path):
                 previous = f"before-clear-{release_path}"
                 current = f"after-clear-{release_path}"
@@ -3275,6 +3289,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
                 self.staff_rows[previous] = replace(director, current_session=staff.StaffId(current))
                 (self.root / "sessions" / f"{previous}.json").unlink()
+                if release_path == "reused":
+                    self.staff_rows[director.id] = self.staff_rows.pop(previous)
+                    self.session(previous, previous, listen=True)
                 membership = staff.snapshot()
                 registry = sessions.read_registry()
                 running = sessions.running_records(registry)
@@ -3285,14 +3302,40 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 assert isinstance(route, send.ClaudeRecipient)
                 plan = send.relay_plan(send.Message(route.address, "fixture", "", report, None),
                                        registry, running, membership, original)
-                self.assertIsInstance(plan, send.SessionIdWithoutLiveRecipient)
+                if release_path == "reused":
+                    self.assertIsInstance(plan, send.RelayAttempt)
+                else:
+                    self.assertIsInstance(plan, send.SessionIdWithoutLiveRecipient)
 
                 if release_path == "timer":
                     callback = FakeProducerTimers(self.root).callbacks()[-1]
                     with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
                         self.assertEqual(send.main(callback.callback), send.EXIT["queued"])
-                else:
+                elif release_path == "stop":
                     send.release_director_batch_for_lifecycle(current, stopped=True)
+                elif release_path == "reused":
+                    self.assertEqual(send.release_director_batch(previous, force=True).outcome, "queued")
+                else:
+                    second = f"{current}-again"
+                    row = self.staff_rows[previous]
+                    row_lock = staff.record_path().parent / "rows" / f"{row.id}.lock"
+                    row_lock.parent.mkdir(parents=True, exist_ok=True)
+                    read_receipt = send.director_batch_receipt
+                    with ExitStack() as handoff:
+                        def begin_handoff(batch: review_hold.ReservedMessageBatch, session: str
+                                          ) -> send.ClaimGranted | send.RepeatAccepted | send.RepeatPending:
+                            receipt = read_receipt(batch, session)
+                            acquired = handoff.enter_context(file_lock.exclusive(row_lock, wait=False))
+                            self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+                            return receipt
+
+                        with mock.patch.object(send, "director_batch_receipt", side_effect=begin_handoff):
+                            blocked = send.release_director_batch(previous, force=True)
+                        self.assertEqual(blocked.outcome, "retry", blocked.detail)
+                        self.staff_rows[previous] = replace(row, current_session=staff.StaffId(second))
+                    self.assertEqual(send.read_queue(send.queue_for(f"session:{current}")), [])
+                    self.assertEqual(send.release_director_batch(previous, force=True).outcome, "queued")
+                    current = second
                 self.assertEqual(send.release_director_batch(previous, force=True).outcome, "skipped")
                 self.assertEqual(send.read_queue(send.queue_for(original.address)), [])
                 current_mailbox = send.ConversationRecipient(send.machine(), current)
@@ -5371,6 +5414,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("exit-dead-ready-offline", "the recipient went offline before the retry"),
             ("director-prefix-deadline", "deadline passed"),
             ("director-cleanup-busy", "deadline passed"),
+            ("director-before-final-busy", "deadline passed"),
+            ("director-after-final-busy", "deadline passed"),
             ("director-final-deadline", "deadline passed"),
             ("director-prefix-unlocked", "another send can queue during the prefix write"),
             ("director-final-unlocked", "another send can queue during the final write"),
@@ -5391,6 +5436,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         stopped = fault.startswith("exit-")
         delayed_receipt = fault == "exit-before-batch-receipt"
         director_fault = fault.startswith("director-")
+        final_started = fault in ("director-final-deadline", "director-after-final-busy")
         batch_fault = delayed_receipt or fault in ("exit-before-batch-write", "exit-after-batch-acceptance")
         options = local_options(["--to", address, "--key", fault, "--timeout", "3",
                                  "--from", "fixture", "--summary", "Notice", "--text", f"Notice for {fault}"]
@@ -5455,10 +5501,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     finally:
                         send_finished.set()
                     fault = ""
-                if fault in ("director-prefix-deadline", "director-final-deadline", "director-cleanup-busy"):
+                if fault in ("director-prefix-deadline", "director-final-deadline", "director-cleanup-busy",
+                             "director-before-final-busy", "director-after-final-busy"):
                     self.assertEqual(client.recv(1), b"")
                     peer.settimeout(3)
-                    prefix_only = fault != "director-final-deadline"
+                    prefix_only = not final_started
                     expected = wire[:-2] if prefix_only else wire
                     with peer.makefile("rb") as request:
                         self.assertEqual(request.read(len(expected)), expected)
@@ -5564,27 +5611,49 @@ with open(sys.argv[1], "a") as lock:
     print("locked", flush=True)
     select.select([sys.stdin], [], [], 3)
 """, str(send.STATE / ".lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
-                                      if fault == "director-cleanup-busy" else None)
+                                      if fault in ("director-cleanup-busy", "director-before-final-busy",
+                                                   "director-after-final-busy") else None)
+
+                            def expire_with_lock() -> None:
+                                nonlocal elapsed
+                                if holder is not None:
+                                    assert holder.stdin is not None and holder.stdout is not None
+                                    _ = holder.stdin.write(b"1")
+                                    holder.stdin.flush()
+                                    self.assertEqual(holder.stdout.readline(), b"locked\n")
+                                elapsed = 4.0
+
+                            mark_write = send.mark_direct_relay_write
+
+                            def expire_before_final(claim: send.DirectRelayClaim,
+                                                    receipt: send.RelayTranscriptReceipt | send.NoRelayTranscriptReceipt,
+                                                    start_write: Callable[[], unit_lookup.SocketUnavailable | None], *,
+                                                    finish_write: Callable[[], unit_lookup.SocketUnavailable | None] | None
+                                                    ) -> unit_lookup.SocketUnavailable | None:
+                                assert finish_write is not None
+
+                                def finish() -> unit_lookup.SocketUnavailable | None:
+                                    expire_with_lock()
+                                    return finish_write()
+
+                                return mark_write(claim, receipt, start_write, finish_write=finish)
 
                             def expire_during_frame(connection: socket.socket, data: bytes | bytearray,
                                                     flags: int = 0) -> None:
-                                nonlocal elapsed
                                 sendall(connection, data, flags)
-                                if fault != "director-final-deadline" and data.startswith(b"{") and not data.endswith(b"\n"):
-                                    if holder is not None:
-                                        assert holder.stdin is not None and holder.stdout is not None
-                                        _ = holder.stdin.write(b"1")
-                                        holder.stdin.flush()
-                                        self.assertEqual(holder.stdout.readline(), b"locked\n")
-                                    elapsed = 4.0
-                                if fault == "director-final-deadline" and data == b"}\n":
-                                    elapsed = 4.0
+                                if fault in ("director-prefix-deadline", "director-cleanup-busy") and (
+                                        data.startswith(b"{") and not data.endswith(b"\n")):
+                                    expire_with_lock()
+                                if final_started and data == b"}\n":
+                                    expire_with_lock()
                                     raise TimeoutError("fixture timeout in the final write")
 
                             def release_at_deadline() -> None:
                                 with (mock.patch.object(time, "monotonic", new=monotonic),
                                       mock.patch.object(socket.socket, "sendall", new=expire_during_frame),
                                       mock.patch.object(send, "run", side_effect=partial(launch, fault=fault)),
+                                      mock.patch.object(send, "mark_direct_relay_write", new=(
+                                          expire_before_final if fault == "director-before-final-busy" else mark_write)),
                                       operation_deadline.within(deadline)):
                                     first = release()
                                 self.assertEqual(first.outcome, "failed", first.detail)
@@ -5595,19 +5664,25 @@ with open(sys.argv[1], "a") as lock:
                                     assert holder.stdin is not None
                                     holder.stdin.close()
 
-                            if holder is None:
+                            if fault != "director-cleanup-busy":
                                 release_at_deadline()
                             else:
-                                assert holder.stdin is not None
+                                assert holder is not None and holder.stdin is not None
                                 stop_in_child(release_at_deadline, holder.stdin, "close", when="before")
                         self.assertTrue(review_hold.has_producer_batch(key))
                         reservation = review_hold.reserved_batch(key)
                         assert isinstance(reservation, review_hold.ReservedMessageBatch)
                         claims = send.pending_deliveries(send.read_key_states()[reservation.receipt])
-                        if fault == "director-final-deadline":
+                        if final_started or fault == "director-before-final-busy":
                             pending, = claims.values()
                             assert "postmaster" in pending
                             self.assertEqual(pending["postmaster"]["stage"], "relay-unconfirmed")
+                            if fault != "director-final-deadline":
+                                owner = pending["postmaster"]
+                                self.assertEqual(owner["owner_pid"], os.getpid())
+                                observed = process_start.process_start(os.getpid())
+                                assert isinstance(observed, process_start.Started)
+                                self.assertEqual(observed.start, owner["owner_start"])
                         elif fault == "director-cleanup-busy":
                             pending, = claims.values()
                             assert "postmaster" in pending
@@ -5634,7 +5709,7 @@ with open(sys.argv[1], "a") as lock:
                         self.assertEqual(entry["text"].count(body), 1)
                         self.assertEqual(accepted, [])
                         return
-                    if fault == "director-final-deadline":
+                    if final_started:
                         self.assertEqual(release().outcome, "pending")
                     else:
                         self.assertEqual(accepted, [])

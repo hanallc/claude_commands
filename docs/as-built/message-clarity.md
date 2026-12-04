@@ -93,8 +93,14 @@ The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
 A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
-Stop releases the group to the original conversation's offline queue after the process exits.
+Stop releases the group to the director's current offline queue after the process exits.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
+
+**Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
+The recipient still receives the message.
+If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
+After exit, a receipt can confirm one delivery.
+If the staff row lock is busy or on another machine, the group stays saved for retry.
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID and director batches use the conversation ID.
