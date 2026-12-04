@@ -4256,7 +4256,7 @@ except OSError as error:
     if mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR:
         # Fence cleanup checks the recorded checkout separately before it clears the keep file.
         return mac_mirror_selector_script(repository, NO_FIXED_OFFLOAD_FOLDER, mirror_root=mirror_root,
-                                          include_open_files=False) + "\n" + checks
+                                          include_open_files=True) + "\n" + checks
     script = mirror_selector_script(repository, target, slot, mirror_root=mirror_root) + "\n" + checks
     if isinstance(saved_folder, SavedOffloadFolder) and isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
         program = """import sys

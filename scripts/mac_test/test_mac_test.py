@@ -3276,10 +3276,16 @@ class ClaimWatchTests(NotificationGuardedTestCase):
                     + 'printf \'"IOPlatformUUID" = "%s"\\n\' "$machine_id"\n')
         write_shell(self.root / "sysctl", 'printf "%s\\n" "${WATCH_BOOT_ID:-}"\n')
         write_shell(self.root / "lsof", r'''
-if [[ $* == *"-d cwd"* ]]; then
+if [[ $* == *"-Fpn"* ]]; then
     printf 'p2345\nn%s/.local/state/mac-test/mirror/cargo-liner\n' "$HOME"
     if [[ -n ${WATCH_ACTIVE_ROOT:-} ]]; then
         printf 'p2347\nn%s/%s/hana/target\n' "$HOME" "$WATCH_ACTIVE_ROOT"
+    fi
+    if [[ -n ${WATCH_OPEN_MIRROR_FILE:-} ]]; then
+        printf 'p2348\nn%s/other-checkout\n' "$HOME"
+        if [[ $* != *"-d cwd"* ]]; then
+            printf 'n%s/%s\n' "$HOME" "$WATCH_OPEN_MIRROR_FILE"
+        fi
     fi
 elif [[ -n ${WATCH_FENCE_GATE:-} ]]; then
     read -r reply < "$WATCH_FENCE_GATE"
@@ -3770,6 +3776,8 @@ fi
             ("same boot with backoff", first, {}, False),
             ("restart with backoff", second, {}, False),
             ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, False),
+            ("restart with an open mirror file", second,
+             {"WATCH_OPEN_MIRROR_FILE": f"{self.original_root}/hana/target/active"}, False),
             ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, False),
             ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, False),
             ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, False),
