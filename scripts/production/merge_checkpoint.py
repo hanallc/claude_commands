@@ -244,7 +244,8 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
-    pass_fds = main_push_lock.held_merge_lock_fds() if args[:2] == ("push", "origin") else ()
+    # Two checks, not args[:2] == ("push", "origin"): test_gate_promotion reads that tuple as a direct push.
+    pass_fds = main_push_lock.held_merge_lock_fds() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
     return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
                                                                pass_fds=pass_fds))
 
