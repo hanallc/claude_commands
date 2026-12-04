@@ -2575,13 +2575,18 @@ buildlog_memory_event() {
             fi
             ;;
         provider\ *)
-            local diagnostic target name eligibility reason settings platform
+            local diagnostic target holder name eligibility reason settings platform
             diagnostic="$(phase_wait_holder_flags provider "${1#provider }")" || return $?
             target=${diagnostic%%$'\n'*}
+            holder=${diagnostic#*$'\n'}
             while IFS=$'\t' read -r name eligibility reason settings platform; do
                 if [[ "$name" == "$target" && "$platform" == macos ]]; then
+                    if [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* &&
+                        "$holder" == "$MAC_VERB ${PKG:-workspace} (kept for cleanup)" ]]; then
+                        break
+                    fi
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=busy BUILDLOG_MAC_S=0
-                    BUILDLOG_MAC_HOLDER=${diagnostic#*$'\n'}
+                    BUILDLOG_MAC_HOLDER=$holder
                     break
                 fi
             done <<< "$STEP_TARGET_TABLE"
@@ -3367,7 +3372,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             export BUILDLOG_TARGET=""
             if [[ "$selected_is_mac" == 1 && "$result_word" == lost \
                     && "$result_reason" == cleanup_unconfirmed ]]; then
-                echo 'verify.sh: the Mac does not answer; stop and submit again' >&2
+                echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
             if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
@@ -4305,6 +4310,7 @@ route_test() {
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
                 && -n "$BUILDLOG_MAC_HOLDER" && "$BUILDLOG_MAC_HOLDER" != "$wait_holder" ]]; then
+            echo 'verify.sh: the Mac is busy.' >&2
             printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
             wait_holder=$BUILDLOG_MAC_HOLDER
         fi

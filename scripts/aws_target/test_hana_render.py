@@ -79,7 +79,7 @@ UNSHIPPED_IMPORTS = {
     'buildlog/step_context.py': {'lib/cargo_target_config.py'},
     'copies/copies.py': {'lint/tmp_sweep.py', 'agents/remote.py', 'accounts/__init__.py', 'accounts/accounts.py',
         'herdr/herdr.py', 'production/gate_modules.py', 'production/nightly_run.py',
-        'mac_test/mac_transport.py'},
+        'mac_test/mac_transport.py', 'lib/mac_process_executable.py'},
     'direct/local_release_wait.py': {'build_targets/build_targets.py', 'build_targets/targets.py', 'build_hold/build_hold.py'},
     'lib/build_folders.py': {'lib/descendants.py'},
     'lib/conf.py': {'lib/models_registry.py'},
