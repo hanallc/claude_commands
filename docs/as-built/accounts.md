@@ -84,8 +84,10 @@ An in-use Claude account qualifies only if the forecast falls before its weekly 
 The lead time check uses a strict limit.
 Both pushes use the same scheduled move coverage rule.
 Role history removes consumed entries from coverage.
-The phone push title names the account and the estimated time in the user's zone, such as `claude3 runs out Sun 11-22 07:00 EST`.
-Its action is `Type /agents move <role> <account>`, and it has no body.
+The phone push title names the account, its roles and the estimated time, such as `claude1 (units) runs out Mon 18:59` (List 1109).
+The roles use the Accounts page names and order. The time uses the Accounts page form: the time alone today, else the weekday and time.
+Its action is `Move it on the Accounts page.`, and it has no body.
+The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
 
 `config/showrunners.conf` sets `claude_expiry.alert_hours=12` and `claude_expiry.repeat_hours=2`.
 Both settings require whole numbers from 1 to 168, including host overrides.

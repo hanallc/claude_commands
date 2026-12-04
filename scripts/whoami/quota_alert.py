@@ -1433,10 +1433,22 @@ def credit_line(note: AgentNote) -> str:
         return f"No credit balance is reported for {name}."
 
 
+_ROLE_GROUPS = {"unit": "units", "unit directors": "units", "units": "units",
+                "showrunner": "showrunners", "showrunners": "showrunners",
+                "producer": "producers", "producers": "producers", "worker": "workers", "workers": "workers"}
+
+
 def _claude_move_groups(roles: tuple[str, ...]) -> set[str]:
-    aliases = {"unit": "units", "unit directors": "units", "units": "units",
-               "showrunner": "showrunners", "showrunners": "showrunners"}
-    return {aliases[role] for role in roles if role in aliases}
+    return {group for role in roles if (group := _ROLE_GROUPS.get(role)) in ("units", "showrunners")}
+
+
+def push_roles(roles: tuple[str, ...]) -> str:
+    """Name note roles as the Accounts page names them, in its order: units, producers."""
+    from scripts.accounts import accounts
+
+    order = accounts.ACCOUNT_ROLE_ORDER
+    names = dict.fromkeys(_ROLE_GROUPS.get(role, role) for role in roles if role)
+    return ", ".join(sorted(names, key=lambda name: order.index(name) if name in order else len(order)))
 
 
 def _claude_moves_cover(account: str, groups: set[str]) -> bool:
@@ -1471,7 +1483,8 @@ def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse) -> Qu
             return QuotaStatusNote(note.label, "what happens next is set up")
     except next_moves.NextMoveError as error:
         return QuotaStatusNote(note.label, str(error))
-    return UserPush(note.label, render("quota.claude_next_move", account=note.label, remaining=percent(note, whole=True)))
+    return UserPush(note.label, render("quota.claude_next_move", account=note.label,
+                                       roles=push_roles(claude_roles(note, selection)), remaining=percent(note, whole=True)))
 
 
 def codex_next_move_push(note: AgentNote, fallback: CodexQuotaFallback = NO_CODEX_QUOTA_FALLBACK,
@@ -3173,8 +3186,15 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         return []
     if silence.active():
         return []
-    display = forecast.empty_at.astimezone(user_zone()).strftime(WEEKLY_EMPTY_FORMAT)
-    push = render("quota.claude_expiry", account=label, empty_at=display)
+    from scripts.accounts import accounts
+
+    zone = user_zone()
+    empty_at = forecast.empty_at.astimezone(zone)
+    local_now = now.astimezone(zone)
+    # Use the preceding date for future forecasts to keep the weekday and time.
+    reference = empty_at - timedelta(days=1) if empty_at.date() > local_now.date() else local_now
+    display = accounts.compact_account_time(empty_at, zone, reference)
+    push = render("quota.claude_expiry", account=label, roles=push_roles(note.get_list("role")), empty_at=display)
     with state_file() as state:
         at = _expiry_attempt_time()
         attempts = state.setdefault("claude_expiry", {})

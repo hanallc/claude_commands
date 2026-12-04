@@ -70,11 +70,19 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.check(self.now)
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 03:00 EST", ""))
+        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 (units) runs out Sun 03:00", ""))
         self.assertIsInstance(self.noted[0].action, ActionRequired)
         assert isinstance(self.noted[0].action, ActionRequired)
-        self.assertEqual(self.noted[0].action.text, "In the natedev session, type /agents move <role> <account>")
+        self.assertEqual(self.noted[0].action.text, "Move it on the Accounts page.")
         self.assertEqual((self.sent, self.pushed), ([], []))
+
+    def test_push_names_the_roles_as_the_accounts_page_does(self) -> None:
+        self.assertEqual(quota_alert.push_roles(("producer", "unit", "unit directors")), "units, producers")
+        self.assertEqual(quota_alert.push_roles(()), "")
+        self.assertEqual(push_texts.render("quota.claude_expiry", account="claude4", roles="units, producers",
+                                           empty_at="18:59").title, "claude4 (units, producers) runs out 18:59")
+        self.assertEqual(push_texts.render("quota.claude_expiry", account="claude4", roles="",
+                                           empty_at="18:59").title, "claude4 runs out 18:59")
 
     def test_expiry_push_does_not_repeat_before_two_hours(self) -> None:
         self.check(self.now)
@@ -140,6 +148,26 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.check(self.now + timedelta(minutes=elapsed + 2))
                 self.assertEqual(len(self.expiry_accounts()), 1)
 
+    def test_expiry_does_not_send_at_the_168_hour_boundary(self) -> None:
+        _ = write_config_fixture(conf.path("showrunners"), "claude_expiry.alert_hours=168\n")
+        empty_at = self.now + timedelta(hours=168)
+        forecast = quota_alert.WeeklyForecast(0.5, empty_at, False)
+        reset = (empty_at + timedelta(hours=1)).isoformat()
+        with mock.patch.object(quota_alert, "weekly_forecast", return_value=forecast):
+            self.check(self.now, reset=reset)
+
+        self.assertEqual(self.expiry_accounts(), [])
+
+    def test_expiry_keeps_weekday_and_time_just_inside_168_hours(self) -> None:
+        _ = write_config_fixture(conf.path("showrunners"), "claude_expiry.alert_hours=168\n")
+        reset = (self.now + timedelta(hours=168)).isoformat()
+        left = 83.75
+        self.save_rates(self.now, {"claude2": 0.5}, left=left)
+        _ = self.alert([self.recorded_note(self.now, left, reset)])
+
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.noted[0].title, "claude2 (units) runs out Sat 16:30")
+
     def test_page_and_expiry_push_use_the_same_rate_across_a_weekly_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         reset = self.now - timedelta(minutes=2) + run_out.WEEK
@@ -161,7 +189,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertIn(f'<time datetime="{empty_at.isoformat()}"', line)
         _ = self.alert([note])
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual(self.noted[0].values["empty_at"], "Sun 11-22 01:10 EST")
+        self.assertEqual(self.noted[0].values["empty_at"], "Sun 01:10")
+        self.assertEqual(self.noted[0].title, "claude2 (units) runs out Sun 01:10")
 
     def test_weekly_forecast_requires_a_current_weekly_window(self) -> None:
         self.save_rates(self.now - timedelta(minutes=1), {"claude2": 6}, left=25)
@@ -235,10 +264,10 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.check(self.now + timedelta(minutes=2), left=18)
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 02:02 EST", ""))
+        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 (units) runs out Sun 02:02", ""))
 
     def test_phone_sender_never_keeps_an_expiry_push_if_silence_starts(self) -> None:
-        rendered = push_texts.render("quota.claude_expiry", account="claude2", empty_at="Sun 11-22 07:00 EST")
+        rendered = push_texts.render("quota.claude_expiry", account="claude2", roles="units", empty_at="Sun 07:00")
         draft = review.Draft(rendered.sender, "0", rendered.title, rendered.action, rendered.body, False)
         with (redirect_stdout(StringIO()), redirect_stderr(StringIO()), mock.patch.object(pushover, "log"),
               mock.patch.object(pushover, "post_message", side_effect=AssertionError("unexpected phone send"))):
@@ -308,7 +337,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_expiry_requires_current_approval_without_starting_live_review(self) -> None:
         argv = ["--source", "quota_alert", "--text-id", "quota.claude_expiry", "--value", "account=claude2",
-                "--value", "empty_at=Sun 11-22 07:00 EST"]
+                "--value", "roles=units", "--value", "empty_at=Sun 07:00"]
         with (mock.patch.object(push_texts, "approval_date", return_value="") as approval,
               mock.patch.object(review, "review", side_effect=AssertionError("live review started")),
               mock.patch.object(review, "switched_off", return_value=False),
@@ -337,7 +366,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.recorded_note(observed, left)])
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 05:05 EST", ""))
+        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 (units) runs out Sun 05:05", ""))
 
     def test_each_host_override_needs_a_whole_number_limit(self) -> None:
         config = conf.path("showrunners")
