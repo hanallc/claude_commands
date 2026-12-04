@@ -160,12 +160,24 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     entries = config.settings
     if not isinstance(entries, dict):
         return settings
-    local_keys = [(match[1], key) for key in entries
-                  if (match := re.fullmatch(r"lanes\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
+    # Partial registries can use the committed targets. Lane values must still be live.
+    registry = config if "targets" in entries else replace(config, file=LANE_SETTINGS_DOCUMENT, repository_allowed=True)
+    try:
+        registered = target_config.read_targets(configuration=registry, purpose=target_config.RegistryRead.PLACEMENT)
+    except conf.Unusable:
+        registered = ()
+    local = [target.name for target in registered if isinstance(target, target_config.LocalTarget)]
+    local_keys: list[tuple[str, str]] = []
+    if len(local) == 1:
+        home, = local
+        prefix = f"lanes.{home}."
+        local_keys.extend((name, key) for key in entries if key.startswith(prefix)
+                          and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name := key.removeprefix(prefix)))
+        local_keys.append((HANA_GPU_TESTS, target_config.lane_key(home, "hana", gpu_tests=True)))
     cells = {
-        "natedev": [*local_keys, (HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests")],
-        "aws": [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
-                (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")],
+        "natedev": local_keys,
+        "aws": [(CLOUD_GATE_REPOSITORY, target_config.lane_key("claude-aws", CLOUD_GATE_REPOSITORY)),
+                (HANA_GPU_TESTS, target_config.lane_key("hana-gpu", "hana", gpu_tests=True))],
     }
     for machine, rows in cells.items():
         for name, key in rows:

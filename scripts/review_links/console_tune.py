@@ -99,12 +99,6 @@ class LanePage(StrEnum):
     MACHINES = MACHINES_PAGE
 
 
-MACHINES_UNLIMITED_LANES = frozenset({
-    "lanes.claude-aws.claude_commands", "lanes.hana-gpu.hana", "lanes.hana-gpu.hana.gpu_tests",
-    "lanes.natedev.claude_commands", "lanes.natedev.hana", "lanes.natedev.hana.gpu_tests", "lanes.natedev.cargo-liner",
-})
-
-
 SETTINGS: dict[tuple[str, str], TunableSetting] = {
     (SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY): TunableSetting("accounts", "Settings", Decimal(1), Decimal(90), Decimal(1)),
 }
@@ -137,9 +131,19 @@ def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutco
     return TuneOutcome(result, live)
 
 
-def _lane_value(page: LanePage, key: str, value: str) -> str:
+def lane_permits_unlimited(registry: conf.ConfigRead, key: str) -> bool:
+    """Check whether the lane annotation permits unlimited."""
+    entries = registry.settings
+    if not isinstance(entries, dict) or key not in entries or not re.fullmatch(r"lanes\.[^.]+\.[^.]+(?:\.gpu_tests)?", key):
+        return False
+    form, _, choices = entries[key].limit.partition(":")
+    return form in ("# text", "# one of") and any(
+        choice.removeprefix("or ").strip() == "unlimited" for choice in map(str.strip, choices.split(",")))
+
+
+def _lane_value(registry: conf.ConfigRead, page: LanePage, key: str, value: str) -> str:
     if page is LanePage.MACHINES:
-        if key in MACHINES_UNLIMITED_LANES and value == "unlimited":
+        if value == "unlimited" and lane_permits_unlimited(registry, key):
             return value
         return str(int(limits_view.editable_lane_count(value)))
     return limits_view.editable_lane_count(value)
@@ -151,9 +155,9 @@ def editable_lanes(registry: conf.ConfigRead, page: LanePage) -> dict[str, str]:
              for setting in rows.values()}
     entries = registry.settings
     if page is LanePage.MACHINES and isinstance(entries, dict):
-        for key in MACHINES_UNLIMITED_LANES:
-            if key in entries and conf.host_override(entries, key) is None:
-                reading = registry.origin(key, lambda value: _lane_value(page, key, value))
+        for key in entries:
+            if lane_permits_unlimited(registry, key) and conf.host_override(entries, key) is None:
+                reading = registry.origin(key, lambda value: _lane_value(registry, page, key, value))
                 if isinstance(reading, conf.UsableLiveValue):
                     lanes[key] = reading.value
     return lanes
@@ -163,17 +167,18 @@ def save_lane(page: LanePage, key: str, value: str, shown_value: str) -> TuneOut
     """Validate the form and report the result of the journal Save."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
     read_at = time.time()
-    current_value = editable_lanes(conf.read(document), page).get(key)
+    registry = conf.read(document)
+    current_value = editable_lanes(registry, page).get(key)
     if current_value is None:
         reason = "The live limit is unavailable or this page cannot change it."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
     live = conf.UsableLiveValue(current_value)
     try:
-        shown_value = _lane_value(page, key, shown_value)
+        shown_value = _lane_value(registry, page, key, shown_value)
     except ValueError:
         return TuneOutcome(Refused(f"Send the limit shown on the {page.title()} page."), live, read_at)
     try:
-        number = _lane_value(page, key, value)
+        number = _lane_value(registry, page, key, value)
         _ = live_settings.editable_setting(document, key, number)
         local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
     except (OSError, ValueError) as error:
@@ -183,7 +188,8 @@ def save_lane(page: LanePage, key: str, value: str, shown_value: str) -> TuneOut
     if isinstance(result, BuildLimitChanged):
         return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
     read_at = time.time()
-    current = conf.read(document).origin(key, lambda raw: _lane_value(page, key, raw))
+    current_registry = conf.read(document)
+    current = current_registry.origin(key, lambda raw: _lane_value(current_registry, page, key, raw))
     if isinstance(current, conf.RecoveredValue):
         current = conf.UnavailableValue(current.reason)
     return TuneOutcome(result, current, read_at)
@@ -241,7 +247,11 @@ def publish_build_limit(key: str, value: str, shown_value: str,
         observed = done.stdout.split()
         if len(observed) == 2:
             try:
-                value = observed[0] if observed[0] == "unlimited" else _lane_value(page, key, observed[0])
+                value = observed[0]
+                if value != "unlimited":
+                    value = limits_view.editable_lane_count(value)
+                    if page is LanePage.MACHINES:
+                        value = str(int(value))
                 read_at = float(observed[1])
             except ValueError:
                 return SaveFailed("The journal did not report the current limit and read time.")
@@ -326,10 +336,11 @@ def build_limit_main(argv: list[str]) -> int:
     _ = parser.add_argument("local_time")
     try:
         args = parser.parse_args(argv, namespace=BuildLimitArguments())
-        if args.key not in editable_lanes(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), args.lane_page):
+        registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
+        if args.key not in editable_lanes(registry, args.lane_page):
             raise conf.Unusable("The live limit is unavailable or this page cannot change it.")
-        value = _lane_value(args.lane_page, args.key, args.value)
-        shown_value = _lane_value(args.lane_page, args.key, args.shown_value)
+        value = _lane_value(registry, args.lane_page, args.key, args.value)
+        shown_value = _lane_value(registry, args.lane_page, args.key, args.shown_value)
         if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
             raise conf.Unusable("The local time must fit on one line.")
         if platform.system() == "Darwin":

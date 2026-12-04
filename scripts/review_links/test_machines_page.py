@@ -7,6 +7,7 @@ from http.server import HTTPServer
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -39,13 +40,18 @@ class MachinesPageTests(unittest.TestCase):
                              + 'kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n'
                              + 'kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n'
                              + 'enabled.mac-linux=on\n# one of: on, off\nenabled.natedev=on\n'
-                             + 'lanes.claude-aws.claude_commands=8\nlanes.hana-gpu.hana=4\n'
-                             + 'lanes.hana-gpu.hana.gpu_tests=2\nlanes.natedev.hana=unlimited\n'
-                             + 'lanes.natedev.hana.gpu_tests=0\nlanes.mac.hana=1\n'
+                             + '# text: 0, a positive integer, or unlimited\nlanes.claude-aws.claude_commands=8\n'
+                             + '# text: 0, a positive integer, or unlimited\nlanes.hana-gpu.hana=4\n'
+                             + '# text: 0, a positive integer, or unlimited\nlanes.hana-gpu.hana.gpu_tests=2\n'
+                             + '# text: 0, a positive integer, or unlimited\nlanes.natedev.hana=unlimited\n'
+                             + '# text: 0, a positive integer, or unlimited\nlanes.natedev.hana.gpu_tests=0\n'
+                             + 'lanes.mac.hana=1\n'
                              + 'lanes.natedev.hana-extra=unlimited\n'
                              + '# range: 0.01..10\ncap.claude-aws.claude_commands=0.8\n'
                              + '# range: 0.01..10\ncap.hana-gpu.hana=0.32\n'
                              + '# range: 0.15..2\ncap.hana-gpu.hana.gpu_tests=0.25\n',
+            'machines': 'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
+                        + 'mac.platform=darwin\nmac.hosts=fixture-mac\n',
             'mac_test': 'offload=on\nlinux_only.hana=off\n',
             'mac_linux': 'offload=on\n',
             'hana_aws': 'enabled=on\n',
@@ -164,14 +170,14 @@ global.requestSettingSave = fields => {
 ''' + machines_page.SCRIPT + r'''
 (async () => {
  const amount = {id:'price',value:'0.90',matches:() => true};
- const button = {dataset:{switch:'hana-gpu'},ariaChecked:'false'};
+ const button = {dataset:{switch:'aws.hana-gpu'},ariaChecked:'false'};
  listeners.get('change')({target:amount});
  listeners.get('click')({target:{closest: selector => selector === 'button' ? button : null}});
  await new Promise(setImmediate);
  assert.deepEqual(calls,[{page:'machines',key:'cap.price',value:'0.90'}]);
  release({response:{ok:false},result:{reason:'Cap refused'}});
  await new Promise(setImmediate);
- assert.deepEqual(calls[1],{page:'machines',key:'switch.hana-gpu',value:'on'});
+ assert.deepEqual(calls[1],{page:'machines',key:'switch.aws.hana-gpu',value:'on'});
  assert.equal(button.ariaChecked,'true');
  assert.equal(amount.value,'0.90');
  assert.equal(status.textContent,'Cap refused');
@@ -440,8 +446,8 @@ global.requestSettingSave = fields => {
         self.assertEqual(result, 400, body)
         self.assertEqual(conf.read('build_targets').text('lanes.natedev.hana-extra'), 'unlimited')
         for action, key, value, shown in (
-            ('switch.natedev', 'enabled.natedev', 'off', ''),
-            ('switch.natedev', 'enabled.natedev', 'on', ''),
+            ('switch.local.natedev', 'enabled.natedev', 'off', ''),
+            ('switch.local.natedev', 'enabled.natedev', 'on', ''),
             ('cap.hana-gpu.hana', 'cap.hana-gpu.hana', '0.43', ''),
             ('cap.hana-gpu.hana.gpu_tests', 'cap.hana-gpu.hana.gpu_tests', '0.75', ''),
             ('lanes.hana-gpu.hana', 'lanes.hana-gpu.hana', '0', '4'),
@@ -449,13 +455,13 @@ global.requestSettingSave = fields => {
             ('lanes.hana-gpu.hana', 'lanes.hana-gpu.hana', 'unlimited', '00'),
             ('lanes.natedev.hana', 'lanes.natedev.hana', '0', 'unlimited'),
             ('lanes.natedev.hana.gpu_tests', 'lanes.natedev.hana.gpu_tests', '3', '0'),
-            ('switch.hana-gpu', 'enabled.hana-gpu', 'on', ''),
+            ('switch.aws.hana-gpu', 'enabled.hana-gpu', 'on', ''),
             ('cap.claude-aws.claude_commands', 'cap.claude-aws.claude_commands', '0.93', ''),
             ('lanes.claude-aws.claude_commands', 'lanes.claude-aws.claude_commands', '9', '8'),
-            ('switch.merge', 'enabled.claude-aws', 'on', ''),
-            ('switch.hana-cpu', 'enabled.hana-aws', 'on', ''),
-            ('switch.mac', 'enabled.mac', 'on', ''),
-            ('switch.mac-linux', 'enabled.mac-linux', 'off', ''),
+            ('switch.aws.merge', 'enabled.claude-aws', 'on', ''),
+            ('switch.aws.hana-cpu', 'enabled.hana-aws', 'on', ''),
+            ('switch.local.mac', 'enabled.mac', 'on', ''),
+            ('switch.local.mac-linux', 'enabled.mac-linux', 'off', ''),
         ):
             with self.subTest(key=key, value=value):
                 result, body = post(action, value, **({'shown_value': shown} if shown else {}))
@@ -542,8 +548,8 @@ global.requestSettingSave = fields => {
         folder = self.fixture()
         with mock.patch.object(console_tune, 'publish_setting', return_value=console_tune.Saved()) as publish:
             for key, value, expected in (
-                ('switch.hana-gpu', 'on', ('cloud_gate', 'hana_gpu_route_enabled', 'on')),
-                ('switch.mac-linux', 'off', ('build_targets', 'enabled.mac-linux', 'off')),
+                ('switch.aws.hana-gpu', 'on', ('cloud_gate', 'hana_gpu_route_enabled', 'on')),
+                ('switch.local.mac-linux', 'off', ('build_targets', 'enabled.mac-linux', 'off')),
                 ('cap.claude-aws.claude_commands', '0.93', ('build_targets', 'cap.claude-aws.claude_commands', '0.93')),
                 ('cap.hana-gpu.hana', '0.32', ('build_targets', 'cap.hana-gpu.hana', '0.32')),
                 ('cap.hana-gpu.hana.gpu_tests', '0.75', ('build_targets', 'cap.hana-gpu.hana.gpu_tests', '0.75')),
@@ -558,6 +564,59 @@ global.requestSettingSave = fields => {
                 with self.subTest(value=value):
                     refused = machines_page.save('cap.hana-gpu.hana.gpu_tests', value, folder)
                     self.assertIsInstance(refused, console_tune.Refused)
+            publish.assert_not_called()
+
+    def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
+        folder = self.fixture()
+        names = {'natedev': 'linux-worker', 'mac': 'native-worker', 'mac-linux': 'guest-worker'}
+        for config_file in ('build_targets.conf', 'machines.conf'):
+            path = folder / config_file
+            _ = path.write_text(re.sub(r'\b(?:natedev|mac-linux|mac)\b', lambda match: names[match[0]], path.read_text()))
+        with (folder / 'build_targets.conf').open('a', encoding='utf-8') as target_file:
+            _ = target_file.write(
+                '# text: 0, a positive integer, or unlimited\nlanes.linux-worker.new-work=unlimited\n'
+                + '# text: 0, a positive integer, or unlimited\nlanes.linux-worker.with-override=2\n'
+                + '# text: 0, a positive integer, or unlimited\nlanes.linux-worker.with-override.native-worker=3\n')
+        registry = conf.read('build_targets')
+        self.assertEqual(console_tune.editable_lanes(registry, console_tune.LanePage.BUILDS)
+                         ['lanes.linux-worker.hana.gpu_tests'], '0')
+        body = machines_page.render(folder).decode()
+        self.assertIn('data-lane="lanes.linux-worker.hana" data-shown="unlimited"', body)
+        self.assertIn('data-lane="lanes.linux-worker.new-work" data-shown="unlimited"', body)
+        self.assertIn('aria-label="hana lanes on linux-worker" title="Enter a count or unlimited"', body)
+        self.assertNotIn('data-lane="lanes.linux-worker.hana-extra"', body)
+        self.assertNotIn('data-lane="lanes.linux-worker.with-override', body)
+        with mock.patch.object(console_tune, 'publish_setting', return_value=console_tune.Saved()) as publish:
+            for role, label, target, stem, key in (
+                ('home', 'linux-worker', 'linux-worker', 'build_targets', 'enabled.linux-worker'),
+                ('native', 'Native-worker', 'native-worker', 'mac_test', 'offload'),
+                ('guest', 'guest-worker', 'guest-worker', 'build_targets', 'enabled.guest-worker'),
+            ):
+                with self.subTest(role=role):
+                    self.assertIn(f'data-local-role="{role}"', body)
+                    self.assertIn(f'aria-label="{label}" data-switch="local.{target}"', body)
+                    result = machines_page.save(f'switch.local.{target}', 'off', folder)
+                    self.assertIsInstance(result, console_tune.Saved)
+                    self.assertEqual(publish.call_args.args, (stem, key, 'off'))
+
+    def test_local_and_aws_switches_save_separately_when_names_match(self) -> None:
+        folder = self.fixture()
+        path = folder / 'build_targets.conf'
+        _ = path.write_text(path.read_text().replace('natedev', 'merge') + 'enabled.claude-aws=on\n')
+        body = machines_page.render(folder).decode()
+        buttons = re.findall(r'aria-label="(merge|Merge test runs)" data-switch="([^"]+)"', body)
+        self.assertCountEqual(buttons, [('merge', 'local.merge'), ('Merge test runs', 'aws.merge')])
+        switch_ids = dict(buttons)
+        with mock.patch.object(console_tune, 'publish_setting', return_value=console_tune.Saved()) as publish:
+            for label, key in (('merge', 'enabled.merge'), ('Merge test runs', 'enabled.claude-aws')):
+                with self.subTest(label=label):
+                    publish.reset_mock()
+                    result = machines_page.save(f'switch.{switch_ids[label]}', 'off', folder)
+                    self.assertIsInstance(result, console_tune.Saved)
+                    self.assertEqual([call.args for call in publish.call_args_list], [('build_targets', key, 'off')])
+            publish.reset_mock()
+            refused = machines_page.save('switch.merge', 'off', folder)
+            self.assertIsInstance(refused, console_tune.Refused)
             publish.assert_not_called()
 
     def test_add_remove_and_switch_keep_the_chosen_list(self) -> None:

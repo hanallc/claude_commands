@@ -15,8 +15,9 @@ from typing import cast
 from uuid import uuid4
 
 from scripts.aws_target import instance_catalog, ledger, machines as aws_machines
+from scripts.build_queue import limits_view
 from scripts.build_targets import target_config
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.mac_test import claim_state
@@ -86,6 +87,15 @@ def write_machine_list(key: ListName, rows: tuple[ListedType, ...], user_words: 
     return aws_machines.write_list(list_name, entries, publish=publish, user_words=user_words)
 
 
+class SwitchGroup(StrEnum):
+    LOCAL = 'local'
+    AWS = 'aws'
+
+
+def switch_id(group: SwitchGroup, name: str) -> str:
+    return f'{group}.{name}'
+
+
 @dataclass(frozen=True)
 class SwitchSetting:
     stem: str
@@ -113,9 +123,6 @@ SWITCHES = {
     'merge': SwitchSetting('cloud_gate', 'enabled', 'Merge test runs', 'claude-aws'),
     'hana-cpu': SwitchSetting('hana_aws', 'enabled', 'Hana runs with no GPU', 'hana-aws'),
     'hana-gpu': SwitchSetting('cloud_gate', 'hana_gpu_route_enabled', 'Hana GPU tests', 'hana-gpu'),
-    'natedev': SwitchSetting(REGISTRY, 'enabled.natedev', 'natedev', 'natedev'),
-    'mac': SwitchSetting('mac_test', 'offload', 'Mac', 'mac'),
-    'mac-linux': SwitchSetting(REGISTRY, 'enabled.mac-linux', 'mac-linux', 'mac-linux'),
 }
 USAGES = (
     Usage('Merge test runs', instance_catalog.Kind.CPU, ('claude-aws.claude_commands',),
@@ -125,6 +132,27 @@ USAGES = (
           HANA_LANES + GPU_TESTS, 'hana-gpu'),
 )
 CAPS = {usage.cap: usage.label for usage in USAGES}
+
+
+class LocalRole(StrEnum):
+    HOME = 'home'
+    NATIVE = 'native'
+    GUEST = 'guest'
+
+
+def local_switches(registry: conf.ConfigRead) -> dict[LocalRole, SwitchSetting]:
+    """Find the local columns and the settings for their switches."""
+    native_aliases = {row.alias for row in machines.workstations() if row.platform == 'darwin'}
+    switches: dict[LocalRole, SwitchSetting] = {}
+    for target in target_config.read_targets(configuration=registry, purpose=target_config.RegistryRead.PLACEMENT):
+        name = target.name
+        if isinstance(target, target_config.LocalTarget):
+            switches[LocalRole.HOME] = SwitchSetting(REGISTRY, f'enabled.{name}', name, name)
+        elif target.platform == 'macos' and (name in native_aliases or target.settings.stem == 'mac_test'):
+            switches[LocalRole.NATIVE] = SwitchSetting(target.settings.stem, 'offload', name.capitalize(), name)
+        elif target.platform == 'linux' and target.settings.stem == 'mac_linux':
+            switches[LocalRole.GUEST] = SwitchSetting(REGISTRY, f'enabled.{name}', name, name)
+    return switches
 
 
 def local_lanes(registry: conf.ConfigRead, target: str) -> dict[str, target_config.LaneLimit]:
@@ -310,10 +338,14 @@ def publish(stem: str, key: str, value: str, words: str) -> SaveResult:
 def switch_save(key: str, value: str) -> SaveResult:
     if value not in ('on', 'off'):
         return console_tune.Refused('Use on or off.')
-    setting = SWITCHES.get(key)
+    setting = next((switch for name, switch in SWITCHES.items() if switch_id(SwitchGroup.AWS, name) == key), None)
+    registry = conf.read(REGISTRY)
+    if setting is None:
+        setting = next((switch for switch in local_switches(registry).values()
+                        if switch_id(SwitchGroup.LOCAL, switch.target) == key), None)
     if setting is None:
         return console_tune.Refused('This setting has no switch.')
-    stem, setting_key = setting.location(conf.read(REGISTRY))
+    stem, setting_key = setting.location(registry)
     return publish(stem, setting_key, value, f'Switch {setting.label} {value}')
 
 
@@ -425,7 +457,7 @@ def icon(paths: str) -> str:
             f'stroke-width="1.7" stroke-linejoin="round">{paths}</svg>')
 
 
-def lane_box(limit: target_config.LaneLimit, *, key: str = '', label: str = '') -> str:
+def lane_box(limit: target_config.LaneLimit, registry: conf.ConfigRead, *, key: str = '', label: str = '') -> str:
     count = target_config.lane_count(limit)
     shown = 'unlimited' if count is None else str(count)
     value = '∞' if count is None else shown
@@ -434,20 +466,19 @@ def lane_box(limit: target_config.LaneLimit, *, key: str = '', label: str = '') 
     down = ' disabled' if count == 0 else ''
     up = ' disabled' if count is None else ''
     label = escape(label)
-    hint = 'Enter a count or unlimited' if key in console_tune.MACHINES_UNLIMITED_LANES else 'Enter a count'
+    hint = 'Enter a count or unlimited' if console_tune.lane_permits_unlimited(registry, key) else 'Enter a count'
     return (f'<span class="lane" data-lane="{escape(key)}" data-shown="{shown}">'
             f'<button type="button" data-step="-1" aria-label="Decrease {label}"{down}>−</button>'
             f'<input aria-label="{label}" title="{hint}" value="{value}">'
             f'<button type="button" data-step="1" aria-label="Increase {label}"{up}>+</button></span>')
 
 
-def switch_control(identity: str, registry: conf.ConfigRead) -> str:
-    switch = SWITCHES[identity]
+def switch_control(group: SwitchGroup, name: str, switch: SwitchSetting, registry: conf.ConfigRead) -> str:
     stem, key = switch.location(registry)
     enabled = (target_config.target_enabled(registry, switch.target) if stem == REGISTRY
                else conf.read(stem).value(key, conf.on_off, default=False))
     return setting_controls.switch(switch.label, on=enabled,
-        binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, identity))
+        binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, switch_id(group, name)))
 
 
 def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
@@ -463,7 +494,7 @@ def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
         if bounds and bounds[1].strip():
             amount = amount.replace('<input ', f'<input max="{conf.decimal(bounds[1].strip()):f}" ', 1)
         amount = amount.replace('<input ', f'<input aria-label="{escape(usage.label)} cap per hour in USD" ', 1)
-        toggle = switch_control(usage.switch, registry)
+        toggle = switch_control(SwitchGroup.AWS, usage.switch, SWITCHES[usage.switch], registry)
         lanes: list[str] = []
         for lane in usage.lanes:
             target, _, repository = lane.partition('.')
@@ -472,7 +503,7 @@ def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
             key = target_config.lane_key(target, repository, gpu_tests=gpu_tests)
             limit = target_config.lane_limit(registry, target, repository, gpu_tests=gpu_tests)
             label = 'Hana GPU test lanes' if gpu_tests else 'Shared Hana lanes' if lane == HANA_LANES else 'Merge test lanes'
-            box = lane_box(limit, key=key if key in editable else '', label=label)
+            box = lane_box(limit, registry, key=key if key in editable else '', label=label)
             lanes.append(f'<span class="gpu-lane"><small>GPU</small>{box}</span>' if gpu_tests else box)
         rows.append(f'<tr><th scope="row">{usage.label}</th><td>{kind_icon(usage.kind)}</td>'
                     + f'<td>{"".join(lanes)}</td><td>{amount}</td><td>{toggle}</td></tr>')
@@ -490,17 +521,21 @@ def machine_symbols() -> str:
     return markup[start:end]
 
 
-def local_icon(name: str) -> str:
-    symbol = 'linux' if name == 'natedev' else 'apple'
+def local_icon(role: LocalRole) -> str:
+    symbol = 'linux' if role is LocalRole.HOME else 'apple'
     main = f'<svg aria-hidden="true"><use href="#machine-{symbol}"></use></svg>'
-    badge = '<svg class="local-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>' if name == 'mac-linux' else ''
+    badge = ('<svg class="local-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
+             if role is LocalRole.GUEST else '')
     return f'<span class="local-icon">{main}{badge}</span>'
 
 
 def local_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
-    names = ('natedev', 'mac', 'mac-linux')
-    headings = ('Repository', *(f'<span class="local-name" data-local="{name}">{local_icon(name)}{SWITCHES[name].label}</span>'
-                                + switch_control(name, registry) for name in names))
+    switches = local_switches(registry)
+    columns = tuple((role, switches[role]) for role in LocalRole if role in switches)
+    headings = (limits_view.PAGE_WORDS['repository'],
+                *(f'<span class="local-name" data-local-role="{role}">{local_icon(role)}{escape(switch.label)}</span>'
+                  + switch_control(SwitchGroup.LOCAL, switch.target, switch, registry) for role, switch in columns))
+    names = tuple(switch.target for _, switch in columns)
     limits = {name: local_lanes(registry, name) for name in names}
     repositories = dict.fromkeys(repository for lanes in limits.values() for repository in lanes)
     rows: list[str] = []
@@ -512,7 +547,7 @@ def local_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
         for name in names:
             configured_lanes = limits[name]
             key = target_config.lane_key(name, base_repository, gpu_tests=gpu_tests)
-            cells.append(lane_box(configured_lanes.get(repository, target_config.ClosedLane()),
+            cells.append(lane_box(configured_lanes.get(repository, target_config.ClosedLane()), registry,
                                   key=key if key in editable else '', label=f'{label} lanes on {name}'))
         rows.append(f'<tr><th scope="row">{escape(label)}</th>' + ''.join(f'<td>{cell}</td>' for cell in cells) + '</tr>')
     return card('Local lanes', table(headings, ''.join(rows), table_class='local')
@@ -640,8 +675,8 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .local-icon { position:relative; display:inline-flex; width:23px; height:22px; align-items:center; }
 .local-icon svg { width:20px; height:20px; }
 .local-icon svg.local-badge { position:absolute; right:0; bottom:0; width:12px; height:12px; }
-.local-name[data-local=natedev] { color:#b79ae9; }
-.local-name[data-local=mac], .local-name[data-local=mac-linux] { color:#b2cb72; }
+.local-name[data-local-role=home] { color:#b79ae9; }
+.local-name:is([data-local-role=native],[data-local-role=guest]) { color:#b2cb72; }
 .machines .prices :is(td,th) { height:34px; }
 .prices th:nth-child(1) { width:21%; } .prices th:nth-child(2) { width:11%; }
 .prices th:nth-child(3) { width:9%; } .prices th:nth-child(4) { width:19%; }
