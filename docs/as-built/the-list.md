@@ -34,9 +34,25 @@ The List then sends its owner one message with the done items (List 1114). A fai
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
 `the_list.save_start_delay` sets the delay.
-A running clock moves its start by the change.
-The start cannot move before now.
+A running clock moves its start by the change. The start cannot move before now.
 Removing the last After link sets the delay to 0.
+
+The Studio Sequence uses the connected group of After and Related links (List 2257).
+An After link is a `blocked_by` entry with the condition Delivered.
+A Related link is a `related_to` entry.
+Each After link places the waiting item in a later step.
+An item with only Related links joins the step of its nearest item with an After link.
+A group with only Related links has one step.
+`the_list.save_sequence_add` saves links on the added item.
+Add after sets an After link to each item in the selected step.
+Add in parallel checks that the new item and all items in the selected step will share that step.
+It saves a Related link to a readable item in that step.
+`the_list.save_sequence_unlink` removes the links to and from the removed item.
+If removal splits a group, a readable item gets Related links to keep its other members in the group.
+The writes check the links shown by the page.
+Each changed record keeps its request receipt for a retry.
+If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
+The error names each record the List could not restore.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.

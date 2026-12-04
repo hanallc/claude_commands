@@ -73,7 +73,6 @@ class FixtureCardFields(TypedDict):
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
-    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
 
@@ -98,8 +97,7 @@ def rows_with_fixture_cards[**P](
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
-                                                   list_page.ItemSequence.of(item, links)),
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
             change_keys=fields.get("change_keys", frozenset()), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
@@ -1364,7 +1362,9 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
                     content = markup.replace("</body>", probe + "</body>").encode()
                     self.html_response(200, self.studio_picture_deletes(content))
                     return None
