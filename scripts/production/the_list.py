@@ -6264,7 +6264,7 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"{heading}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message)
+                                  "--to", f"staff:{recipient}", "--text", message, urgent=False)
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -10872,7 +10872,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     """An urgent notice passes the recipient's review hold at once."""
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *delivery, *(("--urgent",) if urgent else ()))
+                                     "--from", "morty", "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)

@@ -3122,6 +3122,68 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual([message.text for message in self.relayed[count:]], [body])
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_director_group_recovers_a_fallback_after_its_receipt_write_fails(self) -> None:
+        _ = self.director_batch()
+        first = "Keep this other report."
+        fallback = "Deliver this report after the hold read fails."
+        self.assertEqual(self.send_director(first).outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sync = atomic_file.sync_folder
+        save = send.write_key_states
+        received: list[str] = []
+        transcript = self.root / "recipient-transcript.jsonl"
+        _ = transcript.write_text("", encoding="utf-8")
+
+        def transcript_locations(session: str) -> list[Path]:
+            return [transcript] if session == "recipient" else []
+
+        def fail_hold_sync(folder: Path) -> None:
+            if folder == key.state_path.parent and fallback in key.state_path.read_text():
+                raise OSError("fixture hold sync failure")
+            sync(folder)
+
+        def accept(message: send.Message, timeout: float) -> send.Result:
+            claim = message.direct_relay_claim
+            if message.text == fallback and isinstance(claim, send.DirectRelayClaim):
+                receipt = send.RelayTranscriptReceipt(session="recipient", text=send.relay_batch_receipt_text(claim))
+                _ = send.mark_direct_relay_write(claim, receipt)
+                text = send.agent_text(message, via_relay=True)
+                self.assertIn(receipt["text"], text.splitlines())
+                received.append(text)
+            return self.relay(message, timeout)
+
+        def fail_receipt_write(states: send.KeyStates) -> None:
+            if any(name.startswith("director-fallback:") and state.get("once_accepted")
+                   for name, state in states.items()):
+                raise OSError("fixture receipt write failure")
+            save(states)
+
+        with (mock.patch.object(atomic_file, "sync_folder", side_effect=fail_hold_sync),
+              mock.patch.object(review_hold, "producer_message_is_saved", side_effect=OSError("fixture hold read failure")),
+              mock.patch.object(send, "relay", side_effect=accept),
+              mock.patch.object(send, "write_key_states", side_effect=fail_receipt_write)):
+            with self.assertRaisesRegex(OSError, "fixture receipt write failure"):
+                _ = self.send_director(fallback)
+        self.assertEqual([message.text for message in self.relayed], [fallback])
+
+        with mock.patch.object(sessions, "transcript_locations", side_effect=transcript_locations):
+            stalled = send.release_director_batch("recipient", force=True)
+            self.assertEqual(stalled.outcome, "pending", stalled.detail)
+            self.assertTrue(review_hold.has_producer_batch(key))
+            self.assertEqual([message.text for message in self.relayed], [fallback])
+
+            text, = received
+            _ = transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+                                      + "\n", encoding="utf-8")
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        delivered, group = self.relayed
+        self.assertEqual(delivered.text, fallback)
+        self.assertIn(first, group.text)
+        self.assertNotIn(fallback, group.text)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertFalse(review_hold.has_producer_batch(key))
+
     def test_showrunner_group_waits_until_typing_ends(self) -> None:
         at = self.director_batch(showrunner=True)
         self.assertEqual(self.send_director("Wait for the showrunner.").outcome, "kept")

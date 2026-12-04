@@ -11,7 +11,7 @@ from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import conf
-from scripts.message import send_result
+from scripts.message import send_result, session_send
 
 
 RECIPIENT_KEY = "simplify_report_recipient"
@@ -66,7 +66,7 @@ def read_text(path: Path) -> str:
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
-    result = run([sys.executable, str(SEND_SCRIPT), f"--to={recipient}", f"--from={sender}"],
+    result = run(session_send.send_argv(f"--to={recipient}", f"--from={sender}", urgent=False, send_script=SEND_SCRIPT),
                  input=message, encoding="utf-8", stdout=PIPE, stderr=DEVNULL, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):

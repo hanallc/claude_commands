@@ -32,6 +32,7 @@ from typing import TypedDict, cast
 
 from scripts.alerts import switch
 from scripts.lib import conf
+from scripts.message import session_send
 
 GENESIS = "0" * 64
 MONTH = re.compile(r"\d{4}-\d{2}")
@@ -265,9 +266,9 @@ def alert(breaks: Sequence[Break]) -> None:
     where = f"{first.file} line {first.line}" if first.file else f"line {first.line}"
     text = (f"prompt record: the daily chain check found {len(breaks)} breaks. First: {where}, {first.reason}. "
             "A break means a record line changed or went away. Read: scripts/lib/prompt_ledger.py check.")
-    send = Path(__file__).resolve().parent.parent / "message" / "send.py"
-    _ = subprocess.run([sys.executable, str(send), "--to", conf.read("prompt_ledger").text("alert_to"),
-                        "--from", "prompt-ledger", "--text", text], stdin=subprocess.DEVNULL, check=False, timeout=60)
+    command = session_send.send_argv("--to", conf.read("prompt_ledger").text("alert_to"),
+                                     "--from", "prompt-ledger", "--text", text, urgent=False)
+    _ = subprocess.run(command, stdin=subprocess.DEVNULL, check=False, timeout=60)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

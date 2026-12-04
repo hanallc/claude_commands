@@ -781,7 +781,7 @@ print("placement image", flush=True)
                     worktree=staff.PresentWorktree(roster.remote.local_machine(), root))
                 _ = fixture_worker("reader", parent.id)
                 command = session_send_argv(client.BUILDS_SESSION, sender="build-admission",
-                    lint_settings=conf.read("lint"))
+                    lint_settings=conf.read("lint"), urgent=False)
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
                 _ = child_environment.pop("HERDR_BIN", None)

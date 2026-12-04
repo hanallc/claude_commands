@@ -970,6 +970,10 @@ class DirectorBatchQueueUnreadable(OSError):
     """A queue that can hold the group receipt is unreadable."""
 
 
+class DirectorFallbackUnconfirmed(Exception):
+    """The group contains a fallback copy with no confirmed outcome."""
+
+
 class UncertainRelayDelivery(Result):
     """Keep the relay claim and report an unconfirmed review delivery."""
 
@@ -2015,6 +2019,7 @@ ONCE_ACCEPTED = "the earlier copy has durable acceptance"
 DURABLE_ACCEPTANCE = "durable acceptance. "
 BEFORE_ACCEPTANCE = "delivery did not start. "
 ONCE_REMOTE_UNCONFIRMED = "the earlier remote delivery is unconfirmed"
+DIRECTOR_FALLBACK_PREFIX = "director-fallback:"
 
 
 def is_once_accepted_skip(detail: str) -> bool:
@@ -2365,18 +2370,21 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             return ClaimGranted()
         return RepeatPending(POSTMASTER_UNCONFIRMED)
     if reservation["stage"] == "relaying" or reservation["stage"] == "relay-unconfirmed":
-        if not _owner_released(reservation):
+        owner_released = _owner_released(reservation)
+        if (reservation["stage"] == "relay-unconfirmed" and "transcript_receipt" in reservation
+                and (owner_released or key.startswith(DIRECTOR_FALLBACK_PREFIX))
+                and relay_transcript_received(reservation["transcript_receipt"])):
+            _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
+            state["last"][recipient] = pending["started"]
+            state["once_accepted"] = True
+            return RepeatAccepted("the transcript contains the relay receipt")
+        if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
                     else RepeatPending(POSTMASTER_UNCONFIRMED))
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
-            if "transcript_receipt" in reservation and relay_transcript_received(reservation["transcript_receipt"]):
-                _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
-                state["last"][recipient] = pending["started"]
-                state["once_accepted"] = True
-                return RepeatAccepted("the transcript contains the relay receipt")
             return BatchSubmissionUnconfirmed(POSTMASTER_UNCONFIRMED)
         if reservation["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared":
             release_postmaster_claim(state, recipient, pending)
@@ -2442,7 +2450,7 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
     """Persist the claim before postmaster publication or direct relay."""
     if message.key is None:
         return ClaimGranted()
-    with key_states() as states:
+    with key_states(require_readable=message.key.startswith(DIRECTOR_FALLBACK_PREFIX)) as states:
         state = states.get(message.key, {"last": {}})
         result = postmaster_claim(states, message.key, message.to, review_delivery=message.review_delivery)
         if isinstance(result, ClaimGranted) and entry_id:
@@ -5056,7 +5064,8 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
 
                             destination = attempt.recipient
                             receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt = NoRelayTranscriptReceipt.UNAVAILABLE
-                            if review_batch and not isinstance(destination, RelayProcessRecipient):
+                            if ((review_batch or claim.key.startswith(DIRECTOR_FALLBACK_PREFIX))
+                                    and not isinstance(destination, RelayProcessRecipient)):
                                 receipt = RelayTranscriptReceipt(session=conversation_recipient(destination).conversation,
                                                                  text=relay_batch_receipt_text(claim))
                             request_bytes = bytearray(request_bytes[frame_end:])
@@ -6443,7 +6452,8 @@ def agent_text(message: Message, *, via_relay: bool = False) -> str:
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header,
                         separator + rest, message.stamp, review_batch=message.review_batch)
     claim = message.direct_relay_claim
-    if via_relay and message.review_batch and isinstance(claim, DirectRelayClaim):
+    if (via_relay and isinstance(claim, DirectRelayClaim)
+            and (message.review_batch or claim.key.startswith(DIRECTOR_FALLBACK_PREFIX))):
         return f"{body}\n\n{relay_batch_receipt_text(claim)}"
     return body
 
@@ -7254,14 +7264,35 @@ def remove_undeliverable_director_queue(session: str, owner: staff.StaffId | rev
 
 
 def director_fallback_receipt(message: review_hold.ReviewMessage) -> str:
-    return f"director-fallback:{message.message_id}"
+    return DIRECTOR_FALLBACK_PREFIX + message.message_id
 
 
-def undelivered_director_messages(batch: review_hold.ReservedMessageBatch) -> tuple[review_hold.ReviewMessage, ...]:
-    with locked():
-        states = read_key_states(require_readable=True)
-        return tuple(message for message in batch.messages
-                     if not states.get(director_fallback_receipt(message), {"last": {}}).get("once_accepted"))
+def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, session: str,
+                                  owner: staff.StaffId | review_hold.NoDirectorBatchOwner
+                                  ) -> tuple[review_hold.ReviewMessage, ...]:
+    remaining: list[review_hold.ReviewMessage] = []
+    with key_states(require_readable=True) as states:
+        for message in batch.messages:
+            key = director_fallback_receipt(message)
+            state = states.get(key, {"last": {}})
+            if state.get("once_accepted"):
+                continue
+            pending = pending_deliveries(state)
+            if pending and director_batch_queues(session, owner, key):
+                sync_folder(STATE / "queue")
+                state["once_accepted"] = True
+                continue
+            for recipient in pending:
+                proof = postmaster_claim(states, key, recipient, director_batch=True)
+                if isinstance(proof, RepeatAccepted):
+                    break
+                if isinstance(proof, RepeatPending):
+                    raise DirectorFallbackUnconfirmed(proof.reason)
+            else:
+                if state.get("once_delivery_interrupted"):
+                    raise DirectorFallbackUnconfirmed("the earlier fallback delivery was interrupted")
+                remaining.append(message)
+    return tuple(remaining)
 
 
 def route_director_batch(session: str, batch: review_hold.ReservedMessageBatch,
@@ -7355,7 +7386,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     prior = DirectorBatchUndeliverable("failed", reason)
                 else:
                     prior = director_batch_receipt(batch, session, owner)
-                    remaining = replace(batch, messages=undelivered_director_messages(batch))
+                    remaining = replace(batch, messages=undelivered_director_messages(batch, session, owner))
                 if isinstance(prior, RepeatPending):
                     return Result("pending", prior.reason)
                 transferred = False
@@ -7404,6 +7435,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                                                  schedule=not stopped)
                 if released.outcome != "queued":
                     released = result
+    except DirectorFallbackUnconfirmed as error:
+        return Result("pending", str(error))
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable) as error:
         return Result("retry", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
@@ -7823,7 +7856,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     director_group = (isinstance(director, staff.StaffRow) and director.kind in ("unit", "showrunner")
                       and not raw_socket and not batch_delivery and not options.director_release and not announcement)
     batch_guard: repeat_guard.Decision | None = None
-    fallback_receipt = ""
     batch_key = review_hold.BatchRecipientKey(str(director.id)) if isinstance(director, staff.StaffRow) else None
     if options.director_release and isinstance(director, staff.StaffRow):
         _ = delivery_access.enter_context(review_hold.pause_lock(director.id, timeout=0))
@@ -7891,7 +7923,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                             return result
                         if isinstance(result, DirectorBatchFallback):
                             batch_guard = result.repeat
-                            fallback_receipt = result.receipt
+                            message = replace(message, key=result.receipt, once_per_key=True)
                         else:
                             batch_guard = result
             if keyed_pause:
@@ -8236,9 +8268,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         return result
 
     result = new_message_result if new_message_result is not None else deliver()
-    if fallback_receipt and result.outcome in ("sent", "queued"):
-        with key_states(require_readable=True) as states:
-            states.setdefault(fallback_receipt, {"last": {}})["once_accepted"] = True
     if keyed_pause and key is not None and isinstance(director, staff.StaffRow) and result.outcome == "sent":
         record_once(key)
         review_hold.record_resumed_producer_batches(

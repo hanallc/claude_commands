@@ -68,7 +68,7 @@ from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_
 from scripts.lib.process_stop import run_file_lock
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
-from scripts.message import send_budget
+from scripts.message import send_budget, session_send
 from scripts.production import staff, worker_admission
 
 if TYPE_CHECKING:
@@ -3338,9 +3338,10 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     if isinstance(error, staff.StaffUnreadable) or record.get("ended") == "supervisor gone":
                         return _save_delivery(path, FAILED_RESULT_PUSH + f"director unavailable: {error}")
                     return _save_delivery(path, DEFERRED_WORKER_RESULT + f"director unavailable: {error}")
-            options = send.parse(["--to", str(member.id), "--from", "detached-runs",
-                                  "--timeout", str(send_budget.seconds()), "--text",
-                                  _worker_result_message(record, result)])
+            options = send.parse(session_send.send_arguments(
+                "--to", str(member.id), "--from", "detached-runs", "--timeout", str(send_budget.seconds()),
+                "--text", _worker_result_message(record, result), urgent=False,
+            ))
             def relay_to_director() -> str:
                 with _delivery_lock(path):
                     current = _save_delivery(path, checkpoint, if_current=saved)
@@ -3888,9 +3889,11 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
             if director is None or director.kind not in ("unit", "showrunner"):
                 raise worker_admission.RunOwnerUnavailable(lookup_error or f"{state_path}: no director staff row")
             with staff.supplied_snapshot(membership), send.relay_from_staff(staff.StaffId(record["staff_id"])):
-                options = send.parse(["--to", str(director.id), "--from", "detached-runs",
-                                              "--key", f"detached-result-alert:{record['run_id']}", "--once-per-key",
-                                              "--timeout", str(send_budget.seconds()), "--text", text])
+                options = send.parse(session_send.send_arguments(
+                    "--to", str(director.id), "--from", "detached-runs",
+                    "--key", f"detached-result-alert:{record['run_id']}", "--once-per-key",
+                    "--timeout", str(send_budget.seconds()), "--text", text, urgent=False,
+                ))
                 attempted_send = True
                 alert = send.send(options)
             if alert.outcome not in ("sent", "queued", "kept", "skipped"):

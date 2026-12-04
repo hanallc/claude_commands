@@ -360,7 +360,7 @@ def send_alert(stall: HeadStall, state: Path, now: float, run: Callable[[list[st
 def _send_command(recipient: AlertRecipient, key: str) -> list[str]:
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(recipient, sender=SENDER)
+    command = session_send_argv(recipient, sender=SENDER, urgent=False)
     command.extend(["--key", key])
     return command
 

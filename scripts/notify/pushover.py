@@ -642,7 +642,7 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
 def request_template_fix(record: ReviewedPushRecord) -> None:
     """Direct timer callers use the sender's daily repair-notice handler too."""
     try:
-        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record)),
+        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record), urgent=False),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:

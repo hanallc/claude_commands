@@ -249,7 +249,7 @@ class SenderRequest(unittest.TestCase):
             fake = Path(__file__).with_name("fake_sender.py")
             fake.write_text("print('fake sender ran')\\n")
             with mock.patch.object(session_send, "SEND_SCRIPT", fake):
-                result = subprocess.run(session_send.session_send_argv("fixture"),
+                result = subprocess.run(session_send.session_send_argv("fixture", urgent=False),
                                         capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, "fake sender ran\\n")
         elif MODE == "cleared_environment":

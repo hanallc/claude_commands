@@ -892,7 +892,7 @@ def finish_cancellations(requests: list[PromptCancellation]) -> None:
 
 
 def retire_key(path: Path, key: str) -> Delivery:
-    return Delivery(path, "retire", session_send.send_argv(*push_texts.user_retire_argv(SENDER, key)[2:], send_script=SEND))
+    return Delivery(path, "retire", push_texts.user_retire_argv(SENDER, key, send_script=SEND))
 
 
 def end_prompt(watch: WatchedUnit) -> Delivery | None:
@@ -1258,7 +1258,7 @@ def save_stretch(path: Path, stretch: Stretch) -> None:
 
 def delivery(path: Path, kind: str, socket: str, key: str, text: str) -> Delivery:
     return Delivery(path, kind, session_send.send_argv("--to", f"uds:{socket}", "--from", "stall-watch",
-                                 "--key", key, "--text", text, send_script=SEND))
+                                 "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
 def send_all(pending: list[Delivery], now: float, *, deadline: float = math.inf,

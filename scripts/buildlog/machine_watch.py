@@ -466,7 +466,7 @@ def send_session(to: str, text: str, key: str) -> bool:
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER)
+    command = session_send_argv(to, sender=SENDER, urgent=False)
     command.extend(["--key", key])
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,

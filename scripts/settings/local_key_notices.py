@@ -84,7 +84,8 @@ def deliver(root: Path, machine: str) -> None:
         identity = hashlib.sha256(json.dumps([machine, key]).encode()).hexdigest()
         command = session_send.send_argv("--to", destination, "--from", "settings", "--key", "settings-local:" + identity,
                    "--repeat-minutes", str(timedelta.max.days * 1440),
-                   "--text", f"Settings key {key} is local on {machine}.", python_interpreter=root / "scripts/lib/py")
+                   "--text", f"Settings key {key} is local on {machine}.", python_interpreter=root / "scripts/lib/py",
+                   urgent=False)
         accepted = not allowed
         try:
             if allowed:

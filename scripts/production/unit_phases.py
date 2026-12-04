@@ -1840,7 +1840,7 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         key = "unit-anomalies:" + hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
         done = subprocess.run(session_send.send_argv("--to", target, "--from", "unit_phases.py", "--text", message,
                                "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
-                               send_script=showrunners.SEND),
+                               send_script=showrunners.SEND, urgent=False),
                               capture_output=True, text=True, check=False)
         if done.returncode:
             detail = " ".join(failure_detail(done).splitlines())

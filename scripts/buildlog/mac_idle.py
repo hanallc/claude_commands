@@ -250,7 +250,7 @@ def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = RE
         address = result.stdout.strip()
         if result.returncode != 0 or not address:
             raise ValueError("builds showrunner has no address")
-        command = session_send.send_argv("--to", address, "--from", "Mac idle watch", "--text", text)
+        command = session_send.send_argv("--to", address, "--from", "Mac idle watch", "--text", text, urgent=False)
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),

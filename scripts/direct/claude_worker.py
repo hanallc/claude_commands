@@ -339,7 +339,8 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
             print("agents_log: " + " ".join(str(error).splitlines()), file=sys.stderr)
     script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.SEND_SCRIPT)
     result = subprocess.run(session_send.send_argv("--to", f"session:{native_id}", "--from", "launcher",
-                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER),
+                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER,
+                             urgent=False),
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)

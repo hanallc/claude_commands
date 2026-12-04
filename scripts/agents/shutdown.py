@@ -4581,7 +4581,7 @@ def rename_send_notice(recipient: str, key: str, text: str) -> None:
     """Use the shared transport with a sender that does not request shutdown."""
     result = subprocess.run(session_send.send_argv("--to", recipient, "--from", "agents rename",
         "--summary", "Unit director renamed", "--key", key,
-        "--repeat-minutes", str(100 * 365 * 24 * 60)),
+        "--repeat-minutes", str(100 * 365 * 24 * 60), urgent=False),
         input=text, capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (not isinstance(outcome, send_result.ConfirmedSendOutcome)

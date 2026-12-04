@@ -377,7 +377,7 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
     if not switch.allowed(HOURS_GAP_ALERT):
         return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
-                        '--timeout', f'{delivery_timeout:g}', '--text', message)
+                        '--timeout', f'{delivery_timeout:g}', '--text', message, urgent=False)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))

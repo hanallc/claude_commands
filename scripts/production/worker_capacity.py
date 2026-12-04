@@ -530,7 +530,7 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
 
 def _send_account_notice(notice: CleanupNotice) -> bool:
     argv = session_send.send_argv("--to", notice.recipient, "--from", SENDER, "--key", notice.key,
-                                 "--once-per-key", "--text", notice.text, send_script=broadcast.SEND)
+                                 "--once-per-key", "--text", notice.text, send_script=broadcast.SEND, urgent=False)
     try:
         sent = run_message_command(argv, capture_output=True, text=True, check=False)
     except OSError as error:

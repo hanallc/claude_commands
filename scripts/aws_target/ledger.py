@@ -2046,7 +2046,7 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
     try:
         result = subprocess.run(session_send.send_argv(
             '--to', settings.cost_explorer_change_recipient, '--from', 'aws-settled-watch',
-            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', message, urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -2070,7 +2070,8 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
     try:
         result = subprocess.run(session_send.send_argv(
             '--to', settings.cost_explorer_change_recipient, '--from', 'aws-paid-calls',
-            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes), '--text', message,
+            urgent=False),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -2906,7 +2907,8 @@ def send_limit_event(event: LimitEvent) -> bool:
         return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+                             notice,
+                             urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
     delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
     if delivered:
         record_limit_alert(event, notice)

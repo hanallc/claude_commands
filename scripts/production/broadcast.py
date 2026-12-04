@@ -212,7 +212,7 @@ def _send(session: str, sender: str, text: str, message_kind: SessionMessageKind
 
 
 def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[Outcome, str]:
-    done = subprocess.run(session_send.send_argv("--to", session, "--from", sender, *options, "--text", text, send_script=SEND),
+    done = subprocess.run(session_send.send_argv("--to", session, "--from", sender, *options, "--text", text, send_script=SEND, urgent=False),
                           capture_output=True, text=True, check=False)
     result = send_result.send_outcome(done.returncode, done.stdout)
     announcement = "--announcement" in options

@@ -1840,7 +1840,8 @@ def _deliver_move_prompt(identity: str, message: str) -> None:
 
     try:
         operation_deadline.check()
-        options = send.parse(["--here", "--to", address, "--from", sender, "--summary", summary, "--text", message])
+        options = send.parse(session_send.send_arguments(
+            "--here", "--to", address, "--from", sender, "--summary", summary, "--text", message, urgent=False))
         timeout = operation_deadline.remaining(options.timeout)
         result = send.send(options._replace(timeout=timeout, acceptance=acceptance))
     except send.RecipientResolutionFailed as error:
@@ -3048,7 +3049,8 @@ def _warn_session(session: str, target: str, why: str, seconds: int) -> None:
         return
     try:
         _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
-            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
+            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers.",
+            urgent=False),
             capture_output=True, timeout=_WARN_SEND_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"),
