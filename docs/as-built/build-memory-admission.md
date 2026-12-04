@@ -257,7 +257,13 @@ Execution observations remain reconstructed evidence.
 The retry deadline uses the original report time.
 `AttemptDeclined` preserves caller policy for no-tests results and lost runs after confirmed cleanup.
 An unavailable observation cannot substitute for confirmed cleanup or a settled dispatch path.
-Busy, blocked, and disk refusals retain normal polling.
+The queue records a Mac busy refusal and requests a new reading at once.
+This rule applies before and after launch authorization, including while settlement is pending.
+Verify can retry in the same episode after a busy refusal.
+A final busy refusal ends the direct offload episode on receipt.
+Provider evidence controls when the next grant can take over a claim kept for cleanup.
+Every waiter on that Mac needs a free reading taken after the refusal before it can get a grant.
+Blocked and disk refusals retain normal polling.
 A Mac that `free_now` reports busy is a busy exclusion in placement evidence, even though routing keeps it eligible.
 The step then waits for the Mac, or takes natedev when natedev is a candidate, and no attempt starts until the Mac is free.
 Before this rule, a waiting Mac step made one refused attempt each second.

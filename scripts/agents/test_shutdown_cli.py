@@ -535,7 +535,9 @@ def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
 
 def retirement_copies_environment(root: Path) -> dict[str, str]:
     private = build_copies_test_support.private_copy_config(root, configuration=root)
-    return {**private.environment, "HOME": str(root), "SCRATCH_COPIES_ROOT": str(root / "copies")}
+    # The retirement fixture already selects the staff file and its operation lock.
+    environment = {key: value for key, value in private.environment.items() if key != "STAFF_FILE"}
+    return {**environment, "HOME": str(root), "SCRATCH_COPIES_ROOT": str(root / "copies")}
 
 
 def write_pinned_fixture_setting(path: Path, overrides: str = "") -> int:

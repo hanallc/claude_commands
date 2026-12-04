@@ -1610,8 +1610,9 @@ run_step() {
         local -x BUILDLOG_HOLD_WAIT_FILE="$VERIFY_WAIT_DIR/seconds"
     fi
     # A reservation for this call must not cover the next step's local waits.
-    if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
-        release_wait_claim
+    if [[ -n "${HOLD_WAIT_DIR:-}" && ( -s "$HOLD_WAIT_DIR/ssh-reservation" ||
+            -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ) ]]; then
+        release_wait_claim || return $?
     fi
     # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
     local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
@@ -1957,42 +1958,49 @@ require_taplo() {
     fi
 }
 
-workspace_taplo() (
-    # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
-    cd "$(git rev-parse --show-toplevel)" || return
-    local listing file pattern character index
-    local -a files=()
-    listing="$(mktemp)" || return
-    if ! git ls-files -z -- '*.toml' > "$listing"; then
-        rm -f "$listing"
-        return 1
-    fi
-    while IFS= read -r -d '' file; do
-        # Taplo expands arguments as globs, even after --. Select each literal path.
-        pattern=""
-        for ((index=0; index<${#file}; index++)); do
-            character=${file:index:1}
-            case "$character" in
-                '['|']'|'*'|'?') pattern+="[$character]" ;;
-                *) pattern+="$character" ;;
-            esac
-        done
-        files+=("$pattern")
-    done < "$listing"
-    rm -f "$listing"
-    # No paths means a repository scan to Taplo, so skip the empty set.
-    (( ${#files[@]} )) || return 0
-    # Format the copy, but judge the worktree that CI will receive.
-    if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
-        cd "$LINT_COPY_TREE" || return
-    fi
+workspace_taplo() {
     local status=0
-    run taplo fmt "$@" -- "${files[@]}" || status=$?
-    if [[ "$status" != 0 && "${1:-}" == --check ]]; then
-        echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+    (
+        # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
+        cd "$(git rev-parse --show-toplevel)" || return
+        local listing file pattern character index
+        local -a files=()
+        listing="$(mktemp)" || return
+        if ! git ls-files -z -- '*.toml' > "$listing"; then
+            rm -f "$listing"
+            return 1
+        fi
+        while IFS= read -r -d '' file; do
+            # Taplo expands arguments as globs, even after --. Select each literal path.
+            pattern=""
+            for ((index=0; index<${#file}; index++)); do
+                character=${file:index:1}
+                case "$character" in
+                    '['|']'|'*'|'?') pattern+="[$character]" ;;
+                    *) pattern+="$character" ;;
+                esac
+            done
+            files+=("$pattern")
+        done < "$listing"
+        rm -f "$listing"
+        # No paths means a repository scan to Taplo, so skip the empty set.
+        (( ${#files[@]} )) || return 0
+        # Format the copy, but judge the worktree that CI will receive.
+        if [[ -n "${LINT_COPY_TREE:-}" && "${1:-}" != --check ]]; then
+            cd "$LINT_COPY_TREE" || return
+        fi
+        run taplo fmt "$@" -- "${files[@]}" || status=$?
+        if [[ "$status" != 0 && "${1:-}" == --check ]]; then
+            echo 'verify.sh: TOML check failed; files can be invalid or not properly formatted.' >&2
+        fi
+        return "$status"
+    ) || status=$?
+    # Taplo cannot run with a reservation. The subshell keeps the identity if give-back fails.
+    if (( status != 0 )) && [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+        CLAIM_GIVE_BACK_FAILED=1
     fi
     return "$status"
-)
+}
 
 example_features() {
     load_metadata
@@ -2567,13 +2575,18 @@ buildlog_memory_event() {
             fi
             ;;
         provider\ *)
-            local diagnostic target name eligibility reason settings platform
+            local diagnostic target holder name eligibility reason settings platform
             diagnostic="$(phase_wait_holder_flags provider "${1#provider }")" || return $?
             target=${diagnostic%%$'\n'*}
+            holder=${diagnostic#*$'\n'}
             while IFS=$'\t' read -r name eligibility reason settings platform; do
                 if [[ "$name" == "$target" && "$platform" == macos ]]; then
+                    if [[ "$BUILDLOG_MAC_HOLDER" == 'mirror processes: '* &&
+                        "$holder" == "$MAC_VERB ${PKG:-workspace} (kept for cleanup)" ]]; then
+                        break
+                    fi
                     BUILDLOG_MAC=declined BUILDLOG_MAC_REASON=busy BUILDLOG_MAC_S=0
-                    BUILDLOG_MAC_HOLDER=${diagnostic#*$'\n'}
+                    BUILDLOG_MAC_HOLDER=$holder
                     break
                 fi
             done <<< "$STEP_TARGET_TABLE"
@@ -2682,7 +2695,12 @@ finish_hold_wait() {
     collect_hold_wait
     if [[ -n "${TOKEN_WAIT_ENTRY:-}" ]]; then rm -f -- "$TOKEN_WAIT_ENTRY"; fi
     if [[ -n "$HOLD_WAIT_DIR" ]]; then
-        remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        if (( ${1:-0} == 0 )); then
+            remove_tool_folder "hold-wait folder removal" "$HOLD_WAIT_DIR"
+        else
+            find "$HOLD_WAIT_DIR" -mindepth 1 -maxdepth 1 \
+                ! -name ssh-reservation ! -name ssh-reservation.identity -exec rm -rf -- {} + || true
+        fi
         HOLD_WAIT_DIR=""
     fi
     [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
@@ -2718,6 +2736,7 @@ LINT_USED_REMOTE_MEND=0
 LINT_USED_DUAL_JUDGMENT=0
 LINT_NATEDEV_FOLLOWUP_STATUS=0
 PLACEMENT_FAILED=0
+CLAIM_GIVE_BACK_FAILED=0
 RUN_STARTED=0
 CALL_NOTED=0
 TOKEN_WAIT_S=0
@@ -3272,7 +3291,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     trap - INT TERM HUP
     eval "$caller_traps"
     MAC_RUNNER_PID=""
-    release_wait_claim
+    release_wait_claim || return $?
 
     if result_text="$(verify_helper "$VERIFY_START_DIR/runner_result.py" \
         "$MAC_RESULT_FILE" "$runner_status" "$selected_is_mac")"; then
@@ -3353,7 +3372,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             export BUILDLOG_TARGET=""
             if [[ "$selected_is_mac" == 1 && "$result_word" == lost \
                     && "$result_reason" == cleanup_unconfirmed ]]; then
-                echo 'verify.sh: the Mac does not answer; stop and submit again' >&2
+                echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
             if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
@@ -3702,9 +3721,33 @@ target_for_settings() {
 
 release_wait_claim() {
     [[ -n "${HOLD_WAIT_DIR:-}" ]] || return 0
-    local claim_id="" episode="" attempt="" claim_session=""
+    local claim_id="" episode="" attempt="" claim_session="" target="" answer="" status=0
     if [[ -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
-        IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"
+        if ! IFS=$'\t' read -r claim_id episode attempt claim_session < "$HOLD_WAIT_DIR/ssh-reservation.identity"; then
+            echo 'verify.sh: cannot read the reservation identity for give-back' >&2
+            status=1
+        elif [[ ! -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
+            echo 'verify.sh: the saved reservation has no target for give-back' >&2
+            status=12
+        elif ! IFS=$'\t' read -r target _ < "$HOLD_WAIT_DIR/ssh-reservation"; then
+            echo 'verify.sh: cannot read the reservation target for give-back' >&2
+            status=1
+        elif [[ -z "$target" || -z "$claim_id" || -z "$episode" || -z "$attempt" ]]; then
+            echo 'verify.sh: the saved reservation has an incomplete claim identity' >&2
+            status=12
+        else
+            answer="$(verify_helper "$MAC_TEST_SCRIPT" give-back --pid $$ --claim-id "$claim_id" \
+                --episode "$episode" --attempt "$attempt" --target "$target" 2>&1)" || status=$?
+            if (( status == 12 )) && [[ "$answer" == "cannot give back: process $$ holds no taken-over claim" ]]; then
+                status=0
+            elif (( status != 0 )); then
+                printf 'verify.sh: Mac claim give-back failed: %s\n' "${answer:-exit $status}" >&2
+            fi
+        fi
+        if (( status != 0 )); then
+            CLAIM_GIVE_BACK_FAILED=1
+            return "$status"
+        fi
         verify_helper "$BUILD_TARGETS_SCRIPT" release-wait --pid $$ --claim-id "$claim_id" \
             --episode "$episode" --attempt "$attempt" --session "$claim_session" >/dev/null 2>&1 || true
     fi
@@ -3717,7 +3760,7 @@ try_reserved_target() {
     [[ -n "${PLACEMENT_ASSIGNMENT_FILE:-}" && -s "$PLACEMENT_ASSIGNMENT_FILE" ]] || return 2
     [[ "${PLACEMENT_PROVIDER:-local}" != local ]] || return 2
     if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && ! -f "$MAC_RUNNER" ]]; then
-        release_wait_claim
+        release_wait_claim || return $?
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
             --reason runner >/dev/null || return $?
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos ]]; then
@@ -4172,6 +4215,9 @@ route_test() {
         collect_routing_wait
         if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
+            if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+                release_wait_claim || return $?
+            fi
             if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                 verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                     --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac fix pass runs only on the Mac" >/dev/null || return $?
@@ -4247,7 +4293,12 @@ route_test() {
                 continue
             fi
         fi
-        try_reserved_target "$last_decline" || return $?
+        local target_status=0
+        try_reserved_target "$last_decline" || target_status=$?
+        if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
+            release_wait_claim || return $?
+        fi
+        (( target_status == 0 )) || return "$target_status"
         [[ "$MAC_PASSED" != 1 ]] || return 0
         if [[ "${LAST_TARGET_REASON:-}" == mac_restarted ]]; then
             last_decline=mac_restarted
@@ -4276,6 +4327,7 @@ route_test() {
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
                 && -n "$BUILDLOG_MAC_HOLDER" && "$BUILDLOG_MAC_HOLDER" != "$wait_holder" ]]; then
+            echo 'verify.sh: the Mac is busy.' >&2
             printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
             wait_holder=$BUILDLOG_MAC_HOLDER
         fi
@@ -4500,6 +4552,7 @@ user_clock() {
 
 cache_record() {
     local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
     (( EXIT_STATUS != 125 )) || return 1
@@ -4632,7 +4685,17 @@ fi
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds"
 export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
-trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; finish_verify_script_pin; exit "$hold_status"' EXIT
+trap 'hold_status=$?
+    interrupt_hold_wait
+    release_status=0
+    release_wait_claim || release_status=$?
+    if (( hold_status == 0 )); then hold_status=$release_status; fi
+    finish_hold_wait "$release_status"
+    remove_step_record
+    finish_verify_run "$hold_status"
+    finish_verify_script_pin
+    exit "$hold_status"
+' EXIT
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -5411,7 +5474,7 @@ fi
 # or is interrupted still hands the token back instead of leaving its peers to
 # wait out the hold.
 verify_cleanup() {
-    local status=$1 outcome=ran code="${EXIT_STATUS}"
+    local status=$1 outcome=ran release_status=0
     if [[ "$EXIT_STATUS" == "$TREE_CHANGED_STATUS" ]]; then status=cancelled; fi
     if [[ -n "${DOC_COPY_OWNER_PID:-}" ]]; then step_close_checkout stop; fi
     if [[ -n "${COPY_RUN_WATCH_PID:-}" ]]; then collect_child "$COPY_RUN_WATCH_PID" TERM; fi
@@ -5423,6 +5486,11 @@ verify_cleanup() {
     fi
     stop_copy_watch || true
     if [[ "$status" != interrupted ]]; then interrupt_hold_wait; fi
+    release_wait_claim || release_status=$?
+    if (( release_status != 0 && EXIT_STATUS == 0 )); then
+        EXIT_STATUS=$release_status
+        status=error
+    fi
     finish_run "${status}" || true
     # finish_run notes only a run with a record log; every other call is noted
     # here (note_event notes a call once). Its build time is unknown.
@@ -5431,10 +5499,10 @@ verify_cleanup() {
         cancelled) outcome=cancelled ;;
         interrupted) outcome=interrupted ;;
     esac
-    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${code}" || true
+    note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${EXIT_STATUS}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    finish_hold_wait
+    finish_hold_wait "$release_status"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
     [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
     if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
@@ -5444,7 +5512,6 @@ verify_cleanup() {
         EXIT_STATUS=1
     fi
     [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
-    release_wait_claim
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" --pid "${PLACEMENT_OWNER_PID:-$$}" \
             --reason "verify ended" >/dev/null 2>&1 || true

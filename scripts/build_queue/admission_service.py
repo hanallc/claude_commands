@@ -2613,6 +2613,38 @@ def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
     return destination.provider == "ssh" and destination.target == "mac-linux"
 
 
+@dataclass(frozen=True)
+class MacBusyRefusal:
+    received_at: float
+
+
+@dataclass(frozen=True)
+class NoMacBusyRefusal:
+    pass
+
+
+def _mac_busy_refusal(destination: placement.PlacementDestination,
+                      report: placement.TerminalAttemptReport | placement.NoTerminalReport
+                      ) -> MacBusyRefusal | NoMacBusyRefusal:
+    if (destination.provider == "mac" and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined,
+                                            placement.AttemptCancelled))
+            and report.outcome.reason == "busy"):
+        return MacBusyRefusal(report.received_at)
+    return NoMacBusyRefusal()
+
+
+def _final_mac_busy(destination: placement.PlacementDestination, outcome: placement.AttemptOutcome) -> bool:
+    return destination.provider == "mac" and outcome == placement.AttemptCancelled("busy")
+
+
+def _matches_retained_claim(destination: placement.PlacementDestination, claim: placement.ProviderClaimReference) -> bool:
+    from scripts.mac_test.mac_test import scopes_overlap
+
+    return (claim.provider == destination.provider and claim.target == destination.target
+            and scopes_overlap(claim.scope, destination.scope, mac=destination.provider == "mac"))
+
+
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
 
 
@@ -7207,7 +7239,8 @@ done
             _ = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
         return placement.EvidenceNeeded(reason)
 
-    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
+    def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
+                               mac_busy_refusals: Mapping[str, float]
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
         result: list[placement.CandidateEligibility] = []
@@ -7243,6 +7276,13 @@ done
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
                     permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
+                if (destination.provider == "mac"
+                        and (refused_at := mac_busy_refusals.get(destination.host)) is not None
+                        and not isinstance(evidence, placement.EvidenceNeeded) and evidence.observed_at <= refused_at):
+                    if isinstance(evidence, placement.FreshHostEvidence):
+                        _ = self._wait_for_new_host_evidence(evidence.key, "the Mac reading predates the busy refusal")
+                    if isinstance(permitted, (placement.AllowedHost, placement.EvidenceNeeded)):
+                        permitted = placement.TemporaryExclusion("busy")
                 if (is_mac_linux_guest(destination) and isinstance(retry, RetryAfterAvailability)
                         and retry.reason == MAC_LINUX_NO_ANSWER and isinstance(permitted, placement.EvidenceNeeded)):
                     permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -7384,13 +7424,20 @@ done
         # Keep the current holder label without retaining local process evidence.
         self.local_hold_holders.clear()
         self.provider_hold_holders.clear()
+        mac_busy_refusals: dict[str, float] = {}
         for saved in self.assignments.values():
-            if saved.assignment.destination.provider == "local":
+            destination = saved.assignment.destination
+            if destination.provider == "local":
                 continue
+            refusal = _mac_busy_refusal(destination, saved.terminal_report)
+            if isinstance(refusal, MacBusyRefusal):
+                host = destination.host
+                refused_at = refusal.received_at
+                mac_busy_refusals[host] = max(mac_busy_refusals.get(host, refused_at), refused_at)
             submitted = self.placement_requests.get(saved.assignment.episode)
             if submitted is not None and (submitted.episode in self.current_assignments
                     or self._placement_waiting(submitted)):
-                _ = self._request_host_evidence(submitted, saved.assignment.destination, keys)
+                _ = self._request_host_evidence(submitted, destination, keys)
         prepared: set[str] = set()
         for request in tuple(self.placement_requests.values()):
             if self.placement_requests.get(request.episode) is not request:
@@ -7410,7 +7457,7 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
-            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys)
+            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys, mac_busy_refusals)
             self.placement_eligibility[request.episode] = candidates
             self.local_hold_holders[request.episode] = local_holder
             self.provider_hold_holders[request.episode] = provider_holders
@@ -7644,9 +7691,9 @@ done
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
             report = saved.terminal_report
-            if (saved.aws_refusal != "none"
-                    and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.outcome, placement.AttemptCancelled)):
+            if (isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptCancelled)
+                    and (saved.aws_refusal != "none" or _final_mac_busy(saved.assignment.destination, report.outcome))):
                 return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
@@ -8354,6 +8401,16 @@ done
             return True
         return holder.pid in gate.process_tree({owner.pid: owner.start_time}, processes)
 
+    def _refresh_after_mac_busy_refusal(self, destination: placement.PlacementDestination,
+                                        report: placement.TerminalAttemptReport) -> None:
+        if isinstance(_mac_busy_refusal(destination, report), NoMacBusyRefusal):
+            return
+        workers = {reader.worker for key, reader in self.host_readers.items()
+                   if key.destination.provider == "mac" and key.destination.host == destination.host}
+        for worker in workers:
+            # Keep the refresh due if a probe started before the refusal.
+            worker.expedite_all()
+
     def _close_placement(self, saved: records.SavedPlacementAssignment, reason: str,
                          retry: placement.RetryDecision, *, persist_change: bool = True) -> None:
         self._schedule_pass()
@@ -8436,8 +8493,10 @@ done
                     and isinstance(saved.permission, placement.PermissionAvailable) and not self._start_pending(saved)):
                 report = replace(report, path=placement.DispatchPathSettled())
                 saved = replace(saved, terminal_report=report)
-            if (isinstance(report, placement.TerminalAttemptReport) and isinstance(report.path, placement.DispatchPathSettled)
-                    and not isinstance(report.outcome, placement.AttemptDeclined)):
+            if (isinstance(report, placement.TerminalAttemptReport)
+                    and (_final_mac_busy(assignment.destination, report.outcome)
+                         or isinstance(report.path, placement.DispatchPathSettled)
+                         and not isinstance(report.outcome, placement.AttemptDeclined))):
                 self._close_for_report(saved, report)
                 continue
             if assignment.destination.provider == "local":
@@ -9022,18 +9081,15 @@ done
                     if request.claim != saved.provider:
                         return [self._placement_status(assignment, "claim does not match the scaler assignment",
                             check_lifetime=False)]
-                elif isinstance(request.claim, placement.ProviderClaimReference):
-                    from scripts.mac_test.mac_test import scopes_overlap
-
-                    destination = assignment.destination
-                    if (request.claim.provider != destination.provider or request.claim.target != destination.target
-                            or not scopes_overlap(request.claim.scope, destination.scope, mac=destination.provider == "mac")):
-                        return [self._placement_status(assignment, "retained claim does not match the assigned provider scope",
-                            check_lifetime=False)]
+                elif (isinstance(request.claim, placement.ProviderClaimReference)
+                        and not _matches_retained_claim(assignment.destination, request.claim)):
+                    return [self._placement_status(assignment, "retained claim does not match the assigned provider scope",
+                        check_lifetime=False)]
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
                 terminal = placement.TerminalAttemptReport(placement.PrelaunchRefused(request.reason),
                     placement.DispatchPathPending('provider settlement remains pending'), self.clock.now())
+                self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
@@ -9058,6 +9114,10 @@ done
                         else:
                             self._close_placement(refused, request.reason, retry)
         elif (isinstance(saved.permission, placement.PermissionConsumed) and saved.provider == request.claim
+                or current and isinstance(saved.permission, placement.PermissionAvailable)
+                and _final_mac_busy(assignment.destination, request.outcome)
+                and (isinstance(request.claim, placement.NoProviderClaim)
+                     or _matches_retained_claim(assignment.destination, request.claim))
                 or isinstance(saved.permission, placement.PermissionAvailable)
                 and (isinstance(request.outcome, BeforeLaunchRefusal)
                     or isinstance(request.outcome, placement.AttemptCancelled)
@@ -9113,6 +9173,7 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)
@@ -9124,9 +9185,9 @@ done
                     self.persist()
             elif (current and not guest_holds_slot
                     and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.path, placement.DispatchPathSettled)
-                    and (assignment.destination.provider == "scaler" or guest
-                         or not isinstance(report.outcome, placement.AttemptDeclined))):
+                    and (_final_mac_busy(assignment.destination, report.outcome)
+                         or isinstance(report.path, placement.DispatchPathSettled)
+                         and (guest or not isinstance(report.outcome, placement.AttemptDeclined)))):
                 self._close_for_report(saved, report)
             else:
                 self.persist()
