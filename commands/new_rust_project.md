@@ -6,7 +6,7 @@ description: Create a Rust crate from the template.
 
 Create a standalone Rust crate under `~/rust/` or add a crate to the current Cargo workspace. The command checks the current directory and asks before it adds a workspace member.
 
-The script fetches `origin/main` and fast-forwards `~/rust/rust-template` before it runs `cargo generate --path`. It stops if the checkout has local changes, the fetch fails, or the checkout cannot fast-forward.
+The script fetches `origin/main` and fast-forwards `~/rust/rust-template` when the checkout is clean and behind. If the checkout has local changes or local commits, has diverged, or the fetch fails, the script uses the checkout as it is and prints one line that names the cause. It reads the cargo-generate, cargo-mend and nightly rustfmt versions from the template, then runs `cargo generate --path`.
 
 **Arguments**: `$ARGUMENTS` — project name and optional flags
 

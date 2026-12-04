@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate a Rust project from the local rust-template checkout.
 #
-# Fast-forward the local template checkout to origin/main before generation.
+# Fast-forward the template only when it is clean and behind origin/main.
 #
 # Two modes:
 #   standalone (default)        -> ~/rust/<name>, own git repo, standalone CI
@@ -17,6 +17,9 @@ set -euo pipefail
 PY="${BASH_SOURCE[0]%/*}/../lib/py"
 
 TEMPLATE_DIR="$HOME/rust/rust-template"
+TEMPLATE_CONFIG="$TEMPLATE_DIR/cargo-generate.toml"
+TEMPLATE_CI="$TEMPLATE_DIR/.github/workflows/ci.yml.liquid"
+CARGO_VERSION_PATTERN='([0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+-]+)?)'
 
 usage() {
   cat >&2 <<'EOF'
@@ -97,23 +100,35 @@ complete_generation() {
 }
 
 update_template() {
-  local status merge_error upstream=refs/remotes/origin/main
+  local status counts ahead behind merge_error upstream=refs/remotes/origin/main
   if [[ ! -e "$TEMPLATE_DIR/.git" ]] ||
     ! status=$(git -C "$TEMPLATE_DIR" status --porcelain --untracked-files=normal 2>/dev/null); then
     echo "Error: $TEMPLATE_DIR: cannot read the Git checkout" >&2
     return 1
   fi
   if [[ -n "$status" ]]; then
-    echo "Error: $TEMPLATE_DIR: the checkout has local changes" >&2
-    return 1
+    echo "Using $TEMPLATE_DIR: the checkout has local changes" >&2
+    return 0
   fi
   if ! git -C "$TEMPLATE_DIR" fetch --quiet --no-tags origin "+refs/heads/main:$upstream" >/dev/null 2>&1; then
-    echo "Error: $TEMPLATE_DIR: cannot fetch origin/main" >&2
-    return 1
+    echo "Using $TEMPLATE_DIR: cannot fetch origin/main" >&2
+    return 0
   fi
-  if ! git -C "$TEMPLATE_DIR" merge-base --is-ancestor HEAD "$upstream" >/dev/null 2>&1; then
+  if ! counts=$(git -C "$TEMPLATE_DIR" rev-list --left-right --count "HEAD...$upstream" 2>/dev/null); then
     echo "Error: $TEMPLATE_DIR: cannot fast-forward to origin/main" >&2
     return 1
+  fi
+  read -r ahead behind <<< "$counts"
+  if (( ahead > 0 && behind > 0 )); then
+    echo "Using $TEMPLATE_DIR: the checkout diverged from origin/main" >&2
+    return 0
+  fi
+  if (( ahead > 0 )); then
+    echo "Using $TEMPLATE_DIR: the checkout is ahead of origin/main" >&2
+    return 0
+  fi
+  if (( behind == 0 )); then
+    return 0
   fi
   if ! merge_error=$(LC_ALL=C git -C "$TEMPLATE_DIR" merge --ff-only --no-overwrite-ignore --quiet "$upstream" 2>&1); then
     local file_conflict='The following untracked working tree files would be overwritten by merge'
@@ -126,6 +141,15 @@ update_template() {
     fi
     return 1
   fi
+}
+
+read_template_pin() {
+  local file="$1" name="$2" pattern="$3" value
+  if ! value=$(sed -nE "$pattern" "$file" 2>/dev/null) || [[ -z "$value" || "$value" == *$'\n'* ]]; then
+    printf 'Error: %s: expected one exact %s pin\n' "$file" "$name" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
 }
 
 generate_project() {
@@ -155,8 +179,8 @@ generate_project() {
   fi
   if [[ ! -d "$DEST" ]]; then
     update_template
-    [[ -f "$TEMPLATE_DIR/cargo-generate.toml" ]] || {
-      echo "Error: template not found at $TEMPLATE_DIR" >&2; exit 1
+    [[ -f "$TEMPLATE_CONFIG" ]] || {
+      echo "Error: template file not found at $TEMPLATE_CONFIG" >&2; exit 1
     }
     if [[ -z "$GENERATION_TOKEN" ]]; then
       GENERATION_TOKEN="$("$PY" -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -168,8 +192,13 @@ generate_project() {
       echo "=== Generating project from template ==="
     fi
     if ! command -v cargo-generate &>/dev/null; then
+      local cargo_generate_version
+      cargo_generate_version=$(read_template_pin "$TEMPLATE_CONFIG" cargo_generate_version \
+        '/^[[:space:]]*\[template\][[:space:]]*(#.*)?$/,/^[[:space:]]*\[/ {
+          s/^[[:space:]]*cargo_generate_version[[:space:]]*=[[:space:]]*"='"$CARGO_VERSION_PATTERN"'"[[:space:]]*(#.*)?$/\1/p
+        }')
       echo "=== Installing cargo-generate ==="
-      cargo install cargo-generate
+      cargo install cargo-generate --version "$cargo_generate_version" --locked
     fi
     # Remove the stage on every exit. Keep it next to the destination
     # so publication uses one rename.
@@ -252,7 +281,12 @@ PY
   ( cd "$ROOT" && BUILD_QUEUE_LOCAL_REASON="the new project check lints the generated crate" cargo clippy -p "$NAME" )
 
   echo "=== Formatting ==="
-  ( cd "$ROOT" && cargo +nightly fmt -p "$NAME" )
+  fmt_nightly=$(read_template_pin "$TEMPLATE_CI" FMT_NIGHTLY \
+    's/^[[:space:]]*FMT_NIGHTLY:[[:space:]]+(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})[[:space:]]*$/\1/p')
+  if ! RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$fmt_nightly" rustfmt >/dev/null 2>&1; then
+    rustup toolchain install "$fmt_nightly" --profile minimal --component rustfmt
+  fi
+  ( cd "$ROOT" && cargo "+$fmt_nightly" fmt -p "$NAME" )
   # Run taplo from the workspace root so it loads the workspace's taplo.toml and
   # its include/exclude patterns match the relative paths. Running it from an
   # unrelated cwd loads the wrong config and silently excludes both files.
@@ -303,9 +337,12 @@ if [[ ! -f .claude/settings.local.json ]]; then
 fi
 
 if ! command -v cargo-mend &>/dev/null; then
+  cargo_mend_version=$(read_template_pin "$TEMPLATE_CI" cargo-mend \
+    's/^[[:space:]]*(run:[[:space:]]+)?cargo install cargo-mend --version '"$CARGO_VERSION_PATTERN"' --locked[[:space:]]*$/\2/p')
   echo "=== Installing cargo-mend ==="
   rustup component add rustc-dev llvm-tools-preview
-  RUSTC_BOOTSTRAP=1 cargo install cargo-mend --version 0.23.0 --locked
+  # Allow cargo-mend to use the unstable rustc_private feature on stable Rust.
+  RUSTC_BOOTSTRAP=1 cargo install cargo-mend --version "$cargo_mend_version" --locked
 fi
 
 echo "=== Formatting Cargo.toml ==="
