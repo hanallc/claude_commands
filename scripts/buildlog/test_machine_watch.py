@@ -8,7 +8,9 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +19,7 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.aws_target import hana_box, hana_placement
-from scripts.build_targets import target_config, targets
+from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
 from scripts.buildlog import cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
@@ -26,7 +28,7 @@ from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import mac_test
+from scripts.mac_test import mac_test, offload
 from scripts.message import send_budget
 
 use_test_log()
@@ -425,10 +427,12 @@ class MachineWatchTests(NotificationGuardedTestCase):
         """mac-linux goes from no answer (push) to waiting steps (message) and back; each kind sends once."""
         notice = self.notice("mac-linux")
         self.make_unusable("mac-linux")
+        offload.write_backoff(START + notice + 1, "mac-linux", strict=True)
         self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
         for now in (START, START + notice):
             self.watch("mac-linux", now)
         self.assertEqual(self.receivers(), ["nate"])
+        offload.record_reachable("mac-linux", probe_started_ns=time.time_ns())
         self.ssh_state = targets.Free()
         answered = START + notice + 60
         self.watch("mac-linux", answered)
@@ -439,6 +443,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(answered)}")
         self.make_unusable("mac-linux")
         lost = answered + 2 * notice
+        offload.write_backoff(lost + notice + 60, "mac-linux", strict=True)
         for now in (lost, lost + notice, lost + notice + 60):
             self.watch("mac-linux", now)
         self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
@@ -494,16 +499,47 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_a_lost_outage_ends_the_push_and_a_live_one_keeps_it(self) -> None:
         notice = self.notice("mac-linux")
-        self.make_unusable("mac-linux")
-        self.watch("mac-linux", START)
-        self.watch("mac-linux", START + notice)
-        self.assertEqual(len(self.commands), 1)
-        self.assertFalse(machine_watch.cleared("mac-linux", START))
-        self.assertTrue(machine_watch.cleared("mac-linux", START - 60))
-        self.ssh_state = targets.Free()
-        self.watch("mac-linux", START + notice + 60)
-        self.assertTrue(machine_watch.cleared("mac-linux", START))
-        self.assertEqual(machine_watch.main(["cleared", "--machine", "mac-linux", "--since", str(START)]), 0)
+        path = self.paths.state / "mac-linux.json"
+        clear_args = ["cleared", "--machine", "mac-linux", "--since", str(START)]
+        after_retry = START + notice + 60
+        guest = mac_linux.read_settings(conf.read("build_targets"))
+
+        def ssh_answer(command: Sequence[str], timeout: float, environment: Mapping[str, str]
+                       ) -> subprocess.CompletedProcess[str]:
+            del environment
+            if case == "slow answer":
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def read_target(target: target_config.SshTarget) -> targets.TargetState:
+            return targets.ssh_target_snapshot(target).states[0]
+
+        for case in ("expired backoff", "authenticated answer", "slow answer"):
+            with self.subTest(case=case), mock.patch.object(targets, "ssh_target_state", side_effect=read_target):
+                path.unlink(missing_ok=True)
+                self.commands.clear()
+                offload.write_backoff(after_retry - 1, "mac-linux", strict=True)
+                with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(START, timezone.utc)):
+                    self.watch("mac-linux", START)
+                    self.watch("mac-linux", START + notice)
+                self.assertEqual(len(self.commands), 1)
+                self.assertFalse(machine_watch.cleared("mac-linux", START))
+                self.assertTrue(machine_watch.cleared("mac-linux", START - 60))
+                saved = machine_watch.read_notice(path)
+                if case == "slow answer":
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
+                elif case == "authenticated answer":
+                    _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)):
+                    self.watch("mac-linux", after_retry)
+                if case == "authenticated answer":
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                    self.assertEqual(machine_watch.main(clear_args), 0)
+                    self.assertIs(machine_watch.read_notice(path), machine_watch.NO_SAVED_NOTICE)
+                else:
+                    self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
 
     def idle_block(self, reason: str, showrunner: mac_test.Showrunner, start: float = START) -> None:
         since = datetime.fromtimestamp(start, timezone.utc)

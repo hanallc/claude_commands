@@ -254,12 +254,29 @@ def refused_credential() -> Outage | Usable:
     return Outage(Unusable(evidence["reason"]), evidence["first_at"])
 
 
+def _guest_failure_pending() -> bool:
+    """A successful guest probe retires its older failure records."""
+    from scripts.mac_test import eligibility
+
+    backoff = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET)
+    for path in (backoff, backoff.with_name("failed_probe")):
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
     """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
     from scripts.aws_target import hana_box, hana_placement
     from scripts.build_targets import targets
     from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
     from scripts.build_targets.target_config import SshTarget
+    from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     if not isinstance(target, SshTarget):
         return USABLE
@@ -279,6 +296,8 @@ def unusable(target: Target, transport: Transport) -> Outage | Usable:
     state = targets.ssh_target_state(target)
     if isinstance(state, targets.Unreachable):
         return Outage(Unusable(f"Builds could not connect to it ({state.reason})"), FIRST_SEEN)
+    if target.name == MAC_LINUX_TARGET and _guest_failure_pending():
+        return Outage(Unusable("Builds could not connect to it (last probe failed)"), FIRST_SEEN)
     return USABLE
 
 
@@ -586,6 +605,7 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 def cleared(machine: str, since: float) -> bool:
     """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
     from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
         return True
@@ -593,8 +613,11 @@ def cleared(machine: str, since: float) -> bool:
     if not path.exists():
         return True
     saved = read_notice(path)
-    return not isinstance(saved, NoSavedNotice) and (saved["kind"] is not NoticeKind.PUSH
-                                                    or int(saved["since"]) != int(since))
+    if isinstance(saved, NoSavedNotice):
+        return False
+    if saved["kind"] is not NoticeKind.PUSH or int(saved["since"]) != int(since):
+        return True
+    return machine == MAC_LINUX_TARGET and not _guest_failure_pending()
 
 
 def main(args: list[str]) -> int:
