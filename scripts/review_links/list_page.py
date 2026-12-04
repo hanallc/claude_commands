@@ -5298,7 +5298,6 @@ color:var(--accent)}
 .change-notice{display:block;font-size:13px;color:var(--ink-2)}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
-''' + item_links.NUMBER_STYLE + '''
 a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
@@ -5496,7 +5495,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
  font-size:14px;line-height:20px}
 .item-links[data-linked-items] .link-table>li:not(.link-head,.link-undo,.link-add){min-height:44px;padding:0}
 .link-table .link-item{display:flex;gap:10px;min-width:0}
-.link-table .link-item>a{flex:none;min-width:34px;font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+.link-table .link-item>a{flex:none;min-width:34px}
+''' + item_links.NUMBER_STYLE + '''
 .link-table .link-item>span{min-width:0}
 .link-table>li[data-linked-closed] .link-item>span{color:var(--ink-2)}
 .link-table .link-state .link-main{padding-left:8px;font-size:11px;line-height:14px;color:var(--done)}
