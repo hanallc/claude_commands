@@ -80,24 +80,27 @@ It adds that duration to the current time.
 The rate includes valid spans before and after a weekly reset and skips the refill span.
 The newest saved reading must be at most 15 minutes old.
 The weekly balance used for the forecast must come from the current weekly window.
-An in-use Claude account qualifies only if the forecast falls before its weekly reset and within the configured lead time.
-The lead time check uses a strict limit.
+An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
+The quota check sends at most one expiry push per account per weekly period.
 Both pushes use the same scheduled move coverage rule.
 Role history removes consumed entries from coverage.
-The phone push title names the account, its roles and the estimated time, such as `claude1 (units) runs out Mon 18:59` (List 1109).
-The roles use the Accounts page names and order. The time uses the Accounts page form: the time alone today, else the weekday and time.
-Its action is `Move it on the Accounts page.`, and it has no body.
+The phone push title names the account, its roles, and the estimated time, for example `claude1 (units) runs out Mon 18:59`.
+The roles use the Accounts page names and order.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
 The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
 
-`config/showrunners.conf` sets `claude_expiry.alert_hours=12` and `claude_expiry.repeat_hours=2`.
-Both settings require whole numbers from 1 to 168, including host overrides.
-The quota check skips expiry pushes during silence and saves no attempt.
-The first quota check after silence uses the current forecast.
+`config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
+The threshold and its host overrides require whole numbers from 1 to 100.
+The quota check skips expiry pushes during silence or when the Alerts switch is off.
+The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
 Before sending, the check saves the attempt and its weekly reset under `claude_expiry`.
-The repeat interval starts at the attempt time.
-A clear send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the repeat interval ends.
-Changes to the forecast or scheduled coverage keep the attempt for that weekly window.
+A confirmed send failure releases the attempt so the next check can retry.
+If a previous attempt exists, the check restores it.
+A timeout or output error after the sender starts keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
 The expiry template needs a current approval and uses the approved text without live review.
 
 ## Preventive login reminders
