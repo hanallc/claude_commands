@@ -1917,6 +1917,17 @@ A checksum in the new object name lets the worker keep the old upload until it s
 A failed substitute ends bootstrap and prints the last Nix output lines.
 Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
+After reboot, the run script installs a failure reporter before it loads the runtime environment.
+The guest writes a marker after its progress upload receives its first HTTP 2xx response.
+A marker write failure stops the guest immediately.
+If setup or the guest fails before the marker exists, the script reports `start failed` with the last stderr line.
+The script uses the same progress record and signed URL as the bootstrap.
+The worker keeps a private copy of the source that it reads at import.
+Before it assembles `guest.py`, the worker compiles that source and checks it against the imported code.
+If the code differs, the worker refuses the trial with `GpuGuestSourceMismatch`.
+The worker compiles the current guest before upload or reuse.
+The worker reuses a saved payload only if its guest bytes match the current guest bytes.
+Compilation and saved guest refusals report `GpuGuestCompileError` before launch.
 Hana CPU and GPU runs in supported regions outside Ohio read their inputs from the box's regional bucket.
 The worker uploads the payload, source, and Cargo home to that bucket.
 The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
