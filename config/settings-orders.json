@@ -39,7 +39,8 @@
     "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
-    "max_gate_minutes": 37
+    "max_gate_minutes": 37,
+    "regions": 95
   },
   "console": {
     "page.accounts.owner": 7,
