@@ -2572,6 +2572,10 @@ locks.probe_retry_seconds=0.005
         checked = real / entry.relative_to(alias)
         replacement = self.root / "replacement"
         replacement.mkdir()
+        guest = self.root / "guest"
+        guest.mkdir()
+        guest_status = guest.stat()
+        enclosing_status = self.root.stat()
 
         resolve = Path.resolve
         resolved_after_lease: list[Path] = []
@@ -2589,8 +2593,15 @@ locks.probe_retry_seconds=0.005
             alias_moved = True
             return True
 
-        with folders.use_build_root(alias), mock.patch.object(Path, "resolve", track_resolve):
-            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        with folders.use_build_root(alias):
+            with folders.verified_guest_removal_root(
+                self.root, (enclosing_status.st_dev, enclosing_status.st_ino),
+            ):
+                self.assertFalse(folders.remove_build_folder(entry, prepare=move_alias))
+                self.assertFalse(alias_moved)
+            with (folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
+                  mock.patch.object(Path, "resolve", track_resolve)):
+                self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
         self.assertEqual(resolved_after_lease, [])
         self.assertFalse(checked.exists())
         self.assertFalse(checked.with_name(lock.name).exists())

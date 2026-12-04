@@ -281,12 +281,17 @@ class QueueRunTests(unittest.TestCase):
                 canary = mounted / "keep"
                 _ = canary.write_text("keep")
                 identity = mounted.stat()
+                root_status = root.stat()
                 mount_id = removal_guard.mount_id
                 check_mount = build_folders._check_removal_mount  # pyright: ignore[reportPrivateUsage]
                 refused: list[Path] = []
 
                 def mounted_id(descriptor: int) -> str:
-                    return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+                    if os.path.samestat(identity, os.fstat(descriptor)):
+                        return "nested mount"
+                    # Read the guest mount ID on the native platform.
+                    with mock.patch.object(sys, "platform", native_platform):
+                        return mount_id(descriptor)
 
                 def rename_fixture(parent: int, source: str, destination: str) -> None:
                     with mock.patch.object(sys, "platform", native_platform):
@@ -306,6 +311,8 @@ class QueueRunTests(unittest.TestCase):
                         raise
 
                 _ = cast(object, patches.enter_context(mock.patch.dict(os.environ, private_copy_config(root).environment)))
+                _ = patches.enter_context(build_folders.verified_guest_removal_root(
+                    root, (root_status.st_dev, root_status.st_ino)))
                 _ = patches.enter_context(mock.patch.object(sys, "platform", platform))
                 _ = patches.enter_context(mock.patch.object(removal_guard, "mount_id", side_effect=mounted_id))
                 _ = patches.enter_context(mock.patch.object(build_folders, "_check_removal_mount", record_refusal))
