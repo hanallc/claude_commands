@@ -537,6 +537,14 @@ def delete_gate_stack(api: AwsCli, stack: dict[str, object], identity: RemovalId
             start_delete = stack.get('StackStatus') != 'DELETE_IN_PROGRESS'
 
 
+def delete_regional_stack(api: AwsCli, stack: str, *, timeout_s: float | None = None,
+                          already_deleting: bool = False) -> None:
+    if not already_deleting:
+        _ = api.call('delete-stack', '--stack-name', stack, service='cloudformation')
+    _ = api.call('wait', 'stack-delete-complete', '--stack-name', stack,
+                 service='cloudformation', timeout_s=timeout_s)
+
+
 def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = False) -> bool:
     """Remove regional stacks before deleting their copied images."""
     from scripts.aws_target.config import gate_deployment
@@ -564,8 +572,7 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
     for region, name in list(stacks.items()):
         target = api.in_region(region)
         try:
-            _ = target.call('delete-stack', '--stack-name', str(name), service='cloudformation')
-            _ = target.call('wait', 'stack-delete-complete', '--stack-name', str(name), service='cloudformation')
+            delete_regional_stack(target, str(name))
         except AwsUnavailable as error:
             if 'does not exist' not in str(error):
                 raise

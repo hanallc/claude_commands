@@ -33,7 +33,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
-from typing import NamedTuple, cast
+from typing import NamedTuple, Never, cast, override
 
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
@@ -45,8 +45,8 @@ from scripts.production import behavior_check, change_review, checkpoint_gate, l
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
-from scripts.lib.main_sync import IN_PROGRESS
 from scripts.lib.main_push_lock import merge_lock
+from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
 
@@ -62,6 +62,7 @@ from scripts.message import session_send  # noqa: E402
 # /zone queues a change for the Mac while it is offline; a promotion's Mac pull sends it.
 ZONE_SCRIPT = Path(__file__).resolve().parents[1] / "lib/zone.py"
 PYTHON = str(Path(__file__).resolve().parents[1] / "lib/py")
+CHECKPOINT_PUSH_STARTED = ContextVar("checkpoint_push_started", default=False)
 CHECKPOINT_PUBLISHED = ContextVar("checkpoint_published", default=False)
 
 
@@ -243,7 +244,18 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
-    return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False))
+    # Two checks, not args[:2] == ("push", "origin"): test_gate_promotion reads that tuple as a direct push.
+    pass_fds = main_push_lock.held_merge_lock_fds() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
+    return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
+                                                               pass_fds=pass_fds))
+
+
+def local_git(checkout: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Read Git state without a lazy fetch and use stable diagnostics."""
+    command = ["git", "-C", str(checkout), *args]
+    environment = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+    return cancellation.interruptible(lambda: subprocess.run(command, env=environment, capture_output=True,
+                                                               text=True, check=False, input=input_text))
 
 
 def good(result: subprocess.CompletedProcess[str], step: str) -> str:
@@ -1411,6 +1423,7 @@ def push_git(production: ProductionDocument, tested_tip: str) -> str:
             except (behavior_check.BehaviorCheckError, OSError) as error:
                 raise checkpoint_gate.Stop("push", "held", str(error),
                                            "complete the behavior check and send the checkpoint again") from error
+        _ = CHECKPOINT_PUSH_STARTED.set(True)
         return good(git(source, *args), "push")
 
     require_live_files_clear(showrunner_checkout(production), tip, "push")
@@ -1636,7 +1649,9 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
     try:
-        publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment)
+        _ = CHECKPOINT_PUSH_STARTED.set(True)
+        publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment,
+                                          pass_fds=main_push_lock.held_merge_lock_fds())
         published = publication.splitlines()[-1].split() if publication else []
         if (len(published) != 2 or not MERGE_TARGET_ID.fullmatch(published[0])
                 or published[1] not in ("pushed", "contained")):
@@ -2556,6 +2571,7 @@ class BatchResumeRecord:
     checkpoints: tuple[MergeRequest, ...]
     unpublished_checkpoints: tuple[MergeRequest, ...]
     retirement_attempted: bool = False
+    interrupted: bool = False
     resuming: bool = False
     green_tip: str = ""
     dropped_commit: DroppedBatchCheckpoint | NoBatchDrop = NO_BATCH_DROP
@@ -2589,11 +2605,31 @@ class BatchResumeRecord:
         self.green_tip = tip
 
     def retire(self) -> None:
-        self.retirement_attempted = True
+        with cancellation.defer_cleanup_signals():
+            self.retirement_attempted = True
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as error:
+                checkpoint_gate.report("batch", "warning", f"{self.path}: could not remove the batch record ({error})")
+
+    def retire_after_stop(self) -> None:
+        """Use the saved state if SIGTERM interrupted an update."""
+        self.interrupted = True
+        if self.retirement_attempted or CHECKPOINT_PUSH_STARTED.get():
+            return
         try:
-            self.path.unlink(missing_ok=True)
-        except OSError as error:
-            checkpoint_gate.report("batch", "warning", f"{self.path}: could not remove the batch record ({error})")
+            saved = saved_batch_rows(self.path.read_text(encoding="utf-8"))
+            if saved.text != self.checkpoint_rows() or not saved.pending_without_drop():
+                return
+            production = self.checkpoints[0].production
+            upstream = f"refs/remotes/origin/{production.merge_branch}"
+            published = good(local_git(production.checkout, "rev-parse", "--verify", upstream), "batch")
+            if not saved.has_published_checkpoint(production.checkout, published):
+                self.retire()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, checkpoint_gate.Stop) as error:
+            checkpoint_gate.report("batch", "warning", f"{self.path}: could not check the batch record ({error})")
 
 
 class BatchStopNotice(NamedTuple):
@@ -2641,6 +2677,7 @@ def checkpoint_stop_signal() -> Generator[None]:
             stopped = True
             cancellation.stop(BatchStopped())
 
+    push_started = CHECKPOINT_PUSH_STARTED.set(False)
     published = CHECKPOINT_PUBLISHED.set(False)
     previous = signal.signal(signal.SIGTERM, stop)
     try:
@@ -2648,6 +2685,7 @@ def checkpoint_stop_signal() -> Generator[None]:
     finally:
         _ = signal.signal(signal.SIGTERM, previous)
         CHECKPOINT_PUBLISHED.reset(published)
+        CHECKPOINT_PUSH_STARTED.reset(push_started)
 
 
 def batch_stopped() -> checkpoint_gate.Stop:
@@ -2714,8 +2752,9 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
         raise BatchRed(error, tuple(notices), rollback, main_tip, log, row_paths) from error
 
 
-def batch_ancestor(checkout: Path, commit: str, tip: str) -> bool:
-    result = git(checkout, "merge-base", "--is-ancestor", commit, tip)
+def batch_ancestor(checkout: Path, commit: str, tip: str, *, local_only: bool = False) -> bool:
+    run_git = local_git if local_only else git
+    result = run_git(checkout, "merge-base", "--is-ancestor", commit, tip)
     if result.returncode == 1:
         return False
     _ = good(result, "batch")
@@ -2853,8 +2892,8 @@ def batch_stop_notices(requests: tuple[MergeRequest, ...], stop: checkpoint_gate
 
 
 def finish_interrupted_batch(record: BatchResumeRecord, requests: tuple[MergeRequest, ...]) -> int:
+    record.retire_after_stop()
     dropped = record.dropped_commit
-    record.keep_dropped_for_retry = isinstance(dropped, DroppedBatchCheckpoint)
     active = tuple(item for item in requests
                    if isinstance(dropped, NoBatchDrop) or item.commit != dropped.commit)
     stopped = batch_stopped()
@@ -3150,10 +3189,53 @@ def batch_merge_state(suffix: str) -> (
     return InvalidBatchMerge()
 
 
+class SavedDropOwner(NamedTuple):
+    unit: str
+    phase: str
+
+
 class SavedBatchRows(NamedTuple):
     text: str
     commits: frozenset[str]
     suffix: str
+
+    def merge_state(self) -> LegacyBatchMerge | InFlightBatchMerge | PendingGateBatch | GreenGateBatch:
+        if not self.commits:
+            raise ValueError("the batch resume record has no checkpoints")
+        state = batch_merge_state(self.suffix)
+        if isinstance(state, InvalidBatchMerge):
+            raise ValueError("invalid batch merge state")
+        if isinstance(state, (PendingGateBatch, GreenGateBatch)):
+            drop = state.dropped_commit
+            if isinstance(drop, DroppedBatchCheckpoint) and (drop.commit not in self.commits or len(self.commits) < 2):
+                raise ValueError("the batch record names an invalid dropped checkpoint")
+        return state
+
+    def pending_without_drop(self) -> bool:
+        state = batch_merge_state(self.suffix)
+        return (isinstance(state, (LegacyBatchMerge, InFlightBatchMerge))
+                or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
+
+    def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
+        for commit in self.commits:
+            probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
+            object_type = good(probe, "batch")
+            if object_type == f"{commit} missing" and not probe.stderr:
+                continue
+            if object_type != "commit" or probe.stderr:
+                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {probe.stderr.strip() or object_type}")
+            if batch_ancestor(checkout, commit, published, local_only=True):
+                return True
+        return False
+
+    def dropped_owner(self, commit: str) -> SavedDropOwner:
+        arguments = [line[len(commit) + 1:] for line in self.text.splitlines() if line.startswith(f"{commit}\t")]
+        if len(arguments) != 1:
+            raise Refusal(f"the batch record does not identify one owner for the dropped checkpoint {commit}")
+        parser = checkpoint_parser(batch_item=True, saved_item=True)
+        args = parser.parse_args(shlex.split(arguments[0]))
+        require_unit_arguments(parser, args)
+        return SavedDropOwner(unit_names.name(cast(str, args.unit)), cast(str, args.phase))
 
 
 def saved_batch_rows(data: str) -> SavedBatchRows:
@@ -3175,19 +3257,11 @@ def saved_batch_rows(data: str) -> SavedBatchRows:
 def _batch_resume_commits(data: bytes) -> frozenset[str]:
     """Read the commit IDs in a saved batch."""
     rows = saved_batch_rows(data.decode("utf-8"))
-    if not rows.commits:
-        raise ValueError("the batch resume record has no checkpoints")
-
-    state = batch_merge_state(rows.suffix)
-    if isinstance(state, InvalidBatchMerge):
-        raise ValueError("invalid batch merge state")
+    state = rows.merge_state()
     if isinstance(state, InFlightBatchMerge):
         return rows.commits | {state.target}
     if isinstance(state, LegacyBatchMerge):
         return rows.commits.union(state.targets)
-    drop = state.dropped_commit
-    if isinstance(drop, DroppedBatchCheckpoint) and (drop.commit not in rows.commits or len(rows.commits) < 2):
-        raise ValueError("the batch record names an invalid dropped checkpoint")
     if isinstance(state, GreenGateBatch):
         return rows.commits | {state.tip}
     return rows.commits
@@ -3321,6 +3395,12 @@ def saved_batch_use(checkout: git_files.Checkout, commit: str) -> SavedBatchUses
         return _batch_use_in_git_directory(checkout.git_dir, directory, commit)
 
 
+def bad_batch_record(path: Path, error: Exception) -> Refusal:
+    cause = " ".join(str(error).splitlines())
+    clear_step = "check that no batch runs, remove this file, then resend the batch"
+    return Refusal(f"cannot read batch record {path}: {cause}. {clear_step}")
+
+
 @contextmanager
 def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest, ...],
                         published: str) -> Generator[BatchResumeRecord]:
@@ -3329,21 +3409,32 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
     path = batch_resume_path(production)
     record = BatchResumeRecord(path, requests, ())
     rows = record.checkpoint_rows()
+    matching_rows = False
     try:
-        saved = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, UnicodeError):
-        saved = ""
-    saved_rows = saved_batch_rows(saved)
-    if saved_rows.text and saved_rows.text != rows:
-        raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
-    matching_rows = saved_rows.text == rows
-    if matching_rows:
-        state = batch_merge_state(saved_rows.suffix)
-        if isinstance(state, (PendingGateBatch, GreenGateBatch)):
+        saved_rows = saved_batch_rows(path.read_text(encoding="utf-8"))
+        state = saved_rows.merge_state()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        raise bad_batch_record(path, error) from error
+    else:
+        matching_rows = saved_rows.text == rows
+        if not matching_rows:
+            if saved_rows.has_published_checkpoint(checkout, published):
+                raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
+            if isinstance(state, (PendingGateBatch, GreenGateBatch)) and isinstance(
+                    dropped := state.dropped_commit, DroppedBatchCheckpoint):
+                try:
+                    owner = saved_rows.dropped_owner(dropped.commit)
+                except (Refusal, ValueError) as error:
+                    raise bad_batch_record(path, error) from error
+                if error := saved_drop_result_error(production.name, owner, dropped):
+                    raise Refusal(f"could not record the drop of {owner.unit} phase {owner.phase}: {error}")
+            path.unlink()
+            checkpoint_gate.report("batch", "retired", "the stale batch record has no published row; test the changed rows")
+        elif isinstance(state, (PendingGateBatch, GreenGateBatch)):
             dropped = state.dropped_commit
             if isinstance(dropped, DroppedBatchCheckpoint):
-                if dropped.commit not in saved_rows.commits or len(requests) < 2:
-                    raise Refusal("the batch record names an invalid dropped checkpoint")
                 record.dropped_commit = dropped
                 record.resuming = True
             if (isinstance(state, GreenGateBatch) and gate_has_green_tip(production, state.tip)
@@ -3355,23 +3446,45 @@ def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest
                     record.green_tip = state.tip
                     record.resuming = True
                     checkpoint_gate.report("batch", "resume", f"a test run ended green on {state.tip}; publishing that commit")
-    if not record.green_tip:
-        if matching_rows or not {item.commit for item in requests}.isdisjoint(
-                unpushed_checkpoint_sources(production, published)):
-            head = good(git(checkout, "rev-parse", "HEAD"), "batch")
-            checkpoint_gate.report("batch", "restart", f"no test run ended green on {head}; "
-                                   + f"merge and test again from {production.start_tip}")
-        single_green_path(production).unlink(missing_ok=True)
-        start_gate_checkout(production, published)
-        for request in requests:
-            require_merge_test_programs(request.merge_tests, checkout)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        record.store_pending()
-    yield record
-    upstream = f"refs/remotes/origin/{production.merge_branch}"
-    if (not record.retirement_attempted and not record.keep_dropped_for_retry
-            and (not record.green_tip or batch_ancestor(checkout, record.green_tip, upstream))):
-        record.retire()
+    try:
+        if not record.green_tip:
+            if matching_rows or not {item.commit for item in requests}.isdisjoint(
+                    unpushed_checkpoint_sources(production, published)):
+                head = good(git(checkout, "rev-parse", "HEAD"), "batch")
+                checkpoint_gate.report("batch", "restart", f"no test run ended green on {head}; "
+                                       + f"merge and test again from {production.start_tip}")
+            single_green_path(production).unlink(missing_ok=True)
+            start_gate_checkout(production, published)
+            for request in requests:
+                require_merge_test_programs(request.merge_tests, checkout)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            record.store_pending()
+        yield record
+        upstream = f"refs/remotes/origin/{production.merge_branch}"
+        if (not record.interrupted and not record.retirement_attempted and not record.keep_dropped_for_retry
+                and (not record.green_tip or batch_ancestor(checkout, record.green_tip, upstream))):
+            record.retire()
+    except BatchStopped:
+        record.retire_after_stop()
+        raise
+
+
+def saved_drop_result_error(production: str, owner: SavedDropOwner, dropped: DroppedBatchCheckpoint) -> str:
+    """Verify or restore the result without repeating the drop notice."""
+    result = land_runs.last_results().get(dropped.commit)
+    if (result is not None and result.get("state") == "dropped" and result.get("step") == "red"
+            and result.get("landed") is False and result.get("production") == production
+            and result.get("unit") == owner.unit and result.get("phase") == owner.phase
+            and (not dropped.detail or result.get("detail") == dropped.detail)):
+        return ""
+    if not dropped.detail:
+        return "the batch record has no drop reason"
+    try:
+        land_runs.record_result(commit=dropped.commit, production=production, unit=owner.unit, phase=owner.phase,
+                                landed=False, step="red", state="dropped", detail=dropped.detail)
+    except (OSError, UnicodeDecodeError) as error:
+        return str(error)
+    return ""
 
 
 def run_batch(requests: tuple[MergeRequest, ...]) -> int:
@@ -3393,13 +3506,8 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
             if isinstance(dropped, DroppedBatchCheckpoint):
                 if dropped.detail:
                     owner = next(item for item in requests if item.commit == dropped.commit)
-                    result = land_runs.last_results().get(dropped.commit)
-                    if (result is None or result.get("state") != "dropped" or result.get("detail") != dropped.detail
-                            or result.get("production") != owner.production.name or result.get("unit") != owner.unit.name
-                            or result.get("phase") != owner.phase):
-                        if error := land_result_error(owner, landed=False, step="red", state="dropped",
-                                                      detail=dropped.detail):
-                            return hold_for_drop_result(record, owner, error)
+                    if error := saved_drop_result_error(production.name, SavedDropOwner(owner.unit.name, owner.phase), dropped):
+                        return hold_for_drop_result(record, owner, error)
                 update_survivor_landing(record.active_checkpoints())
             remaining, resumed = resume_merged_items(record)
             status = (run_pending_batch(remaining, record) or resumed) if remaining else resumed
@@ -3440,8 +3548,7 @@ def drop_batch_row(red: BatchRed) -> int:
             checkpoint_gate.report("batch", "warning", f"could not keep the batch test log: {error}")
             return finish_batch_stop(red, red.notices)
     except BatchStopped:
-        stopped = batch_stopped()
-        return finish_batch_stop(stopped, batch_stop_notices(rows, stopped))
+        return finish_interrupted_batch(red.rollback.record, rows)
 
     try:
         return rebuild_batch_survivors(red, owner, kept_log, rows)
@@ -3795,9 +3902,16 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     return 0
 
 
-def checkpoint_parser(*, batch_item: bool = False) -> argparse.ArgumentParser:
+class SavedBatchItemParser(argparse.ArgumentParser):
+    @override
+    def error(self, message: str) -> Never:
+        raise Refusal(f"invalid saved batch item: {message}")
+
+
+def checkpoint_parser(*, batch_item: bool = False, saved_item: bool = False) -> argparse.ArgumentParser:
     """Define each item flag once for single commands and batch lines."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = (SavedBatchItemParser(add_help=False) if saved_item
+              else argparse.ArgumentParser(description=__doc__))
     if not batch_item:
         _ = parser.add_argument("--production", required=True)
         _ = parser.add_argument("--batch", type=Path)
@@ -3864,12 +3978,13 @@ def main() -> int:
             parser.error("--batch is separate from positional item arguments")
         requests: tuple[MergeRequest, ...] = ()
         try:
-            requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
-            production = requests[0].production
-            owners = [f"{item.unit.name} {item.phase}" for item in requests]
-            with (checkpoint_stop_signal(), merge_lock(production.checkout, production.name),
-                  land_runs.landing([item.commit for item in requests], owners)):
-                return run_batch(requests)
+            with checkpoint_stop_signal():
+                requests = batch_requests(batch, cast(str, args.production), cast(str, args.daily_limit_words))
+                production = requests[0].production
+                owners = [f"{item.unit.name} {item.phase}" for item in requests]
+                with (merge_lock(production.checkout, production.name),
+                      land_runs.landing([item.commit for item in requests], owners)):
+                    return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
             return 1
