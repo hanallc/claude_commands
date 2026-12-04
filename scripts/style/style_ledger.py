@@ -3335,6 +3335,14 @@ class Ledger:
             raise LedgerError("no synced tip; run set-tip first")
         return rows[0][0]
 
+    def revision(self) -> int:
+        """Read the current revision of the ledger."""
+        row = cast(tuple[int] | None, self._connection.execute(
+            "SELECT revision FROM ledger_revision WHERE id=1").fetchone())
+        if row is None:
+            raise LedgerError("the ledger has no revision")
+        return row[0]
+
     @property
     def reader_source(self) -> style_config.ReaderSource:
         """The reader source resolved when this ledger opened."""

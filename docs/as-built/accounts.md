@@ -260,7 +260,7 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-`[producers]` in `config/models.conf` selects each producer's family, model, and effort.
+`producer_defaults.model` in `config/models.conf` selects the family, model, and effort of all producers.
 `[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
@@ -325,9 +325,9 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-The producers use their `[producers]` rows.
+The producers use `producer_defaults.model`.
 Unit directors and showrunners use `director` and `showrunner` in `[production.claude]`.
-Producers on two families, or an unreadable setting, give an unknown family.
+An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
 The existing Claude usage reader saves the Fable entry of the `limits` list (`kind` `weekly_scoped`, `scope.model.display_name` `Fable`) as `weekly_fable`.
@@ -469,8 +469,8 @@ A workers swap also selects eligible Codex producers.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
-`producer_settings` returns `LaunchSettings` or `InvalidProducerSettings`.
-One `settings_report_scope` limits each producer's invalid-settings warning to one per operation.
+`producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
+One `settings_report_scope` limits the invalid-settings warning to one per operation.
 A repeated move selects a stopped producer even when its home already names the target.
 Only proof that the producer runs on the target permits a skip.
 Unreadable live account evidence prevents the stop, start, and home change.
@@ -810,35 +810,18 @@ A second schedule caller prints `already claimed by <id>` and exits with code 0.
 The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
-The reader finds the Claude transcript by session ID across project folders.
-Claude model and effort come from the latest real assistant message.
-Codex model and effort come from the latest `turn_context`.
-The model reader scans a plain file backward in 16 KiB blocks until it finds the newest model row.
-`session_model_scan_kib` in `config/accounts.conf` limits the scan.
-The default is 8192 KiB. The setting accepts 128 to 32768 KiB.
-The reader checks one byte before the range to detect a row that starts at the limit.
-A damaged complete model row gives `unknown`. The reader skips damaged output rows.
-An unfinished last row can leave an earlier model in effect.
-A scan that reaches the limit without a model row gives `unknown`.
-
-A status scan loads the plain transcript cache once and saves changes atomically.
-The cache file is `$XDG_CACHE_HOME/claude/session-models.json`.
-If `XDG_CACHE_HOME` is unset, the reader uses `~/.cache`.
-The cache retains the largest transcripts up to `session_model_cache_entries`.
-The cache drops entries whose encoded fields exceed 32 KiB.
-A missing or damaged cache starts a fresh scan.
-Unchanged transcripts need no reads. On growth, the reader checks hashes at both ends of the old content.
-The reader also checks the cached model row before it reuses that row.
-A rewrite that preserves the sampled edges and the cached model row can escape detection.
-If the hashes match, the reader checks new bytes and any unfinished row within the scan range.
-If the file grows during the scan, the next scan reads the bytes from that append.
-If an unfinished row starts before the range, the reader checks only the new bytes.
-The reader uses a cached model row only while the row remains in range.
-The reader scans again after replacement or truncation.
-For a compressed file, the reader streams the records and caches the result in the process.
-The compressed cache evicts the least recently used result at `session_model_cache_entries`.
-A missing Claude transcript gives `unknown`.
-Live process options apply when the reader can establish that no turn was recorded.
+Model and effort come from the footer on the live screen of each session.
+`SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
+`Herdr.footer()` reads the lines below the composer on that screen.
+`scripts/lib/session_footer.py` parses the footer. `set_model` and `clone_session` use the same parser.
+A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
+A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
+Each status read that includes models reads each footer again. No cache holds a model or an effort.
+A `/model` or `/effort` change shows at the next read. The Accounts page reads at each refresh.
+`page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
+One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
+A session gives `unknown` when it has no pane, no footer, or a footer without one model and one effort.
+A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.

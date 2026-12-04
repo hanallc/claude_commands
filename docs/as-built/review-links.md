@@ -2151,6 +2151,12 @@ The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 Old Delivered links open the Studio with the Delivered filter selected.
+An open Delivered page refreshes into that filter after its drafts and pending saves clear.
+If the List root is missing or a List read fails, the refresh leaves the open Delivered page in place.
+The refresh response opens Studio when a browser displays it as a document.
+At startup, the server removes the old version record, its lock, and the Delivered entry in the console seen record.
+If the console seen lock is busy, the server starts and tries cleanup again at its next start.
+If the server cannot read the seen record, it keeps that record and attempts to remove both old version files.
 The List includes a Closed question item while it has an unread answer.
 
 The item row shows tags as low pills below the title.
@@ -2720,6 +2726,30 @@ The panel clears the question when the log shows it.
 The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
+
+Descriptions, questions, answers, and Review change text link existing item numbers.
+The forms are `item N`, `#N`, `List N`, and `LN`.
+The links use the Sequence number style and show the item title on hover.
+In Studio, an item link opens the item dialog and reads a closed item on demand.
+In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
+An open card updates its links and hover titles when the targets change.
+Filed questions use Review's item lookup for their links and card updates.
+On the Review tab, a link selects Studio and keeps the Review card open.
+Each Studio dialog shows one card. A new target replaces the current card.
+When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
+This also applies when a Review card replaces the target.
+While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+The covering item names the item with the open editor and says that Close returns to it.
+A Console item link replaces a Studio Review card and retains its unsent feedback.
+A link to the suspended item restores its editor directly.
+Switching tabs keeps a Studio Review card with unsent feedback.
+Closing the dialog returns focus to the Studio link that opened it.
+
+The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
+It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
+It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
+After `items`, commas and `and` join a sequence. The matcher links each existing item in the sequence.
+Other numbers stay as text.
 
 List and Mockups questions share one delivery record for each question and recipient.
 The record stores the source, stable message ID, revision, attempt ID, job owner, transport receipt, and error.
@@ -3396,20 +3426,44 @@ Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
 A question to Nate starts in **New** with the **Needs me** mark and appears under **Questions**.
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until it closes.
-The asker or the item's producer can use `the_list close` on a **New** question to Nate.
-The asker or the item's producer can also close a **New** row with a closed exchange and a closed source with no answer.
-Only the asker can close a **Working** question to Nate.
-Clear the **Needs me** mark before you close a **Working** question.
+Before Nate answers, the asker, the asking unit's parent showrunner, or the item's producer can close the question in any state.
+After Nate answers, only the asker or the asking unit's parent showrunner can close the question.
+Clear the **Needs me** mark before you close a question outside **New**.
+An unread reply stays unread when the question closes.
+To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
+Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
 For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
 If that write fails, the List row stays open and Nate can still answer.
+If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
 The **Closed** log entry credits `--source` for the closing words.
-Repeat the close with the same words if filing fails.
-The command returns success after it verifies the saved words and the receipt for the closed exchange.
-On a retry with a matching receipt, the command syncs the receipt directory before it clears the pending exchange.
+The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
+If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
+The log names the caller who closes the row after another caller saves the withdrawal.
+If ordinary filing saved the closed row before the receipt failed, the retry keeps the row's closing words.
+A retry keeps the saved words while the close needs a List write, receipt sync, or notice receipt.
+If you supply different words during recovery, the command shows the saved words when recovery completes.
+After the close completes, the command refuses different words.
+After filing, the asker receives one notice if the withdrawal names another caller and the asker has a staff row.
+The notice names the caller who withdrew the question and includes the item and saved words.
+Skipping a repeated run sends no close notice.
+The notice uses the source saved with the close to name whose words they are.
+A notice failure leaves the close saved. Repeat the close to send only the notice.
+The notice uses the same delivery key on each attempt.
+A type edit requires a receipt for a due notice so the close command can still retry delivery.
+If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
+If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
+On a retry with a matching receipt, the command syncs the receipt directory before it removes the recovery record.
+The command syncs the directory again to save the removal.
+If this sync fails, the command restores the recovery record with mode `0600`.
+The withdrawal records whether the item was **New** when the close passed authorization.
+On a closed row with an unfinished receipt, the producer can retry their own saved close.
+They can also retry a close that began in **New** if the asker did not close an earlier withdrawal.
+For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
-The asker can close a **Working** question with an earlier withdrawal. Filing saves the asker's words with the closed exchange.
+If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
+The edit clears the exchange journal if every entry matches the saved row and receipt.
 A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
