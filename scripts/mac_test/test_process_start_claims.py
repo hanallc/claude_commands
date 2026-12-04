@@ -265,7 +265,8 @@ class ClaimProcessStartTests(unittest.TestCase):
                 target = "mac" if provider == "mac" else "box"
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n"
+                    + "enabled.box=on\nlanes.box.repo-key=unlimited\n" + UNREACHABLE_WAIT_FIXTURE)
                 _ = write_config_fixture(fixture.root / "box.conf", "", template="mac_test")
                 _ = write_config_fixture(fixture.root / "machines.conf", "mac.hosts=fixture-mac\n")
                 paths = mac_test.StatePaths(fixture.root / "provider", target,

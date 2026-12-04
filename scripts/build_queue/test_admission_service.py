@@ -15518,6 +15518,22 @@ class AdmissionConfigurationTests(unittest.TestCase):
                 self.assertEqual(fixture.connect(cleanup).replies(), [wire.Ok()])
                 self.assertFalse(fixture.server.reservations)
 
+    def test_config_watch_rearms_in_its_own_root(self) -> None:
+        with AdmissionFixture() as first, AdmissionFixture() as second:
+            self.assertEqual(conf.path("build_targets"), second.root / "build_targets.conf")
+            (first.root / "build_admission.conf").touch()
+            first.server.run_once(0)
+            self.assertEqual(first.server.config_parent, first.root)
+            self.assertEqual(first.server.config_event_names, {"build_admission.conf", "build_targets.conf"})
+
+            for name in sorted(first.server.config_event_names):
+                (second.root / name).touch()
+            self.assertFalse(tuple(inotify.events(first.server.config_events)))
+            for name in sorted(first.server.config_event_names):
+                (first.root / name).touch()
+            self.assertEqual({event.name for event in inotify.events(first.server.config_events)},
+                             {"build_admission.conf", "build_targets.conf"})
+
     def test_missing_config_folder_rearms_its_watch_before_the_file_arrives(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root / "new-config"

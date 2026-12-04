@@ -10687,7 +10687,7 @@ done
             self.config_watch = watch
             self.config_parent = parent
             self.config_parent_identity = identity.st_dev, identity.st_ino
-            paths = (self.config_path, conf.path("build_targets"))
+            paths = (self.config_path, self.config_path.with_name("build_targets.conf"))
             self.config_event_names = frozenset(path.relative_to(parent).parts[0] for path in paths)
             self.next_config_watch_retry = float("inf")
             if old >= 0 and old != watch:

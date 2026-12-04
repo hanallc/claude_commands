@@ -627,7 +627,13 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     try:
         _ = target_config.configured_ssh_target(target)
     except ConfigError:
-        return local_hold(target)
+        try:
+            registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
+        except ConfigError:
+            return MACHINE_IN_USE
+        if any(isinstance(found, target_config.LocalTarget) for found in registered):
+            return local_hold(target)
+        return MACHINE_IN_USE
     try:
         block = read_claim_block(StatePaths(target_config.ssh_target_state_directory(target), target))
         if not isinstance(block, NoMacBlock) and asking_session != AskingSession(block.holder):

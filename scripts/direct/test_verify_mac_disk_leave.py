@@ -209,6 +209,7 @@ class StepRetryPermissionTests(unittest.TestCase):
                         for name in dict(ordered):
                             configuration += f"kind.{name}=ssh\nplatform.{name}=macos\n"
                             configuration += f"settings.{name}={name}.conf\n"
+                            configuration += f"enabled.{name}=on\nlanes.{name}.hana=1\n"
                             _ = write_config_fixture(fixture.root / f"{name}.conf",
                                 "linux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
                                 template="mac_test")

@@ -1338,7 +1338,8 @@ print("placement image", flush=True)
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
                     f"linux_only.{fixture.root.name}=\n", template="mac_test")
                 _ = write_config_fixture(fixture.root / "build_targets.conf",
-                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                     key, fixture.clock.now(), "the test has not published provider evidence")
@@ -1367,7 +1368,8 @@ print("placement image", flush=True)
         _ = write_config_fixture(fixture.root / "mac_test.conf",
             f"linux_only.{fixture.root.name}=\n", template="mac_test")
         _ = write_config_fixture(fixture.root / "build_targets.conf",
-            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + f"lanes.mac.{fixture.root.name}=1\n" + UNREACHABLE_WAIT_FIXTURE)
         fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
             key, fixture.clock.now(), "the test has not published provider evidence")
         start = records.process_start_time(os.getpid())

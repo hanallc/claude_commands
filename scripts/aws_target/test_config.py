@@ -38,7 +38,7 @@ class SpotPolicyTests(TestCase):
             with mock.patch.dict(os.environ), mock.patch.object(conf, 'directory', return_value=root):
                 _ = os.environ.pop('CONF_DIR', None)
                 self.assertEqual(cloud_gate_launch_switch(), AwsOn())
-                values = conf.read_or_repository('cloud_gate')
+                values = conf.read(root / 'cloud_gate.conf')
                 gate = gate_spot_policy(values)
                 self.assertEqual(gate.cap, Decimal('0.80'))
                 self.assertIn('c7a.8xlarge', gate.types)

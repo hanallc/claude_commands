@@ -51,7 +51,7 @@ class FailedProbeTests(OffloadCommandFixture):
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=mac,natedev,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
-            + "enabled.box=on\nlanes.box.hana=1\n"
+            + "enabled.box=on\nlanes.box.hana=1\nlanes.box.other=1\n"
             + UNREACHABLE_WAIT_FIXTURE)
         self.environment.update({name: "" for name in (
             "UNIT_RUN_DIR", "UNIT_SESSION_DIR", "UNIT_TEAM_ROLE", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")})

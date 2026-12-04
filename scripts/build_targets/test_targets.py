@@ -23,7 +23,7 @@ from scripts.build_hold import build_hold
 from scripts.build_hold import owning_session as session_owner
 from scripts.buildlog import repository
 from scripts.mac_test import mac_test
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file
 from scripts.lib import process_start as process_identity
 
 from scripts.mac_test import claim_state, eligibility, offload
@@ -357,7 +357,7 @@ class EligibilityTests(IsolatedTargetTest):
         ):
             with self.subTest(settings=settings, routing=routing):
                 _ = write_config_fixture(self.settings, settings, template="mac_test")
-                _ = write_config_fixture(conf.path("build_targets"),
+                _ = write_config_fixture(self.root / "build_targets.conf",
                                          f"lanes.mac.hana={0 if 'linux_only.other=' in settings else 1}\n")
                 self.assertEqual(targets.target_eligibility(self.root, "hana", routing),
                                  (expected, targets.EligibleTarget(local)))

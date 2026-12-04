@@ -1596,6 +1596,7 @@ A new gate ranks only variants from its deployment.
 An `off` fourth word disables the type for new launches and keeps its kind and vCPUs available for old ledger records.
 A gate can use an enabled type of the kind in `needs.claude-aws.claude_commands`.
 The gate reads that kind and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+When that cap exceeds `spot_max_usd_per_hour`, the gate sends the higher cap as `MaxPrice`. AWS uses the request value for that launch.
 The reader uses the tested checkout's value if the live file lacks one of those keys.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
 With `CONF_DIR` set, a missing key in the fixture file causes a refusal.

@@ -133,6 +133,7 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
                                  template="mac_test")
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=peer,natedev\nkind.peer=ssh\nplatform.peer=macos\nsettings.peer=peer.conf\n"
+            + "enabled.peer=on\nlanes.peer.case=1\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
         result = self.verify("test", "sample", "--target", "peer", extra={
             "NO_COLOR": "1", **{name: "caller" for name in FIXED_ENVIRONMENT},
