@@ -1030,13 +1030,21 @@ class LedgerTests(CostFixture):
             Decimal(1), Decimal(0), Decimal(0), (ledger.UsageTypeCost('storage', Decimal(1)),))
         directory = aws_state / 'charges'
         directory.mkdir()
-        for provisional in (True, False):
-            with self.subTest(provisional=provisional):
+        for provisional, billed_fee, total in ((True, '0', '1.00'), (False, '0', '1.00'), (False, '0.01', '1.01')):
+            with self.subTest(provisional=provisional, billed_fee=billed_fee):
+                fee = Decimal(billed_fee)
+                bill = replace(reading, provisional=provisional)
+                if fee:
+                    with self.book.transaction() as state:
+                        state.cost_explorer_request_fees.append(ledger.CostExplorerRequestFee(self.start - 1, fee))
+                    bill = replace(bill, actual_usd=bill.actual_usd + fee,
+                                   usage_types=(*bill.usage_types, ledger.UsageTypeCost('USE1-APIRequest', fee)))
                 _ = (directory / '2026-01-14.json').write_text(json.dumps(
-                    ledger.charge_record(replace(reading, provisional=provisional))))
+                    ledger.charge_record(bill)))
                 days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), self.start + 120)}
                 self.assertEqual(days['2026-01-14'].provisional_bill, provisional)
                 self.assertEqual(days['2026-01-14'].source, 'AWS bill')
+                self.assertEqual(days['2026-01-14'].usd, Decimal(total))
                 self.assertFalse(days['2026-01-15'].provisional_bill)
                 self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
 

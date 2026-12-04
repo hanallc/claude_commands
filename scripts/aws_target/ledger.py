@@ -2915,7 +2915,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                     groups['kept-machine compute'] += kept
             groups['other'] += bill.actual_usd - sum(groups.values(), Decimal(0))
             covered = _covered_request_usd(_billed_request_usd(bill), intervals, start, end)
-            groups['other'] -= covered
             include(ChargedInterval(start, end, bill.actual_usd - covered, 'AWS bill', 'reconciliation'))
             source = 'AWS bill'
         else:
