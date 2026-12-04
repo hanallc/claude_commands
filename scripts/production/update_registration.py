@@ -27,7 +27,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 from zoneinfo import ZoneInfo
 
@@ -425,12 +425,21 @@ class FollowupExchange(TypedDict):
     review_unavailable: NotRequired[str]
 
 
+class WithdrawalListState(StrEnum):
+    NEW = "New"
+    OTHER = "Other"
+    CHECK_LOG = "Check List log"
+
+
 class ListQuestionWithdrawalFields(TypedDict):
     destination: str
     caller: str
     source: str
     words: str
     closed_at: str
+    list_state: NotRequired[WithdrawalListState]
+    closer_name: NotRequired[str]
+    from_legacy_withdrawal: NotRequired[bool]
 
 
 class OutstandingItem(TypedDict):
@@ -2596,6 +2605,10 @@ def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
                              close=True, history=history)
 
 
+class NoCloserName(Enum):
+    ABSENT = "no closer name saved"
+
+
 @dataclass(frozen=True)
 class ListQuestionWithdrawal:
     destination: investigation.ListDestination
@@ -2603,6 +2616,9 @@ class ListQuestionWithdrawal:
     source: str
     words: str
     closed_at: datetime
+    list_state: WithdrawalListState
+    closer_name: str | NoCloserName = NoCloserName.ABSENT
+    from_legacy_withdrawal: bool = False
 
 
 class NoListQuestionWithdrawal(Enum):
@@ -2629,13 +2645,25 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
 def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal | NoListQuestionWithdrawal:
     if "list_withdrawal" not in record.item:
         return NoListQuestionWithdrawal.ABSENT
-    match cast(object, record.item["list_withdrawal"]):
+    fields = cast(dict[str, object], cast(object, record.item["list_withdrawal"]))
+    match fields:
         case {"destination": str(address), "caller": str(caller), "source": str(source),
               "words": str(words), "closed_at": str(stamp)} if record.status == "closed" and caller and words.strip():
             moment = datetime.fromisoformat(stamp)
             if moment.utcoffset() is not None:
+                try:
+                    list_state = WithdrawalListState(cast(str, fields.get("list_state", WithdrawalListState.CHECK_LOG)))
+                except ValueError as error:
+                    raise ValueError(f"{record.path}: invalid List withdrawal state") from error
+                closer_name = fields.get("closer_name", NoCloserName.ABSENT)
+                legacy = fields.get("from_legacy_withdrawal", False)
+                if ((closer_name is not NoCloserName.ABSENT
+                        and (not isinstance(closer_name, str) or not closer_name.strip()
+                             or closer_name.splitlines() != [closer_name]))
+                        or not isinstance(legacy, bool)):
+                    raise ValueError(f"{record.path}: invalid List withdrawal")
                 return ListQuestionWithdrawal(investigation.ListDestination.decode(address), staff.StaffId(caller),
-                                              source, words, moment)
+                                              source, words, moment, list_state, closer_name, legacy)
         case _:
             pass
     raise ValueError(f"{record.path}: invalid List withdrawal")
@@ -2643,16 +2671,31 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
 
 def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal) -> QuestionRecord:
     """Publish the withdrawal before filing. The caller holds the owner's lock."""
-    path = outstanding_path_for_owner(record.owner)
-    with _question_number_lock(record.owner), record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
-        current = current_open_question(record, "withdraw")
-        item = current.item
-        item["list_withdrawal"] = ListQuestionWithdrawalFields(
+    with _question_number_lock(record.owner):
+        if record.status == "closed":
+            current = _current_question(record, "withdraw")
+            if current.status != "closed" or "list_withdrawal" in current.item:
+                raise RegistrationFailure("withdraw", "The source question changed. Try the close again.")
+        else:
+            current = current_open_question(record, "withdraw")
+        item = current.item.copy()
+        fields = ListQuestionWithdrawalFields(
             destination=withdrawal.destination.encode(), caller=withdrawal.caller, source=withdrawal.source,
-            words=withdrawal.words, closed_at=withdrawal.closed_at.isoformat())
-        saved = replace(current, status="closed")
-        _ = _publish_question(saved, record_history=lambda: record_question_history(
-            path, [item], withdrawal.closed_at, withdrawn=True))
+            words=withdrawal.words, closed_at=withdrawal.closed_at.isoformat(), list_state=withdrawal.list_state)
+        if isinstance(withdrawal.closer_name, str):
+            fields["closer_name"] = withdrawal.closer_name
+        if withdrawal.from_legacy_withdrawal:
+            fields["from_legacy_withdrawal"] = True
+        item["list_withdrawal"] = fields
+        saved = replace(current, item=item, status="closed")
+        if current.status == "closed":
+            text = current.path.read_text(encoding="utf-8", newline="")
+            _write_question_text(saved, _registration_text(current, item, text), closed=[])
+        else:
+            path = outstanding_path_for_owner(current.owner)
+            with record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
+                _ = _publish_question(saved, record_history=lambda: record_question_history(
+                    path, [item], withdrawal.closed_at, withdrawn=True))
         return saved
 
 

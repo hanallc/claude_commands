@@ -16,7 +16,7 @@ from typing import cast
 
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows
+from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows, session_footer
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
@@ -45,12 +45,6 @@ class Role:
 class ScreenChecks:
     delay: float
     pane_timeout: float
-
-
-@dataclass(frozen=True)
-class ScreenModel:
-    model: str = ""
-    effort: str = ""
 
 
 def select_role(word: str) -> Role:
@@ -83,7 +77,7 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
     pair = f"{word}:{target.effort}"
     profile = f"{target.kind}:{pair}"
     if role.kind == "producer":
-        return [_change("producer_defaults", "model", profile)]
+        return [_change(*models_registry.PRODUCER_PROFILE_ROW, profile)]
     if role.kind in ("unit", "showrunner"):
         key = "director" if role.kind == "unit" else "showrunner"
         return [_change(f"production.{target.kind}", key, pair)]
@@ -98,10 +92,6 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
             changes.append(_change(f"direct.{target.kind}", task, pair))
             changes.append(_change("assignments", f"direct.{task}", target.kind))
     return changes
-
-
-_CLAUDE_MODEL = r"(?:claude-)?[a-zA-Z]+[ -]\d+(?:[.-]\d+)*"
-DISPLAY_EFFORT = r"low|medium|high|xhigh|max|ultra"
 
 
 class CodexRolloutResult(StrEnum):
@@ -187,24 +177,11 @@ class CodexTranscriptCursor:
         return CodexRolloutResult.UNCONFIRMED if saw_user_prompt else result
 
 
-def _claude_model_key(model: str) -> str:
-    return re.sub(r"[ .]", "-", model.lower().removeprefix("claude-"))
-
-
-def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
-    """Read the model and effort that Claude displays now."""
-    for line in footer:
-        for field in line.split("|"):
-            if status := re.fullmatch(rf"\s*({_CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT}))?(?:\s+·.*)?\s*", field):
-                return ScreenModel(_claude_model_key(status[1]), status[2] or "")
-    return ScreenModel()
-
-
 def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str,
-                           wanted: ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
+                           wanted: session_footer.ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
     while time.monotonic() < deadline:
         try:
-            current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+            current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
         except (TimeoutError, HerdrFailure):
             if time.monotonic() >= deadline:
                 break
@@ -288,8 +265,8 @@ def update_pane(place: unit_lookup.Place, identity: str, target: models_registry
         terminal = client.command_terminal(pane)
         if target.kind == "codex":
             return _update_codex(client, pane, terminal, identity, target, checks)
-        current = current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
-        wanted = ScreenModel(_claude_model_key(target.model), target.effort)
+        current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        wanted = session_footer.ScreenModel(session_footer.claude_model_key(target.model), target.effort)
         if current == wanted:
             return ""
         interval = checks.delay or herdr.PANE_POLL_SECONDS
@@ -373,7 +350,7 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": config_dir}
     model = models_registry.claude_model(target.model, environment, timeout=operation_deadline.remaining())
     operation_deadline.check()
-    if not TOKEN.fullmatch(model) or not re.fullmatch(_CLAUDE_MODEL, model):
+    if not TOKEN.fullmatch(model) or not re.fullmatch(session_footer.CLAUDE_MODEL, model):
         raise ValueError(f"could not resolve {target.model} to one Claude model version")
     return target._replace(model=model)
 
@@ -497,20 +474,20 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
                                         SessionState.NO_PANE), limit={"kind": "while link alive"})}
 
 
-def _save(path: Path, before: str, after: str, description: str, label: str, *,
-          preserve_producer_rows: bool = False) -> tuple[str, bool]:
+def _save(path: Path, before: str, after: str, description: str) -> bool:
+    """Save the role default; return False when main does not have it."""
+    label = "role default"
     try:
-        saved = models_registry.save_registry(path, before, after, description,
-                                             preserve_producer_rows=preserve_producer_rows)
+        saved = models_registry.save_registry(path, before, after, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{label}: local save failed: {error}", file=sys.stderr)
         print(f"{label}: publication skipped", file=sys.stderr)
-        return before, False
+        return False
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"{label}: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
     print(f"{label}: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved.text, saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
 def run(role_name: str, model: str, effort: str) -> int:
@@ -525,18 +502,9 @@ def run(role_name: str, model: str, effort: str) -> int:
     rows = role_rows(staff.initial_snapshot(), role)
     after = registry_rows.replay(before, default_changes(role, model, target), False)
     description = f"set {role_name} to {model} {effort}"
-    registry_ok = True
-    if registry_rows.values(before) != registry_rows.values(after):
-        after, registry_ok = _save(path, before, after, description, "role default")
+    registry_ok = (registry_rows.values(before) == registry_rows.values(after)
+                   or _save(path, before, after, description))
     results = _update_sessions(rows, target, _checks(settings))
-    if role.kind == "producer":
-        profiles = models_registry.parse_registry(after).get("producers", {})
-        missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows
-                   if row.name not in profiles and results[row.id].state == SessionState.CONFIRMED]
-        if missing:
-            _, profiles_ok = _save(path, after, registry_rows.replay(after, missing, False),
-                                   description, "producer profiles", preserve_producer_rows=True)
-            registry_ok = registry_ok and profiles_ok
     failed = False
     for row in rows:
         result = results[row.id]
