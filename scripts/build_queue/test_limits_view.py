@@ -55,19 +55,64 @@ class BuildLimitsTests(unittest.TestCase):
                  limits_view.VisibleWait(queue_view.WaitingBuild(2, cloud), "AWS gate"))
         saved = limits_view.Background(frozenset({"https://example.invalid/team/claude_commands"}),
                                       limits_view.Metric("money", None, None))
-        shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC)
+        mac = limits_view.MacReading(limits={"claude_commands": 1}, claims_readable=True)
+        shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC, mac=mac)
         row = next(item for item in shown.repositories if item.name == "claude_commands")
         words = limits_view.wait_words(guest.reason).one
         self.assertEqual(wait_names(shown.unplaced), {})
         self.assertEqual(wait_names(row.mac_linux.waits), {words: ["Guest gate"]})
         self.assertEqual(wait_names(row.aws.waits), {words: ["AWS gate"]})
         self.assertEqual(wait_names(row.natedev.waits), {})
-        rendered, tooltip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+        rendered, guest_tip, mac_tip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             renderBuildLimits(data.build_limits);
-            return [$('build-limits-content').innerHTML, pageTooltipHtml('limit:cell:mac_linux:claude_commands', data)];
+            return [$('build-limits-content').innerHTML,
+                pageTooltipHtml('limit:cell:mac_linux:claude_commands', data),
+                pageTooltipHtml('limit:cell:mac:claude_commands', data)];
         })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True))
-        self.assertIn('data-machine="mac-linux">mac-linux</span>', rendered)
-        self.assertIn("Guest gate", tooltip)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for name, tooltip in (("mac-linux", guest_tip), ("mac", mac_tip)):
+            with self.subTest(machine=name):
+                self.assertEqual(table.findtext(f".//thead/tr/th/span[@data-machine='{name}']"), name)
+                self.assertEqual(ElementTree.fromstring(tooltip).findtext("dd[@class='title']"), name)
+        self.assertIn("Guest gate", guest_tip)
+
+    def test_a_scaler_candidate_sets_the_shared_limit_without_moving_wait_marks(self) -> None:
+        base = head_reading()
+        scaler = placement.PlacementDestination("scaler", "claude-aws", "aws", claim_state.WHOLE_MAC)
+        guest = placement.PlacementDestination("mac", "mac-linux", "mac", claim_state.WHOLE_MAC)
+        step = replace(base.view.waiting[0], route=target_config.PinnedTarget("mac-linux"),
+            project="cargo-liner", reason=records.MachineChoiceWait(), placement_targets=("mac-linux", "claude-aws"))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), cloud_slots=8, hana=())
+        for eligibility, expected in ((placement.TemporaryExclusion("busy"), True),
+                                      (placement.FixedExclusion("not configured"), False)):
+            with self.subTest(eligibility=eligibility):
+                candidates = (placement.CandidateEligibility(guest, placement.AllowedHost()),
+                              placement.CandidateEligibility(scaler, eligibility))
+                waiting = replace(step, placement_candidates=candidates)
+                waits = (limits_view.VisibleWait(queue_view.WaitingBuild(1, waiting), "Guest gate"),)
+                shown = limits_view.build_limits(base, (), waits, {}, {}, saved, UTC)
+                row = next(item for item in shown.repositories if item.name == "cargo-liner")
+                self.assertEqual("cargo-liner" in shown.shared_aws_gate_repositories, expected)
+                self.assertEqual(row.aws.limit, None if expected else 0)
+                self.assertEqual(wait_names(row.mac_linux.waits), {
+                    limits_view.wait_words(waiting.reason).one: ["Guest gate"]})
+                self.assertEqual(row.aws.waits, {})
+
+    def test_a_running_scaler_assignment_uses_the_shared_gate_limit(self) -> None:
+        base = head_reading()
+        destination = placement.PlacementDestination("scaler", "claude-aws", "aws", claim_state.WHOLE_MAC)
+        step = records.RunningStep("liner", "liner", "gate", "/fixture/cargo-liner", 0,
+            records.RemoteMemoryUnavailable("remote"), pid=51, started_at=1, assignment_host="aws",
+            placement_candidates=(placement.CandidateEligibility(destination, placement.AllowedHost()),))
+        running = records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0, owner="liner")
+        base = replace(base, explanation=replace(base.explanation, running=(running, running)))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), cloud_slots=8,
+            hana=(), origins=limits_view.Origins(resolved={step.folder: "https://example.invalid/team/cargo-liner"}))
+        shown = limits_view.build_limits(base, (), (), {}, {}, saved, UTC)
+        row = next(row for row in shown.repositories if row.name == "cargo-liner")
+        self.assertEqual(row.aws.used, 1)
+        self.assertEqual(shown.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
+        self.assertIn(step.folder, {checkout.folder for checkout in limits_view.active_checkouts(base)})
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         config = fixture.root / "build_admission.conf"
@@ -280,7 +325,38 @@ class BuildLimitsTests(unittest.TestCase):
         words = limits_view.wait_words(limits_view.waiting_cause(step))
         self.assertEqual(wait_names(rows["hana"].waits), {words.one: ["Mac step"]})
         self.assertEqual(rows["other"], limits_view.Cell())
+        self.assertIn("other", shown.mac.off_repositories)
+        self.assertNotIn("hana", shown.mac.off_repositories)
         self.assertEqual(shown.mac.waits, {})
+
+    def test_mac_rules_use_the_file_stamp_and_claim_counts_refresh(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = directory / "mac.conf"
+        _ = settings.write_text("linux_only.hana=\n", encoding="utf-8")
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", settings),
+                                          (targets.Free(),), (), eligibility.NO_BACKOFF)
+        started = process_start.process_start(os.getpid())
+        assert isinstance(started, process_start.Started)
+        record: claim_state.RemoteJobClaim = {"claim_id": "working", "episode": "episode", "attempt": "attempt",
+            "submitting_session": "build", "pid": os.getpid(), "proc_start": started.start, "what": "test",
+            "worktree": "relative", "since": "2026-11-22T12:00:00+00:00", "remote_host": "fixture-host"}
+        held = claim_state.HeldClaim(claim_state.WHOLE_MAC, directory / "claim.json", record)
+        origins = limits_view.Origins()
+        with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read:
+            first = limits_view.read_mac(snapshot, origins)
+            with_claim = limits_view.read_mac(replace(snapshot, claims=(held,)), origins)
+            read.assert_called_once_with(settings)
+            _ = settings.write_text("linux_only.bevy_brp=\n", encoding="utf-8")
+            changed = limits_view.read_mac(snapshot, origins)
+            self.assertEqual(read.call_count, 2)
+            settings.unlink()
+            unavailable = limits_view.read_mac(snapshot, origins)
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual((first.limits, first.claims), ({"hana": 1}, ()))
+        self.assertEqual(with_claim.limits, first.limits)
+        self.assertEqual([claim.working_session for claim in with_claim.claims], ["build"])
+        self.assertEqual(changed.limits, {"bevy_brp": 1})
+        self.assertIs(unavailable.limits, limits_view.ReadingState.UNAVAILABLE)
 
     def test_kept_mac_claim_counts_in_the_limit_but_is_not_in_use(self) -> None:
         started = process_start.process_start(os.getpid())
@@ -344,7 +420,7 @@ class BuildLimitsTests(unittest.TestCase):
         # A kept claim in a repository row still fills its place in the limit.
         cell, rendered, tooltip = hana_row(1, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept, cell.runs), (1, 1, 1, []))
-        self.assertIn("1 of 1", rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 1">1</span>', rendered)
         self.assertNotIn("lucide-loader-circle", rendered)
         self.assertEqual(rendered.count(kept_mark), 1)
         self.assertIn("<dt>Places</dt>", tooltip)
@@ -354,12 +430,13 @@ class BuildLimitsTests(unittest.TestCase):
         # Two claims above a limit of 1 leave the row with no limit; the hover still names each kind.
         cell, rendered, tooltip = hana_row(1, limits_view.MacClaimUse.KEPT, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept), (2, None, 2))
-        self.assertEqual(rendered.count(kept_mark), 2)
+        self.assertEqual(rendered.count(kept_mark), 1)
+        self.assertIn('data-lane-mark="kept" aria-label="2 kept"', rendered)
         self.assertIn("2 kept (leftovers of stopped runs)", tooltip)
 
         cell, rendered, tooltip = hana_row(2, limits_view.MacClaimUse.WORKING, limits_view.MacClaimUse.KEPT)
         self.assertEqual((cell.used, cell.limit, cell.kept), (2, 2, 1))
-        self.assertIn("2 of 2", rendered)
+        self.assertIn('class="build-limit-value" aria-label="mac 2">2</span>', rendered)
         self.assertEqual((rendered.count("lucide-loader-circle"), rendered.count(kept_mark)), (1, 1))
         self.assertIn("1 in use · 1 kept (leftover of a stopped run)", tooltip)
 
@@ -486,13 +563,13 @@ class BuildLimitsTests(unittest.TestCase):
                  7: "Unplaced wait"}
         cloud_names = {cloud[0].owner: "Cloud wait", cloud[1].owner: "Starting wait"}
 
-        def show(current: wire.CloudQueueRead) -> limits_view.BuildLimits:
-            waits = limits_view.visible_waits(queue_view.QueueModel(current, {}), names, cloud_names)
-            return limits_view.build_limits(current, (), waits, cloud_names, {}, saved, UTC)
-
         saved = limits_view.Background(history, limits_view.Metric("money", 2, 5, "USD", "estimate"),
             cloud_slots=9, hana=(limits_view.HanaCapacity(hana, 1, limits_view.ReadingState.OMITTED),),
             aws_targets=frozenset({"fixture-aws"}), origins=replace(origins, mac_scopes={str(copied): "project"}))
+
+        def show(current: wire.CloudQueueRead, background: limits_view.Background = saved) -> limits_view.BuildLimits:
+            waits = limits_view.visible_waits(queue_view.QueueModel(current, {}), names, cloud_names)
+            return limits_view.build_limits(current, (), waits, cloud_names, {}, background, UTC)
 
         with mock.patch.object(repository, "output", side_effect=AssertionError("Git read in the feed tick")):
             shown = show(queue)
@@ -600,15 +677,21 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(wait_cell.runs, [])
         self.assertEqual(wait_names(wait_cell.waits), {
             "1 run waits because the run limit for hana on natedev is full.": ["Run limit"],
+        })
+        assert wait_cell.gpu is not None
+        self.assertEqual((wait_cell.gpu.used, wait_cell.gpu.limit), (2, 2))
+        self.assertEqual(wait_names(wait_cell.gpu.waits), {
             "1 run waits because all GPU test places are in use.": ["Memory wait"],
         })
-        self.assertEqual(wait_cell.gpu, limits_view.Metric("gpu", 2, 2))
         self.assertTrue(all(metric.label != "gpu" for metric in wait_limits.natedev.shared))
         behind = records.BehindHead("fixture", now, "")
-        self.check_page(show(replace(queue, view=replace(queue.view, waiting=(
+        behind_queue = replace(queue, view=replace(queue.view, waiting=(
             replace(waiting[2], reason=behind), replace(waiting[5], reason=behind), replace(waiting[4], reason=behind),
             replace(waiting[3], reason=behind),
-        )))))
+        )))
+        for routes, value in ((saved.hana, "0"), (limits_view.ReadingState.UNAVAILABLE, "—")):
+            with self.subTest(routes=routes):
+                self.check_page(show(behind_queue, replace(saved, hana=routes)), quiet_aws_limit=value)
         self.check_policy_evidence(queue, saved, reservations[0], primary, fork)
         self.check_hana_claim(hana, queue)
         self.check_cache_expiry()
@@ -849,7 +932,7 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual((unrestricted.used, unrestricted.limit, unrestricted.other_used, unrestricted.policy),
                          (None, None, 1, limits_view.CellPolicy.CONFIGURED))
 
-    def check_page(self, shown: limits_view.BuildLimits) -> None:
+    def check_page(self, shown: limits_view.BuildLimits, *, quiet_aws_limit: str) -> None:
         current, previous = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             const limits = data.build_limits;
             renderBuildLimits(limits);
@@ -883,14 +966,15 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertNotIn("Regular step", current)
         self.assertIsNone(table.find(".//tbody/tr/th/small"))
         project = next(row for row in table.findall(".//tbody/tr") if row.findtext("th") == "project")
-        self.assertEqual("".join("".join(project.findall("td")[0].itertext()).split()), "2of1")
+        self.assertEqual(project.findtext(".//span[@class='build-limit-value']"), "1")
+        self.assertIsNotNone(project.find(".//span[@data-lane-mark='run']"))
+        self.assertIsNotNone(project.find(".//span[@data-lane-mark='merge']"))
         self.assertNotIn("regular", current)
         quiet = next(row for row in table.findall(".//tbody/tr") if row.findtext("th") == "quiet")
         cells = quiet.findall("td")
-        self.assertIsNotNone(cells[0].find(".//{http://www.w3.org/2000/svg}svg[@class='lucide lucide-infinity']"))
-        self.assertEqual("".join(cells[1].itertext()), "")
-        self.assertEqual("".join(cells[2].itertext()), "")
-        self.assertIn("No limit", current)
+        self.assertEqual([cell.findtext(".//span[@class='build-limit-value']") for cell in cells],
+                         ["∞", "—", quiet_aws_limit])
+        self.assertEqual(len(quiet.findall(".//button[@disabled]")), 6)
 
     def check_cache_expiry(self) -> None:
         cache = limits_view.SourceCache[int]()
@@ -1000,16 +1084,23 @@ class BuildLimitsTests(unittest.TestCase):
             for known_routes in (limits_view.AwsRoutes(), routes):
                 hidden = cloud_limits(known_routes, {route: 1}, current=current)
                 cell = hana_cell(hidden)
-                self.assertEqual((cell.used, cell.runs, cell.other_used, cell.other), (None, [], 0, []))
+                cpu_confirmed = known_routes is routes
+                self.assertEqual((cell.used, cell.runs, cell.other_used, cell.other),
+                                 (1 if cpu_confirmed else None, [], 0, []))
                 self.assertEqual(hidden.aws.shared[0].used, 2)
-                self.assertEqual(cell.limit, 1 if known_routes is routes else None)
+                self.assertEqual(cell.limit, 1 if cpu_confirmed else None)
                 rendered = test_memory_hover.MemoryHoverTests().page_expression(
                     "limitCell(data.cell, data.words, 'aws')",
                     {"cell": snapshot_codec.snapshot_value(cell), "words": limits_view.PAGE_WORDS}, limits=True)
                 assert isinstance(rendered, str)
-                self.assertNotIn('class="build-limit-mark ', rendered)
-                self.assertNotIn("lucide-loader-circle", rendered)
-                self.assertNotIn("running", rendered)
+                if cpu_confirmed:
+                    self.assertIn('data-lane-mark="run"', rendered)
+                    self.assertIn("lucide-loader-circle", rendered)
+                    self.assertIn('aria-label="1 running"', rendered)
+                else:
+                    self.assertNotIn('class="build-limit-mark ', rendered)
+                    self.assertNotIn("lucide-loader-circle", rendered)
+                    self.assertNotIn("running", rendered)
 
 
 class MachineFactsLineTests(unittest.TestCase):
@@ -1023,19 +1114,20 @@ class MachineFactsLineTests(unittest.TestCase):
 
     def line(self, saved: machine_facts.SavedFacts | machine_facts.FactsUnread, machine: machine_facts.Machine,
              now: float = 1000.0) -> str:
-        return limits_view.facts_line(saved, machine, now, UTC)
+        return limits_view.machine_facts_display(saved, machine, now, UTC)[0]
 
     def test_each_machine_shows_its_line(self) -> None:
         saved = self.saved()
-        self.assertEqual(self.line(saved, "natedev"), "load 52.7/32 · battery 100% charged · not in use")
-        self.assertEqual(self.line(saved, "mac"), "link 3 ms · load 19.6/12 · battery 85% · in use")
+        self.assertEqual(self.line(saved, "natedev"), "load 52.7/32")
+        self.assertEqual(self.line(saved, "mac"), "link 3 ms · load 19.6/12")
         self.assertEqual(self.line(saved, "aws"), "no box running")
 
     def test_a_charging_battery_on_mains_is_not_in_use(self) -> None:
         saved = self.saved()
         saved["machines"]["natedev"] = machine_facts.facts("read", load=52.71, cpus=32,
                                                            battery={"percent": 80, "mains": True})
-        self.assertEqual(self.line(saved, "natedev"), "load 52.7/32 · battery 80% · not in use")
+        self.assertEqual(limits_view.machine_facts_display(saved, "natedev", 1000.0, UTC),
+                         ("load 52.7/32", {"percent": 80, "mains": True}))
 
     def test_failures_show_their_words(self) -> None:
         saved = self.saved()
@@ -1055,8 +1147,9 @@ class MachineFactsLineTests(unittest.TestCase):
     def test_stale_and_missing_facts(self) -> None:
         saved = self.saved(written=datetime(2026, 11, 22, 14, 5, tzinfo=UTC).timestamp())
         fresh = saved["written"] + machine_facts.STALE_SECONDS
-        self.assertEqual(self.line(saved, "mac", fresh), "link 3 ms · load 19.6/12 · battery 85% · in use")
-        self.assertEqual(self.line(saved, "mac", fresh + 1), "facts not sampled since 14:05")
+        self.assertEqual(self.line(saved, "mac", fresh), "link 3 ms · load 19.6/12")
+        self.assertEqual(limits_view.machine_facts_display(saved, "mac", fresh + 1, UTC),
+                         ("facts not sampled since 14:05", None))
         self.assertEqual(self.line(machine_facts.FactsUnread.VALUE, "natedev"), "facts not sampled")
         del saved["machines"]["aws"]
         self.assertEqual(self.line(saved, "aws", saved["written"]), "facts not sampled")
@@ -1067,8 +1160,8 @@ class MachineFactsLineTests(unittest.TestCase):
         background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None))
         shown = limits_view.build_limits(reading, (), (), {}, {}, background, UTC, facts=saved)
         self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
-                         ("load 52.7/32 · battery 100% charged · not in use",
-                          "link 3 ms · load 19.6/12 · battery 85% · in use", "no box running"))
+                         ("load 52.7/32",
+                          "link 3 ms · load 19.6/12", "no box running"))
         missing = limits_view.build_limits(reading, (), (), {}, {}, background, UTC)
         self.assertEqual(missing.aws.facts, "facts not sampled")
         rendered = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
@@ -1076,5 +1169,7 @@ class MachineFactsLineTests(unittest.TestCase):
             return $('build-limits-content').innerHTML;
         })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
         assert isinstance(rendered, str)
-        self.assertIn('<div class="build-limit-facts">link 3 ms · load 19.6/12 · battery 85% · in use</div>', rendered)
+        self.assertIn('aria-label="battery 85% · in use"', rendered)
+        self.assertIn('class="build-limit-battery num on-mains"', rendered)
+        self.assertIn('aria-hidden="true">100%</span>', rendered)
         self.assertIn('<div class="build-limit-facts">no box running</div>', rendered)

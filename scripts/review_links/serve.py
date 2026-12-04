@@ -4005,17 +4005,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or not self.valid_request_token(tokens[0]):
             self.json_response(403, {"reason": "The Go token expired. Confirm again."})
             return
-        if set(fields) != {"page", "key", "value"} or any(len(values) != 1 for values in fields.values()):
-            self.json_response(400, {"reason": "Send one page, key and value."})
+        expected = {"page", "key", "value"}
+        builds = fields.get("page") == [console_tune.BUILDS_PAGE]
+        if builds:
+            expected.add("shown_value")
+        if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
+            reason = "Send one page, key, value and displayed limit." if builds else "Send one page, key and value."
+            self.json_response(400, {"reason": reason})
             return
-        outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0])
+        if builds:
+            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0],
+                                        shown_value=fields["shown_value"][0])
+        else:
+            outcome = console_tune.save(fields["page"][0], fields["key"][0], fields["value"][0])
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,
         }
-        if isinstance(result, accounts_page.Refused):
+        if outcome.live_read_at is not None:
+            response["live_read_at"] = outcome.live_read_at
+        if isinstance(result, console_tune.Refused):
             self.json_response(400, {**response, "reason": result.reason})
-        elif isinstance(result, accounts_page.SaveFailed):
+        elif isinstance(result, console_tune.SaveConflict):
+            self.json_response(409, {**response, "reason": result.reason})
+        elif isinstance(result, console_tune.SaveFailed):
             self.json_response(503, {**response, "reason": result.reason})
         else:
             self.json_response(200, {**response, "state": "saved"})
