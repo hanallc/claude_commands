@@ -15,6 +15,7 @@ except FileNotFoundError:
 
 import argparse
 import bisect
+import fcntl
 import os
 import re
 import shlex
@@ -26,14 +27,14 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
-from typing import NamedTuple, Never, cast, override
+from typing import IO, NamedTuple, Never, cast, override
 
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
@@ -44,7 +45,7 @@ from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, 
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
+from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, process_group, scratch, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -484,8 +485,9 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
             reason = f"the checkout cannot fast-forward to {tip}"
         else:
             if before != tip:
-                _ = code_pin.pin_before_move(checkout)
-                fast_forward_showrunner_branch(checkout, branch, before, tip)
+                with gate.hold_checkout_code(fcntl.LOCK_EX):
+                    _ = code_pin.pin_before_move(checkout)
+                    fast_forward_showrunner_branch(checkout, branch, before, tip)
             return
     except (Refusal, OSError, ValueError, checkpoint_gate.Stop) as error:
         reason = str(error)
@@ -894,7 +896,100 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                review_docs: tuple[Path, ...] = (),
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
     """Scan the destination branch after promotion and route rows by producer."""
-    doc = next((path for source in review_docs or (production.doc,)
+    _write_publication_changes(production.checkout, production.doc, production.merge_branch,
+                               report_unchanged, record, review_docs, known_producer)
+
+
+def _publication_failure(production: ProductionDocument, review_docs: tuple[Path, ...],
+                         record: staff.StaffSnapshot | None, reason: str) -> checkpoint_gate.Stop:
+    paths: set[Path] = set()
+    for source in (*review_docs, production.doc):
+        try:
+            path = change_review.list_path(source, record=record)
+        except (OSError, ValueError, change_review.ChangeReviewError):
+            continue
+        if path is not None:
+            paths.add(path)
+    targets = ", ".join(str(path) for path in sorted(paths)) or f"the Change review line in {production.doc}"
+    detail = f"{targets}: {reason}; retry after the repair"
+    return checkpoint_gate.Stop("change review", "failed", detail, "repair publication and resend the checkpoint")
+
+
+def _report_publisher_output(stream: IO[str], destination: IO[str]) -> None:
+    _ = stream.seek(0)
+    if text := stream.read():
+        print(text, end="", file=destination, flush=True)
+
+
+def _run_review_publisher(command: list[str], snapshot: str, descriptors: tuple[int, ...], timeout: int) -> str:
+    """Return the failure detail after reporting the publisher output."""
+    with (tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as payload,
+          tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as output,
+          tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors):
+        _ = payload.write(snapshot)
+        _ = payload.seek(0)
+        child = subprocess.Popen(command, stdin=payload, stdout=output, stderr=errors, text=True,
+                                 start_new_session=True, pass_fds=descriptors)
+        failure = ""
+        try:
+            with process_group.watch_group_leader_exit(child) as await_exit:
+                await_exit(timeout)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(child.pid, signal.SIGKILL)
+            failure = f"publication exceeded its {timeout}-second deadline"
+        finally:
+            process_group.stop_process_group(child)
+        _report_publisher_output(output, sys.stdout)
+        _report_publisher_output(errors, sys.stderr)
+        return failure or (f"publication exited {child.returncode}" if child.returncode else "")
+
+
+def publish_review_after_promotion(production: ProductionDocument, *, report_unchanged: bool = True,
+                                   record: staff.StaffSnapshot | None = None, review_docs: tuple[Path, ...] = (),
+                                   known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
+    """Run the writer from one installed revision after promotion."""
+    args = [str(production.checkout), str(production.doc), production.merge_branch]
+    if not report_unchanged:
+        args.append("--quiet")
+    if isinstance(known_producer, change_review.KnownMergeProducer):
+        args.extend(("--producer", known_producer.merge, known_producer.producer))
+    if record is not None and record.production:
+        args.append("--production-staff")
+    for source in review_docs:
+        args.extend(("--review-doc", str(source)))
+    script = code_pin.CODE_ROOT / "scripts/production/merge_checkpoint.py"
+    failure = ""
+    try:
+        settings = conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True)
+        timeout = settings.whole("review_publication_timeout_seconds")
+        with gate.hold_checkout_code(fcntl.LOCK_SH) as code_lock, cancellation.deferred_stops():
+            descriptors = (*main_push_lock.held_merge_lock_fds(), code_lock)
+            # Keep SIGTERM blocked until the publisher has its snapshot and reports its result.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                command = [sys.executable, "-I", "-B", str(script), "--publish-review", *args]
+                failure = _run_review_publisher(command, record.encode() if record is not None else "", descriptors,
+                                                timeout)
+            except OSError as error:
+                failure = f"could not run publication: {error}"
+            finally:
+                _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if failure:
+            raise _publication_failure(production, review_docs, record, failure)
+    except BatchStopped:
+        if failure:
+            error = _publication_failure(production, review_docs, record, failure)
+            checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
+        raise
+    except (OSError, conf.Unusable) as error:
+        raise _publication_failure(production, review_docs, record, f"could not run publication: {error}") from error
+
+
+def _write_publication_changes(repo: Path, production: Path, branch: str, report_unchanged: bool,
+                               record: staff.StaffSnapshot | None, review_docs: tuple[Path, ...],
+                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer) -> None:
+    doc = next((path for source in review_docs or (production,)
                 if (path := change_review.list_path(source, record=record)) is not None), None)
     if doc is None:
         if report_unchanged:
@@ -903,8 +998,7 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
     failure = ""
     warning = ""
     try:
-        rows = change_review.list_ready_rows(production.checkout, production.doc, production.merge_branch, record=record,
-                                             known_producer=known_producer)
+        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer)
     except change_review.ReviewListDurabilityUnconfirmed as error:
         rows = list(error.written_rows)
         warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
@@ -926,6 +1020,28 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
         checkpoint_gate.report("change review", "warning", warning)
     if failure:
         checkpoint_gate.report("change review", "failed", failure)
+
+
+def _publish_review_command(arguments: list[str]) -> int:
+    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    parser = argparse.ArgumentParser(prog="merge_checkpoint.py --publish-review")
+    _ = parser.add_argument("repo", type=Path)
+    _ = parser.add_argument("production", type=Path)
+    _ = parser.add_argument("branch")
+    _ = parser.add_argument("--quiet", action="store_true")
+    _ = parser.add_argument("--producer", nargs=2)
+    _ = parser.add_argument("--production-staff", action="store_true")
+    _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
+    args = parser.parse_args(arguments)
+    payload = sys.stdin.read()
+    record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
+    producer = cast(list[str] | None, args.producer)
+    known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
+             else change_review.UNKNOWN_PRODUCER)
+    _write_publication_changes(cast(Path, args.repo), cast(Path, args.production), cast(str, args.branch),
+                               not cast(bool, args.quiet), record, tuple(cast(list[Path], args.review_doc)), known)
+    return 0
 
 
 def merge_paths(checkout: Path, base: str, tip: str) -> tuple[str, ...]:
@@ -2454,9 +2570,9 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         if isinstance(shared, DeferredPublication):
             shared.rows.append(DeferredCheckpoint(request, merge_head, tests_green, published))
             return 0
-        record_publication_changes(request.production, record=request.staff_record,
-                                   review_docs=(request.parent_production.doc,),
-                                   known_producer=change_review.KnownMergeProducer(merge_head, request.unit.staff_id))
+        publish_review_after_promotion(request.production, record=request.staff_record,
+                                       review_docs=(request.parent_production.doc,),
+                                       known_producer=change_review.KnownMergeProducer(merge_head, request.unit.staff_id))
         finish_checkpoint(request, merge_head, tests_green)
         return 0
     except ValidationPushFailed as error:
@@ -2979,7 +3095,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                                          phase_id=item.request.phase, issue=str(checkpoint_plan(item.request)))
                 notify_published_style(shared.production, first.merge_head, tip)
         review_docs = tuple(dict.fromkeys(item.request.parent_production.doc for item in items))
-        record_publication_changes(shared.production, record=shared.staff_record, review_docs=review_docs)
+        publish_review_after_promotion(shared.production, record=shared.staff_record, review_docs=review_docs)
         for item in items:
             finish_checkpoint(item.request, item.merge_head,
                               tests_green if isinstance(item.request.kind, CodeCheckpoint) else "no tests")
@@ -3022,7 +3138,7 @@ def finish_deferred_publication(production: ProductionDocument, deferred: Deferr
     try:
         finish_promotion(last, rows[-1].published)
         review_docs = tuple(dict.fromkeys(row.request.parent_production.doc for row in rows))
-        record_publication_changes(production, record=last.staff_record, review_docs=review_docs)
+        publish_review_after_promotion(production, record=last.staff_record, review_docs=review_docs)
         for row in rows:
             finish_checkpoint(row.request, row.merge_head, row.tests_green)
         return 0
@@ -3845,7 +3961,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 advance_showrunner_checkout(production, tip)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
-        record_publication_changes(request.production, report_unchanged=False)
+        publish_review_after_promotion(request.production, report_unchanged=False)
         record_handoff_completion(request, delivery.merge_head, tip)
         finish_handoff(request, delivery.merge_head)
         return 0
@@ -3895,7 +4011,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     finally:
         if tip:
             record_handoff_publication(request, merge_head, tip)
-    record_publication_changes(request.production, report_unchanged=False)
+    publish_review_after_promotion(request.production, report_unchanged=False)
     record_handoff_completion(request, merge_head, tip)
     finish_handoff(request, merge_head)
     print(f"hand-off {checkpoint[:7]} merged as {merge_head[:7]}", flush=True)
@@ -4012,6 +4128,9 @@ def main() -> int:
             checkpoint_gate.report("merge", "stopped", "the hand-off run was stopped")
             return 1
         except checkpoint_gate.Stop as error:
+            if error.step == "change review" and error.state == "failed":
+                checkpoint_gate.report(error.step, error.state, " ".join(error.detail.splitlines()))
+                return 1
             if error.state in ("cancelled", "held"):
                 checkpoint_gate.report(error.step, error.state, error.detail.replace("\n", "; "))
                 print(error.message, flush=True)
@@ -4038,4 +4157,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_publish_review_command(sys.argv[2:]) if sys.argv[1:2] == ["--publish-review"] else main())

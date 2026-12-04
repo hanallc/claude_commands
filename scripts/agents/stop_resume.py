@@ -671,7 +671,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, configuration=configuration))
-        settings = models_registry.launch_settings("producers", request.name, configuration=configuration)
+        settings = models_registry.producer_launch_settings(configuration=configuration)
         settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
@@ -2179,12 +2179,10 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
             registry = models_registry.parse_registry(configuration)
         except (OSError, ValueError):
             registry = {}
-        if session in registry.get("producers", {}):
+        if session in registry.get(producer_creation.SECTION, {}):
             try:
-                folder = producer_folder(session)
-                if (session in registry.get(producer_creation.SECTION, {}) or (folder / "README.md").is_file()
-                        or isinstance(_tab_of(session, names=names), SessionNotFound)):
-                    return _locked_first_producer_resume(ProducerFirstStart(session, folder), to=to or "", client=client)
+                return _locked_first_producer_resume(
+                    ProducerFirstStart(session, producer_folder(session)), to=to or "", client=client)
             except (OSError, ValueError) as error:
                 return ResumeFailed(session, str(error))
         identities = _codex_name_ids(session)
@@ -2459,7 +2457,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and row.kind == "producer":
             configuration = models_registry.launch_snapshot()
-            kind = models_registry.launch_settings("producers", row.name, configuration=configuration).kind
+            kind = models_registry.producer_launch_settings(configuration=configuration).kind
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
                 request = _producer_start_request(row)
@@ -3877,7 +3875,7 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
     try:
         publication = pane_record.publication_for_session(identity, record=record)
         if owner is not None and owner.kind == "producer":
-            kind = models_registry.launch_settings("producers", owner.name).kind
+            kind = models_registry.producer_launch_settings().kind
         elif publication is not None:
             kind = pane_launch.agent_kind(publication.entry, record=record)
         else:

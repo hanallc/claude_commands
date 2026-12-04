@@ -25,7 +25,6 @@ from scripts.lib import land_main, live_settings, main_push_lock, models_registr
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
-from scripts.lib.test_config_form import check_blank_lines
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 FIXTURE = Path(__file__).with_name("test_models_registry.conf")
@@ -169,56 +168,6 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
-    def test_failed_clone_removes_a_profile_already_on_the_remote(self) -> None:
-        from scripts.agents import producer_creation
-        from scripts.production import staff
-        from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
-
-        registry = write_registry(self.repo / "config/models.conf", {"producers": {"morty": "claude:opus:high"}})
-        self.seed()
-        base = self.git("rev-parse", "HEAD").stdout.strip()
-        profile = models_registry.ProducerProfile("claude", "opus", "high")
-        identity = staff.native_id(fixture_runtime_id("fork"))
-        environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
-                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
-                       "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
-        check_move = waiting_rows.check_move
-        failed = False
-
-        def fail_first_reconciliation(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal,
-                                      *, replace_registry: bool = False, registry_move: bool = False,
-                                      replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending
-                                      ) -> waiting_rows.WaitingRows:
-            nonlocal failed
-            if replace_registry and not failed:
-                shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
-                self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), base)
-                self.assertEqual(models_registry.parse_registry(shared)["producers"]["morty-copy"], profile.value())
-                failed = True
-                raise OSError("fixture reconciliation failed")
-            return check_move(checkout, move, pending, replace_registry=replace_registry, registry_move=registry_move,
-                              replay_registry=replay_registry)
-
-        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
-              isolated_staff_file(self.root / "staff.json", environment)):
-            source = fixture_member("producer", name="morty")
-
-            def admit() -> staff.StaffRow:
-                return producer_creation.admit_clone("morty-copy", identity, staff.ProducerClone(source.id),
-                    staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
-                    profile=profile)
-
-            with (patch.object(waiting_rows, "check_move", side_effect=fail_first_reconciliation),
-                  self.assertRaisesRegex(staff.StaffRefused, "fixture reconciliation failed")):
-                _ = admit()
-            self.assertTrue(failed)
-            self.assertIsNone(staff.by_id(identity))
-            shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
-            for text in (registry.read_text(), shared):
-                self.assertEqual(models_registry.parse_registry(text)["producers"], {"morty": profile.value()})
-            clone = admit()
-            self.assertEqual(staff.by_id(identity), clone)
-
     def _save_during_registry_move(self, *values: str) -> tuple[str, list[str]]:
         registry = self.write(self.repo / "config/models.conf", "[fixture]\nmodel=old\n")
         colors = self.write(self.repo / "config/statusline.conf", "account.claude1=brown\n")
@@ -538,17 +487,26 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return tuple(result.stdout.splitlines())
 
-    def test_new_producer_defaults_require_one_valid_profile(self) -> None:
+    @staticmethod
+    def settings(section: str, key: str) -> models_registry.LaunchSettings:
+        if (section, key) == models_registry.PRODUCER_PROFILE_ROW:
+            return models_registry.producer_launch_settings()
+        return models_registry.launch_settings(section, key)
+
+    def test_each_producer_launch_requires_the_one_valid_profile(self) -> None:
         for value, valid in (("claude:sonnet:high", True), ("codex:gpt-test:high", True),
                              (None, False), ("codex:unknown:invalid", False), ("sonnet:high", False)):
             with self.subTest(value=value):
-                _ = write_registry(self.path, {"producer_defaults": {"model": value}})
+                # A row for one producer does not change the launch settings.
+                _ = write_registry(self.path, {"producer_defaults": {"model": value},
+                                              "producers": {"morty": "claude:sonnet:max"}})
                 if valid:
                     assert isinstance(value, str)
-                    self.assertEqual(models_registry.producer_defaults().value(), value)
+                    settings = models_registry.producer_launch_settings()
+                    self.assertEqual(f"{settings.kind}:{settings.model}:{settings.effort}", value)
                 else:
-                    with self.assertRaisesRegex(ValueError, f"{self.path}: producer_defaults.model: [^\n]+$"):
-                        _ = models_registry.producer_defaults()
+                    with self.assertRaises(ValueError):
+                        _ = models_registry.producer_launch_settings()
 
     def test_cli_model_uses_the_worker_catalog_in_python_and_bash(self) -> None:
         from scripts.lint.memory_test_support import write_config_fixture
@@ -564,16 +522,13 @@ class LaunchSettingsTests(unittest.TestCase):
             self.assertEqual(self.shell_settings("cli", "merge_branch"), expected)
 
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
-        from scripts.lib import models_registry
-
         # Neither resolver has a branch for one key name, so each section checks one or two keys.
         # Each case starts the shell resolver's registry reader once.
         for family in ("codex", "claude"):
             for section, keys, reference_section in (
                 ("direct", ("impl", "review"), "direct"),
                 ("design_roles", ("designer",), "design_roles"),
-                ("producers", ("morty",), "producers"),
-                ("producers", ("producer_only",), "direct"),
+                ("producer_defaults", ("model",), "producer_defaults"),
             ):
                 for key in keys:
                     reference_key = key if reference_section == section else "impl"
@@ -583,13 +538,13 @@ class LaunchSettingsTests(unittest.TestCase):
                                 "assignments": {reference_section: family},
                                 f"{reference_section}.{family}": {
                                     reference_key: "gpt-test:medium" if family == "codex" else "sonnet:max"},
-                                "producers": {key: f"{family}:gpt-test:medium" if family == "codex"
-                                               else f"{family}:sonnet:max"},
+                                "producer_defaults": {"model": f"{family}:gpt-test:medium" if family == "codex"
+                                                      else f"{family}:sonnet:max"},
                                 **{f"{role}.options": {"codex_service_tier": "flex",
                                                       f"codex_service_tier.{role_key}": tier or None}
                                    for role, role_key in ((section, key), (reference_section, reference_key))},
                             })
-                            settings = models_registry.launch_settings(section, key)
+                            settings = self.settings(section, key)
                             self.assertEqual((settings.kind, settings.model, settings.effort, settings.service_tier),
                                              self.shell_settings(reference_section, reference_key))
 
@@ -613,12 +568,10 @@ class LaunchSettingsTests(unittest.TestCase):
                 self.assertEqual(models_registry.launch_settings("direct", "impl"), expected)
 
     def test_launch_settings_starts_no_python_registry_process(self) -> None:
-        from scripts.lib import models_registry
-
         _ = write_registry(self.path, {
-            "assignments": {"producers": "claude"},
-            "producers.claude": {"dwight": "fable:max"},
-            "producers": {"dwight": "claude:fable:max"},
+            "assignments": {"producer_defaults": "claude"},
+            "producer_defaults.claude": {"model": "fable:max"},
+            "producer_defaults": {"model": "claude:fable:max"},
         })
         text = self.path.read_text()
         _ = cast(object, self.enterContext(patch.dict(os.environ, claude_catalog_environment(
@@ -632,72 +585,38 @@ class LaunchSettingsTests(unittest.TestCase):
         for comment_length, section, key, expected_model in (
             (0, "direct", "impl", "gpt-test"),
             (70_000, "direct", "impl", "gpt-test"),
-            (0, "producers", "dwight", "fable"),
+            (0, "producer_defaults", "model", "fable"),
         ):
             with self.subTest(comment_length=comment_length, section=section, key=key):
                 _ = self.path.write_text("#" + "x" * comment_length + "\n" + text)
                 _ = log.write_text("")
                 with patch.dict(os.environ, {"PYTHONPATH": str(probe) + os.pathsep + os.environ.get("PYTHONPATH", "")}):
-                    settings = models_registry.launch_settings(section, key)
+                    settings = self.settings(section, key)
                 self.assertEqual(settings.model, expected_model)
                 self.assertEqual(tuple(settings), self.shell_settings(section, key))
                 self.assertEqual(log.read_text(), "")
 
     def test_invalid_launch_rows_fail_before_a_launcher_can_use_them(self) -> None:
-        from scripts.lib import models_registry
-
         cases: tuple[tuple[str, str, RegistryOverrides], ...] = (
             ("direct", "impl", {"direct.codex": {"impl": "missing-agent:high"}}),
             ("direct", "impl", {"direct.codex": {"impl": "gpt-test:invalid-effort"}}),
             ("direct", "impl", {"direct.codex": {"impl": None}}),
             ("direct", "impl", {"assignments": {"direct": "unknown-family"}}),
             ("direct", "impl", {"direct.options": {"codex_service_tier": "unknown-tier"}}),
-            ("producers", "morty", {"producers": {"morty": "codex:missing-agent:high"}}),
-            ("producers", "morty", {"producers": {"morty": "codex:gpt-test:invalid-effort"}}),
-            ("producers", "morty", {"producers": {"morty": None}}),
-            ("producers", "morty", {"producers": {"morty": "unknown-family:gpt-test:high"}}),
-            ("producers", "morty", {"producers": {"morty": "codex:gpt-test"}}),
-            ("producers", "morty", {"producers": {"morty": "codex:gpt-test:"}}),
-            ("producers", "morty", {"producers": {"morty": "codex::high"}}),
-            ("producers", "morty", {"producers": {"morty": "codex:gpt-test:high:extra"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex:missing-agent:high"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex:gpt-test:invalid-effort"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": None}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "unknown-family:gpt-test:high"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex:gpt-test"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex:gpt-test:"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex::high"}}),
+            ("producer_defaults", "model", {"producer_defaults": {"model": "codex:gpt-test:high:extra"}}),
         )
         for section, key, rows in cases:
             with self.subTest(section=section, key=key, rows=rows):
                 _ = write_registry(self.path, rows)
                 with self.assertRaises(ValueError):
-                    _ = models_registry.launch_settings(section, key)
-
-    def test_a_producer_row_is_validated_before_the_write_and_an_equal_row_changes_nothing(self) -> None:
-        from scripts.lib import models_registry
-
-        _ = write_registry(self.path, {"producers": {"morty": "codex:gpt-test:high", "brain": "codex:gpt-test:medium"}})
-        unchanged = self.path.read_bytes()
-        checked = models_registry.producer_settings("morty", "claude", "sonnet", "max")
-        self.assertEqual(self.path.read_bytes(), unchanged)
-        stored = models_registry.store_producer("morty", "claude", "sonnet", "max")
-        self.assertEqual(stored, checked)
-        self.assertEqual((stored.kind, stored.model, stored.effort), ("claude", "sonnet", "max"))
-        self.assertEqual(models_registry.launch_settings("producers", "morty"), stored)
-        self.assertEqual(models_registry.parse_registry(self.path.read_text())["producers"],
-                         {"morty": "claude:sonnet:max", "brain": "codex:gpt-test:medium"})
-        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
-        self.assertEqual(models_registry.store_producer("morty", "claude", "sonnet", "max"), stored)
-        for family, model, effort in (("claude", "missing-agent", "max"), ("claude", "claude-opus-99999-99999", "high"),
-                                      ("claude", "sonnet", "invalid-effort"),
-                                      ("unknown-family", "sonnet", "max"), ("claude", "sonnet", "")):
-            with self.subTest(family=family, model=model, effort=effort), self.assertRaises(ValueError):
-                _ = models_registry.store_producer("morty", family, model, effort)
-        self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
-        for name, source in (
-            ("existing producers", self.path.read_text()),
-            ("empty producers before another section",
-             "[producers]\n" + registry_text({"producers": ExactRows({})})),
-        ):
-            with self.subTest(group=name):
-                _ = self.path.write_text(source)
-                added = models_registry.store_producer("producer_only", "codex", "gpt-test", "high")
-                self.assertEqual(models_registry.launch_settings("producers", "producer_only"), added)
-                self.assertEqual(check_blank_lines(self.root, [Path(self.path.name)]), [])
+                    _ = self.settings(section, key)
 
     def test_compact_windows_give_only_a_role_with_a_key_its_window(self) -> None:
         _ = write_registry(self.path, {"compact_windows": {"producer": "300000"}})

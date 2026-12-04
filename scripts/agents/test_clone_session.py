@@ -136,7 +136,7 @@ class CloneCommandTests(StaffTestCase):
     def clone_producer(self, *, profile: str = "claude:opus:high", sonnet_model: str = "sonnet"
                        ) -> tuple[staff.StaffRow, staff.StaffRow]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producers": {"morty": profile}, "claude.families": {"sonnet": sonnet_model}})
+        _ = write_registry(registry, {"producer_defaults": {"model": profile}, "claude.families": {"sonnet": sonnet_model}})
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
         })))
@@ -183,18 +183,12 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(arguments[-1], "You are morty-copy, a clone of morty. "
                          + "Do not continue the ongoing work of morty. Do new actions that Nate gives you.")
 
-    def test_producer_clone_has_its_own_profile_and_resumes_by_name(self) -> None:
-        producer, clone = self.clone_producer()
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:opus:high")
-        self.assertEqual(profiles[clone.name], "claude:opus:high")
+    def test_producer_clone_resumes_by_name_with_the_producer_profile(self) -> None:
+        _, clone = self.clone_producer()
         self.assert_producer_resume(clone.name, "opus", "high")
 
-    def test_producer_clone_forks_and_resumes_with_the_source_profile(self) -> None:
-        producer, clone = self.clone_producer(profile="claude:sonnet:medium", sonnet_model="claude-sonnet-4-6")
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:sonnet:medium")
-        self.assertEqual(profiles[clone.name], profiles[producer.name])
+    def test_producer_clone_forks_and_resumes_with_the_producer_profile(self) -> None:
+        _, clone = self.clone_producer(profile="claude:sonnet:medium", sonnet_model="claude-sonnet-4-6")
         launched = cast(Mock, self.launch).call_args
         assert launched is not None
         arguments = models_registry.claude_arguments(cast(list[str], launched.args[4]), self.launched_environment().env)
@@ -208,20 +202,14 @@ class CloneCommandTests(StaffTestCase):
         registry = self.root / "models.conf"
         profile = "codex:gpt-test:high"
         saved_options = ("--sandbox", "read-only", "-c", 'notify=["/fixture/notify"]')
-        cases = (
-            ("fast", "", "fast"),
-            ("flex", "fast", "flex"),
-            ("", "", ""),
-        )
         with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                      "MODELS_CONFIG_TIER_ONLY": "1"}):
-            for index, (shared, source_override, tier) in enumerate(cases, start=1):
-                with self.subTest(shared=shared, source_override=source_override):
+            for index, tier in enumerate(("fast", "flex", ""), start=1):
+                with self.subTest(tier=tier):
                     name = f"morty-copy-{index}"
                     identity = f"019b3a40-4250-7000-8000-00000000021{index}"
-                    _ = write_registry(registry, {"producers": {producer.name: profile}, "producers.options": {
-                        "codex_service_tier": shared or None, f"codex_service_tier.{producer.name}": source_override or None,
-                    }})
+                    _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                                  "producer_defaults.options": {"codex_service_tier": tier or None}})
                     self.source("codex", self.clone_scratch / ".codex4", ["codex"], identity=producer.current_session,
                                 fork_identity=identity, fork_options=("--model", "old-model", "-c",
                                     'model_reasoning_effort="low"', "-c", 'service_tier="default"', *saved_options))
@@ -232,7 +220,6 @@ class CloneCommandTests(StaffTestCase):
                     self.assertEqual(shutdown.main(["clone", producer.name, name]), 0)
                     clone = staff.initial_snapshot().by_current_session(identity)
                     assert clone is not None
-                    self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"][name], profile)
                     saved = pane_record.publication_for_session(identity)
                     assert saved is not None
                     launched = cast(Mock, self.launch).call_args
@@ -277,17 +264,13 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(result, 0, diagnostic.getvalue())
         launch.assert_called_once()
 
-    def test_producer_clone_rename_moves_only_its_profile(self) -> None:
-        producer, clone = self.clone_producer()
+    def test_producer_clone_rename_keeps_its_session_and_source(self) -> None:
+        _, clone = self.clone_producer()
         with patch.object(shutdown, "rename_repair_displays", return_value=True) as displays:
             diagnostic = io.StringIO()
             with redirect_stderr(diagnostic):
                 result = shutdown.main(["rename", clone.name, "morty-new"])
             self.assertEqual(result, 0, diagnostic.getvalue())
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:opus:high")
-        self.assertNotIn(clone.name, profiles)
-        self.assertEqual(profiles["morty-new"], "claude:opus:high")
         renamed = staff.initial_snapshot().by_id(clone.id)
         assert renamed is not None
         self.assertEqual((renamed.name, renamed.current_session, renamed.clone_of),

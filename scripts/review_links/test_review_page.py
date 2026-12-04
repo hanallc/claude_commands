@@ -2344,6 +2344,21 @@ function installCardTransport(view){
                     self.assertIn(html.escape(line), detail)
                 self.assertIn('Context remains visible.', detail)
 
+    def test_question_links_its_ask_and_context_to_the_saved_list_item(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        target = the_list.add(keeper, 'Compare <the> results', owner=self.fixture.unit.id,
+                              source='test', changes={}, number=2262)
+        key = self.fixture.file_user_question(question='Can we check item 2262?\n\nUse List 2262 after 3 runs.')
+        snapshot = review_page.build_snapshot(self.root)
+        with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
+            body = snapshot.body(key).decode()
+        place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number)
+        href = html.escape('/console/?' + urlencode({'page': 'studio', 'at.studio': place}))
+        anchor = (f'<a class="list-number-reference" target="_top" href="{href}"'
+                  ' title="Compare &lt;the&gt; results">2262</a>')
+        self.assertIn(f'check item {anchor}?', body)
+        self.assertIn(f'Use List {anchor} after 3 runs.', body)
+
     def test_question_at_the_title_limit_shows_its_full_text_once_in_details(self) -> None:
         key = self.question()
         source = next(item.source for item in review_items.read(self.root) if item.key == key)
@@ -6355,7 +6370,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_for_you_notifier_copy_done_and_rebuild_keep_the_review_draft(self) -> None:
+    def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
@@ -6450,21 +6465,20 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const badge=[...document.querySelectorAll('[data-for-you-toggle]')].find(button=>button.getClientRects().length);
-  badge.click();
-  const cardLink=()=>document.querySelector('[data-for-you-entries] [data-key="'+KEY+'"] a');
-  await until(cardLink,'the notifier card link');
-  check(badge.querySelector('[data-for-you-count]').textContent==='2' && badge.dataset.state==='stale',
+  const entry=nav('for-you');
+  await until(()=>entry && !entry.hidden,'the For you entry');
+  check(entry.querySelector('[data-for-you-count]').textContent==='2' && entry.hasAttribute('data-stale'),
         'The badge shows the known count when a source fails.');
-  check(document.querySelector('[data-for-you-failure]').textContent==='Unavailable sources · action bad.json.' &&
-        !document.querySelector('[data-for-you-retry]').hidden,'The panel names the failed source and offers Retry.');
-  cardLink().click();
-  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
-  check(review()===original,'The notifier keeps the Review document.');
+  entry.click();
+  check(frame.hidden && document.querySelector('[data-console-page=for-you]'),'For you opens its own frame.');
+  nav('review').click();
+  check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
   check(chips[0].dataset.filterValue==='all' && chips[1].dataset.filterValue==='for-you','For you follows All.');
-  check(chips[1].getAttribute('aria-pressed')==='true' && chips[1].querySelector('b').textContent==='2',
-        'The notifier selects For you with two open rows.');
+  check(chips[1].querySelector('b').textContent==='2','Review counts two open actions.');
+  chips[1].click();
+  row(KEY).querySelector('.list-toggle').click();
+  await until(()=>expanded(KEY) && detail(KEY)?.querySelector('[data-copy-code]'),'the selected action body');
   detail(KEY).querySelector('[data-copy-code]').click();
   check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
         'Copy keeps the action open.');
