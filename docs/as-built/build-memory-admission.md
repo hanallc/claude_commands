@@ -820,7 +820,8 @@ An expired estimate requires a client refresh through the service.
 
 `/build:bump` selects a waiting step by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
-A session or folder selector can also use the saved queue order.
+A session or folder selector also requires the complete published view. Without it, the command refuses the bump.
+A selector that matches a GPU floor wait refuses, because that step has no place to bump.
 Set and clear append to `admission/person_actions.jsonl` under a file lock.
 Each record contains an id, actor, time, and reason.
 A set also contains the selected step's queue key and position.
