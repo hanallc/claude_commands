@@ -2577,7 +2577,10 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.layout_fixture()
         main, _lock = self.real_main_target()
         self.register_process(os.getpid())
-        with patch.dict(os.environ, self.environment, clear=True), redirect_stdout(text := StringIO()):
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.dict(sys.modules, {"scripts.lint.sweep": None}),
+              patch("scripts.lint.sweep", None),
+              redirect_stdout(text := StringIO())):
             status = worktrees.migrate_worktrees(None, scope=worktrees.MigrationScope.REPOSITORY,
                                                  repo="origin", dry_run=False)
         self.assertEqual(status, 0, text.getvalue())
