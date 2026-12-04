@@ -3486,7 +3486,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         reviews = server.list_review_records()
         content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                               review_records=reviews)
+                                               review_records=reviews, held_unlinks=server.send_holds.sequence_unlinks())
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -4352,7 +4352,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         try:
             with server.list_store_access(), server.staff_read_scope():
-                content = list_page.render_closed_rows(server.root)
+                content = list_page.render_closed_rows(server.root, held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             print(f"review-links List closed rows: {error}", file=sys.stderr)
             self.html_response(503, b"")
@@ -4520,6 +4520,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(400, {"reason": str(error), "linked_answer_changed": True})
             else:
                 self.browser_failure(400, str(error), error)
+            return
+        except the_list.SequenceRestoreFailed as error:
+            print(f"review-links Sequence unlink: {error}", file=sys.stderr)
+            self.json_response(503, {"reason": str(error), "sequence_restore_failed": True})
             return
         except (OSError, change_review.ChangeReviewError) as error:
             if action in ("top", "clear-top", "remove"):
@@ -4881,10 +4885,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if action not in ("undo", "send") or not send_hold.valid_hold_id(hold_id):
             self.json_response(404, {"reason": "No such send."})
             return
+        expected = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
+        hold_id = server.send_holds.canonical_hold_id(hold_id)
         if action == "send":
             try:
                 with server.list_store_access(wait=True):
-                    expected = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
                     sent = server.send_holds.send_now(hold_id, expect_post=expected)
             except OSError as error:
                 print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
@@ -4971,7 +4976,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return original.decode("utf-8")
 
         try:
-            if picture_delete:
+            target = (list_page.SequenceUnlinkTarget.read(list_body())
+                      if route.path in LIST_ACTION_PATHS and not picture_delete else None)
+            if picture_delete or target is not None:
+                if not self.same_origin(required=True):
+                    self.hold_admission_refusal(route.path, 403, "Send from the console page.")
+                    return
                 seconds = conf.read_or_repository("review_links").whole("undo_seconds.remove")
                 review_attempt = ""
             elif allow_direct:
@@ -4996,6 +5006,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if picture_delete:
                 delete = list_page.validate_held_picture_delete(server.root, list_body())
                 return server.send_holds.hold_picture_delete(delete, route.path, headers, body, seconds, hold_id)
+            if target is not None:
+                return server.send_holds.hold_sequence(target, route.path, headers, body, seconds, hold_id, validate_list)
             return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
                 validate_list=validate_list if route.path in LIST_ACTION_PATHS else None)
 
@@ -5037,7 +5049,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         preview = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
         page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
         wait = 0.25 if preview else send_hold.result_wait(page_limit)
-        result = server.send_holds.result(hold_id, wait=wait) if send_hold.valid_hold_id(hold_id) else send_hold.HoldState.MISSING
+        result: send_hold.HeldResponse | send_hold.HoldState = send_hold.HoldState.MISSING
+        if send_hold.valid_hold_id(hold_id):
+            hold_id = server.send_holds.canonical_hold_id(hold_id)
+            result = server.send_holds.result(hold_id, wait=wait)
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
@@ -5135,7 +5150,13 @@ class StaffSnapshotAttempt:
 
 
 class StudioSendHolds(send_hold.Holds):
-    """Share active holds for picture deletes."""
+    """Share active holds for picture deletes and Sequence unlinks."""
+
+    def __init__(self, folder: Path, replay: send_hold.Replay, *,
+                 record_replay: send_hold.RecordHoldReplay = send_hold.replay_response,
+                 tracked_paths: frozenset[str] = send_hold.NO_TRACKED_PATHS) -> None:
+        super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths)
+        self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
 
     def picture_deletes(self) -> dict[str, send_hold.HeldFields]:
         """Read the active picture deletes and their remaining Undo time."""
@@ -5178,6 +5199,49 @@ class StudioSendHolds(send_hold.Holds):
             # Admission already checked the signed form. Replay it as an accepted List action.
             return self.hold(path, headers, body, seconds, request_id=hold_id, validate_list=lambda: None)
 
+    @override
+    def _schedule(self, hold_id: str, saved: send_hold.PendingFile) -> None:
+        if saved.get("accepted_list") and saved["path"] in LIST_ACTION_PATHS:
+            try:
+                target = list_page.SequenceUnlinkTarget.read(base64.b64decode(saved["body"], validate=True).decode())
+            except (OSError, ValueError):
+                target = None
+            if target is not None:
+                self._held_unlinks[hold_id] = list_page.HeldSequenceUnlink(
+                    hold_id, target, saved["due"] - send_hold.RELEASE_GRACE_SECONDS)
+        super()._schedule(hold_id, saved)
+
+    def sequence_unlinks(self) -> dict[Path, tuple[list_page.HeldSequenceUnlink, ...]]:
+        """Return only active unlinks, including ones the server is writing."""
+        with self._lock:
+            self._held_unlinks = {hold: unlink for hold, unlink in self._held_unlinks.items() if hold in self._active}
+            unlinks = tuple(self._held_unlinks.values())
+        folders: dict[Path, list[list_page.HeldSequenceUnlink]] = {}
+        for unlink in unlinks:
+            folders.setdefault(unlink.target.folder, []).append(unlink)
+        return {folder: tuple(unlinks) for folder, unlinks in folders.items()}
+
+    def hold_sequence(self, target: list_page.SequenceUnlinkTarget, path: str, headers: Mapping[str, str],
+                      body: bytes, seconds: int, request_id: str, validate: Callable[[], None]) -> send_hold.HeldFields:
+        """Join an active unlink after checking this tab's signed request."""
+        validate()
+        with self._lock:
+            if not request_id or not self.has_hold(request_id):
+                for held in self.sequence_unlinks().get(target.folder, ()):
+                    if held.target.number != target.number or held.target.removed_links != target.removed_links:
+                        continue
+                    if held.target.replacement_links() != target.replacement_links():
+                        raise ValueError("An unlink of this item already holds these links with different replacement links.")
+                    return self._join(request_id, held.hold)
+            return self.hold(path, headers, body, seconds, request_id=request_id, validate_list=lambda: None)
+
+    @override
+    def undo(self, hold_id: str) -> send_hold.UndoResult:
+        outcome = super().undo(hold_id)
+        if outcome is send_hold.UndoResult.UNDONE:
+            with self._lock:
+                self._lock.notify_all()
+        return outcome
 
 
 class FixtureSendHolds(StudioSendHolds):
@@ -5574,6 +5638,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         reviews = self.list_review_records()
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
                                    status=self.delivery_status, query=query,
+                                   held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if live and reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))
@@ -5585,7 +5650,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version(),
+            unlinks = self.send_holds.sequence_unlinks()
+            held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
+            version = repr((self.list_review_version(), held_ids))
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), version,
                                              settings_page.theme(self.store_folder))
 
     def list_review_version(self) -> str:
