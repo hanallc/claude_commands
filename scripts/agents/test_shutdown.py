@@ -481,7 +481,7 @@ class PauseWorkersTests(StaffTestCase):
         assert paused is not None
         self.assertIsInstance(paused.paused, staff.Paused)
         self.assertEqual(output.getvalue(), "selected: paused\n")
-        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(errors.getvalue(), f"anomaly: selected: pause notice: {queued}\n")
         send_notice.assert_called_once()
 
         offline = local_unit("offline", owner.id)

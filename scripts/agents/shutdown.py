@@ -540,7 +540,6 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     except (OSError, ValueError, RuntimeError) as error:
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
-    accepted = accepted or text == review_hold.PAUSE_NOTICE and result["kind"] == "queued"
     if not accepted:
         purpose = "pause notice" if text == review_hold.PAUSE_NOTICE else "continuation delivery"
         print(f"anomaly: {row.name}: {purpose}: {result}", file=sys.stderr)

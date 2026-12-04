@@ -73,13 +73,20 @@ The delay starts at the first saved message or nate's last typed input in the pr
 Prompts from peers leave the release time unchanged.
 The same timing applies during an ad hoc review.
 
+A message to a showrunner that does not join a director group follows the typing rule.
+It waits in a staff-ID group only while nate types in the showrunner's tab.
+It waits when nate's last typed input there is less than `producer_batch_minutes` old.
+The group goes out `producer_batch_minutes` after that input. A saved message does not move the time.
+An urgent message goes at once with any saved group.
+`review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
+
 A showrunner, unit director, or producer can send a message to a director group.
 The sender omits `--from` or gives its own staff name.
 The recipient is an active Claude showrunner or unit director.
 `send.py` checks the owner of the live socket before it stores each message.
 The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
 The release sends one message with the text, sender, and time of each entry.
-If the formatted group would exceed 32 KiB, `send.py` releases the current group before it stores the next message.
+If the formatted group would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
 A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.

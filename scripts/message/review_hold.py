@@ -66,9 +66,9 @@ def message_state_directory() -> Path:
 
 
 @contextmanager
-def lock_message_state(directory: Path) -> Generator[None]:
+def lock_message_state(directory: Path, *, wait_for_settlement: bool = False) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
-    if _try_director_release_locks.get():
+    if _try_director_release_locks.get() and not wait_for_settlement:
         with _file_lock(directory / ".lock", fcntl.LOCK_EX):
             yield
         return

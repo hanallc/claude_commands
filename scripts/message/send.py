@@ -2442,48 +2442,64 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
                             start_write: Callable[[], unit_lookup.SocketUnavailable | None] = lambda: None,
                             *, finish_write: Callable[[], unit_lookup.SocketUnavailable | None] | None = None,
                             ) -> unit_lookup.SocketUnavailable | None:
-    """Save the uncertain state before the final write.
-
-    A bounded write keeps the lock so it can clear the claim if the deadline prevents the final write.
-    """
-    with locked():
-        states = read_key_states(require_readable=True)
+    """Save the uncertain state before the final write."""
+    def read_claim(states: KeyStates) -> tuple[KeyState, PendingDelivery] | None:
         state = states.get(claim.key, {"last": {}})
         marker = pending_deliveries(state).get(claim.recipient)
-        if marker is None or "postmaster" not in marker:
-            raise ValueError("the relay no longer owns the key")
-        reservation = marker["postmaster"]
-        if (reservation["stage"] != "direct-relay-ready" or reservation["entry_id"] != claim.entry_id
-                or not _owns_attempt(reservation)):
+        if marker is not None and "postmaster" in marker:
+            return state, marker
+        return None
+
+    def clear_incomplete_frame(expected: PostmasterReservation) -> None:
+        # A definite refusal must settle the claim after the deadline.
+        with review_hold.lock_message_state(STATE, wait_for_settlement=True):
+            states = read_key_states(require_readable=True)
+            saved = read_claim(states)
+            if saved is not None:
+                state, marker = saved
+                if marker.get("postmaster") == expected:
+                    release_postmaster_claim(state, claim.recipient, marker)
+                    _ = state.pop("batch_submission", None)
+                    write_key_states(states)
+
+    with locked():
+        saved = read_claim(read_key_states(require_readable=True))
+        reservation = saved[1].get("postmaster") if saved is not None else None
+        if (reservation is None or reservation["stage"] != "direct-relay-ready"
+                or reservation["entry_id"] != claim.entry_id or not _owns_attempt(reservation)):
             raise ValueError("the relay no longer owns the key")
 
-        def clear_incomplete_frame() -> None:
-            release_postmaster_claim(state, claim.recipient, marker)
-            _ = state.pop("batch_submission", None)
-            write_key_states(states)
-
-        try:
-            refused = start_write()
-        except TimeoutError:
-            if finish_write is not None:
-                clear_incomplete_frame()
-            raise
-        if refused is not None:
-            return refused
-        unconfirmed = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=claim.entry_id,
-            owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
-        if not isinstance(receipt, NoRelayTranscriptReceipt):
-            unconfirmed["transcript_receipt"] = receipt
-        marker["postmaster"] = unconfirmed
-        if "batch_submission" in state:
-            start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
-        write_key_states(states)
+    unconfirmed = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=claim.entry_id,
+        owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
+    if not isinstance(receipt, NoRelayTranscriptReceipt):
+        unconfirmed["transcript_receipt"] = receipt
+    try:
+        refused = start_write()
+        if refused is None:
+            with locked():
+                states = read_key_states(require_readable=True)
+                saved = read_claim(states)
+                if saved is None or saved[1].get("postmaster") != reservation:
+                    raise ValueError("the relay no longer owns the key")
+                state, marker = saved
+                marker["postmaster"] = unconfirmed
+                if "batch_submission" in state:
+                    start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
+                write_key_states(states)
+    except TimeoutError:
         if finish_write is not None:
-            refused = finish_write()
-            if refused is not None:
-                clear_incomplete_frame()
-                return refused
-    return None
+            clear_incomplete_frame(reservation)
+        raise
+    if refused is not None:
+        if finish_write is not None:
+            clear_incomplete_frame(reservation)
+        return refused
+    if finish_write is None:
+        return None
+    refused = finish_write()
+    if refused is not None:
+        clear_incomplete_frame(unconfirmed)
+    return refused
 
 
 def record_postmaster_result(message: Message, entry_id: str,
@@ -7000,8 +7016,27 @@ def deliver_director_batch(mailbox: ConversationRecipient, batch: review_hold.Re
     return result
 
 
+def cleared_director(session: str, generation: review_hold.DirectorBatchGeneration,
+                     membership: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the director whose process recorded a new conversation."""
+    registry = sessions.read_registry(deadline=worker_lifecycle.effective_deadline())
+    if not isinstance(sessions.session_liveness(session, registry), sessions.SessionNotLive):
+        return None
+    original = membership.by_id(staff.StaffId(session))
+    matches = {entry.record["sessionId"] for entry in registry.entries
+               if entry.record["sessionId"] != session and entry.record["pid"] == generation.pid
+               and entry.record.get("procStart") == generation.started}
+    if len(matches) != 1:
+        return None
+    current = membership.by_current_session(next(iter(matches)))
+    if (current is not None and current.kind in ("unit", "showrunner")
+            and (original is None or original.id == current.id)):
+        return current
+    return None
+
+
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False) -> Result:
-    """Deliver to the original process or queue for its conversation."""
+    """Deliver to the original process or queue for its current conversation."""
     try:
         key = review_hold.BatchRecipientKey.director(session)
         released = Result("skipped", "no director messages are due")
@@ -7009,10 +7044,18 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             return released
         with review_hold.try_director_release_locks(), ExitStack() as locks:
             operation_deadline.check()
-            row = staff.authority_snapshot().by_current_session(session)
+            membership = staff.authority_snapshot()
+            row = membership.by_current_session(session)
+            destination = session
+            if not stopped and row is None:
+                generation = review_hold.director_batch_generation(key)
+                if isinstance(generation, review_hold.DirectorBatchGeneration):
+                    row = cleared_director(session, generation, membership)
+                    if row is not None:
+                        destination = str(row.current_session)
             if row is not None and row.kind in ("unit", "showrunner"):
                 _ = locks.enter_context(review_hold.pause_lock(row.id, timeout=0))
-                current = staff.authority_snapshot().by_current_session(session)
+                current = staff.authority_snapshot().by_current_session(destination)
                 if current is None or current.id != row.id or current.kind != row.kind:
                     return Result("retry", "the director changed during group release")
                 row = current
@@ -7032,7 +7075,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                 if isinstance(batch, review_hold.NoReservedMessageBatch):
                     return released
                 if not stopped and isinstance(hold, review_hold.DirectorPauseHold):
-                    prior = director_batch_receipt(batch, session)
+                    prior = director_batch_receipt(batch, destination)
                     if isinstance(prior, ClaimGranted):
                         review_hold.transfer_batch_to_pause(key, batch, hold, at)
                         result = Result("kept", f"the group is held in {hold.path}")
@@ -7041,7 +7084,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     else:
                         return Result("pending", "the earlier group delivery is unconfirmed")
                 else:
-                    mailbox = ConversationRecipient(machine(), session)
+                    mailbox = ConversationRecipient(machine(), destination)
                     if stopped or isinstance(generation, review_hold.NoDirectorBatchGeneration):
                         result = queue_director_batch(mailbox, batch)
                     else:
@@ -7049,7 +7092,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     if result.outcome not in ("sent", "queued") and not (
                             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
                         return Result("failed", result.detail) if result.outcome in ("kept", "skipped", "replaced") else result
-                    record_released_acceptances(batch.messages, f"session:{session}", now().timestamp())
+                    record_released_acceptances(batch.messages, mailbox.address, now().timestamp())
                 review_hold.settle_producer_batch(key, batch, now().timestamp(), review_hold.BatchSettlement.ACCEPTED,
                                                  schedule=not stopped)
                 if released.outcome != "queued":
@@ -7225,12 +7268,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
         except review_hold.DirectorTimerUnavailable:
             return held
         except (OSError, ValueError):
-            if is_director:
-                try:
-                    if review_hold.producer_message_is_saved(batch_key, saved):
-                        return Result("kept", f"saved for the next batch to {row.name}")
-                except (OSError, ValueError) as error:
-                    return Result("pending", f"the group write is unconfirmed: {one_line(str(error))}")
+            if is_director and review_hold.producer_message_is_saved(batch_key, saved):
+                return Result("kept", f"saved for the next batch to {row.name}")
             raise
         if isinstance(kept, review_hold.AlreadyKeptForReview):
             return Result("skipped", ONCE_ACCEPTED if message.once_per_key else
