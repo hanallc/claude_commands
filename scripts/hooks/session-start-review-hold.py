@@ -38,6 +38,11 @@ def main() -> None:
             pass
     send.show_studio_announcement_at_start(record, previous_session or session)
     review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
+    row = record.by_current_session(session)
+    if row is not None and row.kind in ("unit", "showrunner") and any(
+            owner == row.id and conversation != session
+            for conversation, owner in review_hold.saved_director_batch_owners().items()):
+        review_hold.start_director_batch_release(session)
     key = review_hold_delivery.key_in(record, session)
     if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:
         key = review_hold_delivery.key_in(record, previous_session)

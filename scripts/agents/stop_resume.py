@@ -1405,9 +1405,14 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
 def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None) -> StopResult:
     """Signal only the process that proves the current conversation."""
+    from scripts.message import review_hold, send
+
     identity = session
     last_signal = ""
     signal_pid = 0
+    delivery_access = ExitStack()
+    release_after_stop = False
+    group_lock_error = ""
     try:
         settings = conf.read("shutdown")
         stop_grace, kill_grace = stop_grace_seconds(), float(settings.text("kill_grace_seconds"))
@@ -1429,11 +1434,18 @@ def _stop(session: str, kind: str = "", *,
                     or (isinstance(pinned.member.owner, pane_launch.NativeLaunchReference) and row is not None)):
                 return StopFailed(target, "the move owner changed before the stop")
         identity = target
+        director_batch = review_hold.BatchRecipientKey.director(identity)
+        try:
+            _ = delivery_access.enter_context(review_hold.pause_lock(
+                staff.StaffId(director_batch.value), timeout=0))
+        except OSError as error:
+            group_lock_error = send.one_line(str(error))
         kind = kind or _stop_backend(identity)
         observed = herdr.read_conversation(identity, kind, **({"codex": codex} if codex is not None else {}))
         if isinstance(observed, herdr.StoppedConversation):
             if isinstance(pinned, MoveStopTarget) and isinstance(pinned.source, LiveMoveSource):
                 return StopFailed(identity, "the move source exited before the stop")
+            release_after_stop = True
             return NotRunning(identity)
         if isinstance(observed, herdr.UnknownConversation):
             return StopUnproved(identity, observed.reason)
@@ -1454,6 +1466,7 @@ def _stop(session: str, kind: str = "", *,
         if not _same_process(live.pid, started):
             if isinstance(pinned, MoveStopTarget):
                 return StopFailed(identity, "the move source exited before the stop")
+            release_after_stop = True
             return NotRunning(identity)
         if isinstance(attempt, MoveStopAttempt):
             attempt.record_request()
@@ -1472,6 +1485,7 @@ def _stop(session: str, kind: str = "", *,
                 break
             _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         else:
+            release_after_stop = True
             return Stopped(identity, live.pid)
         if _same_process(live.pid, started):
             limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
@@ -1480,6 +1494,7 @@ def _stop(session: str, kind: str = "", *,
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
             except ProcessLookupError:
+                release_after_stop = True
                 return Stopped(identity, live.pid)
             except herdr.NativeRegistryUnavailable:
                 pass
@@ -1494,6 +1509,7 @@ def _stop(session: str, kind: str = "", *,
                 if remaining <= 0:
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+        release_after_stop = True
         return Stopped(identity, live.pid)
     except moves.GroupAdmissionClosed as error:
         if str(error) == moves.USER_STOP_REASON:
@@ -1502,12 +1518,21 @@ def _stop(session: str, kind: str = "", *,
     except ProcessLookupError:
         if isinstance(_move_stop_target.get(), MoveStopAttempt) and not last_signal:
             return StopFailed(identity, "the move source exited before the stop")
+        release_after_stop = bool(last_signal)
         return NotRunning(identity)
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
         reason = str(error)
         if isinstance(error, TimeoutError) and last_signal:
             reason += f"; pid {signal_pid} received {last_signal} and still runs"
         return StopFailed(identity, reason)
+    finally:
+        try:
+            if group_lock_error:
+                print(f"director group for {identity}: {group_lock_error}", file=sys.stderr)
+            elif release_after_stop:
+                send.release_director_batch_for_lifecycle(identity, stopped=True)
+        finally:
+            delivery_access.close()
 
 
 NO_WORKERS_TO_KEEP_RUNNING: frozenset[StaffId] = frozenset()
@@ -2268,6 +2293,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
 def _resume_once(session: str, *, why: str, to: str | None = None, requester: str = "",
                  names: LaunchNames, keep_workers: bool = False,
                  client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> ResumeResult:
+    from scripts.message import send
+
     began = monotonic()
     identity = session
     original: pane_launch.LaunchPublication | None = None
@@ -2295,6 +2322,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             return ResumeFailed(identity, SAME_PANE_CONTINUATION_REFUSAL)
         if isinstance(tab, herdr.TabSession):
             identity = tab.session_id or identity
+        if isinstance(_move_resume.get(), ResumeOutsideMove):
+            send.release_director_batch_for_lifecycle(identity)
         original = pane_record.publication_for_session(identity, record=names.tab_record)
         if (isinstance(tab, SessionNotFound) and row is None and original is not None
                 and original.path == pane_record.record_path(client.session)
