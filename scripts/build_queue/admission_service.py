@@ -1918,7 +1918,7 @@ class _MacHostReading:
     settings: eligibility.SshProbeSettings
     policies: dict[placement.HostEvidenceKey, _MacStepPolicy]
     claims: tuple[HeldClaim, ...]
-    probed_claims: dict[Path, HeldClaim]
+    probed_claims: dict[Path, tuple[HeldClaim, offload.MacClaimProbe]]
     probe: offload.MacHostProbeSnapshot | _MacHostExcluded
 
     @cached_property
@@ -6303,20 +6303,29 @@ class AdmissionServer:
                        configuration: conf.ConfigRead, cycle: _MacHostProbeCycle) -> _MacHostReading:
         """Read the Mac once and refresh the local claims after SSH."""
         from scripts.mac_test import claim_state, eligibility, offload
+        from scripts.mac_test.mirror_root import MacMirrorRoot
 
         name = target.name
         settings = eligibility.probe_settings(configuration)
         policies = self._mac_step_policies(target, configuration, cycle)
         paths = claim_state.state_paths(name)
         with claim_state.locked(paths.lock, wait=False):
-            probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}
-        mirrors = sorted({mirror.mirror_name for claim in probed_claims.values()
-                          if claim.record.get("remote_host") == settings.host
-                          and not claim.record.get("cleanup_pending", False)
-                          and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
-                                         claim_state.MacMirrorIdentity)})
+            before_probe = claim_state.read_claims(paths)
+        probed_claims: dict[Path, tuple[HeldClaim, offload.MacClaimProbe]] = {}
+        for claim in before_probe:
+            record = claim.record
+            if "remote_host" not in record or record["remote_host"] != settings.host:
+                continue
+            mirror = claim_state.saved_mac_repository(record)
+            if isinstance(mirror, claim_state.MacMirrorIdentity):
+                folder = offload.fixed_folder_record(claim_state.claim_identity(record), name, mirror.fence_scope_key())
+                saved_origin = record.get("mac_watch_origin")
+                origin = (offload.SavedMacProbeOrigin(MacMirrorRoot(saved_origin["mirror_root"]), saved_origin["machine_id"])
+                          if saved_origin is not None else offload.LegacyMacProbeOrigin())
+                probed_claims[claim.path] = (claim, offload.MacClaimProbe(mirror.mirror_name, folder, origin))
+        scans = sorted((scan for _, scan in probed_claims.values()), key=lambda scan: (scan.mirror, scan.folder.path))
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, mirrors)
+        probe = self._probe_mac_host(name, settings, scans)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -6330,7 +6339,7 @@ class AdmissionServer:
                     self.mac_disk_shortages[settings.host] = replace(shortage, reading=reading)
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
-    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],
+    def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, claims: list[offload.MacClaimProbe],
                         ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
@@ -6338,7 +6347,7 @@ class AdmissionServer:
         configuration = settings.configuration
         outage = self.mac_outages.get(name)
         awaiting_answer = outage is not None and not outage.recovery_observed
-        if not configuration.value("offload", conf.on_off) and not mirrors and not awaiting_answer:
+        if not configuration.value("offload", conf.on_off) and not claims and not awaiting_answer:
             return _MacHostExcluded("off")
         recover = self._begin_mac_backoff_probe(name)
         try:
@@ -6347,7 +6356,7 @@ class AdmissionServer:
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            probe = offload.probe_mac_host(controller, settings, name, mirrors)
+            probe = offload.probe_mac_host(controller, settings, name, claims)
             if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             if isinstance(probe, offload.UnavailableProbe):
@@ -6406,17 +6415,17 @@ class AdmissionServer:
 
     def _mac_claim_execution(self, reading: _MacHostReading, claim: HeldClaim, record: RemoteJobClaim
                              ) -> execution_identity.ExecutionEvidence:
-        """Find the saved claim's process in the shared Mac reading."""
-        from scripts.mac_test import claim_state
+        """Read the scan result for the exact claim."""
+        from scripts.mac_test import offload
 
-        mirror = claim_state.saved_mac_repository(record)
-        if not isinstance(mirror, claim_state.MacMirrorIdentity):
-            return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", reading.observed_at)
-        if (not isinstance(reading.probe, _MacHostExcluded) and claim == reading.probed_claims.get(claim.path)
-                and record["remote_host"] == reading.settings.host
-                and (process := reading.probe.processes.get(mirror.mirror_name)) is not None):
-            return execution_identity.ObservedExecution(execution_identity.ProcessExecution(
-                record["remote_host"], record.get("instance_generation", ""), process.pid, process.start_time))
+        scanned = reading.probed_claims.get(claim.path)
+        if scanned is not None and claim == scanned[0] and not isinstance(reading.probe, _MacHostExcluded):
+            result = reading.probe.claims.get(scanned[1])
+            if isinstance(result, offload.MacMirrorProcess):
+                return execution_identity.ObservedExecution(execution_identity.ProcessExecution(
+                    record["remote_host"], record.get("instance_generation", ""), result.pid, result.start_time))
+            if isinstance(result, offload.MacClaimIdle) and record.get("cleanup_pending"):
+                return execution_identity.ExecutionNotStarted()
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", reading.observed_at)
 
     def _read_target_evidence(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
@@ -6596,7 +6605,9 @@ class AdmissionServer:
                 owner = (placement.CleanupOwner.ENDED if paths.platform == "macos" and claim_state.claim_owner_ended(record)
                          else placement.CleanupOwner.LIVE)
                 cleanup.append(placement.RetainedCleanupClaim(reference, "provider cleanup remains unresolved", owner))
-                executions.append((reference, execution_identity.ExecutionEvidenceUnavailable("provider cleanup remains unresolved", self.clock.now())))
+                execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
+                    else execution_identity.ExecutionEvidenceUnavailable("provider cleanup remains unresolved", observed_at))
+                executions.append((reference, execution))
                 continue
             adopted.append(placement.AdoptedProviderClaim(reference,
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
@@ -6810,8 +6821,19 @@ done
         if self._claim_holder_ended(saved):
             return True
         if (not isinstance(evidence, placement.FreshHostEvidence)
-                or any(claim.reference == saved.provider for claim in (*evidence.claims, *evidence.cleanup_claims))):
+                or any(claim.reference == saved.provider for claim in evidence.claims)):
             return False
+        kept = next((claim for claim in evidence.cleanup_claims if claim.reference == saved.provider), None)
+        if kept is not None:
+            # Close the assignment and leave the claim and its fence for the next holder to check.
+            owner = assignment.owner
+            return (assignment.destination.provider == "mac" and kept.owner is placement.CleanupOwner.ENDED
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and evidence.probe_answered and evidence.observed_at > saved.permission.consumed_at
+                    and self._confirmed_local_holder_ended(saved.holder) and owner.host == self.host
+                    and not owner_may_be_live(self.proc.owner_start(owner.pid), owner.start_time)
+                    and any(reference == kept.reference and isinstance(execution, execution_identity.ExecutionNotStarted)
+                            for reference, execution in evidence.executions))
         report = saved.terminal_report
         if isinstance(report, placement.TerminalAttemptReport):
             if (assignment.destination.provider == "mac"
@@ -6835,9 +6857,8 @@ done
         """A provider claim whose holder and submitting owner ended frees its assignment.
 
         The Mac can keep the claim after its holder ends. The next claim for the scope takes it
-        over and checks for leftovers, so the old assignment holds nothing. A live owner can still
-        send a terminal report, and a pending start can still launch, so both keep it current until
-        the owner asks again (`_recover_abandoned_attempt`).
+        over and checks for leftovers. A live owner can still send a terminal report.
+        A pending start requires provider evidence (`_provider_claim_released`).
         """
         return (not is_mac_linux_guest(saved.assignment.destination)
             and self._ended_claim_holder(saved)
@@ -7172,7 +7193,7 @@ done
                                     ) -> placement.HostEligibility:
         """Keep a step off a provider resource that a retained claim still holds.
 
-        A cleanup claim whose saved owner ended lets one step through to take over the cleanup.
+        A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
         Other steps wait while that step holds an open assignment on the same resource. A claim
         with a closed refused attempt waits until the claim goes.
         """
@@ -7195,13 +7216,19 @@ done
                          for saved in self.assignments.values())
         if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
                 and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open)
+                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open
+                          or self._observed_claim_process(evidence, claim.reference))
                      or any(claim.reference == item[0] for item in retained))
                 for claim in (*evidence.cleanup_claims, *evidence.claims)):
             return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
+
+    @staticmethod
+    def _observed_claim_process(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
+        return any(reference == claim and isinstance(execution, execution_identity.ObservedExecution)
+                   for reference, execution in evidence.executions)
 
     def _wait_for_new_host_evidence(self, key: placement.HostEvidenceKey, reason: str) -> placement.EvidenceNeeded:
         # A cached reading can have no reader. Start one so the step does not wait for expiry.

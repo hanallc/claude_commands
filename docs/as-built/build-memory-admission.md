@@ -135,9 +135,18 @@ The queue requires consumed permission, confirmed holder exit, and an absent pen
 Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
 A claim directory or file read failure makes the provider evidence unavailable.
 The queue preserves the command status, ends the startup hold, and closes the assignment.
-A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
-The next claim for the scope takes the kept claim over and checks for leftovers.
-A pending start keeps the placement current.
+A Mac claim whose holder and submitting owner ended can free its assignment while the claim stays for cleanup.
+For a kept claim with a pending start, the queue requires fresh provider evidence for the exact claim.
+Both the holder and the submitting owner must end.
+The Mac probe must complete the process scan for the exact claim and find no work.
+The scan checks process commands, working directories, and open files in both checkout paths.
+It uses the legacy mirror and the checkout in the claim's saved folder record.
+If the claim has a saved machine ID, the probe must report the same ID.
+A claim scan with a diagnostic supplies no idle result for that claim.
+The probe reports a process from either checkout even if the other checkout scan fails.
+The probe keeps process results and clean idle results from the other claims.
+The assignment stays current if the machine ID check fails or the scan gives no clean result.
+The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
 A settled decline requires provider evidence at or after the report time.
 The status check uses cached provider evidence and starts no probe.
@@ -278,7 +287,8 @@ When a run ends, the gate prints `Gate placement blocked.` and the reason. An ol
 Across passes, a current Mac assignment blocks a grant that overlaps its scope.
 A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
-An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+The queue allows one step to take over a kept Mac claim for cleanup.
+A live cleanup holder or an observed Mac process keeps the claim busy.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.

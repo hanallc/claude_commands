@@ -962,18 +962,45 @@ class ProbeSnapshot:
 
 @dataclass(frozen=True)
 class MacMirrorProcess:
-    """One process observed in a saved Mac mirror."""
+    """One process in a checkout that the claim uses."""
 
     pid: int
     start_time: str
 
 
 @dataclass(frozen=True)
+class SavedMacProbeOrigin:
+    """The mirror root and machine ID recorded together for a claim."""
+
+    mirror_root: MacMirrorRoot
+    machine_id: str
+
+
+@dataclass(frozen=True)
+class LegacyMacProbeOrigin:
+    """A claim that uses the configured mirror root and has no saved machine ID."""
+
+
+@dataclass(frozen=True)
+class MacClaimProbe:
+    """The checkout paths and origin for one claim."""
+
+    mirror: str
+    folder: SavedOffloadFolder
+    origin: SavedMacProbeOrigin | LegacyMacProbeOrigin = LegacyMacProbeOrigin()
+
+
+@dataclass(frozen=True)
+class MacClaimIdle:
+    """The probe checked all checkouts for the claim and found no process."""
+
+
+@dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space and mirror processes from one SSH command."""
+    """Disk space and completed claim scans from one SSH command."""
 
     disk: ProbeSnapshot
-    processes: dict[str, MacMirrorProcess]
+    claims: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle]
 
 
 @dataclass(frozen=True)
@@ -2708,15 +2735,19 @@ def record_reachable(target: str, *, probe_started_ns: int) -> None:
         print(f"mac_test: the {label} is reachable again", file=sys.stderr, flush=True)
 
 
+def read_probe_machine_id(output: str) -> str | None:
+    replies = [line.removeprefix("dispatch_mac_id=") for line in output.splitlines()
+               if line.startswith("dispatch_mac_id=")]
+    return claim_state.mac_machine_id(replies[0]) if len(replies) == 1 else None
+
+
 def save_mac_watch_origin(controller: ProcessController, host: str, root: MacMirrorRoot, output: str) -> None:
     """Save the origin of this claim's prepared fence."""
     identity = controller.claim_identity
     repository = controller.mac_repository
     if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(repository, claim_state.MacMirrorIdentity):
         return
-    replies = [line.removeprefix("dispatch_mac_id=") for line in output.splitlines()
-               if line.startswith("dispatch_mac_id=")]
-    machine_id = claim_state.mac_machine_id(replies[0]) if len(replies) == 1 else None
+    machine_id = read_probe_machine_id(output)
     controller.mac_machine_id = machine_id or ""
     origin: claim_state.MacWatchOrigin | None = (
         {"mirror_root": root.relative, "machine_id": machine_id} if machine_id is not None else None)
@@ -2764,21 +2795,68 @@ def _probe_failure_reason(result: mac_transport.MacCommandExited | mac_transport
     return "the probe answer could not be read"
 
 
+_MAC_FIXED_CHECKOUT_PATTERN = r'''import re, sys
+from pathlib import Path
+
+record = Path(sys.argv[1])
+try:
+    checkout = record.read_text()
+except FileNotFoundError:
+    try:
+        record.lstat()
+    except FileNotFoundError:
+        sys.exit(0)
+    sys.exit("the saved build folder cannot be read")
+if checkout.endswith("\n"):
+    checkout = checkout[:-1]
+if (not checkout.startswith("/") or checkout == "/" or ".." in Path(checkout).parts
+        or any(character in checkout for character in "\0\r\n\t")):
+    sys.exit("the saved build folder is invalid")
+print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
+'''
+
+
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   mirrors: Sequence[str],
+                   claims: Sequence[MacClaimProbe],
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space and scan saved mirrors in one SSH command."""
+    """Read disk space and scan both checkout paths in one SSH command."""
     script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
-    if mirrors:
-        script.append('if mac_cwd_records=$(lsof -n -P -a -u "$(id -u)" -d cwd -Fpn); then')
-        script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
-        for index, mirror in enumerate(mirrors):
-            selector = mirror_selector_script(KnownRepository(mirror), target)
-            script.extend(("(", selector, 'for pid in $(select_leftovers); do',
+    if claims:
+        if any(isinstance(claim.origin, SavedMacProbeOrigin) for claim in claims):
+            script.append(shlex.join(["python3", "-I", "-S", "-c",
+                                      "import sys\n" + MAC_MACHINE_ID_PROGRAM + REPORT_MAC_MACHINE_ID, str(timeout)]))
+        script.append('if uid=$(id -u) && mac_file_records=$(lsof -n -P -a -u "$uid" -Fpn); then')
+        script.append('lsof() { printf "%s\\n" "$mac_file_records"; }')
+        pattern = shlex.quote(_MAC_FIXED_CHECKOUT_PATTERN)
+        command_end = shlex.quote("([/'\"[:space:]]|$)")
+        for index, claim in enumerate(claims):
+            origin = claim.origin
+            root = origin.mirror_root if isinstance(origin, SavedMacProbeOrigin) else None
+            selector = mac_mirror_selector_script(KnownRepository(claim.mirror), NO_FIXED_OFFLOAD_FOLDER,
+                                                  mirror_root=root, include_open_files=True)
+            folder = remote_home_path(str(claim.folder.path))
+            # Keep process results from either checkout. An idle result needs two clean scans.
+            script.extend(("(", "scan_errors=$(", "{", selector, 'scan_status=0',
+                'legacy_pids=$(select_leftovers) || scan_status=1',
+                'fixed_pids=$(',
+                f'fixed_pattern=$(python3 -I -S -c {pattern} {folder}) || exit 1',
+                'if [ -n "$fixed_pattern" ]; then',
+                f'mirror_command_pattern="$fixed_pattern"{command_end}',
+                'mirror_file_pattern="^n$fixed_pattern(/|$)"',
+                'select_leftovers',
+                'fi',
+                ') || scan_status=1',
+                'if [ -z "$legacy_pids$fixed_pids" ]; then',
+                'exit "$scan_status"',
+                'fi',
+                '''for pid in $(printf '%s\\n%s\\n' "$legacy_pids" "$fixed_pids"); do''',
                 'start=$(ps -p "$pid" -o lstart=) || continue',
                 f"""printf 'mirror_process={index}\\t%s\\t%s\\n' "$pid" "$start" """,
-                "done", ")"))
+                'break',
+                'done', 'exit 1', '} 2>&1 >&3',
+                f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
+                ') 3>&1 || :'))
         script.append("fi")
     started_ns = time.time_ns()
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
@@ -2787,20 +2865,28 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
         disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
-            processes: dict[str, MacMirrorProcess] = {}
+            machine_id = read_probe_machine_id(result.output)
+            scans: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle] = {}
             for line in result.stdout.splitlines():
                 label, _, payload = line.partition("=")
-                if label != "mirror_process":
+                if label not in ("mirror_process", "mirror_empty"):
                     continue
                 index_text, tab, payload = payload.partition("\t")
-                if not (tab and index_text.isascii() and index_text.isdecimal()):
+                if not (index_text.isascii() and index_text.isdecimal()):
                     continue
                 index = int(index_text)
-                if index < len(mirrors):
+                if index >= len(claims):
+                    continue
+                claim = claims[index]
+                if isinstance(claim.origin, SavedMacProbeOrigin) and claim.origin.machine_id != machine_id:
+                    continue
+                if label == "mirror_empty" and not tab and not result.stderr:
+                    _ = scans.setdefault(claim, MacClaimIdle())
+                elif label == "mirror_process" and tab:
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
-                        _ = processes.setdefault(mirrors[index], MacMirrorProcess(int(pid_text), start_time.strip()))
-            return MacHostProbeSnapshot(disk, processes)
+                        scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
+            return MacHostProbeSnapshot(disk, scans)
     return _record_probe_failure(target, _probe_failure_reason(result, timeout))
 
 
@@ -3574,7 +3660,8 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
             return 1
         fi
     done
-    if command_pids=$(pgrep -u "$(id -u)" -f "$mirror_command_pattern"); then
+    uid=$(id -u) || return 1
+    if command_pids=$(pgrep -u "$uid" -f "$mirror_command_pattern"); then
         :
     else
         selector_result=$?
@@ -3582,9 +3669,12 @@ def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | Re
     fi
 '''
         # -n and -P skip host and port name lookups; with them a full Mac scan takes 21 s, not under 1 s.
-        + f'    file_records=$(lsof -n -P -a -u "$(id -u)"{file_scope} -Fpn) || return 1\n'
+        + f'    file_records=$(lsof -n -P -a -u "$uid"{file_scope} -Fpn) || return 1\n'
         + r'''\
-    file_pids=$(printf '%s\n' "$file_records" | awk -v pattern="$mirror_file_pattern" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }') || return 1
+    file_pids=$(printf '%s\n' "$file_records" | MAC_FILE_PATTERN="$mirror_file_pattern" awk '
+        /^p/ { pid = substr($0, 2) }
+        $0 ~ ENVIRON["MAC_FILE_PATTERN"] { print pid }
+    ') || return 1
     printf '%s\n%s\n' "$command_pids" "$file_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }'
 }
 '''
