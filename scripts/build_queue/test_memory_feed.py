@@ -1,7 +1,7 @@
 """Check feed configuration and publication with private queue readings."""
 from __future__ import annotations
 
-from scripts.review_links.browser_test_support import assert_status_states
+from scripts.review_links.browser_test_support import assert_status_states, chrome_page_dom
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 from scripts.build_queue import snapshot_codec as codec
@@ -49,6 +49,7 @@ from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue import kill_action, memory_trace, rustc_cpu
+from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -1398,7 +1399,8 @@ class MemoryFeedTests(unittest.TestCase):
             for action, label, _icon, _ids in sections])
         self.assertEqual(re.findall(r'class="lucide lucide-([a-z-]+)"', actions), [icon for _action, _label, icon, _ids in sections])
         main = page[page.index("<main"):page.index("</main>")]
-        self.assertIn('id="build-limits"', main)
+        positions = [main.index(f'id="{element}"') for element in ("pill", "build-limits", "targets", "barwrap")]
+        self.assertEqual(positions, sorted(positions))
         self.assertEqual(page.count(page_frame.CONSOLE_DIALOG_ASSETS), 1)
         for action, label, _icon, ids in sections:
             start = page.index(f'<dialog id="{action}-dialog" aria-labelledby="{action}-title" data-console-dialog>')
@@ -1426,6 +1428,31 @@ process.stdout.write($("leftover-rows").innerHTML);
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "No leftover processes.")
+
+    def test_build_limits_card_is_above_memory_card_in_chrome(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the Builds page layout check.")
+        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot",
+                               return_value=fixture_published_view(reservation_reading())):
+            reading = memory_feed.page_json(memory_feed.reading(limit_source=lambda _: background))
+        probe = """
+<output id="result"></output>
+<script>
+render(__READING__);
+const limits = document.getElementById("build-limits").getBoundingClientRect();
+const memory = document.getElementById("barwrap").closest(".card").getBoundingClientRect();
+document.getElementById("result").textContent =
+  limits.height > 0 && memory.height > 0 && limits.bottom <= memory.top;
+</script>
+""".replace("__READING__", reading)
+        page = self.root / PAGE_NAME
+        _ = page.write_text(self.expected_page(0).replace("</body>", probe + "</body>"))
+        result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(output, "true")
 
     def test_converted_rows_show_their_hosts_without_charging_remote_memory_locally(self) -> None:
         baseline = reservation_reading()
