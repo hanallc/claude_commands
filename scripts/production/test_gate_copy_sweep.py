@@ -10,7 +10,7 @@ import select
 import subprocess
 import sys
 import tempfile
-from typing import override
+from typing import NoReturn, override
 import unittest
 from unittest import mock
 
@@ -23,7 +23,10 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.production import gate, nightly_run, staff
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete
-from scripts.production.gate_test_support import nightly_child_checkout, nightly_child_process, write_nightly_child_fixture
+from scripts.production.gate_test_support import (
+    nightly_child_checkout, nightly_child_process, run_nightly_child_fixture, write_nightly_child_fixture,
+)
+from scripts.worktree import worktree_records
 
 
 class SweepFixtureRefused(GatePlacementIncomplete):
@@ -71,7 +74,12 @@ class NightlyCopySweepTests(unittest.TestCase):
                       mock.patch.object(gate, "nightly_git") as git,
                       mock.patch.object(gate, "checked_git", return_value="fixture-commit"),
                       mock.patch.object(copies, "standing", return_value=nullcontext(Path(checkout))) as take,
-                      nightly_child_process(lambda arguments, checkout: 0),
+                      nightly_child_process(),
+                      mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
+                      mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
+                      mock.patch.object(gate, "gate_state_dir", return_value=Path(checkout)),
+                      mock.patch.object(gate, "push_nightly_result"),
                       mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                       redirect_stderr(io.StringIO()) as output):
                     self.assertEqual(gate.main(arguments), expected_status)
@@ -92,12 +100,16 @@ class NightlyCopySweepTests(unittest.TestCase):
         names = (*admission_records.OWNER_VARIABLES, admission_records.BUILDLOG_UNIT)
         observed: list[dict[str, str]] = []
 
-        def child(arguments: Sequence[str], checkout: Path) -> int:
-            self.assertIsInstance(gate.checked_gate_target(gate.GateArguments()), gate.NoGateAssignment)
-            self.assertEqual(arguments[-2:], ["--nightly-copy-commit", "fixture-commit"])
+        def place(args: gate.GateArguments, checkout: Path, target: gate.GateTarget) -> nullcontext[gate.GateTarget]:
+            self.assertIsInstance(target, gate.NoGateAssignment)
+            self.assertEqual(args.command[-2:], ("--nightly-copy-commit", "fixture-commit"))
             self.assertEqual(checkout, repo)
             observed.append({name: os.environ[name] for name in names if os.environ.get(name)})
-            return 0
+            return nullcontext("natedev")
+
+        def child(arguments: Sequence[str], checkout: Path) -> int:
+            with mock.patch.object(gate, "_sweep_nightly_build_folders"):
+                return run_nightly_child_fixture(arguments, checkout)
 
         with tempfile.TemporaryDirectory() as checkout:
             repo = Path(checkout)
@@ -108,6 +120,11 @@ class NightlyCopySweepTests(unittest.TestCase):
                   mock.patch.object(gate, "nightly_git"),
                   mock.patch.object(gate, "checked_git", return_value="fixture-commit"),
                   mock.patch.object(copies, "standing", return_value=nullcontext(repo)),
+                  mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                  mock.patch.object(gate, "gate_suite_target", side_effect=place),
+                  mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
+                  mock.patch.object(gate, "gate_state_dir", return_value=repo),
+                  mock.patch.object(gate, "push_nightly_result"),
                   mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                   nightly_child_process(child)):
                 self.assertEqual(gate.main(["--nightly", "--merge-branch", "fixture", "--unit", str(merge),
@@ -151,7 +168,8 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertTrue(options["check"])
                     if argv[1].endswith("nix_env.py"):
                         self.assertEqual(list(argv[2:4]), ["exec", sys.executable])
-                        self.assertTrue(argv[4].endswith("mac_queue_run.py"))
+                        self.assertEqual(Path(argv[4]), worktree_records.main_checkout_path("claude")
+                                         / "scripts/mac_test/mac_queue_run.py")
                         events.append("Mac")
                         self.assertEqual(list(argv[5:13]),
                                          ["--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
@@ -191,7 +209,8 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertTrue(options["check"])
                     if argv[1].endswith("nix_env.py"):
                         self.assertEqual(list(argv[2:4]), ["exec", sys.executable])
-                        self.assertTrue(argv[4].endswith("mac_queue_run.py"))
+                        self.assertEqual(Path(argv[4]), worktree_records.main_checkout_path("claude")
+                                         / "scripts/mac_test/mac_queue_run.py")
                         raise subprocess.CalledProcessError(2, argv, output="refused\trepo\n",
                                                             stderr="Mac queue: Sweep unused Mac build folders\n")
                     self.assertTrue(argv[1].endswith("send.py"))
@@ -211,7 +230,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                 self.assertEqual(output.getvalue().strip(), notices[0])
 
     def test_gate_failure_still_sweeps_both_pools(self) -> None:
-        for stage in ("fetch", "copy", "start"):
+        for stage in ("fetch", "copy", "start", "placement"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
                 repo = Path(temporary)
                 config = private_copy_config(repo)
@@ -231,6 +250,12 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertEqual(events, ["nightly:fixture"])
                     self.assertEqual(reason, "gate failed")
 
+                def place(args: gate.GateArguments, source: Path, target: gate.GateTarget) -> NoReturn:
+                    self.assertEqual(args.merge_branch, "fixture")
+                    self.assertEqual(source, repo)
+                    self.assertIsInstance(target, gate.NoGateAssignment)
+                    raise SweepFixtureRefused("gate failed")
+
                 def run(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
                     self.assertTrue(options["check"])
                     events.append("Mac")
@@ -247,13 +272,16 @@ class NightlyCopySweepTests(unittest.TestCase):
                       mock.patch.object(gate, "checked_git", return_value="fixture-commit"),
                       mock.patch.object(copies, "standing", return_value=nullcontext(repo),
                                         side_effect=GateRefused("gate failed") if stage == "copy" else None),
+                      nightly_child_process() if stage == "placement" else
                       mock.patch.object(subprocess, "Popen", side_effect=OSError("gate failed")),
+                      mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "gate_suite_target", side_effect=place),
                       mock.patch.object(nightly_run, "tell_not_run", side_effect=notice) as sent,
                       mock.patch.object(folder_sweep, "main", side_effect=local),
                       mock.patch.object(subprocess, "run", side_effect=run),
                       redirect_stderr(io.StringIO()) as output):
                     self.assertEqual(gate.main(["--nightly", "--merge-branch", "fixture", "--unit", "fixture-merge",
-                                                "--repo", temporary]), 1)
+                                                "--repo", temporary]), 75 if stage == "placement" else 1)
                 sent.assert_called_once()
                 self.assertEqual(events, ["nightly:fixture", "local", "Mac"])
                 self.assertIn("gate failed", output.getvalue())

@@ -12,8 +12,9 @@ from scripts.build_queue import admission_records
 from scripts.agents import remote
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
+from textwrap import dedent
 import json
 import contextlib
 import os
@@ -86,6 +87,27 @@ def write_nightly_child_fixture(checkout: Path) -> None:
             _ = path.write_text("raise SystemExit('Use the nightly fixture process boundary')\n")
 
 
+def write_nightly_child_program(checkout: Path, body: str) -> None:
+    """Run the gate code from the test source in a child with a fixture checkout."""
+    shim = checkout / "scripts/lib/py"
+    _ = shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "$@"\n')
+    shim.chmod(0o755)
+    program = checkout / "scripts/production/gate.py"
+    _ = program.write_text(dedent(f"""\
+        from pathlib import Path
+        import sys
+
+        entry = Path(__file__).resolve()
+        sys.path.insert(0, {str(SCRIPT.resolve().parents[2])!r})
+        sys.argv[0] = {str(SCRIPT.resolve())!r}
+        from scripts.production import gate
+
+        sys.argv[0] = str(entry)
+        gate.__file__ = str(entry)
+
+        """) + body)
+
+
 def run_nightly_child_fixture(arguments: Sequence[str], checkout: Path) -> int:
     """Run the child command with its fixture checkout."""
     with nightly_child_checkout(checkout):
@@ -130,9 +152,24 @@ def nightly_child_process(run: Callable[[Sequence[str], Path], int] = run_nightl
         if "--nightly-copy-commit" not in command:
             return popen(command, *arguments, **options)
         checkout = cast(Path, options["cwd"])
-        return NightlyFixtureProcess(lambda: run(command[2:], checkout))
+        environment = cast(Mapping[str, str], options["env"])
+        name = "CLAUDE_NIGHTLY_START_FD"
+        launch_fd = int(environment[name])
+        confirm = descriptors.enter_context(os.fdopen(os.dup(launch_fd), "wb", buffering=0))
 
-    with mock.patch.object(subprocess, "Popen", side_effect=start):
+        def invoke() -> int:
+            with confirm:
+                descriptor = os.dup(confirm.fileno())
+                with mock.patch.dict(os.environ, {name: str(descriptor)}):
+                    try:
+                        return run(command[2:], checkout)
+                    finally:
+                        if os.environ.pop(name, ""):
+                            os.close(descriptor)
+
+        return NightlyFixtureProcess(invoke)
+
+    with contextlib.ExitStack() as descriptors, mock.patch.object(subprocess, "Popen", side_effect=start):
         yield
 
 

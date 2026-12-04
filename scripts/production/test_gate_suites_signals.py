@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 from typing import cast, final, override
 from unittest import mock
 from scripts.build_queue import admission_records
@@ -22,11 +23,11 @@ from scripts.copies import copies
 from scripts.lib import build_folders, cancellation
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lib.process_group import fixture_process_lifeline, send_process_group
+from scripts.lib.process_group import STOP_WAIT_SECONDS, fixture_process_lifeline, send_process_group
 from scripts.production import gate, gate_suites_test_support
 from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, write_nightly_child_program
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -688,6 +689,76 @@ gate.run_gate_suites = terminate_nightly
                 result = self.run_gate(*arguments, own_process=True, preamble=preamble)
                 self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
                 self.assertFalse(sweep_started.exists())
+
+    def test_nightly_stops_and_reaps_its_child_before_releasing_the_copy(self) -> None:
+        for signum, status in ((signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, 128 + signal.SIGINT)):
+            with self.subTest(signum=signum):
+                ready = self.state / f"nightly-child-{signum}"
+                ended = self.state / f"nightly-ended-{signum}"
+                grace = STOP_WAIT_SECONDS + 1 if signum is signal.SIGTERM else 0
+                write_nightly_child_program(self.checkout, dedent(f"""\
+                    from contextlib import nullcontext
+                    import os
+                    import signal
+                    import time
+                    from scripts.production import nightly_run
+
+                    gate.nightly_owner = lambda args: "fixture"
+                    gate.gate_suite_target = lambda *args: nullcontext("natedev")
+                    gate._sweep_nightly_build_folders = lambda: None
+                    nightly_run.tell_not_run = lambda *args: None
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+                    def stop_the_launcher(*args, **kwargs):
+                        Path({str(ready)!r}).write_text(str(os.getpid()))
+                        try:
+                            os.kill(os.getppid(), {int(signum)})
+                            signal.pause()
+                        except (KeyboardInterrupt, SystemExit) as error:
+                            time.sleep({grace})
+                            observed = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
+                            Path({str(ended)!r}).write_text(observed.name)
+                            raise
+
+                    gate.run_gate_suites = stop_the_launcher
+                    raise SystemExit(gate.main())
+                    """))
+                _ = self.commit(self.checkout, "Set up a nightly child that stops its launcher")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                preamble = dedent(f"""\
+                    from contextlib import contextmanager, suppress
+
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    standing = gate.copies.standing
+
+                    @contextmanager
+                    def watch_child_reap(*args, **kwargs):
+                        with standing(*args, **kwargs) as clone:
+                            try:
+                                yield clone
+                            finally:
+                                ready = Path({str(ready)!r})
+                                if ready.is_file():
+                                    pid = int(ready.read_text())
+                                    try:
+                                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                                    except ChildProcessError:
+                                        ended = Path({str(ended)!r})
+                                        print("Child cleanup before copy release:", ended.read_text()
+                                              if ended.is_file() else "missing", flush=True)
+                                    else:
+                                        print("Copy release before child reap", flush=True)
+                                        with suppress(ProcessLookupError):
+                                            os.kill(pid, signal.SIGKILL)
+                                        os.waitpid(pid, 0)
+
+                    gate.copies.standing = watch_child_reap
+                    gate._sweep_nightly_build_folders = lambda: None
+                    """)
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(f"Child cleanup before copy release: {signum.name}", output)
 
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:
