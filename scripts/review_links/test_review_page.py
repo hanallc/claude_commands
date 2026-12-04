@@ -16,6 +16,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -2519,6 +2520,7 @@ function installCardTransport(view){
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
         unit = fixture_member("producer", name="ledger-owner")
+        _ = write_config_fixture(self.fixture.temporary / 'config/nightly_review.conf', 'state_folder=nightly-review\n')
         ledger = self.fixture.temporary / 'efficiency.md'
         _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
                               + '- 2026-11-02 tests: An old change — declined\n'
@@ -2571,6 +2573,26 @@ function installCardTransport(view){
                          ['moved to List item 1', 'Decline: List item 1 closed'])
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
+
+        with self.subTest(source='producer command'):
+            producer = fixture_member('producer', name='brain')
+            with ledger.open('a', encoding='utf-8') as stream:
+                _ = stream.write('- 2026-11-04 tests: Shorter checks — proposed\n')
+            with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()):
+                self.assertEqual(decision_items.move('efficiency', write=True), 0)
+            item = the_list.update(keeper.id, 'L4', {'producer': producer.id}, source='morty')
+            words = 'Keep the current checks.'
+            command = [sys.executable, the_list.__file__, 'close', '--source', producer.name, '--id', item.id,
+                       '--words', words]
+            result = subprocess.run(command, env={**os.environ, 'CODEX_THREAD_ID': '',
+                                    'CLAUDE_CODE_SESSION_ID': producer.current_session},
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            saved = the_list.load(keeper.id, item.id)
+            self.assertEqual((saved.state, saved.closing_words), (the_list.ItemState.CLOSED, words))
+            self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
+            self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
+            self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
+                             ['moved to List item 4', 'Decline: List item 4 closed'])
 
     def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
