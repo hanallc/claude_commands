@@ -257,6 +257,13 @@ __PAGE_FRAME_STYLE__
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
+.tip dd.machine-waits { grid-column: 1 / -1; min-width: 0; padding: 0; text-align: left; }
+.machine-waits table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.machine-waits :is(th, td) { padding: 0; border: 0; color: inherit; text-align: left; vertical-align: middle; }
+.machine-waits th { padding-bottom: 3px; font-weight: normal;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.machine-waits th:first-child { width: 4.8rem; }
+.machine-waits th:nth-child(2) { width: 3.1rem; }
 @media (min-width: 20rem) {
   .tip[data-build-tools-tip] dt { min-width: max-content; }
 }
@@ -437,8 +444,8 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-lift { transform: translateY(-2px); }
 .walk-chart, .walk.beside .walk-table { z-index: 1; }
-.queue-emphasis { position: absolute; inset-inline: 0; border-radius: 6px; pointer-events: none;
-  background: color-mix(in srgb, #4f8ff0 14%, var(--card)); }
+.queue-emphasis, .machine-waits td.queue-highlight { background: color-mix(in srgb, #4f8ff0 14%, var(--card)); }
+.queue-emphasis { position: absolute; inset-inline: 0; border-radius: 6px; pointer-events: none; }
 .queue-emphasis.lift { outline: 1px solid #4f8ff0; box-shadow: 0 6px 18px #0005; transform: translateY(-2px); }
 .queue-feedback { display: inline-flex; align-items: baseline; gap: 12px; margin: 8px 0 0; padding: 6px 12px;
   border-radius: 7px; background: var(--ink); color: var(--card); font-size: 0.88rem; }
@@ -977,8 +984,9 @@ function nameParts(parts) {
     : part.kind === 'machine-icon' ? machineIcon(part.text) : esc(part.text)).join('');
 }
 // A machine name shows in its machine color (the .machine rules).
-function machineName(name) {
-  return `<span class="machine" data-machine="${esc(name)}">${esc(name)}</span>`;
+function machineName(name, tip = "") {
+  const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
+  return `<span class="machine" data-machine="${esc(name)}"${trigger}>${esc(name)}</span>`;
 }
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
@@ -991,14 +999,15 @@ function machineIconStyle(name) {
 }
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
 // An unknown machine shows its name. The state is "run", "dim" or "".
-function machineIcon(name, state = "") {
+function machineIcon(name, state = "", tip = "") {
   const icon = machineIconStyle(name);
-  if (!icon) return machineName(name);
+  if (!icon) return machineName(name, tip);
+  const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
   const badge = icon.badgeSymbol
     ? `<svg class="machine-badge" aria-hidden="true"><use href="#machine-${icon.badgeSymbol}"></use></svg>` : "";
   return `<span class="machine machine-icon${state && " " + state}" data-machine="${esc(name)}"` +
-    `${icon.badge ? ` data-badge="${icon.badge}"` : ""} role="img" aria-label="${esc(name)}">` +
+    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
 // "natedev or mac" and "natedev only" give each machine name its color.
@@ -2248,10 +2257,11 @@ function progressRows(row, data) {
   return groupRows([field(sentence(stage), `${progress.done} of ${progress.total} ${progress.unit} · ${done}`),
     ...(progress.unit === 'modules' ? [field('Order', 'slowest first')] : [])]);
 }
-function stepTooltip(key, data) {
+function stepTooltip(key, data, machineWaits = []) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
+  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2274,6 +2284,8 @@ function stepTooltip(key, data) {
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
   const runningReasons = !waiting && (namedTargets.length || hasGateReasons(row))
     ? detailRows('Because', row.because, row.because_parts) : [];
+  const machineWaitTable = machineWaits.length ? [{kind:"machine-waits", waits:machineWaits,
+    placesPending:data.machinePlacesPending && row.kind !== "cloud"}] : [];
   const group = row.group ? data.stepReadings.get(row).used : null;
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
@@ -2295,7 +2307,8 @@ function stepTooltip(key, data) {
     ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
-    ...(waiting && (namesGuest || hasGateReasons(row)) ? routeFields(row) : []),
+    ...(machineWaitTable.length ? machineWaitTable : [...candidateReasons,
+      ...(waiting && (candidateReasons.length || namesGuest || hasGateReasons(row)) ? routeFields(row) : [])]),
     ...groupRows(row.guest_run ? [field('In queue cap', 'no')] : [])];
   if (group) return [...rows, field('Started by', 'not the queue'),
     ...groupRows((row.parts || []).map((part, index) => {
@@ -2311,8 +2324,12 @@ function stepTooltip(key, data) {
     if (row.place) rows.push(field('Place in line', row.place));
     // List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
-    rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
-    if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+    if (machineWaitTable.length) rows.push(...machineWaitTable);
+    else {
+      rows.push(...(candidateReasons.length ? candidateReasons
+        : [field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')]), ...routeFields(row));
+      if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
+    }
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
     // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
@@ -2336,7 +2353,8 @@ function stepTooltip(key, data) {
     if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
-  return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.value || rows[index+1]?.kind === 'long');
+  return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.kind === 'machine-waits'
+    || row.value || rows[index+1]?.kind === 'long');
 }
 function stepRow(key, data) {
   const kind = key.slice(0, key.indexOf(':'));
@@ -2404,6 +2422,7 @@ function tipRowsHtml(rows, withCIServices = false) {
 }
 function tipCellsHtml(rows) {
   return rows.map(row => {
+    if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending);
     const classes=[row.kind === 'field' ? '' : row.kind, row.group ? 'group' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
     const value = row.kind === 'folder' ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
@@ -2542,10 +2561,12 @@ function unitName(text) {
   return globalThis.staffNames?.unit(text) ?? esc(text);
 }
 // A row starts with its unit, or else with its owner in its staff color (plain ink when the owner has no staff entry).
-function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""}, note = "", waitReason = "") {
+function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = ""},
+                  note = "", waitReason = "", candidateReasons = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
     (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
+    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -2772,7 +2793,24 @@ function programMemoryHtml(memory, amounts) {
   return html;
 }
 let displayedQueue = null;
+const ordinalRules = new Intl.PluralRules("en", {type:"ordinal"});
+const ordinalSuffix = {one:"st", two:"nd", few:"rd", other:"th"};
+function machineWaitsTable(waits, placesPending) {
+  const rows = waits.map(({machine, place, reason}) => {
+    const pending = placesPending && recorded(place);
+    const placeText = pending ? "Pending" : recorded(place) ? `${place}${ordinalSuffix[ordinalRules.select(place)]}` : "—";
+    return `<tr><td>${machineIcon(machine)}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
+  }).join("");
+  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
+    <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
+}
+function waitingMachineTooltip(key, data) {
+  const waits = stepRow(key, data)?.machine_waits;
+  if (!waits?.length) return "";
+  return tipRowsHtml(stepTooltip(key, shownReading(data), waits));
+}
 function pageTooltipHtml(key, data) {
+  if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
   if (key.startsWith("outside:")) {
     const row = (data.outside_queue || []).find(row => outsideQueueKey(row) === key);
     return row ? tipRowsHtml([field(row.command, "", "title"), field("PID", String(row.pid)),
@@ -2868,7 +2906,10 @@ function captureReportView() {
     const bounds = element.getBoundingClientRect();
     return bounds.bottom > 0 && bounds.top < innerHeight;
   };
-  const tipRow = tips.key() && document.querySelector(`.wrow[data-tip="${CSS.escape(tips.key())}"]`);
+  const tipKey = tips.key();
+  const tipRow = tipKey?.startsWith("machine:wait:")
+    ? document.querySelector(`tr[data-tip="${CSS.escape(tipKey.slice("machine:".length))}"]`)
+    : tipKey && document.querySelector(`.wrow[data-tip="${CSS.escape(tipKey)}"]`);
   const focusedRow = active?.closest('.wrow, tr[data-tip]');
   const candidates = [...document.querySelectorAll('.wrow[data-tip], main > section[id]')];
   const anchor = [tipRow, focusedRow].find(inView) || candidates.find(element => inView(element) && element.getBoundingClientRect().top >= 0);
@@ -2889,7 +2930,7 @@ function restoreReportView(view) {
   if (anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - view.top);
   const tipKey = tips.key();
   if (tipKey) {
-    const rowKey = tipKey.replace(/^call:/, '');
+    const rowKey = tipKey.replace(/^(call:|machine:)/, '');
     if ((rowKey.startsWith('row:') || rowKey.startsWith('wait:')) && !stepRow(rowKey, latest)) {
       hideTip();
       tip.replaceChildren();
@@ -3727,7 +3768,8 @@ function queueReading(d) {
       line = lineWithMove(line, move.rowId, move.drop);
     }
   }
-  return queueWithOrder(d, line);
+  const ordered = queueWithOrder(d, line);
+  return {...ordered, machinePlacesPending:ordered.queueReady !== false && line !== d.move_line};
 }
 
 function showQueue(d) {
@@ -3741,7 +3783,15 @@ function showQueue(d) {
     const ids = queueLineIds(d.move_line);
     queueMoves = queueMoves.filter(move => ids.includes(move.rowId) && !(move.answeredAt && d.read_at > move.answeredAt));
   }
-  if (!queueDrag) showWalk(queueReading(d));
+  if (!queueDrag) showQueueWithTooltip(queueReading(d));
+}
+
+function showQueueWithTooltip(d) {
+  const placesPendingChanged = Boolean(displayedQueue?.machinePlacesPending) !== Boolean(d.machinePlacesPending);
+  showWalk(d);
+  if (!placesPendingChanged) return;
+  const tipKey = tips.key();
+  if (tipKey?.startsWith("machine:wait:")) tips.refresh(currentBuildsTooltip(tipKey));
 }
 
 function showWalk(d) {
@@ -3900,7 +3950,7 @@ function addQueueMove(row, reading, request, drop, id = queueRequestId()) {
       }
       addQueueMove(row, current, {kind:"QueueUndoRequest", move_request_id:id}, queueRestoreDrop(reading.move_line, rowId));
     }});
-  if (!queueDrag) showWalk(shown);
+  if (!queueDrag) showQueueWithTooltip(shown);
   queueSends = queueSends.then(() => sendQueueMove(move, row, reading.move_revision, request, drop));
 }
 
@@ -4428,8 +4478,8 @@ function renderWalk(d) {
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
-  const targetCell = (machine, named, state, waiting = false) => {
-    const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim")).join("");
+  const targetCell = (machine, named, state, waiting = false, tip = "") => {
+    const icons = machine ? machineIcon(machine, "run") : (named || []).map(name => machineIcon(name, "dim", tip)).join("");
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
     return `<td class="machine"${span}>${icons || "—"}${state ? ` ${esc(state)}` : ""}</td>`;
   };
@@ -4500,13 +4550,15 @@ function renderWalk(d) {
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
-    const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true);
+    const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : [], "", true,
+      w.machine_waits?.length ? `machine:${tip}` : "");
     const labels = queueRowLabels(w);
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    const reason = (w === d.waiters[0] || w.show_reason) && note !== w.reason ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason)}` +
+    const candidateReasons = w.candidate_reasons || "";
+    const reason = (w === d.waiters[0] || w.show_reason) && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -4732,8 +4784,10 @@ function fitWalkDetails(reading) {
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
   // Measure labels and order notes with their reorder handle space.
-  // fitWaitNotes gives inline wait reasons the free space on their row.
-  const labels = [...walk.querySelectorAll(".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason])")].map(label =>
+  // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
+  const labels = [...walk.querySelectorAll(
+    ".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+  )].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.
