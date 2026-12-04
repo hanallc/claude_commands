@@ -1940,7 +1940,7 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             if self.local_reason:
                 self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT:
+            elif reply.reason == placement.MAC_OUTAGE_WAIT or (reply.resource, reply.reason) == ("mac", "busy"):
                 self.status(f"waiting for {reply.resource}: {reply.reason}")
         self.held = True
         self.last_resource = reply

@@ -6180,6 +6180,13 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
             assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
+            assert isinstance(reply.wait, wire.PlacementResourceWait)
+            events: list[str] = []
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput(on_event=events.append, local_reason="").resource_wait(reply.wait)
+            self.assertEqual(events, ['resource {"resource":"mac","reason":"busy","holder":{"kind":"none"}}'])
+            self.assertEqual(output.getvalue().splitlines(), ["waiting for mac: busy"])
             self.assertIn(placement.CandidateEligibility(step.constraints.candidates[0].destination, busy),
                           reply.eligibility)
             view, = fixture.connect(wire.ViewRequest()).replies()
@@ -6188,10 +6195,6 @@ const refresh = createPageRefresh(tick);
             assert isinstance(waiting.reason, admission_records.HeadAdmissionStatus), waiting.reason
             limit = admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host)
             self.assertEqual(waiting.reason.cause, limit)
-            if isinstance(reply.wait, wire.Wait):
-                self.assertEqual(reply.wait.reason, waiting.reason)
-            else:
-                self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
             snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
             with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
