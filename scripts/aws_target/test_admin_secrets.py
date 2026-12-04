@@ -59,7 +59,8 @@ class AdminSecretTests(unittest.TestCase):
 
     def test_credentials_file_uses_configuration_without_an_environment_override(self) -> None:
         path = self.root / 'cloud_gate.conf'
-        _ = path.write_text('credential_file=~/private-scaler\n')
+        _ = path.write_text('credential_file=~/private-scaler\n'
+            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
         with mock.patch.dict(os.environ, {'CONF_DIR': str(self.root), 'HOME': str(self.root)}):
             _ = os.environ.pop('AWS_SHARED_CREDENTIALS_FILE', None)
             expected = Path(conf.read(path).text('credential_file')).expanduser()

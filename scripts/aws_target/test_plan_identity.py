@@ -214,7 +214,8 @@ class PlanIdentityTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = home / 'aws_target.conf'
         _ = settings.write_text('region=us-east-2\nstack_name=fixture-build\n# range: 0.001..\naws_timeout_s=15\n')
-        _ = (home / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n')
+        _ = (home / 'cloud_gate.conf').write_text('regions=us-east-2 us-west-2\n'
+            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
         _ = (home / 'hana_aws.conf').write_text('region=us-east-1\nstack_name=fixture-hana\n')
         self.settings: Path = settings  # pyright: ignore[reportUninitializedInstanceVariable]
         self.path: Path = home / '.config/aws-build/plan.gpg'  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -428,7 +429,8 @@ class PlanIdentityTests(unittest.TestCase):
         original = self.path.read_bytes()
         for region in ('us-west-1', 'eu-west-1'):
             with self.subTest(region=region):
-                _ = self.settings.with_name('cloud_gate.conf').write_text(f'regions=us-east-2 {region}\n')
+                _ = self.settings.with_name('cloud_gate.conf').write_text(f'regions=us-east-2 {region}\n'
+                    + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
                 previous_default = self.commands.default_version
                 old_versions = set(self.commands.versions) - {previous_default}
                 self.commands.operations.clear()

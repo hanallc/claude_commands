@@ -513,7 +513,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                 _ = (library / 'build_folders.py').write_text(
                     'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
                 _ = (repo / 'config/cloud_gate.conf').write_text(
-                    '# range: 10..300\nresult_margin_s=60\n# range: 0.001..\ngate_box_module_memory_gib=5.5\n')
+                    '# range: 10..300\nresult_margin_s=60\n# range: 0.001..\ngate_box_module_memory_gib=5.5\n'
+                    + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
                 _ = (repo / 'scripts/test_times/module_run.py').write_text(
                     f'RECORD_USED_READS = {module_run.RECORD_USED_READS!r}\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(

@@ -677,7 +677,8 @@ class HanaGpuPlacementTests(CostFixture):
             'enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
             + f'hana_gpu_repository={KEY}\nhana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
             + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
-            + '# range: 1..60\napi_timeout_s=30\n')
+            + '# range: 1..60\napi_timeout_s=30\n'
+            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
         self.account_dir.mkdir(parents=True)
         self.grants = self.account_dir / 'gate-deployment.json'
         _ = self.grants.write_text(json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge'],

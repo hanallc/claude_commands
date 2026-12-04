@@ -89,7 +89,8 @@ class GateTypeListTest(unittest.TestCase):
 
     def write_types(self, testing: str) -> None:
         _ = self.gates.write_text(f'instance_types.default=c7a.8xlarge m7a.8xlarge c7a.4xlarge\n'
-                                  + f'instance_types.allowed_for_testing={testing}\n')
+                                  + f'instance_types.allowed_for_testing={testing}\n'
+                                  + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
 
     def refusal(self, pin: GatePin) -> tuple[str | None, list[tuple[str, ...]]]:
         """Return the refusal and the types of each deployment read."""

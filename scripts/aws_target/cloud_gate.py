@@ -840,6 +840,30 @@ SERVICE_CLEANUP: Final = ServiceCleanup()
 type LaunchCleanup = InlineCleanup | ServiceCleanup
 
 
+@dataclass(frozen=True)
+class GateLaunchDeadline:
+    expires: int
+    latest_launch: float
+
+    def allows(self, at: float) -> bool:
+        return at < self.expires and at <= self.latest_launch
+
+
+@dataclass(frozen=True)
+class GateLaunchBudget:
+    deadline: GateLaunchDeadline
+    seconds: float = 0.0
+    factor: float = 0.0
+
+
+@dataclass(frozen=True)
+class NoSourcePack:
+    """This launch uses the public clone or a bundle."""
+
+
+NO_SOURCE_PACK: Final = NoSourcePack()
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
@@ -894,25 +918,57 @@ class GateWorker:
         """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
         _ = self.book.saved_charges(self.settings_path)
 
-    def upload(self, bucket: str, key: str, path: Path, *, expires: int) -> None:
-        timeout = self.api.timeout_s
-        with ExitStack() as upload:
-            if path.name == gate_source.SOURCE_ARCHIVE:
-                values = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True)
-                rate = values.number('source_upload_min_mib_per_s')
-                timeout = max(timeout, path.stat().st_size / MIB / rate)
-                state = target_config.build_targets_state_root()
-                state.mkdir(parents=True, exist_ok=True)
-                access = upload.enter_context(exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, expires - self.clock()))
-                if access is LockResult.BUSY or self.clock() >= expires:
-                    raise ValueError('The gate request expired before the source pack upload')
-            _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
-                              service='s3api', timeout_s=timeout)
+    def _put_launch_input(self, bucket: str, key: str, path: Path, timeout: float) -> None:
+        _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
+                          service='s3api', timeout_s=timeout)
 
-    def upload_all(self, bucket: str, uploads: Sequence[tuple[str, Path]], *, expires: int) -> None:
+    def _upload_launch_inputs(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
+                              source_deadline: GateLaunchDeadline | NoSourcePack) -> None:
         """Upload launch inputs in parallel while the source pack waits for its lock."""
-        with ThreadPoolExecutor(max_workers=max(1, len(uploads))) as pool:
-            writes = [pool.submit(self.upload, bucket, key, path, expires=expires) for key, path in uploads]
+        bucket = ledger.text(deployment, 'bucket')
+        attempt = ledger.text(request, 'attempt')
+        guest = folder / 'guest.py'
+        _ = guest.write_text(gate_box.GUEST)
+        uploads = [('requests/' + attempt + '.json', folder / 'request.json'),
+                   ('requests/' + attempt + '.guest.py', guest)]
+        if isinstance(source_deadline, NoSourcePack) and request['source_key']:
+            uploads.insert(0, (ledger.text(request, 'source_key'), folder / 'source.bundle'))
+        with self._cli_timing.step('module_seconds'):
+            seconds = recorded_module_seconds(cast(list[str], request['modules']))
+        if seconds:
+            timings = folder / 'module_seconds.json'
+            _ = timings.write_text(json.dumps(seconds, sort_keys=True))
+            uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+
+        def upload_input(key: str, path: Path) -> None:
+            with self._launch_access(request, deployment):
+                self._put_launch_input(bucket, key, path, self.api.timeout_s)
+
+        def upload_pack(deadline: GateLaunchDeadline) -> None:
+            path = gate_source.archive_path(folder, request)
+            key = gate_source.object_key(request)
+            rate = settings().number('source_upload_min_mib_per_s')
+            timeout = max(self.api.timeout_s, path.stat().st_size / MIB / rate)
+            state = target_config.build_targets_state_root()
+            state.mkdir(parents=True, exist_ok=True)
+            now = self.clock()
+            refusal = 'The gate request expired before the source pack upload'
+            if not deadline.allows(now):
+                raise ValueError(refusal)
+            remaining = min(deadline.expires, deadline.latest_launch) - now
+            # Take the host lock before the shared stack lock. Small inputs only take the stack lock.
+            with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, remaining) as access:
+                if access is LockResult.BUSY:
+                    raise ValueError(refusal)
+                with self._launch_access(request, deployment):
+                    if not deadline.allows(self.clock()):
+                        raise ValueError(refusal)
+                    self._put_launch_input(bucket, key, path, timeout)
+
+        with ThreadPoolExecutor(max_workers=len(uploads) + isinstance(source_deadline, GateLaunchDeadline)) as pool:
+            writes = [pool.submit(upload_input, key, path) for key, path in uploads]
+            if isinstance(source_deadline, GateLaunchDeadline):
+                writes.insert(0, pool.submit(upload_pack, source_deadline))
         for write in writes:
             write.result()
 
@@ -1337,7 +1393,8 @@ class GateWorker:
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
         return instance
 
-    def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
+    def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+               upload_current_files: bool = False) -> str | CloudDeclined:
         attempt = ledger.text(request, 'attempt')
         mode = ledger.text(request, 'mode')
         self.book.require_gate_launchable(attempt)
@@ -1385,7 +1442,6 @@ class GateWorker:
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
                 launch = {'variant': 0, 'variants': [asdict(row) for row in variants],
                     'spot_price_reads': [dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings]}
-            save(path, launch)
         if 'variants' in launch:
             variants = [GateLaunchVariant(ledger.text(row, 'region'), ledger.text(row, 'instance_type'),
                 ledger.text(row, 'subnet_id'), ledger.text(row, 'zone')) for row in ledger.rows(launch, 'variants')]
@@ -1409,13 +1465,33 @@ class GateWorker:
             return gate_startup_seconds(self.book.directory, self.clock(), window)
 
         @cache
-        def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
-            if request.get('task') == 'paired':
-                return gate_record.NoGateTimeLimit('paired trial')
-            if request.get('named_modules') is True:
-                return gate_record.NoGateTimeLimit('named modules')
+        def launch_budget(vcpus: int) -> GateLaunchBudget:
+            deadline = GateLaunchDeadline(expires, float('inf'))
+            if request.get('task') == 'paired' or request.get('named_modules') is True:
+                return GateLaunchBudget(deadline)
             targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
-            return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+            budget = gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+            if self.clock() >= expires or not isinstance(budget, gate_record.GateTimeLimit) or budget.seconds <= 0:
+                return GateLaunchBudget(deadline)
+            assert isinstance(budget.history_factor, float)
+            startup = startup_seconds()
+            startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
+            expected_run_s = budget.seconds / budget.history_factor
+            latest = expires - settings().number('result_margin_s') - self.api.timeout_s - expected_run_s - startup_s
+            return GateLaunchBudget(GateLaunchDeadline(expires, latest), budget.seconds, budget.history_factor)
+
+        if upload_current_files and not resuming:
+            # A later variant can still fit after the first variant's deadline.
+            deadlines = [launch_budget(int(row.instance_type.split('.')[1].removesuffix('xlarge')) * 4).deadline.latest_launch
+                         for row in variants[index:] if row.instance_type not in unauthorized and self.clock() < expires]
+            deadline = GateLaunchDeadline(expires, max(deadlines, default=float('-inf')))
+            if not deadline.allows(self.clock()):
+                self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                record_lifetime_stop(request, 'launch refused')
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            self._upload_launch_inputs(folder, request, deployment, deadline)
+        if not resuming:
+            save(path, launch)
 
         skipped_for_time = False
         for offset in range(index, len(variants)):
@@ -1442,23 +1518,14 @@ class GateWorker:
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
-            budget = history_limit(vcpus)
+            budget = launch_budget(vcpus)
             if self.clock() >= expires:
                 skipped_for_time = True
                 break
-            seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
-            latest_launch = float('inf')
-            factor = 0.0
-            if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
-                assert isinstance(budget.history_factor, float)
-                factor = budget.history_factor
-                startup = startup_seconds()
-                startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
-                expected_run_s = seconds / factor
-                latest_launch = expires - settings().number('result_margin_s') - self.api.timeout_s - expected_run_s - startup_s
-                if self.clock() > latest_launch:
-                    skipped_for_time = True
-                    continue
+            if not budget.deadline.allows(self.clock()):
+                skipped_for_time = True
+                continue
+            seconds, factor = budget.seconds, budget.factor
             links['gate_time_limit_s'] = str(seconds)
             credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
             signing = s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
@@ -1527,7 +1594,7 @@ class GateWorker:
                                 save(path, launch)
                             self.book.require_gate_launchable(attempt)
                             sent_at = self.clock()
-                            if sent_at >= expires or sent_at > latest_launch:
+                            if not budget.deadline.allows(sent_at):
                                 if earlier_call_may_have_launched:
                                     record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1619,35 +1686,19 @@ class GateWorker:
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
                new_launch: bool) -> str | CloudDeclined:
+        current_files = request.get('source_form') == gate_source.SOURCE_FORM
         with ExitStack() as stack:
             with self._cli_timing.step('launch_access'):
                 _ = stack.enter_context(self._launch_access(request, deployment))
-            if new_launch:
-                bucket = ledger.text(deployment, 'bucket')
-                attempt = ledger.text(request, 'attempt')
-                guest = folder / 'guest.py'
-                _ = guest.write_text(gate_box.GUEST)
-                if request.get('source_form') == gate_source.SOURCE_FORM:
-                    with self._cli_timing.step('launch_switch'):
-                        permission = self.launch_switch(request)
-                    if isinstance(permission, CloudDeclined):
-                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
-                        return permission
-                    uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
-                elif request['source_key']:
-                    uploads = [(ledger.text(request, 'source_key'), folder / 'source.bundle')]
-                else:
-                    uploads = []
-                uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
-                            ('requests/' + attempt + '.guest.py', guest)]
-                with self._cli_timing.step('module_seconds'):
-                    seconds = recorded_module_seconds(cast(list[str], request['modules']))
-                if seconds:
-                    timings = folder / 'module_seconds.json'
-                    _ = timings.write_text(json.dumps(seconds, sort_keys=True))
-                    uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
-                self.upload_all(bucket, uploads, expires=ledger.instant(request, 'expires'))
-        return self.launch(folder, request, deployment)
+            if new_launch and current_files:
+                with self._cli_timing.step('launch_switch'):
+                    permission = self.launch_switch(request)
+                if isinstance(permission, CloudDeclined):
+                    self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+                    return permission
+        if new_launch and not current_files:
+            self._upload_launch_inputs(folder, request, deployment, NO_SOURCE_PACK)
+        return self.launch(folder, request, deployment, upload_current_files=new_launch and current_files)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)

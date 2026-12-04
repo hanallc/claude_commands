@@ -1124,8 +1124,10 @@ The default rate of 0.25 MiB/s gives a 20 MiB pack an 80-second timeout.
 The host-wide lock in the build-targets state folder allows one source pack upload at a time.
 The other inputs upload in parallel with their usual timeout.
 The pack upload timeout starts after the scaler takes the lock.
-The scaler skips the pack upload if the request expires before it can start.
-After the uploads, the scaler checks the launch deadline and the remaining run budget before it sends the launch request.
+The scaler waits for the host lock until the latest launch deadline of an eligible variant or the request expiry, whichever comes first.
+The scaler takes the shared account stack lock after the host lock.
+The scaler checks the deadline again before it starts the upload.
+The scaler checks each variant's deadline before it sends the launch request.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.

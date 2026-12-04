@@ -129,7 +129,8 @@ class PlacementStatusTests(unittest.TestCase):
                 + "settings.hana-gpu=cloud_gate.conf\n# whole: 1..\nunreachable_wait_seconds=600\n")
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
-                + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
+                + "# whole: 1..\nhana_gpu_runs_per_region=1\n"
+                + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
 
             claim_regions: tuple[tuple[str, Pinned], ...] = ()

@@ -412,7 +412,8 @@ raise SystemExit(75)
             + "hana_gpu_repository=https://example.com/team/hana\n"
             + "hana_gpu_instance_types=g6.2xlarge\n"
             + 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}\n'
-            + "# range: 1..60\napi_timeout_s=3\n")
+            + "# range: 1..60\napi_timeout_s=3\n"
+            + '# range: 0.001..\nsource_upload_min_mib_per_s=0.25\n')
         account = self.target_state("aws")
         account.mkdir(parents=True, exist_ok=True)
         _ = (account / "gate-deployment.json").write_text(
