@@ -929,6 +929,16 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 '''
 
 
+MAC_GIVE_BACK_STUB = f'''
+import sys
+
+if sys.argv[1:2] == ["give-back"]:
+    import runpy
+
+    runpy.run_path({str(VERIFY.parent.parent / "mac_test/mac_test.py")!r}, run_name="__main__")
+'''
+
+
 # mac_test.py free-now as verify.sh asks it: busy while the runner stub's
 # TEST_RUNNER_BUSY_UNTIL file is missing, so both answer alike. With
 # TEST_FREE_NOW_ONCE, it answers free once, when that file exists, and busy
@@ -936,10 +946,9 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 # TEST_FREE_NOW_FREE=1 answers free always, so each routing pass tries a claim
 # that may still decline. Each call's words after the settings path go to
 # free-now-roots.
-FREE_NOW_STUB = r'''
+FREE_NOW_STUB = MAC_GIVE_BACK_STUB + r'''
 import os
 from pathlib import Path
-import sys
 
 root = Path(os.environ["TEST_RUNNER_STATE"])
 with (root / "free-now-roots").open("a") as output:
