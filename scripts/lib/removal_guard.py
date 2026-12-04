@@ -33,7 +33,6 @@ from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
 from scripts.lib.build_folder_lock import USER_REMOVAL_ROOTS, open_folder_parent
-from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.production import staff
 
 OWNER_MARKER = ".build-folder-owner.json"
@@ -122,15 +121,18 @@ def _matches_shape(tokens: Sequence[str], parts: Sequence[str]) -> bool:
     return True
 
 
-def _mirror_layout() -> tuple[Path, MirrorForm]:
+def _mirror_layout(home: Path) -> tuple[Path, MirrorForm]:
     if sys.platform == "darwin":
+        from scripts.mac_test.mirror_root import MacMirrorRoot
+
         try:
-            return MacMirrorRoot.read(conf.read("mac_test")).local_path(), MirrorForm.MAC
+            configured = MacMirrorRoot.read(conf.read("mac_test"))
         except conf.Unusable as error:
             raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
+        return home / configured.relative, MirrorForm.MAC
     if sys.platform == "linux":
         # Use the same home-relative root as offload.linux_mirror_root().
-        return Path.home() / ".local/state/build-target/mirror", MirrorForm.LINUX
+        return home / ".local/state/build-target/mirror", MirrorForm.LINUX
     raise Refused(RefusalReason.OUTSIDE_ROOT)
 
 
@@ -313,7 +315,7 @@ class RemovalGuard:
     def _planned_forms(self, path: Path) -> tuple[Path, tuple[Form | MirrorForm, ...]]:
         in_build = path.is_relative_to(self.root)
         try:
-            mirror_root, mirror_form = _mirror_layout()
+            mirror_root, mirror_form = _mirror_layout(self.home)
         except Refused:
             if not in_build:
                 raise
