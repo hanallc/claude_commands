@@ -964,6 +964,28 @@ class FolderFormTests(unittest.TestCase):
                 self.assertEqual((reused / "proof").read_text(encoding="utf-8"), "saved")
                 self.assertEqual(folders.folder_lease_fields(reused)["unit"], "verify")
 
+        live = self.root / "disk"
+        target = self.root / "checkout/target"
+        (target.parent / ".git").mkdir(parents=True)
+        settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
+        gate_root = settings.value("roots." + "gate", Path, host_override=conf.HostOverride.IGNORED)
+        if not gate_root.is_dir():
+            gate_root = self.root / "gate"
+            gate_root.mkdir()
+        gate_run = Path(self.enterContext(tempfile.TemporaryDirectory(dir=gate_root))).resolve()
+
+        for run in (target / "test-runs" / "r1", gate_run):
+            with (self.subTest(run=run), folders.mark_test_run_folder(run),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(live)),
+                  mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)})):
+                with folders.fixed_repository_build_folder("example", machine="mac", unit="demo") as private:
+                    self.assertEqual(private, run / "build/example/mac")
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused):
+                    folders.require_no_fixed_build_folders(private)
+                (private.parent / ".git").mkdir()
+                with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
+                    _ = folders.check_fixed_repository_placement("example", machine="mac")
+
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
@@ -1057,10 +1079,22 @@ class FolderFormTests(unittest.TestCase):
 
                 self.assertEqual((outer / fixed.relative_to(former) / "proof").read_text(), "fixed output")
 
-        _ = write_config_fixture(self.config, "roots.build.natedev=/build\n")
-        with self.subTest(path="configured fixed folder"), folders.mark_test_run_folder(self.root):
-            rules = folders.FixedFolderRemovalRules.read()
-            self.assertTrue(rules.configured(Path("/build").resolve() / "example/mac"))
+        live = self.root / "disk"
+        live.mkdir()
+        run = self.root / "run"
+        private = run / "build/example/mac"
+        private.mkdir(parents=True)
+        with (folders.mark_test_run_folder(run),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with mock.patch.object(os, "open", wraps=os.open) as opened:
+                rules = folders.FixedFolderRemovalRules.read()
+            with self.subTest(path="live root"):
+                self.assertNotIn(live, [call.args[0] for call in opened.call_args_list])
+                self.assertFalse(rules.configured(live / "example/mac"))
+            with self.subTest(path="private fixed folder"):
+                self.assertTrue(rules.configured(private))
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused):
+                    folders.require_no_fixed_build_folders(private)
 
     def test_mac_uses_the_common_build_root(self) -> None:
         with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
@@ -1110,6 +1144,23 @@ class FolderFormTests(unittest.TestCase):
             self.assertFalse(folders.may_remove_build_path(repository))
             self.assertFalse(folders.remove_build_folder(repository))
         self.assertTrue(repository.is_dir())
+
+        run = self.root / "run"
+        private = run / "build"
+        claims = private / ".build-claim-locks"
+        claims.mkdir(parents=True)
+        with (folders.mark_test_run_folder(run),
+              mock.patch.object(folders, "_template_build_root", return_value=str(root))):
+            with self.subTest(path="private root and claim tree"):
+                self.assertFalse(folders.may_remove_build_path(private))
+                self.assertFalse(folders.may_remove_build_path(claims))
+            with self.subTest(path="private allocation"):
+                output = private / "example/demo/output"
+                with folders.build_folder_creation(output):
+                    output.mkdir(parents=True)
+                    with (self.assertRaises(folders.BuildFolderClaimHeld),
+                          folders.build_folder_claim_lock(output, private, exclusive=True, create=False)):
+                        self.fail("A second caller acquired the held claim.")
 
     def test_parse_form_recognizes_only_complete_forms(self) -> None:
         forms: dict[Path, folders.FolderForm] = {
@@ -3177,9 +3228,19 @@ assert not loaded, loaded
         run = live / folders.TEST_RUNS_NAME / "r1"
         temporary = run / "tmp" / "builds"
         temporary.mkdir(parents=True)
+
         def check() -> None:
-            with folders.build_folder_creation(run / "review-changes") as claims:
-                self.assertTrue(claims, "The review-changes folder needs shared claims.")
+            with self.subTest(path="claims"):
+                with folders.build_folder_creation(run / "review-changes") as claims:
+                    self.assertFalse(claims, "The review-changes folder must not claim the live root.")
+            with self.subTest(path="tool folder"):
+                with folders.tool_folder("review-changes", run) as review:
+                    proof = review / "proof"
+                    _ = proof.write_text("review output")
+                    folders.sweep_temporary_build_folders(run, wait=False)
+                    self.assertEqual(proof.read_text(), "review output")
+                self.assertNotIn(review, list(run.iterdir()))
+                self.assertEqual(list(live.iterdir()), [run.parent])
             with folders.temporary_build_folder(
                     folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(temporary))) as path:
                 self.assertTrue(path.is_dir())

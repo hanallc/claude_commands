@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -73,7 +73,9 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     """Set the private roots and restore the caller's environment at exit."""
     old_tempdir = tempfile.tempdir
     request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
-    with build_folders.temporary_build_folder(request) as path, build_folders.mark_test_run_folder(path):
+    with ExitStack() as marker, build_folders.temporary_build_folder(request) as path:
+        # Keep the mark until the folder's removal scan finishes.
+        marker.enter_context(build_folders.mark_test_run_folder(path))
         roots = private_roots(path)
         previous = {name: os.environ.get(name) for name in roots}
         os.environ.update(roots)

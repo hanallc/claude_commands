@@ -322,7 +322,9 @@ class Child(unittest.TestCase):
             self.assertEqual(os.environ["XDG_STATE_HOME"], caller)
 
     def test_the_context_resets_tempfile_and_restores_the_callers_environment(self) -> None:
-        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(tempfile, "tempdir", str(self.root)):
+        with (mock.patch.dict(os.environ, self.environment()),
+              mock.patch.object(tempfile, "tempdir", str(self.root)),
+              mock.patch.object(build_folders, "_template_build_root", return_value=str(self.root / "live"))):
             with testing_folders.test_run_folder() as path:
                 self.assertEqual(tempfile.gettempdir(), str(path))
                 child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['TMPDIR'])"],
@@ -335,4 +337,17 @@ class Child(unittest.TestCase):
                 self.assertEqual(os.environ["TMPDIR"], str(path))
             self.assertEqual(os.environ["TMPDIR"], str(self.root))
             self.assertEqual(tempfile.tempdir, str(self.root))
+            self.assertFalse(path.exists())
+
+        live = self.root / "build"
+        live.mkdir()
+        with (self.subTest(config="live build root"), mock.patch.dict(os.environ, {
+                  **self.environment(), testing_folders.RUN_FOLDER_ENV: "",
+              }), mock.patch.object(build_folders, "_test_run_folder", None),
+              mock.patch.object(build_folders, "_template_build_root", return_value=str(live)),
+              mock.patch.object(os, "open", wraps=os.open) as opened):
+            with testing_folders.test_run_folder() as path:
+                (path / "build").mkdir()
+                opened.reset_mock()
+            self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
             self.assertFalse(path.exists())
