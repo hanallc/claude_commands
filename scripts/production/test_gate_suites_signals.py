@@ -691,11 +691,15 @@ gate.run_gate_suites = terminate_nightly
                 self.assertFalse(sweep_started.exists())
 
     def test_nightly_stops_and_reaps_its_child_before_releasing_the_copy(self) -> None:
-        for signum, status in ((signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, 128 + signal.SIGINT)):
-            with self.subTest(signum=signum):
-                ready = self.state / f"nightly-child-{signum}"
-                ended = self.state / f"nightly-ended-{signum}"
-                grace = STOP_WAIT_SECONDS + 1 if signum is signal.SIGTERM else 0
+        cases = (
+            ("term", signal.SIGTERM, -signal.SIGTERM, STOP_WAIT_SECONDS + 1),
+            ("interrupt", signal.SIGINT, 128 + signal.SIGINT, 0),
+            ("cleanup", signal.SIGTERM, -signal.SIGTERM, 1),
+        )
+        for case, signum, status, cleanup_time in cases:
+            with self.subTest(case=case, signum=signum):
+                ready = self.state / f"nightly-child-{case}"
+                ended = self.state / f"nightly-ended-{case}"
                 write_nightly_child_program(self.checkout, dedent(f"""\
                     from contextlib import nullcontext
                     import os
@@ -715,7 +719,7 @@ gate.run_gate_suites = terminate_nightly
                             os.kill(os.getppid(), {int(signum)})
                             signal.pause()
                         except (KeyboardInterrupt, SystemExit) as error:
-                            time.sleep({grace})
+                            time.sleep({cleanup_time})
                             observed = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
                             Path({str(ended)!r}).write_text(observed.name)
                             raise
@@ -755,6 +759,20 @@ gate.run_gate_suites = terminate_nightly
                     gate.copies.standing = watch_child_reap
                     gate._sweep_nightly_build_folders = lambda: None
                     """)
+                if case == "cleanup":
+                    preamble += dedent("""\
+                        import subprocess
+
+                        gate.process_group.STOP_WAIT_SECONDS = 0.1
+                        wait_for_process = subprocess.Popen.wait
+
+                        def shorten_finite_wait(process, timeout=None):
+                            if timeout is not None and "--nightly-copy-commit" in process.args:
+                                timeout = min(timeout, gate.process_group.STOP_WAIT_SECONDS)
+                            return wait_for_process(process, timeout)
+
+                        subprocess.Popen.wait = shorten_finite_wait
+                        """)
                 result = self.run_gate("--nightly", own_process=True, preamble=preamble)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, status, output)

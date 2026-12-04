@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -230,12 +231,23 @@ class NightlyCopySweepTests(unittest.TestCase):
                 self.assertEqual(output.getvalue().strip(), notices[0])
 
     def test_gate_failure_still_sweeps_both_pools(self) -> None:
-        for stage in ("fetch", "copy", "start", "placement"):
+        cases = (("fetch", 1), ("copy", 1), ("start", 1), ("placement", 75), ("shim-sigint", 128 + signal.SIGINT))
+        for stage, expected_status in cases:
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
                 repo = Path(temporary)
                 config = private_copy_config(repo)
                 write_nightly_child_fixture(repo)
                 events: list[str] = []
+                notices: list[str] = []
+                if stage == "shim-sigint":
+                    shim = repo / "scripts/lib/py"
+                    _ = shim.write_text("#!/bin/sh\nexit 127\n")
+                    shim.chmod(0o755)
+                    start_child = nullcontext()
+                elif stage == "placement":
+                    start_child = nightly_child_process()
+                else:
+                    start_child = mock.patch.object(subprocess, "Popen", side_effect=OSError("gate failed"))
 
                 def git(path: Path, action: str, *arguments: str) -> str:
                     del path, arguments
@@ -248,7 +260,10 @@ class NightlyCopySweepTests(unittest.TestCase):
                 def notice(branch: str, production: str, reason: str) -> None:
                     del branch, production
                     self.assertEqual(events, ["nightly:fixture"])
-                    self.assertEqual(reason, "gate failed")
+                    if stage == "shim-sigint":
+                        self.assertIn("status 127 before it confirmed startup", reason)
+                    else:
+                        self.assertEqual(reason, "gate failed")
 
                 def place(args: gate.GateArguments, source: Path, target: gate.GateTarget) -> NoReturn:
                     self.assertEqual(args.merge_branch, "fixture")
@@ -258,12 +273,17 @@ class NightlyCopySweepTests(unittest.TestCase):
 
                 def run(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
                     self.assertTrue(options["check"])
-                    events.append("Mac")
+                    if list(argv[2:6]) == ["--to", "builds", "--from", "nightly"]:
+                        notices.append(argv[-1])
+                    else:
+                        events.append("Mac")
                     return subprocess.CompletedProcess(argv, 0, "", "")
 
                 def local(arguments: list[str]) -> int:
                     self.assertEqual(arguments, ["--unused-folders"])
                     events.append("local")
+                    if stage == "shim-sigint":
+                        signal.raise_signal(signal.SIGINT)
                     return 0
 
                 with (mock.patch.dict(os.environ, config.environment),
@@ -272,16 +292,27 @@ class NightlyCopySweepTests(unittest.TestCase):
                       mock.patch.object(gate, "checked_git", return_value="fixture-commit"),
                       mock.patch.object(copies, "standing", return_value=nullcontext(repo),
                                         side_effect=GateRefused("gate failed") if stage == "copy" else None),
-                      nightly_child_process() if stage == "placement" else
-                      mock.patch.object(subprocess, "Popen", side_effect=OSError("gate failed")),
+                      start_child,
                       mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                       mock.patch.object(gate, "gate_suite_target", side_effect=place),
                       mock.patch.object(nightly_run, "tell_not_run", side_effect=notice) as sent,
                       mock.patch.object(folder_sweep, "main", side_effect=local),
                       mock.patch.object(subprocess, "run", side_effect=run),
-                      redirect_stderr(io.StringIO()) as output):
-                    self.assertEqual(gate.main(["--nightly", "--merge-branch", "fixture", "--unit", "fixture-merge",
-                                                "--repo", temporary]), 75 if stage == "placement" else 1)
+                      redirect_stderr(io.StringIO()) as errors,
+                      redirect_stdout(io.StringIO()) as output, ExitStack() as handling):
+                    if stage == "shim-sigint":
+                        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+                        _ = handling.callback(signal.signal, signal.SIGINT, previous)
+                    status = gate.main(["--nightly", "--merge-branch", "fixture", "--unit", "fixture-merge",
+                                        "--repo", temporary])
                 sent.assert_called_once()
-                self.assertEqual(events, ["nightly:fixture", "local", "Mac"])
-                self.assertIn("gate failed", output.getvalue())
+                if stage == "shim-sigint":
+                    self.assertEqual(status, expected_status, str(events))
+                    self.assertEqual(events, ["nightly:fixture", "local"])
+                    self.assertEqual(len(notices), 1)
+                    self.assertEqual(notices[0], "Nightly build folder sweep on natedev failed: interrupted by SIGINT")
+                    self.assertEqual(output.getvalue().strip(), notices[0])
+                else:
+                    self.assertEqual(status, expected_status)
+                    self.assertEqual(events, ["nightly:fixture", "local", "Mac"])
+                    self.assertIn("gate failed", errors.getvalue())

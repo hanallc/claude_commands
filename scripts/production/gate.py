@@ -4357,18 +4357,11 @@ def _stop_nightly_child_on_error(child: subprocess.Popen[bytes]) -> Generator[No
     try:
         yield
     except BaseException as error:
-        from scripts.build_targets.mac_linux import GUEST_CLEANUP_TIMEOUT_SECONDS
-
         if child.returncode is None:
             signum = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
             with suppress(ProcessLookupError):
                 process_group.send_process_group(child.pid, signum)
-            try:
-                _ = child.wait(timeout=GUEST_CLEANUP_TIMEOUT_SECONDS + process_group.STOP_WAIT_SECONDS)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(child.pid, signal.SIGKILL)
-                _ = child.wait()
+            _ = child.wait()
         raise
 
 
@@ -5142,19 +5135,23 @@ def _sweep_nightly_build_folders() -> None:
                                        check=True, capture_output=True, text=True,
                                        pass_fds=(caller,), start_new_session=True)
         except (Exception, KeyboardInterrupt) as error:
-            detail = f"Nightly build folder sweep on {machine} failed: " + " ".join(str(error).splitlines())
+            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
+            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
             if isinstance(error, subprocess.CalledProcessError):
                 # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
                 detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
             print(detail, flush=True)
-            if not switch.allowed(NIGHTLY_SWEEP_ALERT):
-                continue
-            try:
-                _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
-                                   check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-            except (Exception, KeyboardInterrupt) as notice_error:
-                print(f"Nightly build folder sweep on {machine}: notice failed: "
-                      + " ".join(str(notice_error).splitlines()), flush=True)
+            if switch.allowed(NIGHTLY_SWEEP_ALERT):
+                try:
+                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+                except (Exception, KeyboardInterrupt) as notice_error:
+                    print(f"Nightly build folder sweep on {machine}: notice failed: "
+                          + " ".join(str(notice_error).splitlines()), flush=True)
+                    if isinstance(notice_error, KeyboardInterrupt):
+                        raise
+            if isinstance(error, KeyboardInterrupt):
+                raise
 
 
 class NightlyArguments(argparse.Namespace):
