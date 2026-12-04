@@ -8,8 +8,11 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,16 +20,17 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.aws_target import hana_box, hana_placement
-from scripts.build_targets import target_config, targets
-from scripts.build_queue import placement, queue_snapshot
+from scripts.build_targets import mac_linux, target_config, targets
+from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
 from scripts.buildlog import cli, mac_idle, mac_idle_alert, machine_facts, machine_watch, sample
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
 from scripts.lib import conf
-from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import mac_test
+from scripts.lint import memory_admit
+from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
+from scripts.mac_test import eligibility, mac_test, offload
 from scripts.message import send_budget
 
 use_test_log()
@@ -425,12 +429,15 @@ class MachineWatchTests(NotificationGuardedTestCase):
         """mac-linux goes from no answer (push) to waiting steps (message) and back; each kind sends once."""
         notice = self.notice("mac-linux")
         self.make_unusable("mac-linux")
+        offload.write_backoff(START + notice + 1, "mac-linux", strict=True)
+        os.utime(eligibility.backoff_path("mac-linux"), (START, START))
         self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
         for now in (START, START + notice):
             self.watch("mac-linux", now)
         self.assertEqual(self.receivers(), ["nate"])
-        self.ssh_state = targets.Free()
         answered = START + notice + 60
+        offload.record_reachable("mac-linux", probe_started_ns=int(answered * 1_000_000_000))
+        self.ssh_state = targets.Free()
         self.watch("mac-linux", answered)
         self.assertTrue(machine_watch.cleared("mac-linux", START))
         for now in (answered + notice - 1, answered + notice, answered + notice + 60):
@@ -439,6 +446,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(answered)}")
         self.make_unusable("mac-linux")
         lost = answered + 2 * notice
+        offload.write_backoff(lost + notice + 60, "mac-linux", strict=True)
         for now in (lost, lost + notice, lost + notice + 60):
             self.watch("mac-linux", now)
         self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
@@ -494,16 +502,142 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_a_lost_outage_ends_the_push_and_a_live_one_keeps_it(self) -> None:
         notice = self.notice("mac-linux")
-        self.make_unusable("mac-linux")
-        self.watch("mac-linux", START)
-        self.watch("mac-linux", START + notice)
-        self.assertEqual(len(self.commands), 1)
-        self.assertFalse(machine_watch.cleared("mac-linux", START))
-        self.assertTrue(machine_watch.cleared("mac-linux", START - 60))
-        self.ssh_state = targets.Free()
-        self.watch("mac-linux", START + notice + 60)
-        self.assertTrue(machine_watch.cleared("mac-linux", START))
-        self.assertEqual(machine_watch.main(["cleared", "--machine", "mac-linux", "--since", str(START)]), 0)
+        path = self.paths.state / "mac-linux.json"
+        clear_args = ["cleared", "--machine", "mac-linux", "--since", str(START)]
+        after_retry = START + notice + 60
+        read_settings = mac_linux.read_settings
+        guest = read_settings(conf.read("build_targets"))
+
+        def read_probe_settings(settings: conf.ConfigRead) -> mac_linux.GuestSettings:
+            nonlocal probe_time
+            guest_settings = read_settings(settings)
+            if case == "idle view expires before probe":
+                probe_time += 10
+            return guest_settings
+
+        def ssh_answer(command: Sequence[str], timeout: float, environment: Mapping[str, str]
+                       ) -> subprocess.CompletedProcess[str]:
+            del environment
+            if case == "slow answer":
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, "mac-linux guest shell answered\n", "")
+
+        def read_target(target: target_config.SshTarget) -> targets.TargetState:
+            return targets.ssh_target_snapshot(target).states[0]
+
+        probe_calls: list[Sequence[str]] = []
+
+        def publish_queue(fresh_until: float, *, guest_running: bool = False) -> None:
+            inputs = admission_records.QueueInputs([], (), (), admission_records.HostMemory(30 << 30, 60 << 30),
+                admission_records.NoPressureHold(), admission_records.ReadyToStart(), after_retry - 60)
+            reading = memory_admit.queue_read_from(inputs, admission_policy_fixture())
+            if guest_running:
+                running = admission_records.RunningStep("", "fixture", "test", str(self.root), 0,
+                    admission_records.MeasuredMemory(0), pid=os.getpid(), assignment_target="mac-linux")
+                reading = replace(reading, view=replace(reading.view, running=(running,)))
+            directory = self.root / "buildlog" / "admission"
+            directory.mkdir(parents=True, exist_ok=True)
+            reply = admission_protocol.encode_reply(admission_protocol.ViewReply(reading)).encode()
+            queue_snapshot.write_view_snapshot(directory, inputs.now, fresh_until, reply)
+
+        def run(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != "ssh":
+                return self.fake_run(list(command), **options)
+            probe_calls.append(command)
+            if case == "watch probe" and len(probe_calls) == 2:
+                return subprocess.CompletedProcess(command, 0, "mac-linux guest shell answered\n", "")
+            raise subprocess.TimeoutExpired(command, mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+
+        for index, case in enumerate(("expired backoff", "authenticated answer", "slow answer", "deleted backoff",
+                                      "answer then failure", "late answer with newer failure",
+                                      "late answer after backoff deletion", "unavailable queue view",
+                                      "expired running queue view", "idle view expires before probe", "watch probe")):
+            with (self.subTest(case=case),
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / f"targets-{index}")}),
+                  mock.patch.object(subprocess, "run", side_effect=run),
+                  mock.patch.object(targets, "ssh_target_state", side_effect=read_target)):
+                path.unlink(missing_ok=True)
+                self.commands.clear()
+                probe_calls.clear()
+                offload.write_backoff(after_retry - 1, "mac-linux", strict=True)
+                backoff = eligibility.backoff_path("mac-linux")
+                os.utime(backoff, (START, START))
+                with mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(START, timezone.utc)):
+                    self.watch("mac-linux", START)
+                    self.watch("mac-linux", START + notice)
+                self.assertEqual(len(self.commands), 1)
+                self.assertFalse(machine_watch.cleared("mac-linux", START))
+                self.assertTrue(machine_watch.cleared("mac-linux", START - 60))
+                saved = machine_watch.read_notice(path)
+                if case == "slow answer":
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
+                elif case in ("authenticated answer", "answer then failure"):
+                    with mock.patch.object(mac_linux, "time_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
+                        _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
+                    if case == "answer then failure":
+                        offload.write_backoff(after_retry + notice + 1, "mac-linux", strict=True)
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                elif case == "deleted backoff":
+                    backoff.unlink()
+                    self.assertFalse(machine_watch.cleared("mac-linux", START))
+                elif case.startswith("late answer"):
+                    if case == "late answer after backoff deletion":
+                        backoff.unlink()
+                    with mock.patch.object(time, "time", return_value=after_retry - 0.5):
+                        offload.record_reachable("mac-linux", probe_started_ns=int((START - 1) * 1_000_000_000))
+                    self.assertFalse(machine_watch.cleared("mac-linux", START))
+                elif case == "watch probe":
+                    publish_queue(after_retry + 120)
+                    with mock.patch.object(time, "time", return_value=START + notice + 1):
+                        self.watch("mac-linux", START + notice + 1)
+                    self.assertEqual(probe_calls, [])
+                    backoff.unlink()
+                elif case in ("unavailable queue view", "expired running queue view"):
+                    if case == "expired running queue view":
+                        publish_queue(after_retry - 1, guest_running=True)
+                    backoff.unlink()
+                elif case == "idle view expires before probe":
+                    publish_queue(after_retry + 5)
+                    backoff.unlink()
+                probe_time = after_retry
+                with (mock.patch.object(targets, "utc_now", return_value=datetime.fromtimestamp(after_retry, timezone.utc)),
+                      mock.patch.object(mac_linux, "read_settings", read_probe_settings),
+                      mock.patch.object(time, "time", lambda: probe_time)):
+                    self.watch("mac-linux", after_retry)
+                if case == "authenticated answer":
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                    self.assertEqual(machine_watch.main(clear_args), 0)
+                    self.assertIs(machine_watch.read_notice(path), machine_watch.NO_SAVED_NOTICE)
+                elif case == "answer then failure":
+                    self.assertEqual(machine_watch.read_notice(path),
+                                     machine_watch.SavedNotice(since=after_retry, sent=False,
+                                                               kind=machine_watch.NoticeKind.PUSH))
+                    self.assertEqual(self.receivers(), ["nate"])
+                    self.assertEqual(machine_watch.main(clear_args), 0)
+                    self.assertFalse(machine_watch.cleared("mac-linux", after_retry))
+                    next_notice = after_retry + notice
+                    with mock.patch.object(targets, "utc_now",
+                                           return_value=datetime.fromtimestamp(next_notice, timezone.utc)):
+                        self.watch("mac-linux", next_notice)
+                    self.assertEqual(self.receivers(), ["nate", "nate"])
+                    self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(after_retry)}")
+                elif case == "watch probe":
+                    self.assertEqual(len(probe_calls), 1)
+                    self.assertFalse(machine_watch.cleared("mac-linux", START))
+                    with mock.patch.object(time, "time", return_value=after_retry + 60):
+                        self.watch("mac-linux", after_retry + 60)
+                    self.assertEqual(len(probe_calls), 2)
+                    self.assertTrue(machine_watch.cleared("mac-linux", START))
+                    with mock.patch.object(time, "time", return_value=after_retry + 120):
+                        self.watch("mac-linux", after_retry + 120)
+                    self.assertEqual(len(probe_calls), 2)
+                else:
+                    self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
+                    if case in ("unavailable queue view", "expired running queue view"):
+                        self.assertEqual(probe_calls, [])
+                    elif case == "idle view expires before probe":
+                        self.assertEqual(len(probe_calls), 0)
 
     def idle_block(self, reason: str, showrunner: mac_test.Showrunner, start: float = START) -> None:
         since = datetime.fromtimestamp(start, timezone.utc)
