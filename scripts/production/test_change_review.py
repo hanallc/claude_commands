@@ -2021,6 +2021,63 @@ class ReadyListTests(ProducerFixture):
                     for phase in phases:
                         self.assertIn(phase[0][:change_review.SHORT], warning)
 
+        for case, phase, phase_message, subject_note, merge_note, expected in (
+            ("phase-trailer", "panel", f"Set up the panel\n\nChange-Review-Item: {work.id}",
+             f"List {separate.number}", "", work.id),
+            ("phase-review-line", "panel", pictured_review_lines(
+                f"Set up the panel\n\nChange-Review: Set up the panel | Read | Ready | item {work.id}"),
+             f"List {separate.number}", "", work.id),
+            ("invalid-trailer-with-review-line", "panel", pictured_review_lines(
+                "Set up the panel\n\nChange-Review-Item: invalid\n"
+                + f"Change-Review: Set up the panel | Read | Ready | item {work.id}"),
+             f"List {separate.number}", "", work.id),
+            ("conflicting-trailers", "panel",
+             f"Set up the panel\n\nChange-Review-Item: {work.id}\nChange-Review-Item: {separate.id}",
+             "", f"List {work.number}", ""),
+            ("legacy-review-line", "panel",
+             f"Set up List {work.number}\n\nChange-Review: List {work.number} — Set up the panel",
+             "", f"List {work.number}/{separate.number}", work.id),
+            ("commit-subject", "panel", f"Set up List {work.number}", "", "", work.id),
+            ("conflicting-subjects", "panel", f"Set up List {work.number}", "",
+             f"List {separate.number}", ""),
+            ("merge-subject", "panel", "Set up the panel", "", f"List {work.number}", work.id),
+            ("ambiguous-merge-subject", "panel", "Set up the panel", "",
+             f"List {work.number}/{separate.number}", ""),
+            ("multiline-merge-subject", "panel", "Set up the panel", "",
+             f"List {work.number}\nand List {separate.number}", ""),
+            ("no-list-reference", "panel", "Set up the panel", "", "", ""),
+            ("numbered-phase", work.id.lower(), "Set up the panel", f"List {separate.number}", "", work.id),
+            ("record-separator-in-merge-body", "panel", "Set up the panel", "",
+             f"List {work.number}\n\nReview notes\x1eend", work.id),
+        ):
+            with self.subTest(source=case):
+                base = self.git("rev-parse", "HEAD")
+                setup = commit(phase_message, base)
+                subject = f"checkpoint(panel): {case} {subject_note}".rstrip()
+                checkpoint = commit(pictured_review_lines(
+                    f"{subject}\n\nChange-Review: {case} | Read | Ready\nChange-Review-Covers: {setup}"), setup)
+                merge = commit(f"Merge {case} {merge_note}".rstrip(), base, checkpoint)
+                self.record_unit_commit(checkpoint, case)
+                history = Path(os.environ["UNIT_HISTORY_DIR"]) / "runs" / f"{checkpoint}.jsonl"
+                event = cast(dict[str, object], json.loads(history.read_text()))
+                event["phase_id"] = phase
+                _ = history.write_text(json.dumps(event) + "\n")
+                _ = self.git("merge", "--ff-only", merge)
+                _ = self.git("push", "origin", "integration")
+                self.promote()
+                code, _, warning = self.ready()
+                self.assertEqual((code, warning), (0, ""))
+                row = change_review.pending(self.listing)[-1]
+                self.assertEqual(row["Change"], case)
+                item = the_list.load(KEEPER_ID, row[change_review.ITEM])
+                key = f"top/{row['#']}"
+                if expected:
+                    self.assertEqual(item.id, expected)
+                    self.assertIn(key, item.reviews)
+                else:
+                    self.assertNotIn(item.id, (work.id, separate.id))
+                    self.assertEqual(item.reviews, (key,))
+
     def test_fast_track_reasons_route_each_published_change_to_its_work_item(self) -> None:
         first = the_list.add(KEEPER_ID, "First request", owner=self.unit.id, source="test", changes={})
         second = the_list.add(KEEPER_ID, "Second request", owner=self.unit.id, source="test", changes={})

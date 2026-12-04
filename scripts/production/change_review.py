@@ -2499,6 +2499,65 @@ def checkpoint_producers(record: staff.StaffSnapshot) -> dict[str, tuple[staff.S
     return {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in _recorded_checkpoints(record).items()}
 
 
+def _checkpoint_explicit_items(messages: Iterable[str]) -> set[WorkListItem]:
+    trailers: set[WorkListItem] = set()
+    rows: set[WorkListItem] = set()
+    for message in messages:
+        for trailer in _WORK_ITEM_LINE.finditer(message):
+            try:
+                trailers.add(_work_item(trailer[1].strip(), WORK_ITEM_TRAILER))
+            except ChangeReviewError:
+                continue
+        for entry in entries(message):
+            if isinstance(entry, Visible) and isinstance(entry.work_item, WorkListItem):
+                rows.add(entry.work_item)
+            elif isinstance(entry, Malformed) and "|" not in entry.text:
+                # Older review lines name the item before the title.
+                heading, separator, title = entry.text.partition(" — ")
+                if separator and title and _LIST_NUMBER.fullmatch(heading):
+                    rows.update(WorkListItem(item) for item in _named_list_items(heading))
+    return trailers or rows
+
+
+def _unnamed_checkpoint_items(repo: Path, merge: str, phases: Iterable[list[str]]) -> dict[str, WorkListItem]:
+    """Read item references for checkpoints with no item number."""
+    phases = tuple(phases)
+    if not phases:
+        return {}
+    commits = tuple(dict.fromkeys((merge, *(sha for phase in phases for sha in phase))))
+
+    def read(refs: Sequence[str]) -> list[str]:
+        return _git(repo, "log", "--no-walk", "-z", "--format=%H%n%s%n%B", *refs, "--").split("\0")
+
+    try:
+        records = read(commits)
+    except (ChangeReviewError, UnicodeError):
+        records: list[str] = []
+        for sha in commits:
+            try:
+                records.extend(read((sha,)))
+            except (ChangeReviewError, UnicodeError):
+                continue
+
+    messages: dict[str, str] = {}
+    subject_items: dict[str, set[WorkListItem]] = {}
+    for record in filter(None, records):
+        sha, _, remainder = record.partition("\n")
+        subject, separator, message = remainder.partition("\n")
+        if separator:
+            messages[sha] = message
+            subject_items[sha] = {WorkListItem(item) for item in _named_list_items(subject)}
+
+    items: dict[str, WorkListItem] = {}
+    for phase in phases:
+        named = _checkpoint_explicit_items(messages.get(sha, "") for sha in phase)
+        if not named:
+            named = {item for sha in (*phase, merge) if sha in subject_items for item in subject_items[sha]}
+        if len(named) == 1:
+            items.update(dict.fromkeys(phase, next(iter(named))))
+    return items
+
+
 def _checkpoint_work_items(repo: Path, merge: str, ancestry: Mapping[str, tuple[str, ...]],
                            checkpoints: Mapping[str, RecordedCheckpoint]) -> dict[str, CheckpointWorkItem]:
     """Find the nearest checkpoint unless unrelated checkpoints share the commit."""
@@ -2530,7 +2589,13 @@ def _checkpoint_work_items(repo: Path, merge: str, ancestry: Mapping[str, tuple[
                 return ConflictingCheckpoints(first, second)
         return checkpoints[origins[0]].work_item
 
-    return {sha: resolve(tuple(origins)) for sha, origins in claims.items()}
+    items = {sha: resolve(tuple(origins)) for sha, origins in claims.items()}
+    unnamed_phases: dict[str, list[str]] = {}
+    for sha, item in items.items():
+        if isinstance(item, NoWorkListItem):
+            unnamed_phases.setdefault(claims[sha][0], []).append(sha)
+    items.update(_unnamed_checkpoint_items(repo, merge, unnamed_phases.values()))
+    return items
 
 
 _NO_CHECKPOINT_ITEMS: Mapping[str, CheckpointWorkItem] = MappingProxyType({})
