@@ -135,9 +135,18 @@ The queue requires consumed permission, confirmed holder exit, and an absent pen
 Fresh provider evidence must start after the report and omit the exact claim from both active and cleanup claims.
 A claim directory or file read failure makes the provider evidence unavailable.
 The queue preserves the command status, ends the startup hold, and closes the assignment.
-A Mac claim whose holder and submitting owner ended frees its placement at once, even when the Mac keeps the claim.
-The next claim for the scope takes the kept claim over and checks for leftovers.
-A pending start keeps the placement current.
+A Mac claim whose holder and submitting owner ended can free its assignment while the claim stays for cleanup.
+For a kept claim with a pending start, the queue requires fresh provider evidence for the exact claim.
+Both the holder and the submitting owner must end.
+The Mac probe must complete the process scan for the exact claim and find no work.
+The scan checks process commands, working directories, and open files in both checkout paths.
+It uses the legacy mirror and the checkout in the claim's saved folder record.
+If the claim has a saved machine ID, the probe must report the same ID.
+A claim scan with a diagnostic supplies no idle result for that claim.
+The probe reports a process from either checkout even if the other checkout scan fails.
+The probe keeps process results and clean idle results from the other claims.
+The assignment stays current if the machine ID check fails or the scan gives no clean result.
+The next eligible step for the scope takes the claim and checks the exact pending start and leftovers before launch.
 The service watches each claim holder, so its end wakes the service loop.
 A settled decline requires provider evidence at or after the report time.
 The status check uses cached provider evidence and starts no probe.
@@ -257,7 +266,13 @@ Execution observations remain reconstructed evidence.
 The retry deadline uses the original report time.
 `AttemptDeclined` preserves caller policy for no-tests results and lost runs after confirmed cleanup.
 An unavailable observation cannot substitute for confirmed cleanup or a settled dispatch path.
-Busy, blocked, and disk refusals retain normal polling.
+The queue records a Mac busy refusal and requests a new reading at once.
+This rule applies before and after launch authorization, including while settlement is pending.
+Verify can retry in the same episode after a busy refusal.
+A final busy refusal ends the direct offload episode on receipt.
+Provider evidence controls when the next grant can take over a claim kept for cleanup.
+Every waiter on that Mac needs a free reading taken after the refusal before it can get a grant.
+Blocked and disk refusals retain normal polling.
 A Mac that `free_now` reports busy is a busy exclusion in placement evidence, even though routing keeps it eligible.
 The step then waits for the Mac, or takes natedev when natedev is a candidate, and no attempt starts until the Mac is free.
 Before this rule, a waiting Mac step made one refused attempt each second.
@@ -278,7 +293,8 @@ When a run ends, the gate prints `Gate placement blocked.` and the reason. An ol
 Across passes, a current Mac assignment blocks a grant that overlaps its scope.
 A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
-An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
+The queue allows one step to take over a kept Mac claim for cleanup.
+A live cleanup holder or an observed Mac process keeps the claim busy.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
@@ -345,6 +361,22 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
+The page shows the guest attempt name and `cleanup unconfirmed` above Running when the terminal report needs cleanup or both local owners end.
+This also applies when the start report is missing.
+The queue releases the slot after it settles the attempt with end proof.
+The existing outage rule can also close the attempt after a full outage and a confirmed coordinator exit.
+Before launch permission, the gate saves the physical Mac's hardware UUID and the managed QEMU PID and start time.
+It saves these values when the managed process serves the recorded guest.
+The arm request checks the Mac UUID and checks the process before and after SSH.
+If a different machine ID answers, retirement proof requires the saved Mac UUID and QEMU process identity.
+Recovery checks the recorded Mac route and hardware UUID.
+Launchd must own the only current QEMU process, and the saved process must have ended.
+If either identity is missing or invalid, the slot stays held and the warning names the missing evidence.
+Recovery records each warning reason once per attempt across service starts.
+The guest on the current process's loopback port must report a different machine ID.
+The manager and process must stay the same during this check.
+The end proof journal records retirement as a proven end, including when recovery has only the launch record.
+Recovery uses the existing run lock checks when the original machine ID answers.
 The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
@@ -1346,10 +1378,14 @@ The selector uses the ranked test-phase peak from matching repository, scope, pa
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
-After tests start, need equals `max(test peak so far, stored test-phase need) × stored margin`.
+On natedev, the sampler also recognizes nextest test binaries under `build/<crate>/<hash>/out/`.
+It requires `--exact` for this layout so that nextest's test listing does not start the test phase.
+After tests start, need equals `max(test peak so far, test-phase estimate) × stored margin`, rounded up to a whole byte.
+The estimate uses the stored test-phase need by default.
+A matching `test:1` progress window with a current swap-backed reading uses its window peak as the estimate.
 Without a stored need or observed test window, need remains the full step estimate.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
-For a 12 GiB step, 3 GiB test use, and 3 GiB history need, margin 1.2 gives 3.6 GiB need.
+With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
 That run keeps 0.6 GiB aside instead of 9 GiB.
 The Builds page uses the keep-aside from the last admission pass.
 Build-why explains the selection: `tests started: need X (test peak Y, history N x 1.2)`.
@@ -1933,16 +1969,27 @@ Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
-After a local step starts, the run keeps its natedev slot until the outer Verify process exits.
-The run keeps the slot between steps and during later Mac or AWS steps.
-Later local steps of the run reuse the slot.
+The run keeps its slot between local steps.
+When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
+If a local grant still uses the slot, the queue checks again when that grant ends.
+The slot becomes free when the last local grant ends during the remote step.
+This also applies when the remote step starts before the local grant.
+At remote authorization, the service saves the resolved slot owner.
+If the service cannot select a slot owner, it saves the verified process chain for the later local grant.
+The service uses the saved owner or process chain after restart.
+Once the service selects an owner, it keeps that owner for the remote step.
+A speculative copy keeps the slot with its local step.
+A later local step takes a slot through the queue with its memory grant.
+After the outer Verify process exits, the service keeps the slot until all local grants that use it end.
 A child Verify uses a live ancestor Verify's slot for the same repository.
 A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits only for its repository limit holds back no step of another repository.
-The service saves slots with their local grant and restores the owner watches after restart.
+The service saves the resolved slot owner with each local grant.
+The service uses this owner after a child exits and restores the owner watches after restart.
+If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
 Local `gate` and `test-affected` runs count while they hold a reservation.
 `max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
@@ -2549,8 +2596,16 @@ A hold row between steps keeps the Kill of its steps (List 1010).
 Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
 The row then has the same reference as its step rows, so Kill takes the same route.
 A live run between steps that holds no memory is not in the Running table and gets no Kill.
+A running Verify step on the Mac or Hana GPU uses the local Verify owner in `owner_run` (List 193).
+The server checks the owner's existing stop route before it offers Kill.
+Verify forwards TERM to the Mac offload or stops the assigned Hana GPU service.
+Kill saves the exact provider claim with the action.
+After the local run ends, Kill shows **Stop unconfirmed** until it confirms the GPU attempt ended or the Mac claim was released.
+For the exact GPU trial, Kill accepts its cleanup receipt or a ledger that records closure for all its bookings.
+Kill also accepts an exact closed GPU assignment when the provider has no claim or booking for the attempt.
+Kill sends the notice after it confirms the stop.
 The confirmation shows the row, process tree, progress, and recorded caller.
-The server identifies the caller from the reservation's session ID and the current staff record.
+The server identifies the caller from the recorded session ID and the current staff record.
 
 1. The feed publishes an opaque reference for each eligible Cargo reservation or Verify call.
 2. The console supplies a handle if the detached record has `completion_after_slice_cleanup` and the server verifies the stop route.
@@ -2630,7 +2685,8 @@ The row shows **Stopping** while the run record shows an accepted stop is pendin
 The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
-Gate, merge, remote, CI, service, and unowned rows show the unavailable tip on the Kill cell.
+The Kill cell shows the unavailable tip when the server has no verified stop route.
+CI rows need a GitHub job cancellation route.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
 ## Invariants
@@ -3178,6 +3234,14 @@ The admission service admits each running step on its own machine. No per-row pr
 `admission_pass` records one `HeadCause` on `HeadAdmissionStatus`.
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
+The caller and Builds page show the blocking step's recorded wait phrase.
+They show the blocker's memory need at each position when it waits for memory.
+A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
+Otherwise, the next admission pass publishes the order and place numbers.
+The move makes an admission pass due at once.
+The next pass updates the wait reasons.
+A follower shows the Cargo folder wait when its blocker receives a grant and both steps share the folder.
+The caller uses the previous display for older replies that have no blocker phrase.
 No adaptive controller, fixed admission limit, order window, CI growth promise, or test-phase estimate worker remains.
 
 ### Progress memory profiles
@@ -3486,10 +3550,10 @@ A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page shows a move at once and sends it behind the screen; moves go to the service in the order the person made them.
+The page shows a move at once.
+It sends moves to the service in the order the person made them.
 A drag can start while an earlier move is still sending.
 The move answer carries `answered_at`, the time the page server got the answer.
 The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
-The service writes its view in the same loop that handles moves, so such a reading holds the move.
 A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.

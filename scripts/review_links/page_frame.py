@@ -931,7 +931,7 @@ CONSOLE_DIALOG_STYLE = '''
  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 20px 16px;
 }
 .console-dialog-frame > header h2 { margin: 0; font-size: 22px; line-height: 1.2; }
-.console-dialog-frame > header [data-close] {
+.console-dialog-frame > header [data-close], .console-close {
  flex: none; min-height: 30px; margin: 0; padding: 0; cursor: pointer;
  border: 0; border-radius: 6px; background: transparent; width: 30px; height: 30px;
  color: var(--ink-2, #c3c2b7); font-size: 22px; line-height: 1;

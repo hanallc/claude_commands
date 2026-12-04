@@ -497,7 +497,9 @@ class LinuxProcessTests(unittest.TestCase):
         self.use_private_processes()
         with mock.patch.object(offload, "mirror_selector_script",
                                return_value=linux_runner.mirror_selector_script(str(self.mirror))):
-            script = offload.leftover_check_script(eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux")
+            script = offload.leftover_check_script(
+                eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux",
+                mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
         selections = script.count('leftover_pids=$(select_leftovers)')
         self.assertEqual(selections, 3)
         for index in range(selections):

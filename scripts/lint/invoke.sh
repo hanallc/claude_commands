@@ -255,6 +255,10 @@ buildlog_sample_anon() {
     local near_peak_temporary="$near_peak.tmp.${BASHPID:-$$}"
     local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
     local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
+    local proc=${BUILDLOG_PROC:-/proc} nextest=0 test_flag
+    if [[ ${OSTYPE:-} == linux* && ${6:-} == cargo && ${7:-} == nextest && ${8:-} == run ]]; then
+        nextest=1
+    fi
     local executables=()
     if [[ -n "$phase_file" && -n "$sampling_context" ]]; then
         phase_context=$(buildlog_memory_python "$BUILDLOG_RECORD" test-phase-context "$sampling_context" "${@:6}") || phase_context=""
@@ -293,10 +297,20 @@ buildlog_sample_anon() {
                             while IFS= read -r membership; do
                                 while IFS= read -r pid; do
                                     [[ "$pid" =~ ^[0-9]+$ ]] || continue
-                                    executables+=("${BUILDLOG_PROC:-/proc}/$pid/exe")
+                                    # Cargo's new layout puts test binaries in each unit's out directory.
+                                    # Nextest passes --exact to run a test. It also opens these binaries to list tests.
+                                    if (( nextest )) && {
+                                        IFS= read -r -d '' executable &&
+                                            [[ "$executable" =~ /build/[^/]+/[[:xdigit:]]{16}/out/[^/]+-[[:xdigit:]]{16}$ ]] &&
+                                            IFS= read -r -d '' test_flag && [[ "$test_flag" == --exact ]]
+                                    } 2>/dev/null < "$proc/$pid/cmdline"; then
+                                        phase_started=$sampled_at
+                                        break 2
+                                    fi
+                                    executables+=("$proc/$pid/exe")
                                 done < "$membership"
                             done < <(find "$scope" -name cgroup.procs -type f 2>/dev/null)
-                            if (( ${#executables[@]} )); then
+                            if [[ "$phase_started" == null ]] && (( ${#executables[@]} )); then
                                 # One readlink process per tick, rather than one per
                                 # compiler in a wide compilation before tests begin.
                                 while IFS= read -r executable; do

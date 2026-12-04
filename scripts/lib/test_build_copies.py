@@ -1,9 +1,9 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -21,15 +21,24 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.agents.remote import local_machine
 from scripts.copies import copies
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, git_files, git_rescue, scratch, session_folder
-from scripts.lib.build_copies_test_support import fixed_registration_snapshot, private_copy_config
+from scripts.lib import (
+    build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, finished_output,
+    git_files, git_rescue, scratch, session_folder,
+)
+from scripts.lib.build_copies_test_support import (
+    fixed_registration_snapshot, interrupt_copy_after_staging, private_copy_config,
+)
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.git_test_support import commit_repository
+from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint import tmp_sweep
 from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
 
 class BuildCopiesTests(unittest.TestCase):
@@ -42,6 +51,9 @@ class BuildCopiesTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         configuration = private_copy_config(self.root)
         self.enterContext(mock.patch.dict(os.environ, configuration.environment))
+        uses = tmp_sweep.ProcessUsesKnown([])
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "process_paths", return_value=uses))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses))
         self.source = self.root / "source-folder"
         self.source.mkdir()
         _ = self.git(self.source, "init", "-q", "-b", "trunk")
@@ -393,6 +405,76 @@ class BuildCopiesTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(entry), entry)
         self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
 
+    @contextmanager
+    def process_in_copy(self, path: Path) -> Generator[None]:
+        with subprocess.Popen([sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.read()"],
+                              cwd=path, stdin=subprocess.PIPE) as child:
+            uses = tmp_sweep.ProcessUsesKnown([(str(path), child.pid, tmp_sweep.WORKS_IN)])
+            try:
+                with (mock.patch.object(tmp_sweep, "process_paths", return_value=uses),
+                      mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses)):
+                    yield
+            finally:
+                _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def saved_numbered_copy(self) -> Path:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+        return path
+
+    def test_saved_removal_keeps_a_copy_with_a_live_process(self) -> None:
+        path = self.saved_numbered_copy()
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(path), self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in"):
+            _ = build_copies.remove_numbered_copy(path, unused_before=0)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_saved_removal_keeps_output_adopted_by_a_staff_home(self) -> None:
+        for staged in (False, True):
+            staff_file = self.root / f"staff-{staged}.json"
+            _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+            with self.subTest(staged=staged), isolated_staff_file(staff_file, {}):
+                path = self.saved_numbered_copy()
+                location = path
+                if staged:
+                    location = interrupt_copy_after_staging(path)
+                before = build_folders.numbered_copy_record(path)
+                home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+                (home / "target").symlink_to(location / "target")
+                showrunner = fixture_member("showrunner", name="builds")
+                _ = fixture_member("unit", name="other", parent=showrunner.id,
+                                   worktree=staff.PresentWorktree(local_machine(), home))
+                with self.assertRaisesRegex(build_copies.BuildFolderInUse, "an active staff home uses this output"):
+                    _ = build_copies.remove_numbered_copy(path, unused_before=0)
+                self.assertTrue(location.is_dir())
+                self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_expired_copy_checks_processes_after_child_leases(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        os.utime(path / build_folders.COPY_USE_STAMP, (0, 0))
+        before = build_folders.numbered_copy_record(path)
+        staging_identity = cast(Callable[[os.stat_result], dict[str, object]],
+                                getattr(build_folders, "_staging_identity"))
+        with ExitStack() as holder:
+            def start_process(info: os.stat_result) -> dict[str, object]:
+                holder.enter_context(self.process_in_copy(path))
+                return staging_identity(info)
+
+            with (mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+                  mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+                  mock.patch.object(build_folders, "_staging_identity", start_process),
+                  self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in")):
+                _ = build_copies.remove_numbered_copy(path, unused_before=0)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+        self.assertEqual(list(path.parent.glob(".removing-*")), [])
+
     def test_numbered_copy_retry_removes_the_checkout_left_by_sigkill_after_staging(self) -> None:
         for release_unit in (False, True):
             with self.subTest(release_unit=release_unit):
@@ -400,36 +482,21 @@ class BuildCopiesTests(unittest.TestCase):
                     path = copy.path
                     _ = (copy.cargo_dir / "artifact").write_text("build output\n")
                 git_directory = git_files.at(path).git_dir
-                old_stages = set(path.parent.glob(".removing-*"))
-                command = """
-import os
-from pathlib import Path
-import signal
-import sys
-from unittest.mock import patch
-
-from scripts.lib import build_copies, build_folders
-
-path = Path(sys.argv[1])
-rename = build_folders._rename_without_replacing
-
-def stop_after_staging(directory, source, destination):
-    rename(directory, source, destination)
-    if source == path.name and destination.startswith(".removing-"):
-        os.kill(os.getpid(), signal.SIGKILL)
-
-with patch.object(build_folders, "_rename_without_replacing", stop_after_staging):
-    build_copies.remove_numbered_copy(path)
-"""
-                checkout = Path(__file__).resolve().parents[2]
-                stopped = subprocess.run([sys.executable, "-c", command, str(path)], cwd=checkout,
-                                         env={**os.environ, "PYTHONPATH": str(checkout)}, capture_output=True,
-                                         text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+                stage = interrupt_copy_after_staging(path)
                 self.assertFalse(path.exists())
-                stage, = (folder for folder in set(path.parent.glob(".removing-*")) - old_stages if folder.is_dir())
                 self.assertEqual((stage / "target/artifact").read_text(), "build output\n")
                 self.assertTrue(git_directory.is_dir())
+
+                before = build_folders.numbered_copy_record(path)
+                with self.process_in_copy(stage):
+                    if release_unit:
+                        kept, = build_copies.release_unit_copies(path.parent)
+                        self.assertIsInstance(kept, build_copies.KeptCopy)
+                    else:
+                        with self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in"):
+                            _ = build_copies.remove_numbered_copy(path)
+                self.assertTrue(stage.is_dir())
+                self.assertEqual(build_folders.numbered_copy_record(path), before)
 
                 if release_unit:
                     self.assertEqual(build_copies.release_unit_copies(path.parent),
@@ -478,6 +545,58 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             with self.assertRaises(build_copies.BuildFolderInUse):
                 _ = build_copies.remove_numbered_copy(copy.path)
             self.assertTrue(copy.path.is_dir())
+
+    def test_manual_copy_removal_retains_the_refusal_when_a_lock_arrives_after_the_claim(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        claim = build_copies.claim_unused_build_folder
+
+        @contextmanager
+        def claim_then_lock(candidate: Path, **_keywords: object) -> Generator[build_copies.ClaimedBuildFolder]:
+            with claim(candidate) as held, build_folders.folder_removal_lease(candidate) as lease:
+                self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+                yield held
+
+        with (mock.patch.object(build_copies, "claim_unused_build_folder", claim_then_lock),
+              self.assertRaises(build_copies.BuildFolderInUse) as refusal):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertEqual(str(refusal.exception), f"{path}: the guarded removal kept the copy")
+        self.assertTrue(path.is_dir())
+
+    def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
+        cases = (
+            ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
+            ("guarded removal", "_remove_build_folder", "the guarded removal kept the copy"),
+            ("held lease", None, "a lease lock is active"),
+        )
+        for number, (case, check, reason) in enumerate(cases, 1):
+            with (self.subTest(case=case), mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+                  ExitStack() as stack):
+                with build_copies.take_copy(self.source, self.base, showrunner="builds", unit="queue",
+                                            work="sweep", purpose="test",
+                                            selection=build_copies.ExactCopyRequest(number)) as copy:
+                    path = copy.path
+                cutoff = (path / build_folders.COPY_USE_STAMP).stat().st_mtime + 1
+                if check is not None:
+                    result = build_folders.FolderRemovalResult.PROTECTED if check == "_remove_build_folder" else False
+                    _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=result))
+                else:
+                    _ = stack.enter_context(build_folders.folder_removal_lease(path))
+                send = stack.enter_context(mock.patch.object(sweep, "send_sweep_keep"))
+                for expected in (0, int(check is not None)):
+                    notices = sweep.SweepNotices(observed={path})
+                    with redirect_stdout(io.StringIO()) as printed:
+                        self.assertEqual(finished_output.remove_finished_numbered_copy(
+                            finished_output.FinishedNumberedCopy(path), cutoff=cutoff,
+                            on_failure=notices.record_failure), 1)
+                    self.assertIn(reason, printed.getvalue())
+                    notices.publish()
+                    self.assertEqual(send.call_count, expected)
+                if check is not None:
+                    assert send.call_args is not None
+                    self.assertEqual(send.call_args.args[0], path)
+                    self.assertEqual(send.call_args.args[2], f"{path}: {reason}")
+                self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
         with self.take_queue_copy() as copy:
@@ -1396,7 +1515,8 @@ with folders.temporary_build_folder(request) as path:
         assert isinstance(record, build_folders.NumberedCopySource)
         borrower = copy_record.copies_root() / "widget-legacy" / "borrower"
         borrower.mkdir(parents=True)
-        with mock.patch.object(scratch, "borrower_index", wraps=scratch.borrower_index) as index:
+        with (mock.patch.object(scratch, "borrower_index", wraps=scratch.borrower_index) as index,
+              mock.patch.object(build_copies, "_current_unit_names", return_value={"queue"})):
             first = self.unused_build_folders()
             self.assertEqual([entry.path for entry in first], [path])
             _ = (borrower / copy_record.RECORD).write_text(json.dumps({

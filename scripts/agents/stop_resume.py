@@ -62,6 +62,7 @@ from scripts.lib.resume_message import (
     ResumeWorkers as ResumeWorkers,
     NO_WORKERS as NO_WORKERS,
     resume_message as resume_message,
+    paused_message,
     resume_worker_command as resume_worker_command,
 )
 from scripts.agents.stop_results import (
@@ -188,6 +189,8 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     run = str(row.run.path) if isinstance(row.run, staff.OpenRun) else "none"
     text = (f"{opening}\nTake over session {row.current_session}. Transcript {switch.transcript}. Run folder {run}. "
             "Continue as after compaction. Follow ~/.claude/docs/direct/restart_takeover.md.")
+    if isinstance(row.paused, staff.Paused) and isinstance(_move_resume.get(), ResumeOutsideMove):
+        text += "\n" + paused_message(row.paused)
     since = datetime.now(timezone.utc)
     path = _director_opening_path(row)
 
@@ -889,6 +892,14 @@ _RESUME_PROCESS_UNPROVED = ResumeProcessUnproved()
 @dataclass
 class MoveResume:
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
+    checked_pending_takeover: bool = False
+
+
+@dataclass(frozen=True)
+class MoveTargetNotReached(StopFailed):
+    """The director runs on another account after the takeover check."""
+
+    account: str
 
 
 class ReportMoveFailureNow:
@@ -1663,11 +1674,12 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
     command = [program, *trust_arguments(kind, entry["cwd"], arguments)]
-    if message and kind == "claude":
-        command.append(message)
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
     row = record.by_member_reference(entry["session_id"])
+    if message and (kind == "claude" or (
+            row is not None and row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused))):
+        command.append(message)
     if row is not None and isinstance(row.exited, staff.Exited):
         _ = staff.resume(str(row.id))
     selected_home = (staff.SessionHome(implicit.config_dir) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
@@ -2197,14 +2209,14 @@ class ResumeInPane(Enum):
 
 
 def _takeover_pending(row: StaffRow | None) -> bool:
-    return row is not None and isinstance(_move_resume.get(), ResumeOutsideMove) and isinstance(
-        pending_director_opening(row), code_mode.PendingDirectorOpening)
+    return row is not None and isinstance(pending_director_opening(row), code_mode.PendingDirectorOpening)
 
 
 def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_launch.NativePaneLaunch | None,
                             client: herdr.Herdr, kind: Literal["claude", "codex"], *,
-                            to: str, configuration: models_registry.LaunchModelConfiguration | None,
-                            keep_workers: bool, pending: bool, began: float) -> ResumeResult | ResumeInPane:
+                            to: str, why: str, configuration: models_registry.LaunchModelConfiguration | None,
+                            keep_workers: bool, paused_director: bool, pending: bool, same_pane_continuation: bool,
+                            began: float) -> ResumeResult | ResumeInPane:
     identity = row.current_session
     switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
     if (isinstance(_move_resume.get(), ResumeOutsideMove) and kind == "claude"
@@ -2219,22 +2231,31 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
         return ResumeInPane.CURRENT
     from scripts.agents import restart
 
+    move = _move_resume.get()
     start_row = (restart.start_row if configuration is None
                  else partial(restart.start_row, configuration=configuration))
+    if paused_director:
+        start_row = partial(start_row, opening=herdr.OpeningPrompt(resume_message(why, pause=row.paused, backend=kind)))
     if isinstance(switch, code_mode.CodeModeSwitch):
         start_row = partial(start_row, source_switch=switch)
+    if pending and isinstance(move, MoveResume):
+        takeover_mode = (restart.PendingTakeoverMode.LIVE_REPLACEMENT_ONLY if same_pane_continuation
+                         else restart.PendingTakeoverMode.ACCOUNT_MOVE)
+        start_row = partial(start_row, success_report=restart.RestartSuccessReport.CALLER, takeover_mode=takeover_mode)
     if keep_workers:
         pane = start_row(row, record, client, target_account=to,
                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
     else:
         pane = start_row(row, record, client, target_account=to)
-    if replacing or (isinstance(row.code_mode, staff.CodeMode) and isinstance(_move_resume.get(), MoveResume)):
+    if replacing or (isinstance(row.code_mode, staff.CodeMode) and isinstance(move, MoveResume)):
         current = staff.by_id(row.id)
         if current is None:
             return ResumeFailed(identity, f"{row.name}: the new session binding is unavailable")
         identity = current.current_session
     result = running_on_account(identity, pane, kind=kind)
     if isinstance(result, ClaudeUp):
+        if isinstance(move, MoveResume):
+            move.checked_pending_takeover = pending
         return replace(result, elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
     return ResumeFailed(identity, "session did not start") if isinstance(result, sessions.SessionNotLive) else result
 
@@ -2254,11 +2275,19 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         row = names.tab_record.by_current_session(identity)
         pause = row.paused if row is not None else staff.Active()
+        paused_director = (row is not None and row.kind in ("unit", "showrunner") and isinstance(pause, staff.Paused)
+                           and isinstance(_move_resume.get(), ResumeOutsideMove))
+        keep_workers = keep_workers or paused_director
         exit_continuation = row.resume_pending if row is not None and isinstance(row.exited, staff.Exited) else staff.NoPendingResume()
-        if ((isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending))
-                and isinstance(tab, herdr.TabSession)
-                and os.environ.get("HERDR_PANE_ID") == tab.pane_id):
-            return ResumeFailed(identity, "Resume the director from another pane to deliver its continuation.")
+        same_pane_continuation = ((isinstance(pause, staff.Paused) and not paused_director
+                                   or isinstance(exit_continuation, staff.ResumePending))
+                                  and isinstance(tab, herdr.TabSession)
+                                  and os.environ.get("HERDR_PANE_ID") == tab.pane_id)
+        pending = (not same_pane_continuation or isinstance(_move_resume.get(), MoveResume)) and _takeover_pending(row)
+        if same_pane_continuation and not pending:
+            from scripts.agents.restart import SAME_PANE_CONTINUATION_REFUSAL
+
+            return ResumeFailed(identity, SAME_PANE_CONTINUATION_REFUSAL)
         if isinstance(tab, herdr.TabSession):
             identity = tab.session_id or identity
         original = pane_record.publication_for_session(identity, record=names.tab_record)
@@ -2322,7 +2351,6 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
         pane_id = tab.pane_id if isinstance(tab, herdr.TabSession) else ""
-        pending = _takeover_pending(row)
         running = running_on_account(identity, pane_id, kind=kind)
         if not isinstance(running, sessions.SessionNotLive) and not pending:
             if row is not None and isinstance(running, ClaudeUp) and isinstance(running.pid, int) and running.account != "unknown account":
@@ -2350,7 +2378,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 _ = accounts.claude_account_dir(to)
                 moves.pin_member(row.id, moves.member_group(row), to)
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
-                configuration=configuration, keep_workers=keep_workers, pending=pending, began=began)
+                why=why, configuration=configuration, keep_workers=keep_workers, paused_director=paused_director,
+                pending=pending, same_pane_continuation=same_pane_continuation, began=began)
             if not isinstance(result, ResumeInPane):
                 return result
         assert entry is not None
@@ -2454,7 +2483,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 workers = worker.resume_workers(row.id, names.tab_record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
-        if keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
+        if paused_director:
+            message = resume_message(why, pause=pause, backend=kind)
+        elif keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
             message = ""
         elif isinstance(own, worker.UnsubmittedAssignment):
             message = launcher_prompt(row.id, own.dispatch_id, own.command) if row is not None else ""
@@ -2797,8 +2828,9 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
     settings = conf.read("shutdown")
     stay_seconds = settings.number("stay_seconds")
     began = monotonic()
+    deadline = began + stay_seconds
     while _same_process(pid, generation):
-        remaining = stay_seconds - (monotonic() - began)
+        remaining = deadline - monotonic()
         if remaining <= 0:
             return ""
         time.sleep(operation_deadline.remaining(min(0.1, remaining)))
@@ -3019,8 +3051,9 @@ def _confirm_move_start(result: ClaudeUp, requester: str, why: str) -> ClaudeUp 
 
 
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
-                 client: herdr.Herdr, deadline: float) -> ResumeResult:
-    token = _move_resume.set(MoveResume())
+                 client: herdr.Herdr, deadline: float) -> ResumeResult | MoveTargetNotReached:
+    move = MoveResume()
+    token = _move_resume.set(move)
     try:
         with operation_deadline.within(deadline):
             try:
@@ -3029,6 +3062,10 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
             except Exception as error:
                 result = ResumeFailed(identity, str(error))
             if isinstance(result, ClaudeUp):
+                if move.checked_pending_takeover and result.account != target:
+                    reason = (f"the director session {result.session_id} runs on {result.account}. "
+                              + f"The requested account is {target}.")
+                    return MoveTargetNotReached(identity, reason, result.account)
                 return _confirm_move_start(replace(result, elapsed_seconds=monotonic() - began), requester, why)
         reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
         _ = _early_exit(identity, "", target, 0.0, requester=requester, why=why, failure=reason)
@@ -3487,6 +3524,10 @@ def _write_move_progress(batch: MoveBatch, session: str,
                 state = moves.MemberAlreadyOnTarget(ended, elapsed, result.account)
             else:
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
+        elif isinstance(result, MoveTargetNotReached):
+            destination = moves.move_destination(batch.destinations.get(session, batch.target))
+            state = moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(result.reason),
+                                                  destination, account=result.account)
         else:
             failure_kind = moves.MoveFailureKind.OTHER
             if isinstance(result, moves.MoveInProgress):
@@ -4323,7 +4364,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         units = {session: DeferredUnitMoveFailure(admitted_record.qualified_name(row)) for session, plan in plans.items()
                  if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
 
-        def resume_stopped(identity: str, reporting: ReportMoveFailureNow | DeferredUnitMoveFailure) -> ResumeResult:
+        def resume_stopped(identity: str, reporting: ReportMoveFailureNow | DeferredUnitMoveFailure
+                           ) -> ResumeResult | MoveTargetNotReached:
             token = _move_failure_reporting.set(reporting)
             try:
                 with worker_panes.use_checked_resume_policies(worker_policies):
@@ -4349,7 +4391,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             index, identity = resumes[future]
             try:
                 resumed = future.result()
-                if isinstance(resumed, ClaudeUp):
+                if isinstance(resumed, (ClaudeUp, MoveTargetNotReached)):
                     outcome = resumed
                 elif isinstance(resumed, SessionNotFound):
                     outcome = ResumePending(identity, target, "session has no tab after stop")
@@ -4365,9 +4407,10 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             request = attempts[session].request
             if not isinstance(request, MoveRequestNotRecorded):
                 _record_move_outcome(request, outcome)
-            if isinstance(outcome, ClaudeUp):
+            if isinstance(outcome, (ClaudeUp, MoveTargetNotReached)):
                 _remove_latest_move(locked.identity, batch.request_id)
-            _write_move_progress(batch, session, outcome, confirmed_stopped=isinstance(stopped[index], Stopped))
+            _write_move_progress(batch, session, outcome,
+                                 confirmed_stopped=isinstance(outcome, ResumePending) and isinstance(stopped[index], Stopped))
             locked.lock.close()
             if session in units and isinstance(outcome, ResumePending):
                 batch.recovering.add(session)
