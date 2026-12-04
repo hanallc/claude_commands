@@ -223,6 +223,89 @@ class ListPageFirefoxTests(ListPageFixture):
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_sequence_add_buttons_align_and_have_contrast(self) -> None:
+        first = self.add("Check the first result", number=1)
+        second = self.add("Check the second result", number=2)
+        third = self.add("Check the parallel result", number=3)
+        self.add_after(second, first.number)
+        self.add_after(third, first.number)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
+        proof = os.environ.get("LIST_SEQUENCE_SCREENSHOTS")
+        probe = b'''<script>
+(async()=>{
+ const result=[],check=(ok,message)=>{if(!ok) result.push(message);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const box=element=>element.getBoundingClientRect();
+ const luminance=color=>{
+  const channels=color.match(/[0-9.]+/g).slice(0,3).map(value=>Number(value)/255);
+  const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return 0.2126*red+0.7152*green+0.0722*blue;
+ };
+ const contrast=(first,second)=>{
+  const colors=[luminance(first),luminance(second)];
+  return (Math.max(...colors)+0.05)/(Math.min(...colors)+0.05);
+ };
+ try{
+  frameElement.style.width='1440px';
+  frameElement.style.height='880px';
+  const row=document.querySelector('[data-list-item][data-number="2"]');
+  row.querySelector('.list-toggle').click();
+  await document.fonts.ready;
+  await paint();
+  const section=recordDetails(row).querySelector('[data-sequence]');
+  const steps=[...section.querySelectorAll('.sequence-step')];
+  const lower=steps.map(step=>step.querySelector('[data-sequence-add="related"]'));
+  const buttons=[...section.querySelectorAll('[data-sequence-add]')];
+  const tops=()=>lower.map(button=>box(button).top);
+  const aligned=()=>tops()[0]===tops()[1];
+  const card=getComputedStyle(section.closest('[data-detail]>td')).backgroundColor;
+  const ratios=buttons.map(button=>{
+   const style=getComputedStyle(button);
+   return [contrast(style.borderTopColor,card),contrast(style.borderTopColor,style.backgroundColor)];
+  });
+  check(steps.map(step=>step.querySelector('ol').children.length).join()==='1,2','The steps have one and two items.');
+  check(box(steps[0]).left<box(steps[1]).left && aligned(),'The lower buttons share the same top in the row.');
+  check(ratios.flat().every(ratio=>ratio>=3),'Each border has at least 3:1 contrast against both backgrounds.');
+  lower[1].click();
+  check(!section.querySelector('[data-link-add]').hidden && aligned(),'The lower buttons align when the picker opens.');
+  lower[1].click();
+  for(const button of buttons){
+   const label=button.getAttribute('aria-label');
+   button.focus({preventScroll:true});
+   check(button.matches(':focus-visible') && getComputedStyle(button,'::after').content===JSON.stringify(label),
+    'The tooltip shows the button label.');
+   button.blur();
+  }
+  frameElement.style.width='390px';
+  await paint();
+  check(box(steps[0]).left===box(steps[1]).left && box(steps[0]).bottom<box(steps[1]).top &&
+   steps.every((step,index)=>box(lower[index]).top>box(step.querySelector('ol')).bottom),
+   'The narrow view keeps each lower button under its step.');
+  if(SAVE_PROOF){
+   frameElement.style.width='1440px';
+   await paint();
+   section.scrollIntoView({block:'center',behavior:'instant'});
+   await paint();
+   const [againstCard,againstButton]=ratios[0].map(ratio=>ratio.toFixed(2));
+   result.push(`PROOF Card ${againstCard}:1, button ${againstButton}:1, lower tops ${tops().join(' and ')} px`);
+  }
+ }catch(error){result.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(result)});
+})();
+</script>'''.replace(b"SAVE_PROOF", b"true" if proof else b"false")
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                mode = "dark" if dark else "light"
+                screenshot = Path(proof) / f"{mode}.png" if proof else None
+                results = firefox_probe_results(markup.replace(b"</body>", probe + b"</body>"),
+                                                window_size=(1440, 900), dark=dark, screenshot=screenshot)
+                if proof:
+                    self.assertEqual(len(results), 1)
+                    self.assertTrue(results[0] and results[0][-1].startswith("PROOF "), results)
+                    print(f"{mode} {results[0].pop().removeprefix('PROOF ')}")
+                self.assertEqual(results, [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
         before = self.add("Check the first result", number=325)
         closed = self.add("Close the second result", number=667)
