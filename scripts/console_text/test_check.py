@@ -176,7 +176,9 @@ class ConsoleTextCheckTests(unittest.TestCase):
             system_prompt = cast(str, reader.call_args.kwargs["system_prompt"])
             self.assertIn(review.CONSOLE_STANDARD.read_text(), system_prompt)
             self.assertIn("console-standard-N", system_prompt)
-            self.assertIn("Console text kind: reply", cast(str, reader.call_args.kwargs["prompt"]))
+            prompt = cast(str, reader.call_args.kwargs["prompt"])
+            self.assertIn("Console text kind: reply", prompt)
+            self.assertTrue(prompt.endswith(f"\nRevision: false\nDraft:\n{text}"), prompt)
             hold = root / "questions" / f"{key.digest}.json"
             self.assertIn("console-standard-5: Step B", hold.read_text())
 
