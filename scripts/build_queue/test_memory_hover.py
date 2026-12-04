@@ -3899,6 +3899,16 @@ renderWalk = reading => { painted = reading; };
         self.assertNotIn("Place in line", [label.text for label in tooltip.findall("dt")])
         self.assertIn(reason, [value.text for value in tooltip.findall("dd")])
 
+    def test_place_one_shows_its_reason_after_a_gpu_floor_wait(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+
     def test_a_mac_only_wait_hover_names_what_holds_the_mac_below_can_run_on(self) -> None:
         reason = "held by research for Mac CI restore"
         for because in ("Mac is held", reason, ""):

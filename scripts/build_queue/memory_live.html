@@ -4505,7 +4505,8 @@ function renderWalk(d) {
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    const reason = (w.place === 0 || w === d.waiters[0] || w.show_reason) && note !== w.reason ? w.reason : "";
+    const showReason = w.place === 0 || place === "1" || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
+    const reason = showReason && note !== w.reason ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);

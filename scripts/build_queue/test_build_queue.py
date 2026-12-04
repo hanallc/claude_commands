@@ -281,19 +281,25 @@ class QueueTests(unittest.TestCase):
                     (3, "build bump: use /build:bump <position|session|folder>\n", ""))
         self.assertEqual(self.bumps(), [])
 
-    def test_numeric_bump_skips_the_gpu_floor_wait(self) -> None:
-        floor = self.waiter(100, "gpu")
-        ordinary = self.waiter(200, "ordinary")
+    def publish_gpu_floor_wait(self) -> tuple[wire.AdmitRequest, wire.AdmitRequest]:
+        floor = self.waiter(100, "gpu", session_id="shared-session")
+        ordinary = self.waiter(200, "ordinary", session_id="shared-session")
         published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
         reading = published.reading
         floor_step, ordinary_step = reading.view.waiting
         self.assertEqual((floor_step.pid, ordinary_step.pid), (floor.owner.pid, ordinary.owner.pid))
         floor_step = replace(floor_step, reason=records.NeedsMemory())
-        (floor_path, floor_row), ordinary_entry = reading.ordered
+        ordinary_step = replace(ordinary_step, folder=floor_step.folder)
+        (floor_path, floor_row), (ordinary_path, ordinary_row) = reading.ordered
         reading = replace(reading, view=replace(reading.view, waiting=(floor_step, ordinary_step)),
-                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}), ordinary_entry])
+                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}),
+                                   (ordinary_path, {**ordinary_row, "folder": floor_step.folder})])
         queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
                                           wire.encode_reply(wire.ViewReply(reading)).encode())
+        return floor, ordinary
+
+    def test_numeric_bump_skips_the_gpu_floor_wait(self) -> None:
+        _, ordinary = self.publish_gpu_floor_wait()
 
         self.assertEqual(self.bump_output("1")[0], 0)
         step_key = self.fixture.server.waiters[ordinary.episode].row.get("move_id", "")
@@ -302,6 +308,16 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 1), "ordinary"))
         self.assertEqual(self.bump_output("2")[0], 3)
         self.assertEqual(self.bumps(), [bump])
+
+    def test_named_bump_refuses_a_gpu_floor_wait_before_a_later_match(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        labels = {floor.identity.session_id: unit_labels.UnitLabels("shared-worker")}
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value=labels):
+            for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
+                with self.subTest(selector=selector):
+                    self.assertEqual(self.bump_output(selector), (3,
+                        "build queue: the step waits for the natedev safety floor and has no place to bump\n", ""))
+        self.assertEqual(self.bumps(), [])
 
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:
         _ = self.waiter(100, "head")

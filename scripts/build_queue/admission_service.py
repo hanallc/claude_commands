@@ -2769,8 +2769,13 @@ class WaitingAdmission:
 
 def canonical_cargo_folder(folder: placement.CargoFolder) -> placement.CargoFolder:
     try:
-        return placement.CargoFolder(folder.path.resolve())
-    except (OSError, ValueError) as error:
+        try:
+            path = folder.path.resolve(strict=True)
+        except FileNotFoundError:
+            # Cargo can create the folder after admission.
+            path = folder.path.resolve()
+        return placement.CargoFolder(path)
+    except (OSError, RuntimeError, ValueError) as error:
         raise ValueError(f"cannot resolve the Cargo folder: {error}") from error
 
 

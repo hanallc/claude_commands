@@ -49,8 +49,10 @@ def waiting_positions(reading: admission_records.QueueRead) -> dict[int, admissi
     return positions
 
 
-def select_step(directory: Path, selector: str) -> SelectedStep | admission_records.HeldPlace | admission_records.NoWaiter:
+def select_step(directory: Path, selector: str
+                ) -> SelectedStep | admission_records.HeldPlace | admission_records.NoWaiter | admission_protocol.Refused:
     numeric = selector.isdecimal()
+    floor_waiters: list[admission_records.Waiter] = []
     try:
         reading = queue_snapshot.read_view_snapshot(directory).reading
     except admission_protocol.AdmissionUnavailable:
@@ -68,24 +70,35 @@ def select_step(directory: Path, selector: str) -> SelectedStep | admission_reco
         ranked = {(row["pid"], row["since"]): row for _, row in rows}
         positions = {place: SelectedStep(row, place) for place, step in waiting_positions(reading).items()
                      if (row := ranked.get((step.pid, step.since))) is not None}
+        if not numeric:
+            floor_waiters = [ranked[key] for key in memory_admit.gpu_floor_waits(reading)]
     # A kept place is found by the same number, session and folder as a waiting step (List 835).
     entries: dict[int, SelectedStep | admission_records.HeldPlace] = {**positions, **kept}
     if numeric:
         return entries.get(int(selector), admission_records.NoWaiter())
     ordered = [entries[place] for place in sorted(entries)]
-    labels = unit_labels.unit_labels_for([caller_session(entry) for entry in ordered], os.environ)
+    sessions = [caller_session(entry) for entry in ordered]
+    sessions.extend(row.get("session_id", "") for row in floor_waiters)
+    labels = unit_labels.unit_labels_for(sessions, os.environ)
+    matching_sessions = {session for session, label in labels.items() if label.session == selector}
+    matching_sessions.add(selector)
+    if any(row.get("session_id", "") in matching_sessions or matches_folder(selector, row.get("folder", ""))
+           or selector == row.get("session_name") for row in floor_waiters):
+        return admission_protocol.Refused("the step waits for the natedev safety floor and has no place to bump")
     for entry in ordered:
-        session = caller_session(entry)
-        label = labels.get(session)
-        if selector == session or (label is not None and selector == label.session):
+        if caller_session(entry) in matching_sessions:
             return entry
     for entry in ordered:
         folder = entry.folder if isinstance(entry, admission_records.HeldPlace) else entry.row.get("folder", "")
-        if folder and selector in (folder, Path(folder).name):
+        if matches_folder(selector, folder):
             return entry
         if isinstance(entry, SelectedStep) and selector == entry.row.get("session_name"):
             return entry
     return admission_records.NoWaiter()
+
+
+def matches_folder(selector: str, folder: str) -> bool:
+    return bool(folder) and selector in (folder, Path(folder).name)
 
 
 def caller_session(entry: SelectedStep | admission_records.HeldPlace) -> str:
@@ -125,6 +138,9 @@ def parse_command(arguments: list[str]) -> BumpCommand | UsageRefused:
 def bump(selector: str, actor: str, why: str) -> int:
     directory = store.root() / "admission"
     selected = select_step(directory, selector)
+    if isinstance(selected, admission_protocol.Refused):
+        print(f"build queue: {selected.reason}")
+        return 3
     if isinstance(selected, admission_records.HeldPlace):
         # A kept place moves with its unit, as a waiting step does.
         return record(directory, person_actions.SetBump(admission_records.kept_id(selected), selected.position),

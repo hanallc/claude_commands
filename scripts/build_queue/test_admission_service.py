@@ -9164,6 +9164,28 @@ class RoomAndSlotTests(unittest.TestCase):
             _ = fixture.run_pass()
             self.assertIn(request.episode, fixture.server.reservations)
 
+    def test_a_cargo_folder_symlink_loop_refuses_only_the_request(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        with PlacementFixture() as fixture:
+            alias = fixture.root / "loop"
+            alias.symlink_to(alias, target_is_directory=True)
+            direct = replace(fixture.request(need=GIB), argv=("cargo", "nextest", "--target-dir", str(alias)))
+            placed = local_cargo_request(fixture)
+            placed = replace(placed, constraints=replace(placed.constraints, cargo_folder=placement.CargoFolder(alias)))
+
+            for request in (direct, placed):
+                with self.subTest(request=type(request).__name__):
+                    refused, = fixture.connect(request).replies()
+                    assert isinstance(refused, wire.Refused), refused
+                    self.assertIn("cannot resolve the Cargo folder", refused.reason)
+                    self.assertNotIn(request.episode, fixture.server.waiters)
+                    self.assertNotIn(request.episode, fixture.server.reservations)
+
+            valid = replace(direct, episode="valid-folder", argv=(
+                "cargo", "nextest", "--target-dir", str(fixture.root / "new-target")))
+            _ = only_admitted(fixture.server.handle_request(valid))
+
     def test_gpu_floor_wait_never_takes_the_head_or_a_line_place(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(60 * GIB)
