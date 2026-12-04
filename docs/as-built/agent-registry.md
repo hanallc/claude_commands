@@ -382,7 +382,7 @@ Give a producer name to change one profile.
 The command checks the selected live sessions on both hosts.
 It sends model and effort commands during a turn or while idle.
 
-The producer commands select profiles from a fresh registry read and use `models_registry.store_producer` for each save.
+The producer commands read the current registry and use `models_registry.store_producer` to save each profile with a compatible harness.
 Each save assigns the requested model and effort to the local producer row.
 Publication applies the same assignment after each fetch.
 After a lost push reply, the recovery record saves the requested row with the accepted commit.
@@ -394,8 +394,7 @@ When publication is deferred, the command checks for the requested row in the sh
 If neither holds the requested row, the command reports a failure and asks for a retry.
 The `producers` command assigns `producer_defaults.model` after the profile saves, even when the local value matches.
 The command checks all requested rows after the last save and reports each mismatch.
-The command reports each refusal and continues with the next producer.
-Each producer update refuses a harness change.
+The `producers` command reports each harness refusal and continues with the next producer.
 Use `agents transfer` to change a producer's harness.
 A producer restart reads the producer's row.
 The command adds a missing producer row after it confirms the change in that producer's live pane.

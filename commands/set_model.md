@@ -9,6 +9,7 @@ It updates live sessions during a turn or while idle.
 MODEL is the short name from `models.conf`, such as fable, opus or astra.
 
 `/set_model brain fable high` saves Fable with high effort for Brain.
-`/set_model producers fable high` reads the current registry, saves each producer profile, then saves the producer default.
-If a producer refuses the change, the command reports the refusal and continues with the next producer.
+`/set_model producers fable high` reads the current registry and saves each profile with a compatible harness.
+It reports each harness refusal and continues with the next producer.
+It saves the producer default after the profiles.
 Use `agents transfer` to change a producer's harness.
