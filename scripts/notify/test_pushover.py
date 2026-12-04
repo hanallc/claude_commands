@@ -1295,10 +1295,10 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(form["title"], ["AWS refused a price read"])
         self.assertEqual(form["message"], [footed(
             "Action: Do the step under For you on the console.\n\n"
-            "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
-            "The step adds the permission. After 2 hours without the read, "
-            "test runs on AWS can pick a region that costs more.\n"
-            f"For you: {url}",
+            + "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+            + "The step adds the permission. After 2 hours without the read, "
+            + "test runs on AWS can pick a region that costs more.\n"
+            + f"For you: {url}",
             "buildlog", "aws.snapshot_failed",
         )])
 
