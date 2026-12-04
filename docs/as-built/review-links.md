@@ -2721,6 +2721,30 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
+Descriptions, questions, answers, and Review change text link existing item numbers.
+The forms are `item N`, `#N`, `List N`, and `LN`.
+The links use the Sequence number style and show the item title on hover.
+In Studio, an item link opens the item dialog and reads a closed item on demand.
+In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
+An open card updates its links and hover titles when the targets change.
+Filed questions use Review's item lookup for their links and card updates.
+On the Review tab, a link selects Studio and keeps the Review card open.
+Each Studio dialog shows one card. A new target replaces the current card.
+When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
+This also applies when a Review card replaces the target.
+While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+The covering item names the item with the open editor and says that Close returns to it.
+A Console item link replaces a Studio Review card and retains its unsent feedback.
+A link to the suspended item restores its editor directly.
+Switching tabs keeps a Studio Review card with unsent feedback.
+Closing the dialog returns focus to the Studio link that opened it.
+
+The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
+It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
+It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
+After `items`, commas and `and` join a sequence. The matcher links each existing item in the sequence.
+Other numbers stay as text.
+
 List and Mockups questions share one delivery record for each question and recipient.
 The record stores the source, stable message ID, revision, attempt ID, job owner, transport receipt, and error.
 The delivery lock protects every atomic update.
