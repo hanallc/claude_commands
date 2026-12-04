@@ -589,7 +589,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertFalse(machine_watch.cleared("mac-linux", START))
                 elif case == "watch probe":
                     publish_queue(after_retry + 120)
-                    self.watch("mac-linux", START + notice + 1)
+                    with mock.patch.object(time, "time", return_value=START + notice + 1):
+                        self.watch("mac-linux", START + notice + 1)
                     self.assertEqual(probe_calls, [])
                     backoff.unlink()
                 elif case in ("unavailable queue view", "expired running queue view"):
@@ -628,7 +629,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                         self.watch("mac-linux", after_retry + 60)
                     self.assertEqual(len(probe_calls), 2)
                     self.assertTrue(machine_watch.cleared("mac-linux", START))
-                    self.watch("mac-linux", after_retry + 120)
+                    with mock.patch.object(time, "time", return_value=after_retry + 120):
+                        self.watch("mac-linux", after_retry + 120)
                     self.assertEqual(len(probe_calls), 2)
                 else:
                     self.assertEqual((machine_watch.read_notice(path), machine_watch.main(clear_args)), (saved, 1))
