@@ -280,7 +280,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/session-start-pane-record.py` | read | runtime_id |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
-| `scripts/hooks/showrunner_guard.py` | read | by_current_session, find, LiveDoc |
+| `scripts/hooks/showrunner_guard.py` | read | `local_guard_member`, `retain_local_staff_read`, `by_current_session`, `find`, `LiveDoc` |
 | `scripts/hooks/showrunner_guard_writes.py` | read | `local_proves_guard_unenrolled` checks local staff and the showrunner document before the guard runs. |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |

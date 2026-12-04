@@ -1208,6 +1208,34 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             self.assertEqual((result.returncode, result.stdout), (2, ""))
             self.assertIn("The showrunner guard hook failed for a protected call.", result.stderr)
             self.assertIn("The local enrollment check exceeded its deadline.", result.stderr)
+        with self.subTest(fault="alarm during cleanup"):
+            driver = textwrap.dedent("""
+                import json, signal, sys
+                from scripts.hooks import showrunner_guard_writes as guard
+
+                setitimer = signal.setitimer
+                previous_calls = []
+                disarms = []
+
+                def previous(*args):
+                    previous_calls.append(args)
+
+                def disarm(timer, seconds):
+                    result = setitimer(timer, seconds)
+                    if seconds == 0:
+                        disarms.append(timer)
+                        signal.raise_signal(signal.SIGALRM)
+                    return result
+
+                signal.signal(signal.SIGALRM, previous)
+                signal.setitimer = disarm
+                result = guard.check_local_enrollment(json.load(sys.stdin)["session_id"])
+                assert result is guard.GuardEnrollmentCheck.UNENROLLED, result
+                assert signal.getsignal(signal.SIGALRM) is previous
+                assert disarms == [signal.ITIMER_REAL], disarms
+                assert not previous_calls, previous_calls
+            """)
+            self.assert_allow(self.run_fixture(["-c", driver], {"session_id": self.legacy_session}))
 
     def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
         target = self.main / "commands/new.md"

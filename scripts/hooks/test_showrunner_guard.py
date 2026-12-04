@@ -183,6 +183,7 @@ from scripts.hooks import showrunner_guard as guard
 
 front, fixtures, fault = sys.argv[1:]
 paths = json.loads(fixtures)
+stalled_once = False
 
 class ProductionPathsError(ValueError):
     pass
@@ -192,6 +193,10 @@ class UnreadableRoot(type(Path())):
         raise TypeError("fixture root cannot be read")
 
 def resolve(document):
+    global stalled_once
+    if fault == "stalled document" and document.name == "owner-production-live.md" and not stalled_once:
+        stalled_once = True
+        document.read_text()
     fields = paths.get(str(document))
     if fields == "unusable":
         raise ProductionPathsError("fixture checkout is unusable")
@@ -362,10 +367,11 @@ class GuardFixture(unittest.TestCase):
 
         return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
 
-    def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None, *,
+                    timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, *args], input=json.dumps(payload), text=True,
                               capture_output=True, check=False, env=self.environment, cwd=self.root,
-                              timeout=TEST_HANG_GUARD_SECS)
+                              timeout=timeout)
 
     @contextmanager
     def stalled_document(self) -> Generator[None]:
@@ -764,7 +770,7 @@ class ShowrunnerGuardTests(GuardFixture):
                     result = self.run_front(front, tool, fields, cwd=self.outside, fault="file target")
                     self.assertIn(str(known), self.assert_deny(result))
         with self.subTest(front="Codex", fault="stalled document"), self.stalled_document():
-            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"})
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"}, fault="stalled document")
             reason = self.assert_deny(result)
             self.assertIn("guard hook failed for a protected call", reason)
             self.assertIn("The local enrollment check exceeded its deadline.", reason)

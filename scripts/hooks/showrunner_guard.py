@@ -15,8 +15,10 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+import time
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -292,7 +294,21 @@ def _transcript(payload: dict[str, object], session: str, home: Path) -> Path | 
     return NoTranscript()
 
 
-def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
+@contextmanager
+def _enrollment_reads(local_first: bool) -> Generator[Callable[[], AbstractContextManager[None]]]:
+    if not local_first or not showrunner_guard_writes.guard_applies_here():
+        yield nullcontext
+        return
+    deadline = time.monotonic() + showrunner_guard_writes.HOOK_IO_OVERHEAD_SECONDS
+    from scripts.production import staff
+
+    with staff.retain_local_staff_read():
+        yield lambda: showrunner_guard_writes.enrollment_read_limit(deadline)
+
+
+def _enrollment(
+    payload: dict[str, object], resolver: Resolver, *, local_first: bool = False,
+) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
     if not showrunner_guard_writes.guard_applies_here():
         return NotEnrolled()
     from scripts.production import staff
@@ -301,7 +317,15 @@ def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | Un
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return Unknown("identity", "the payload has no valid session ID")
     try:
-        row = staff.by_current_session(session)
+        local: staff.StaffRow | staff.GuardMembership = staff.GuardMembership.NEEDS_AUTHORITY
+        if local_first:
+            try:
+                local = staff.local_guard_member(session)
+            except Exception:
+                pass
+        if local is staff.GuardMembership.UNENROLLED:
+            return NotEnrolled()
+        row = local if isinstance(local, staff.StaffRow) else staff.by_current_session(session)
     except Exception as error:
         return Unknown("identity", str(error))
     if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
@@ -1611,32 +1635,36 @@ def evaluate(
         return Unknown("target", "the payload has no tool name")
     if tool not in tools:
         return Allow()
-    if check_local_enrollment:
-        local = showrunner_guard_writes.check_local_enrollment(payload.get("session_id"))
-        if local is showrunner_guard_writes.GuardEnrollmentCheck.UNENROLLED:
-            return Allow()
-        if local is showrunner_guard_writes.GuardEnrollmentCheck.TIMED_OUT:
-            return after_child_fault(raw, showrunner_guard_writes.ENROLLMENT_TIMEOUT, tools=tools, resolver=resolver)
     try:
-        enrollment = _enrollment(payload, resolver)
-    except Exception as error:
-        return Unknown("identity", str(error))
-    if isinstance(enrollment, NotEnrolled):
-        return Allow()
-    if isinstance(enrollment, Unknown):
-        return enrollment
-    protected = cache(lambda: _protected_roots(enrollment, resolver))
-    decision = _evaluate_tool(tool, payload, enrollment, protected, policy, policy_timeout_seconds)
-    if record_writes and isinstance(enrollment, Enrolled) and not isinstance(decision, Deny):
-        def report_roots() -> list[Path]:
-            roots, unread = protected()
-            if unread:
-                raise ValueError(unread[0].reason)
-            return sorted(roots)
+        with _enrollment_reads(check_local_enrollment) as read_limit:
+            try:
+                with read_limit():
+                    enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment)
+            except Exception as error:
+                return Unknown("identity", str(error))
+            if isinstance(enrollment, NotEnrolled):
+                return Allow()
+            if isinstance(enrollment, Unknown):
+                return enrollment
 
-        showrunner_guard_writes.capture(payload, enrollment.session_id, enrollment.staff_id, enrollment.claude_home,
-                                        report_roots)
-    return decision
+            @cache
+            def protected() -> tuple[set[Path], tuple[Unknown, ...]]:
+                with read_limit():
+                    return _protected_roots(enrollment, resolver)
+
+            decision = _evaluate_tool(tool, payload, enrollment, protected, policy, policy_timeout_seconds)
+            if record_writes and isinstance(enrollment, Enrolled) and not isinstance(decision, Deny):
+                def report_roots() -> list[Path]:
+                    roots, unread = protected()
+                    if unread:
+                        raise ValueError(unread[0].reason)
+                    return sorted(roots)
+
+                showrunner_guard_writes.capture(payload, enrollment.session_id, enrollment.staff_id,
+                                                enrollment.claude_home, report_roots)
+            return decision
+    except showrunner_guard_writes.EnrollmentDeadline as error:
+        return after_child_fault(raw, str(error), tools=tools, resolver=resolver)
 
 
 def _evaluate_tool(
@@ -1724,19 +1752,14 @@ def post_tool_front(
         payload = _object(cast(object, json.loads(raw)))
         tool = payload.get("tool_name")
         if isinstance(tool, str) and tool in tools:
-            if check_local_enrollment:
-                local = showrunner_guard_writes.check_local_enrollment(payload.get("session_id"))
-                if local is showrunner_guard_writes.GuardEnrollmentCheck.UNENROLLED:
-                    return 0
-                if local is showrunner_guard_writes.GuardEnrollmentCheck.TIMED_OUT:
-                    raise TimeoutError(showrunner_guard_writes.ENROLLMENT_TIMEOUT)
-            enrollment = _enrollment(payload, resolver)
+            with _enrollment_reads(check_local_enrollment) as read_limit, read_limit():
+                enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment)
             if isinstance(enrollment, Enrolled):
                 showrunner_guard_writes.compare(payload, enrollment.session_id, enrollment.staff_id,
                                                 enrollment.claude_home)
             elif isinstance(enrollment, (Unknown, UnusableEnrollment)):
                 raise ValueError(enrollment.reason)
-    except Exception as error:
+    except (showrunner_guard_writes.EnrollmentDeadline, Exception) as error:
         showrunner_guard_writes.report_fault(error)
     return 0
 

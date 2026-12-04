@@ -803,8 +803,8 @@ class LinkedGuardProofTests(GuardReadinessFixture):
             self.assertEqual(restored_pane.returncode, 0, restored_pane.stdout + restored_pane.stderr)
             self.assertEqual(pane_launch.read_entries(record_path)[pane], old_entry)
             resumed = stop_resume.resume(owner.name, client=client, keep_workers=True)
-            assert isinstance(resumed, stop_resume.ClaudeUp), resumed
-            self.assertEqual(resumed.session_id, owner.current_session)
+            self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)
+            self.assertEqual(cast(stop_resume.ClaudeUp, resumed).session_id, owner.current_session)
             retained = pane_record.read_strict(client.session)[pane]
             self.assertEqual(pane_record.resume_launch(retained)["cwd"], str(legacy))
         self.assertEqual(launches, [(owner.current_session, str(folder)) for folder in (self.main, legacy)])

@@ -1912,7 +1912,7 @@ def _decode(text: str) -> object:
         raise StaffUnreadable(f"invalid staff JSON: {error}") from error
 
 
-def _rows(value: object) -> list[StaffRow]:
+def _rows(value: object, *, sort_by_id: bool = True) -> list[StaffRow]:
     if not isinstance(value, list):
         raise StaffUnreadable("staff rows must be a list")
     rows: list[StaffRow] = []
@@ -1929,16 +1929,38 @@ def _rows(value: object) -> list[StaffRow]:
         _validate(rows, unknown)
     except StaffRefused as error:
         raise StaffUnreadable(str(error)) from error
-    return sorted(rows, key=lambda row: row.id)
+    if sort_by_id:
+        rows.sort(key=lambda row: row.id)
+    return rows
+
+
+_retained_local_reads: ContextVar[dict[Path, str] | None] = ContextVar("retained_staff_reads", default=None)
+
+
+@contextmanager
+def retain_local_staff_read() -> Generator[None]:
+    """Reuse the local staff file contents during one guard call."""
+    token = _retained_local_reads.set({})
+    try:
+        yield
+    finally:
+        _retained_local_reads.reset(token)
 
 
 def _local_text() -> str:
+    path = _file()
+    retained = _retained_local_reads.get()
+    if retained is not None and path in retained:
+        return retained[path]
     try:
-        return _file().read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError as error:
         raise StaffAbsent(f"cannot read staff record: {error}") from error
     except (OSError, UnicodeError) as error:
-        raise StaffUnreadable(f"cannot read staff record {_file()}: {error}") from error
+        raise StaffUnreadable(f"cannot read staff record {path}: {error}") from error
+    if retained is not None:
+        retained[path] = text
+    return text
 
 
 def _record_fields(text: str) -> dict[str, object]:
@@ -2005,31 +2027,44 @@ def local_by_current_session(session_id: str) -> StaffRow | None:
     return None
 
 
-def local_proves_guard_unenrolled(session_id: str) -> bool:
-    """Prove a session has no guard enrollment from the local staff record."""
+class GuardMembership(Enum):
+    UNENROLLED = "unenrolled"
+    NEEDS_AUTHORITY = "needs authority"
+
+
+def local_guard_member(session_id: str) -> StaffRow | GuardMembership:
+    """Find the showrunner to check, or prove the session has no enrollment."""
     if not is_owner():
-        return False
+        return GuardMembership.NEEDS_AUTHORITY
     fields = _local_fields()
     # Let the full reader validate records that contain lifecycle state.
     if (fields.get("pending_retire", []) != [] or fields.get("inputs", []) != []
             or fields.get("retirement_cleanup", {}) != {} or fields.get("priority_request_proofs", {}) != {}
             or fields.get("sealed_design_starts", []) != [] or fields.get("design_workers", {}) != {}):
-        return False
+        return GuardMembership.NEEDS_AUTHORITY
     diagnostics = io.StringIO()
     with redirect_stderr(diagnostics):
-        rows = _rows(fields.get("rows"))
-    if diagnostics.getvalue() or any(isinstance(row.design_claim, DesignWorkerClaim) for row in rows):
-        return False
+        rows = _rows(fields.get("rows"), sort_by_id=False)
+    if diagnostics.getvalue():
+        return GuardMembership.NEEDS_AUTHORITY
+    showrunner: StaffRow | GuardMembership = GuardMembership.UNENROLLED
     for row in rows:
-        if row.current_session != session_id:
-            continue
-        if row.kind != "showrunner":
-            return True
-        if not isinstance(row.doc, LiveDoc):
-            return False
-        lines = row.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
-        return not declares_merge_checkout(lines)
-    return True
+        if isinstance(row.design_claim, DesignWorkerClaim):
+            return GuardMembership.NEEDS_AUTHORITY
+        if row.current_session == session_id and row.kind == "showrunner":
+            showrunner = row
+    return showrunner
+
+
+def local_proves_guard_unenrolled(session_id: str) -> bool:
+    """Prove a session has no guard enrollment from the local staff record."""
+    member = local_guard_member(session_id)
+    if isinstance(member, GuardMembership):
+        return member is GuardMembership.UNENROLLED
+    if not isinstance(member.doc, LiveDoc):
+        return False
+    lines = member.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
+    return not declares_merge_checkout(lines)
 
 
 def backend(row: StaffRow) -> ClaudeBackend | CodexBackend | BackendUnavailable:

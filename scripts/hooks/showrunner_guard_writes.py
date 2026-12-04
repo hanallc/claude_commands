@@ -47,13 +47,45 @@ class GuardEnrollmentCheck(Enum):
     TIMED_OUT = "timed out"
 
 
-class EnrollmentDeadline(Exception):
-    """The local enrollment check reached its deadline."""
+class EnrollmentDeadline(BaseException):
+    """Send an expired read deadline past the handlers for staff and document errors."""
 
 
-def _enrollment_deadline(signum: int, frame: object) -> None:
-    del signum, frame
-    raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
+def _can_set_alarm() -> bool:
+    return current_thread() is main_thread() and not any(signal.getitimer(signal.ITIMER_REAL))
+
+
+@contextmanager
+def enrollment_read_limit(deadline: float) -> Generator[None]:
+    """Bound enrollment reads without changing an active caller timer."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
+    if not _can_set_alarm():
+        yield
+        return
+
+    active = True
+
+    def expire(signum: int, frame: object) -> None:
+        del signum, frame
+        if active:
+            raise EnrollmentDeadline(ENROLLMENT_TIMEOUT)
+
+    handler = signal.signal(signal.SIGALRM, expire)
+    try:
+        try:
+            _ = signal.setitimer(signal.ITIMER_REAL, remaining)
+            yield
+        finally:
+            active = False
+    finally:
+        # Discard an alarm that arrives before the previous handler is restored.
+        _ = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        try:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            _ = signal.signal(signal.SIGALRM, handler)
 
 
 def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
@@ -62,19 +94,14 @@ def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
         return GuardEnrollmentCheck.UNENROLLED
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return GuardEnrollmentCheck.NEEDS_GUARD
-    if current_thread() is not main_thread() or any(signal.getitimer(signal.ITIMER_REAL)):
+    if not _can_set_alarm():
         return GuardEnrollmentCheck.NEEDS_GUARD
     try:
-        handler = signal.signal(signal.SIGALRM, _enrollment_deadline)
-        try:
-            _ = signal.setitimer(signal.ITIMER_REAL, HOOK_IO_OVERHEAD_SECONDS)
+        with enrollment_read_limit(time.monotonic() + HOOK_IO_OVERHEAD_SECONDS):
             from scripts.production import staff
 
             if staff.local_proves_guard_unenrolled(session):
                 return GuardEnrollmentCheck.UNENROLLED
-        finally:
-            _ = signal.setitimer(signal.ITIMER_REAL, 0)
-            _ = signal.signal(signal.SIGALRM, handler)
     except EnrollmentDeadline:
         return GuardEnrollmentCheck.TIMED_OUT
     except Exception:
@@ -105,7 +132,7 @@ def matched_tools(matcher: str, tools: frozenset[str]) -> set[str]:
         return set()
 
 
-def report_fault(error: Exception) -> None:
+def report_fault(error: BaseException) -> None:
     print(GUARD_REPORT_PREFIX + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
