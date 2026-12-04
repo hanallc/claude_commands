@@ -3492,6 +3492,14 @@ Catch the write error, log one line, and go on. Failing-first test in the existi
 Item 1661. 67 supervise processes hold about 104 MiB each, about 6.3 GiB of swap.
 The supervise path imports only what it needs. Measure resident and swap size before and after on natedev.
 
+### Phase awswhy — A run that allows AWS names the AWS state when it waits or starts on natedev  · status: todo
+**From builds, 2026-12-04 05:50 EST (fault, nate I343).** The linus batch ED merge gate (pid 1440784) waited 182 s and started on natedev at 04:23 EST (queue_times.jsonl line 14272). AWS had 9 of 9 slots in use from 04:17 to 04:23 (cloud_gate.conf `slots=9`; the aws-gate claim journals in ~/.local/state/buildlog/admission). The natedev claude run slot freed first, so placement took natedev. That follows the rule, but no record and no live line named the full AWS slots.
+
+1. While a run that allows AWS waits for a natedev cause, its wait line also names the AWS state: off, or N of M slots in use.
+2. When such a run starts on natedev, its admitted record in queue_times.jsonl names the AWS state at that time.
+3. The Builds page row shows the same text as the wait line.
+4. Tests: replay the ED case (AWS full, then the natedev run limit frees). Check the wait line, the admitted record and the page row.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
