@@ -136,7 +136,7 @@ class LiveWorkerRecovery(Enum):
 class RestartDisposition(Enum):
     STARTED = "this attempt launched the row"
     RESTORED = "the row needs no new launch"
-    HELD = "the row keeps its pause or exit record"
+    HELD = "the row stays stopped"
     REMOVED = "the row no longer exists, so its id left the restart record"
 
 
@@ -1196,18 +1196,28 @@ def _finish_takeover_source(row: staff.StaffRow, record: staff.StaffSnapshot, cl
         _anomaly(row, error)
 
 
+@dataclass(frozen=True)
+class PausedRestartNotice:
+    why: str
+    pause: staff.Paused
+
+    def for_backend(self, backend: Literal["claude", "codex"]) -> herdr.OpeningPrompt:
+        return herdr.OpeningPrompt(resume_message.resume_message(self.why, pause=self.pause, backend=backend))
+
+
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
               present: bool = False, target_account: str | accounts.AccountSelection = "", deadline: float = math.inf,
               resolver: session_staff.RowResolver | None = None,
               worker_scope: WorkerRestartScope = WorkerRestartScope.FOLLOW_OWNER,
               observed: RestartObservations | None = None,
-              opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = NO_RESTART_MESSAGE,
+              opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt | PausedRestartNotice = NO_RESTART_MESSAGE,
               resume_checks: DirectorResumeChecks | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
               live_worker_recovery: LiveWorkerRecovery = LiveWorkerRecovery.LEAVE_RUNNING,
               success_report: RestartSuccessReport = RestartSuccessReport.START_ROW,
               configuration: models_registry.LaunchModelConfiguration | None = None,
               source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
               takeover_mode: PendingTakeoverMode = PendingTakeoverMode.STANDARD) -> str:
+    paused_restart = isinstance(opening, PausedRestartNotice)
     restore_workers = (partial(_restore_workers, reports=resume_checks.worker_restores)
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
@@ -1366,6 +1376,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
                          *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
             opening = NO_RESTART_MESSAGE
+        elif isinstance(opening, PausedRestartNotice):
+            opening = opening.for_backend(kind)
         expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(folder), selected_home)
         if row.kind == "producer":
             environment = expectation.environment(environment)
@@ -1461,7 +1473,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             since = datetime.now(timezone.utc)
             if kind == "claude":
                 opening = opening.prepare_for_launch(since)
-            if row.kind in ("unit", "showrunner") and isinstance(resume_checks, DirectorResumeChecks):
+            if (not paused_restart and row.kind in ("unit", "showrunner")
+                    and isinstance(resume_checks, DirectorResumeChecks)):
                 reader = (cast(herdr.TranscriptCursor, opening.cursor) if kind == "claude" else
                           CodexResumeTranscript(transcript, since))
                 if isinstance(reader, CodexResumeTranscript):
@@ -2431,6 +2444,12 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 and (isinstance(holder.exited, staff.Exited) or isinstance(holder.paused, staff.Paused))):
             _ = staff.resume(str(holder.id))
         resolved = resume_checks.worker_restores.resolved(holder.id)
+        if report is not None and holder.kind in ("unit", "showrunner") and isinstance(holder.paused, staff.Paused):
+            for member in members_by_holder[holder.id]:
+                identity = staff.StaffId(member)
+                if identity != holder.id and identity not in blocked_workers:
+                    report.issues[member] = FollowUp(report.targets[member], "Work stays on hold",
+                                                     "The director resumes the session when ready.")
         done = [member for member in members_by_holder[holder.id]
                 if (member_id := staff.StaffId(member)) not in blocked_workers
                 and (member_id in resolved or record.rows_by_id[member_id].kind != "worker")]
@@ -2485,15 +2504,16 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 print(f"{name}: restart anomaly: {reason}; removed from the restart record", file=sys.stderr)
                 return RestartDisposition.REMOVED
             current_record = replace(current_record, rows=tuple(row for row in current_record.rows if row.id not in blocked_workers))
-            if current.kind in ("unit", "showrunner") and (
-                    isinstance(current.paused, staff.Paused) or isinstance(current.exited, staff.Exited)):
+            if current.kind in ("unit", "showrunner") and isinstance(current.exited, staff.Exited):
                 if report is not None:
-                    hold = "exited" if isinstance(current.exited, staff.Exited) else "paused"
                     step = "The director resumes the session when ready." if report.reboot else "The session stays stopped."
                     for member in members_by_holder[holder.id]:
-                        report.issues[member] = FollowUp(report.targets[member], f"{current.name} is {hold}", step)
-                print(f"{current.name}: {'exited' if isinstance(current.exited, staff.Exited) else 'paused'}")
+                        report.issues[member] = FollowUp(report.targets[member], f"{current.name} is exited", step)
+                print(f"{current.name}: exited")
                 return RestartDisposition.HELD
+            director = current.kind in ("unit", "showrunner")
+            paused = director and isinstance(current.paused, staff.Paused)
+            scope = WorkerRestartScope.SELECTED_ROWS if paused else worker_scope
             if holder.id in unconfirmed:
                 fresh = _after_unconfirmed_stop(current, pre_stop_codex)
                 if isinstance(fresh, herdr.UnknownConversation):
@@ -2502,7 +2522,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     if report is not None and current.kind != "worker":
                         report.finish(current.id)
                     try:
-                        if current.kind == "worker" or worker_scope is WorkerRestartScope.FOLLOW_OWNER:
+                        if current.kind == "worker" or scope is WorkerRestartScope.FOLLOW_OWNER:
                             _ = _restore_workers(current, current_record, observed=observed,
                                                  reports=resume_checks.worker_restores)
                     except WorkerRestoreIncomplete:
@@ -2512,20 +2532,23 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     remove_started(current)
                     return RestartDisposition.RESTORED
             facts = session_staff.RowResolver(current_record)
-            opening = (herdr.OpeningPrompt(resume_message.resume_message(why, workers=resume_message.worker_mode()))
-                       if current.kind in ("unit", "showrunner") else NO_RESTART_MESSAGE)
+            opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt | PausedRestartNotice = NO_RESTART_MESSAGE
+            if director and isinstance(current.paused, staff.Paused):
+                opening = PausedRestartNotice(why, current.paused)
+            elif director:
+                opening = herdr.OpeningPrompt(resume_message.resume_message(why, workers=resume_message.worker_mode()))
             launch_row = (start_row if success_report is RestartSuccessReport.START_ROW else
                           partial(start_row, success_report=success_report))
             if current.kind == "worker":
                 launch_row = partial(launch_row, live_worker_recovery=LiveWorkerRecovery.RESTORE_BEFORE_REMOVAL)
             try:
-                if worker_scope is WorkerRestartScope.FOLLOW_OWNER:
+                if scope is WorkerRestartScope.FOLLOW_OWNER:
                     pane = launch_row(current, current_record, client, present=focus, resolver=facts, observed=observed,
                                       opening=opening, resume_checks=resume_checks)
                 else:
                     pane = launch_row(current, current_record, client, present=focus, resolver=facts,
                                       target_account="" if isinstance(account, AllRestartAccounts) else account,
-                                      worker_scope=worker_scope, observed=observed, opening=opening, resume_checks=resume_checks)
+                                      worker_scope=scope, observed=observed, opening=opening, resume_checks=resume_checks)
             except WorkerRestoreIncomplete:
                 remove_started(holder)
                 raise
