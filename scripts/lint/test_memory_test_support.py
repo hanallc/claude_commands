@@ -94,7 +94,9 @@ class ConfigFixtureTests(unittest.TestCase):
 
             sectioned = root / "sectioned.conf"
             _ = sectioned.write_text(
-                "[compact_windows]\nshowrunner=283800\n[production.claude]\nshowrunner=opus:high\n")
+                "[compact_windows]\nshowrunner=283800\n"
+                + "[production.claude]\nshowrunner=opus:high\n"
+                + "[production.claude]\nshowrunner=haiku:low\n")
             first = fixture_config_lines(sectioned, "", "[production.claude]\nshowrunner=sonnet:high\n"
                                          + "[producer_defaults]\nmodel=claude:opus:high\n")
             merged = fixture_config_lines(sectioned, "\n".join(first), "")

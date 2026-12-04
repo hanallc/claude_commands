@@ -919,10 +919,11 @@ LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:")
 
 @lru_cache(maxsize=128)
 def _fixture_template_lines(text: str, fixture_keys: frozenset[str], settings: SettingsReader,
-                            decimal: NumberReader) -> tuple[str, ...]:
+                            decimal: NumberReader, *, section: str) -> tuple[str, ...]:
     # Omit unpinned words so a required read reports a missing key before main.
     # A read with a fallback uses that fallback.
     # Git recovery reads only the fixture path's history, if it has any.
+    # Keep all pinned rows in a named section so the merge can replace the last row.
     lines = text.splitlines()
     omitted: set[int] = set()
     replaced: set[str] = set()
@@ -930,7 +931,7 @@ def _fixture_template_lines(text: str, fixture_keys: frozenset[str], settings: S
         if "=" not in line:
             continue
         for key, setting in settings(line).items():
-            if key in fixture_keys and key not in replaced:
+            if key in fixture_keys and (section or key not in replaced):
                 replaced.add(key)
                 continue
             try:
@@ -975,7 +976,8 @@ def _config_lines(text: str, defaults: str, existing: str, overrides: str, setti
     line_keys: list[tuple[str, str]] = []
     for section, block in template:
         kept = (block if explicit else
-                _fixture_template_lines("\n".join(block), frozenset(fixture_keys.get(section, ())), settings, decimal))
+                _fixture_template_lines("\n".join(block), frozenset(fixture_keys.get(section, ())),
+                                        settings, decimal, section=section))
         lines.extend(kept)
         line_keys.extend((section, _line_key(line)) for line in kept)
     for blocks, keep_shifts in layers:
@@ -1013,9 +1015,14 @@ def _merge_section(lines: list[str], line_keys: list[tuple[str, str]], first_sec
             mark = ""
         last_section = line_keys[-1][0] if line_keys else ""
         target = section or first_sections.get(key, last_section)
+        address = (target, key)
         try:
-            index = line_keys.index((target, key))
-        except ValueError:
+            # The registry reads the last row in a section. Flat configs read the first row.
+            if target:
+                index = next(row for row in range(len(line_keys) - 1, -1, -1) if line_keys[row] == address)
+            else:
+                index = line_keys.index(address)
+        except (StopIteration, ValueError):
             added = [part for part in (mark, limit, raw) if part]
             index = len(line_keys)
             while index and line_keys[index - 1][0] != target:
