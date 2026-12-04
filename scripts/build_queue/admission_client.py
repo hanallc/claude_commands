@@ -103,6 +103,17 @@ def placement_constraint_builder() -> PlacementConstraintBuilder:
         import_module("scripts.build_targets.build_targets"), "fixed_placement_constraints"))
 
 
+def _aws_gate_state_text(state: records.AwsGateRefusal) -> str:
+    """Use the Build limits formatter without a dependency on the Mac client."""
+    from scripts.build_queue.admission_records import NoAwsGateRefusal
+
+    if isinstance(state, NoAwsGateRefusal):
+        return ""
+    formatter = cast("Callable[[records.AwsGateRefusal], str]", getattr(
+        import_module("scripts.build_queue.limits_view"), "aws_gate_state_text"))
+    return formatter(state)
+
+
 CLOCK: ClientClock = SystemClock()
 
 
@@ -1981,7 +1992,6 @@ class WaitOutput:
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.limits_view import aws_gate_state_text
 
         previous = self.last_resource
         changed = not isinstance(previous, wire.PlacementResourceWait) or (
@@ -1998,8 +2008,10 @@ class WaitOutput:
                       if isinstance(reply.holder, placement.ResourceHolderUnit) else {"kind": "none"})
             self.on_event("resource " + json.dumps({"resource": reply.resource, "reason": reply.reason,
                 "holder": holder}, separators=(",", ":")))
-            aws = aws_gate_state_text(reply.aws_gate_refusal)
-            if (self.local_reason or aws or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+            aws = _aws_gate_state_text(reply.aws_gate_refusal)
+            aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
+            if (self.local_reason or aws or aws_changed
+                  or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
                 parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
                          f"runs on natedev: {self.local_reason}" if self.local_reason else "")
@@ -2024,7 +2036,6 @@ class WaitOutput:
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
-        from scripts.build_queue.limits_view import aws_gate_state_text
         from scripts.lib.user_zone import user_zone
         if isinstance(self.last_resource, wire.PlacementResourceWait):
             self.on_event("done")
@@ -2072,7 +2083,7 @@ class WaitOutput:
                        {"kind": "unit", "unit": holder.unit} if isinstance(holder, records.UnitHolder) else {"kind": "none"})
             self.on_event("holder " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
             self.last_holder = reply.snapshot.holder
-        aws = aws_gate_state_text(snapshot.aws_gate_refusal)
+        aws = _aws_gate_state_text(snapshot.aws_gate_refusal)
         reported_reasons = (*reasons, aws) if aws else reasons
         if not first and reported_reasons == self.last_reasons and reply.position == self.last_position:
             return

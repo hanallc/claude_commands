@@ -94,6 +94,20 @@ def setUpModule() -> None:
 
 
 class ClientTests(unittest.TestCase):
+    def test_a_resource_wait_updates_the_terminal_when_the_aws_count_changes_or_clears(self) -> None:
+        with redirect_stderr(io.StringIO()) as terminal, mock.patch.object(terminal, "isatty", return_value=True):
+            output = client.WaitOutput(local_reason="")
+            wait = wire.PlacementResourceWait("natedev", "blocked", aws_gate_refusal=records.AwsGateLimitReached(8, 8))
+            output.resource_wait(wait)
+            output.resource_wait(replace(wait, aws_gate_refusal=records.AwsGateLimitReached(9, 8)))
+            output.resource_wait(replace(wait, aws_gate_refusal=records.NoAwsGateRefusal()))
+        self.assertEqual(terminal.getvalue().split("\r\x1b[K"), [
+            "",
+            "waiting for natedev: blocked; AWS claude_commands: 8 of 8",
+            "waiting for natedev: blocked; AWS claude_commands: 9 of 8",
+            "waiting for natedev: blocked",
+        ])
+
     def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
         for left in (False, True):
             with self.subTest(left=left), redirect_stderr(io.StringIO()) as terminal, \

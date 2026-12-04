@@ -7799,6 +7799,89 @@ class PlacementRestartTests(unittest.TestCase):
                     [wire.FirstAuthorization(pending_assignment, pending_claim)])
 
 
+class AwsGateReportingTests(unittest.TestCase):
+    @staticmethod
+    def gate_request(fixture: PlacementFixture, candidates: tuple[placement.PlacementCandidate, ...],
+                     exclusions: tuple[tuple[str, str], ...] = ()) -> wire.PlacementRequest:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        request = placement_request(fixture)
+        return replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
+            constraints=replace(request.constraints, candidates=candidates),
+            identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
+                gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates), exclusions)))
+
+    def test_a_local_gate_reports_aws_reopening_without_changing_its_route(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+
+        for switch in ("registry", "provider"):
+            with self.subTest(switch=switch), PlacementFixture() as fixture:
+                scaler = register_scaler(fixture)
+                if switch == "registry":
+                    path = fixture.root / "build_targets.conf"
+                    key, reason = f"enabled.{scaler.destination.target}", "off"
+                else:
+                    path = fixture.root / "cloud_gate.conf"
+                    key, reason = "enabled", placement.CLOUD_GATE_OFF_REASON
+                _ = write_config_fixture(path, f"{key}=off\n")
+                fixture.hold_starts()
+                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),))
+                initial, = fixture.connect(request).replies()
+                assert isinstance(initial, wire.PlacementWait) and isinstance(initial.wait, wire.Wait), initial
+                self.assertEqual(initial.wait.snapshot.aws_gate_refusal, records.AwsGateOff())
+
+                _ = write_config_fixture(path, f"{key}=on\n")
+                _ = fixture.run_pass()
+                updated, = fixture.connect(request).replies()
+                assert isinstance(updated, wire.PlacementWait) and isinstance(updated.wait, wire.Wait), updated
+                output = io.StringIO()
+                with redirect_stderr(output):
+                    client.WaitOutput()(updated.wait, since=updated.since)
+                self.assertNotIn("AWS: off", output.getvalue())
+                view, = fixture.connect(wire.ViewRequest()).replies()
+                assert isinstance(view, wire.ViewReply)
+                row, = view.reading.view.waiting
+                self.assertEqual(row.aws_gate_refusal, records.NoAwsGateRefusal())
+
+                write_pressure_reading(fixture.root / "pressure")
+                fixture.allow_next_start()
+                _ = fixture.run_pass()
+                answer, = fixture.connect(request).replies()
+                assert isinstance(answer, wire.LocalPlacementGranted), answer
+                self.assertEqual(answer.assignment.destination.target, "natedev")
+                self.assertEqual(fixture.server.placement_requests[request.episode].constraints, request.constraints)
+                with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
+                    event, = (row for row in gate.queue_times_backward(stream)
+                              if row.get("kind") == "admitted" and row.get("reservation_id") == answer.grant.reservation)
+                self.assertNotIn("aws_gate_state", event)
+
+    def test_one_publication_counts_aws_slots_once_for_all_local_waiters(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, publish_candidate, register_scaler,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1)
+            candidates = (register_scaler(fixture), local_candidate(fixture))
+            cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(cloud))
+            fixture.hold_starts()
+            for _index in range(3):
+                request = self.gate_request(fixture, candidates)
+                _ = publish_candidate(fixture, request, service.CLOUD_SLOTS_FULL)
+                waiting, = fixture.connect(request).replies()
+                assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+                self.assertEqual(waiting.wait.snapshot.aws_gate_refusal, records.AwsGateLimitReached(1, 1))
+            count_slots = cast(Callable[[], int], getattr(fixture.server, "_cloud_slots_used"))
+            with mock.patch.object(fixture.server, "_cloud_slots_used", wraps=count_slots) as count:
+                _ = fixture.run_pass()
+            count.assert_called_once_with()
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            self.assertEqual([row.aws_gate_refusal for row in view.reading.view.waiting],
+                             [records.AwsGateLimitReached(1, 1)] * 3)
+
+
 class CloudAdmissionTests(unittest.TestCase):
     def test_aws_grant_requires_a_registered_enabled_scaler_with_slots_and_daily_room(self) -> None:
         from scripts.aws_target import ledger
