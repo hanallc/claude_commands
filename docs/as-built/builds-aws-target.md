@@ -8,7 +8,7 @@ Hana placement has been enabled since 2026-11-17.
 The queue tries `hana-aws` first for eligible Hana check and clippy steps.
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
-`regions` in `cloud_gate.conf` holds all 19 regions of `spot_candidate_regions`.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The saved deployment record identifies the regions available for launch.
 Boxes boot the official NixOS image and fetch their tools at boot.
 GPU trial boxes then import the prepared GPU system and reboot.
@@ -1284,7 +1284,7 @@ On a day with marked runs, its note gives the count of runs inside and outside, 
 European deployment needs account and policy changes before the regional stacks can start.
 Enable `eu-south-1` and `eu-south-2` on the AWS Account page and wait until each status is `ENABLED`.
 See [AWS Region activation](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-regions.html).
-Allow every region in `regions` and `spot_candidate_regions` in the `RegionFloor` statement of the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy` before deployment; the runbook names all 19.
+Before deployment, allow the 11 regions in the `RegionFloor` statement of `AdvancedModeRegionRestrictionSecurityControlPolicy`.
 No other statement in that policy may deny EC2 in these regions.
 Keep the existing home and US region permissions.
 The runbook gives the preparation steps.
@@ -1458,10 +1458,20 @@ Yesterday shows the AWS bill so far when its bill has not settled, split by usag
 Yesterday names the highest daily limit of that day from the git history of `aws_target.conf` (List 1042).
 Month to date is the sum of the day cards of the month; the monthly limit counts the amounts inside and outside the daily limit.
 `spend.read_spend` and `spend.month_spend` give these numbers; the buildlog report reads the same functions, so both show the same values. Read the spend on the console AWS page; the `/aws_spend` command was removed on 2026-11-16.
-The day is the UTC day. The hourly buildlog run publishes the page, so the spend is current to the last hour.
+The day is the UTC day.
+The hourly buildlog run collects AWS readings and publishes the page.
+`/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
+The reader republishes from the saved readings.
+The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf`, `hana_aws.conf` and `user_zone.conf`.
+Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
+Each successful regional Spot reading saves all requested instance types in `requested_types`.
+A failed read preserves the prior regional reading and its requested types.
+The card uses the regional snapshot's `requested_types` list to classify missing prices.
+A requested type with no offer in a current regional snapshot shows `Not sold here`.
+If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
 1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
    Show starts with Spot price, Cost per gate, and Quota on.
@@ -1783,6 +1793,13 @@ It terminates boxes before it deletes their regional stacks.
 Then it deletes copied images and their snapshots.
 `remove-images` changes the home image and keeps regional stacks and copied images.
 Copied image records permit cleanup after an interrupted deployment.
+
+`deploy.py retire-gate-regions` lists the saved regional stacks outside the configured gate regions.
+With `--approve-destroy`, it takes the account stack lock and prompts once for the administrator passphrase.
+It checks the account, saved StackIds, regional gate resources, instances, and pending Spot requests before any deletion.
+It refuses if the gate manifest still lists a region to retire.
+It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
+It prints storage counts before and after deletion and removes verified entries from both regional stack records.
 
 ## GPU size trial
 

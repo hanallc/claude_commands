@@ -36,10 +36,10 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
-from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
+from scripts.review_links import change_page, go_ledger, image_store, images, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -177,6 +177,7 @@ class TheListTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": rows}))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "STAFF_FILE": str(staff_file),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CODEX_THREAD_ID": "",
+            "REVIEW_LINKS_ROOT": str(self.root / "reviews"),
             "CLAUDE_CODE_SESSION_ID": MORTY.current_session,
             # Each date this file expects is a New York date; the live zone setting must not move it.
             "USER_ZONE": "America/New_York"}))
@@ -392,6 +393,167 @@ class TheListTests(unittest.TestCase):
                 _ = link(number, order)
         self.assertEqual(the_list.load(MORTY.id, item.id), waits)
 
+    def test_sequence_add_saves_after_and_parallel_links_from_any_member(self) -> None:
+        first = self.add("First")
+        peer = self.add("Peer", changes={"related_to": (first.number,)})
+        later = self.add("Later")
+        parallel = self.add("Parallel")
+        column = [first.number, peer.number]
+        after = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([later.number, "after", column]))
+        _ = the_list.save_sequence_add(MORTY.id, peer.id, after)
+        loaded = the_list.load(MORTY.id, later.id)
+        self.assertEqual(the_list.after_numbers(loaded), tuple(column))
+        self.assertIn(the_list.ItemMark.BLOCKED, loaded.marks)
+        _ = the_list.save_sequence_add(MORTY.id, peer.id, after)
+        self.assertEqual(the_list.load(MORTY.id, later.id), loaded)
+        request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([parallel.number, "related", [later.number]]))
+        _ = the_list.save_sequence_add(MORTY.id, first.id, request)
+        self.assertEqual(the_list.load(MORTY.id, parallel.id).related_to, (later.number,))
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        for item in (first, peer, later, parallel):
+            self.assertEqual(links.steps(item.number), (tuple(column), (later.number, parallel.number)))
+        with self.assertRaisesRegex(the_list.ListError, "The Sequence changed"):
+            _ = the_list.save_sequence_add(MORTY.id, peer.id, replace(request, request=uuid4().hex))
+
+    def test_sequence_unlink_removes_all_edges_and_keeps_the_other_members(self) -> None:
+        first = self.add("First")
+        middle = self.add("Middle", changes={
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        other = self.add("Other", changes={"related_to": (middle.number,)})
+        last = self.add("Last", changes={
+            "blocked_by": (the_list.ItemDependency(middle.number, the_list.AFTER_CONDITION),),
+            "marks": frozenset({the_list.ItemMark.BLOCKED})})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([middle.number, [link.fields() for link in links.group(last.number)]])
+        request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
+        saved = the_list.save_sequence_unlink(MORTY.id, last.id, request)
+        self.assertEqual(the_list.after_numbers(saved), ())
+        self.assertNotIn(the_list.ItemMark.BLOCKED, saved.marks)
+        self.assertEqual(the_list.load(MORTY.id, other.id).related_to, ())
+        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, middle.id)), ())
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(first.number), ((first.number, other.number, last.number),))
+        self.assertEqual(links.steps(middle.number), ((middle.number,),))
+        self.assertEqual(the_list.save_sequence_unlink(MORTY.id, last.id, request), saved)
+
+    def test_sequence_parallel_add_keeps_the_whole_selected_step(self) -> None:
+        added = self.add("Add this item", number=1)
+        prior = self.add("Finish the other item", number=2)
+        _ = the_list.update(MORTY.id, added.id, {"blocked_by": (
+            the_list.ItemDependency(prior.number, the_list.AFTER_CONDITION),)}, source="morty")
+        anchor = self.add("Check the work", number=3)
+        peer = self.add("Read the result", number=4, changes={"related_to": (anchor.number,)})
+        _ = self.add("Check the first step", number=5)
+        last = self.add("Check the last step", number=6, changes={"blocked_by": tuple(
+            the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in (4, 5))})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        self.assertEqual(links.steps(peer.number), ((3, 4, 5), (6,)))
+        request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([1, "related", [3, 4, 5]]))
+        with self.assertRaisesRegex(the_list.ListError, "cannot run in parallel with all items in step 1"):
+            _ = the_list.save_sequence_add(MORTY.id, last.id, request)
+        self.assertEqual(the_list.load(MORTY.id, added.id).related_to, ())
+
+    def test_sequence_parallel_add_refuses_an_unreadable_step(self) -> None:
+        before = self.add("Check the first step")
+        later = self.add("Check the second step", changes={"blocked_by": (
+            the_list.ItemDependency(before.number, the_list.AFTER_CONDITION),)})
+        added = self.add("Add the other item")
+        path = the_list.folder(MORTY.id) / f"{before.id}.md"
+        stored = path.read_bytes()
+        request = the_list.PageRequest(uuid4().hex, "sequence-add", json.dumps([added.number, "related", [before.number]]))
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                path.unlink(missing_ok=True)
+                if corrupt:
+                    _ = path.write_bytes(b"\xff")
+                with self.assertRaisesRegex(the_list.ListError, "This step has no readable item"):
+                    _ = the_list.save_sequence_add(MORTY.id, later.id, request)
+                self.assertEqual(the_list.load(MORTY.id, added.id), added)
+        _ = path.write_bytes(stored)
+        _ = the_list.save_sequence_add(MORTY.id, later.id, request)
+        self.assertEqual(the_list.load(MORTY.id, added.id).related_to, (before.number,))
+
+    def test_sequence_unlink_uses_a_readable_survivor(self) -> None:
+        bad = self.add("Read this record")
+        hub = self.add("Unlink this item", changes={"related_to": (bad.number,)})
+        first = self.add("Keep the first item", changes={"related_to": (hub.number,)})
+        second = self.add("Keep the second item", changes={"related_to": (hub.number,)})
+        _ = (the_list.folder(MORTY.id) / f"{bad.id}.md").write_bytes(b"\xff")
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([hub.number, [link.fields() for link in links.group(first.number)]])
+        request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
+        _ = the_list.save_sequence_unlink(MORTY.id, first.id, request)
+        self.assertEqual(the_list.load(MORTY.id, first.id).related_to, (bad.number, second.number))
+        self.assertEqual(the_list.load(MORTY.id, second.id).related_to, ())
+        self.assertEqual(the_list.load(MORTY.id, hub.id).related_to, ())
+
+    def test_sequence_unlink_restores_all_records_when_the_second_write_fails(self) -> None:
+        first = self.add("Check the first item")
+        middle = self.add("Unlink this item", changes={"related_to": (first.number,)})
+        last = self.add("Check the last item", changes={"related_to": (middle.number,)})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
+        request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
+        folder = the_list.folder(MORTY.id)
+        originals = {path: path.read_bytes() for path in folder.glob("L*.md")}
+        write = record_store.NumberedRecords.write
+        writes: list[str] = []
+
+        def fail_second(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> None:
+            writes.append(identity)
+            if len(writes) == 2:
+                self.assertNotEqual((folder / f"{writes[0]}.md").read_bytes(), originals[folder / f"{writes[0]}.md"])
+                raise OSError("The second write failed.")
+            write(store, identity, fields, body)
+
+        with (patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=fail_second),
+              self.assertRaisesRegex(OSError, "The second write failed")):
+            _ = the_list.save_sequence_unlink(MORTY.id, first.id, request)
+        self.assertEqual(writes, [first.id, middle.id])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+        _ = the_list.save_sequence_unlink(MORTY.id, first.id, request)
+        self.assertEqual(the_list.load(MORTY.id, first.id).related_to, (last.number,))
+
+    def test_sequence_write_store_requires_a_held_lock(self) -> None:
+        store = the_list._LockedListStore  # pyright: ignore[reportPrivateUsage]
+        with self.assertRaisesRegex(TypeError, "Acquire the List write lock"):
+            _ = store()
+        with store.hold(MORTY.id) as locked:
+            self.assertEqual(locked.records().owner, MORTY.id)
+        with self.assertRaisesRegex(RuntimeError, "write lock is not held"):
+            _ = locked.records()
+
+    def test_sequence_unlink_continues_rollback_after_a_restore_fails(self) -> None:
+        first = self.add("Check the first item")
+        middle = self.add("Unlink this item", changes={"related_to": (first.number,)})
+        last = self.add("Check the last item", changes={"related_to": (middle.number,)})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
+        request = the_list.PageRequest(uuid4().hex, "sequence-unlink", words)
+        folder = the_list.folder(MORTY.id)
+        original = (folder / f"{first.id}.md").read_bytes()
+        write, restore = record_store.NumberedRecords.write, Path.replace
+        restored: list[str] = []
+
+        def fail_write(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> None:
+            write(store, identity, fields, body)
+            if identity == middle.id:
+                raise OSError("The second save failed.")
+
+        def fail_restore(backup: Path, path: Path) -> Path:
+            restored.append(path.stem)
+            if path.stem == middle.id:
+                raise OSError("The second record could not be restored.")
+            return restore(backup, path)
+
+        with (patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=fail_write),
+              patch.object(Path, "replace", autospec=True, side_effect=fail_restore),
+              self.assertRaisesRegex(the_list.SequenceRestoreFailed, f"could not restore {middle.id}")):
+            _ = the_list.save_sequence_unlink(MORTY.id, first.id, request)
+        self.assertEqual(restored, [middle.id, first.id])
+        self.assertEqual((folder / f"{first.id}.md").read_bytes(), original)
+        self.assertEqual(the_list.load(MORTY.id, last.id), last)
+
     def test_link_order_makes_an_item_wait_and_start_and_refuses_a_circle(self) -> None:
         before = self.add("Before", changes={"state": the_list.ItemState.WORKING})
         item = self.add("Follows", changes={"state": the_list.ItemState.WORKING, "related_to": (before.number,)})
@@ -509,6 +671,31 @@ class TheListTests(unittest.TestCase):
                 self.assertLessEqual(len(body), the_list.LIST_POST_MAX_BYTES)
                 _ = list_page.save_action(self.root, body)
                 self.assertEqual(the_list.load(MORTY.id, item.id).description, "x")
+
+        alias_folder = record_store.state_root() / os.fsdecode(b"\xff") / "list"
+        alias_folder.parent.mkdir()
+        alias_folder.symlink_to(path.parent, target_is_directory=True)
+        item = self.add()
+        with self.subTest(description="default limit with an invalid alias"):
+            _ = self.list_config.write_text(settings.replace("max_chars.latest_status=70000", "max_chars.latest_status=200"))
+            self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the layout.",
+                                          "--source", "morty"), (0, "", ""))
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the layout.")
+        with self.subTest(description="high limit with short text"):
+            _ = self.list_config.write_text(settings)
+            with studio_cache.recorded_reads() as reads:
+                self.assertEqual(self.command("update", "--id", item.id, "--description", "Check the wide layout.",
+                                              "--source", "morty"), (0, "", ""))
+            self.assertNotIn(record_store.state_root(), reads)
+            self.assertEqual(the_list.load(MORTY.id, item.id).description, "Check the wide layout.")
+        with self.subTest(description="oversize with an invalid alias"):
+            _ = self.list_config.write_text(settings)
+            before_item = the_list.load(MORTY.id, item.id)
+            code, output, errors = self.command("update", "--id", item.id, "--description", "界" * 12_000,
+                                                "--source", "morty")
+            self.assertEqual((code, output), (1, ""))
+            self.assertRegex(errors, too_large)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before_item)
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
@@ -645,8 +832,8 @@ class TheListTests(unittest.TestCase):
 
     def previous_list_reader(self, commit: str = "9f48ce4ef2") -> PreviousListReader:
         revision = f"{commit}:scripts/production/the_list.py"
-        old_source = subprocess.check_output(
-            ["git", "show", revision], cwd=Path(__file__).resolve().parents[2], text=True)
+        old_sources = Path(__file__).with_name("fixtures") / "old_commits" / commit
+        old_source = (old_sources / "the_list.py.fixture").read_text(encoding="utf-8")
         module = ModuleType("scripts.production.previous_the_list")
         module.__file__ = str(Path(the_list.__file__).with_name("previous_the_list.py"))
         self.enterContext(patch.dict(sys.modules, {module.__name__: module}))
@@ -2913,11 +3100,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_unit_and_showrunner_update_their_own_items_without_a_message(self) -> None:
         cases = ((RUNNER, "unread", MORTY.id, False, False), (OWNER, "unread", MORTY.id, False, False),
-                 (RUNNER, "read", MORTY.id, False, False), (RUNNER, "unread", BOB.id, False, False),
+                 (RUNNER, "read", MORTY.id, False, False), (OTHER, "read", MORTY.id, False, False),
+                 (RUNNER, "unread", BOB.id, False, False),
                  (RUNNER, "unread", BOB.id, True, False), (RUNNER, "unread", BOB.id, True, True))
-        for owner, unread_state, keeper, folder_alias, missing_producer in cases:
-            with self.subTest(owner=owner.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
+        unread_changes = cast(Callable[[the_list.ListItem], Generator[the_list.ItemChange]],
+                              getattr(the_list, "_unread_changes"))
+        for caller, unread_state, keeper, folder_alias, missing_producer in cases:
+            with self.subTest(caller=caller.name, unread_state=unread_state, keeper=keeper, folder_alias=folder_alias,
                               missing_producer=missing_producer):
+                owner = RUNNER if caller == OTHER else caller
                 item = self.add(changes={"owner": owner.id, "producer": OTHER.id})
                 path = the_list.folder(keeper) / f"{item.id}.md"
                 if keeper != MORTY.id:
@@ -2938,12 +3129,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(item.producer, keeper)
                 if unread_state == "read":
                     item = the_list.mark_read(keeper, item.id, source="nate")
-                target = the_list.unread_update(item)
                 updated = START + timedelta(minutes=1)
                 # Return the alias last so the lookup must select the physical keeper.
                 order = (patch.object(the_list, "_list_folder_keepers", return_value=iter((keeper, OTHER.id)))
                          if missing_producer else nullcontext())
-                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
+                with (order, patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}),
                       patch.object(the_list, "now", return_value=updated),
                       patch.object(session_send, "send_argv") as send):
                     self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The plan is ready.",
@@ -2952,13 +3142,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 saved = the_list.load(keeper, item.id)
                 if missing_producer:
                     self.assertIn(f'producer: "{keeper}"\n', path.read_text(encoding="utf-8"))
-                self.assertEqual(the_list.unread_update(saved), target)
-                entry = the_list.ItemChange(updated, the_list.OwnerUpdateChange("Updated", {
+                event = the_list.FieldChange if caller == OTHER else the_list.OwnerUpdateChange
+                entry = the_list.ItemChange(updated, event("Updated", {
                     "latest_status": "The plan is ready.", "next_step": "Review the plan.",
                     "eta": the_list.EtaStatus.PAUSED,
-                }), owner.name)
+                }), caller.name)
+                self.assertEqual(saved.unread_since, updated)
+                self.assertEqual(next(unread_changes(saved), None), entry)
+                self.assertNotEqual(the_list.question_update_fingerprint(saved, frozenset()),
+                                    the_list.question_update_fingerprint(item, frozenset()))
                 self.assertEqual(saved, replace(item, latest_status="The plan is ready.", next_step="Review the plan.",
-                                                eta=the_list.EtaStatus.PAUSED, updated=updated, log=(*item.log, entry)))
+                                                eta=the_list.EtaStatus.PAUSED, updated=updated, unread_since=updated,
+                                                log=(*item.log, entry)))
         self.assertEqual(self.notices, [])
 
     def test_owner_update_through_a_folder_link_saves_the_linked_folder(self) -> None:
@@ -2977,6 +3172,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "The plan is ready.")
         self.assertEqual(other.read_bytes(), before)
+        legacy = staff.StaffId("legacy")
+        copy_list_item(item.id, source_keeper=legacy, destination_keeper=BOB.id)
+        configured.unlink()
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--latest-status", "The checks are ready."),
+                             (1, "", f"the_list: More than one List folder holds {item.id}.\n"))
+        self.assertEqual(other.read_bytes(), before)
+        self.assertEqual(the_list.load(BOB.id, item.id), the_list.load(legacy, item.id))
 
     def test_producer_can_set_working_but_cannot_set_closed(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -3139,6 +3342,23 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
                                              + f"The List refuses {refused}.\n"))
                     self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        working = self.add(changes={"producer": OTHER.id, "state": the_list.ItemState.WORKING,
+                                    "eta": date(2026, 11, 20)})
+        closed = the_list.close(MORTY.id, item.id, "Stop tracking.", source="nate")
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        owner_refusals = (
+            (working, "--eta", "Paused", "A Working item needs an owner and an ETA. Set --owner and --eta."),
+            (working, "--latest-status", "x" * (limit + 1),
+             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+            (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            for saved, option, value, reason in owner_refusals:
+                with self.subTest(option=option, reason=reason):
+                    self.assertEqual(self.command("update", "--id", saved.id, option, value),
+                                     (1, "", f"the_list: {reason}\n"))
+                    self.assertEqual(the_list.load(MORTY.id, saved.id), saved)
         self.assertEqual(self.notices, [])
 
     def test_producer_update_rejects_an_invalid_owner(self) -> None:
@@ -3730,6 +3950,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     (1, "", f"the_list: {item.id}: reopen the Closed item before changing it{hint}\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
+    def register_list_picture(self, title: str) -> image_store.ImageRecord:
+        from scripts.review_links.test_images import PNG
+
+        shot = self.root / "list-picture.png"
+        _ = shot.write_bytes(PNG)
+        return image_store.register_file(shot, images.images_root(self.root / "reviews"), title)
+
     def test_change_verdict_report_moves_the_saved_item_to_working(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})
         key = "runner/C11"
@@ -3741,6 +3968,72 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 filed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(filed.report, report)
                 self.assertEqual(filed.state, the_list.ItemState.WORKING)
+
+        with self.subTest(verdict="a new verdict names a different picture"):
+            pictures = tuple(self.register_list_picture(title) for title in ("First", "Second"))
+            other = self.add("Check the pictures")
+            other_key = "runner/C12"
+            verdicts = [f"Check {images.PAGE_PATH}#image={picture['id']}" for picture in pictures]
+            for words in verdicts:
+                _ = the_list.file_change_verdict_report(other.id, other_key, words, title=other.title)
+            saved = the_list.load(MORTY.id, other.id)
+            self.assertEqual([event.words for entry in saved.log
+                              if isinstance(event := entry.what, the_list.ChangeVerdict)], verdicts)
+
+        with self.subTest(retry="picture cleanup and review row move"):
+            words = "Check /console/images.html#image=abcdef123456"
+            _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+            reviews = self.root / "reviews"
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(reviews)}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            moved = "joined/C2"
+            names = change_routing.ListRowRemap(reviews / "change-review - joined.md",
+                                                {reviews / "change-review - runner.md": {"C11": "C2"}}, {})
+            for path, data in the_list.remap_change_item_keys(names, {moved: key}, None).items():
+                _ = path.write_bytes(data)
+            saved = the_list.load(MORTY.id, item.id)
+            _ = the_list.file_change_verdict_report(item.id, moved, words, title=item.title)
+            retried = the_list.load(MORTY.id, item.id)
+            verdicts = [(event.evidence_key, event.words) for entry in retried.log
+                        if isinstance(event := entry.what, the_list.ChangeVerdict)]
+            self.assertEqual(verdicts[-1], (moved, "Check (picture deleted)"))
+            self.assertEqual(retried.log, saved.log)
+
+        with self.subTest(retry="cleanup removes just one of two stale links"):
+            other = self.add("Check two stale pictures")
+            first = self.register_list_picture("First picture")
+            stale = f"{images.PAGE_PATH}#image={first['id']}"
+            second = self.register_list_picture("Second picture")
+            words = f"Check {stale} and {images.PAGE_PATH}#image={second['id']}."
+            directory = images.images_root(self.root / "reviews")
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            shutil.rmtree(directory / second["id"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            shutil.rmtree(directory / first["id"])
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            retried = the_list.load(MORTY.id, other.id)
+            self.assertEqual([entry.what.words for entry in retried.log if isinstance(entry.what, the_list.ChangeVerdict)],
+                             [f"Check {stale} and (picture deleted)."])
+
+        with self.subTest(retry="deleted picture answers are unreadable"):
+            other = self.add("Keep the cleaned verdict")
+            picture = self.register_list_picture("Picture to delete")
+            words = f"Check {images.PAGE_PATH}#image={picture['id']}."
+            directory = images.images_root(self.root / "reviews")
+            _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            image_store.write_answers(directory, image_store.new_answers(picture))
+            shutil.rmtree(directory / picture["id"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            path = the_list.folder(MORTY.id) / f"{other.id}.md"
+            before = path.read_bytes()
+            answer_file, = directory.glob(f"*{picture['id']}.json")
+            answer_file.unlink()
+            answer_file.mkdir()
+            with self.assertRaisesRegex(ValueError, "Cannot check the picture links"):
+                _ = the_list.file_change_verdict_report(other.id, key, words, title=other.title)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_the_handoff_index_names_only_rows_with_a_wanted_key(self) -> None:
         plain, held = self.add("Plain item"), self.add("Report item")
@@ -4342,6 +4635,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(updated.unread_since, datetime)
         self.assertEqual(chip(updated), list_page.ListChip.NEW)
 
+        with self.subTest(update="cleanup before the last Go"):
+            live = self.register_list_picture("Keep this picture")
+            item = self.add("Read /console/images.html#image=abcdef123456",
+                            changes={"evidence": f"See {images.PAGE_PATH}#image={live['id']}"})
+            _ = the_list.mark_read(MORTY.id, item.id, source="morty")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
+                                   why="It needs nate.", config=False, requester=MORTY.id, source="morty")
+            with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root / "reviews")}), redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
+            self.assertIs(the_list.unread_update(given), the_list.NoUnreadUpdate.ABSENT)
+
     def read_with_go_asks(self, state: the_list.ItemState, *targets: staff.StaffId,
                           marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> tuple[the_list.ListItem, tuple[the_list.Ask, ...]]:
         """Add a read item in this state with one open Go ask for each target."""
@@ -4350,6 +4655,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       why="It needs nate.", config=False, requester=MORTY.id, source="morty")
                      for target in targets)
         return the_list.load(MORTY.id, item.id), asks
+
+    def test_go_keeps_the_reply_after_a_partial_mark_read(self) -> None:
+        item, (ask,) = self.read_with_go_asks(the_list.ItemState.WORKING, OWNER.id,
+                                            marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask-first", "question", "Ready?"), status)
+        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
+        shown = the_list.load(MORTY.id, item.id)
+        change_read = list_page.unread_item_replies(shown, list_page.ItemChangesSection()).read_data()
+        request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, shown),
+                                                      list_page.form_secret(self.root), change_read=change_read)
+        body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request, "token": token,
+                          "action": "read", "words": "", "until": "", "change_read": change_read})
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask-next", "question", "Checked?"), status)
+        with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
+            self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "Checked.")[0], 0)
+        _ = list_page.save_action(self.root, body, status)
+        self.assertEqual(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)), {"Q2"})
+
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate").item
+
+        self.assertEqual(the_list.open_asks(given), ())
+        self.assertEqual(the_list.unread_answer_ids(given), {"Q2"})
 
     def test_go_keeps_a_waiting_item_waiting_while_another_ask_stays_open(self) -> None:
         item, (first, second) = self.read_with_go_asks(the_list.ItemState.WORKING, OWNER.id, OWNER.id, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
@@ -4539,6 +4867,71 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
             changed = the_list.update(MORTY.id, item.id, {"latest_status": "Morty acts."}, source="owner report")
         self.assertIs(the_list.feedback_notice_time(changed), the_list.NoTimestamp.UNSET)
+
+        stale = "/console/images.html#image=abcdef123456"
+        reviews = self.root / "reviews"
+        directory = images.images_root(reviews)
+        kept = self.register_list_picture("Keep this picture")
+        _ = the_list.update(MORTY.id, item.id, {"evidence": f"See {images.PAGE_PATH}#image={kept['id']}"}, source="nate")
+        first = self.register_list_picture("First picture")
+        second = self.register_list_picture("Second picture")
+        first_link = f"{images.PAGE_PATH}#image={first['id']}"
+        for notice_id, words, saved_words in (
+            ("picture-feedback", f"Check {stale}", "Check (picture deleted)"),
+            ("partial-cleanup-feedback", f"Check {first_link} and {images.PAGE_PATH}#image={second['id']}.",
+             f"Check {first_link} and (picture deleted)."),
+        ):
+            with self.subTest(notice=notice_id):
+                feedback = the_list.PageFeedback(notice_id, words)
+                _ = the_list.save_feedback(MORTY.id, item.id, feedback)
+
+                def send(_item: the_list.ListItem, sent_notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                    if notice_id == "partial-cleanup-feedback":
+                        shutil.rmtree(directory / second["id"])
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                    if notice_id == "partial-cleanup-feedback":
+                        shutil.rmtree(directory / first["id"])
+                    pending = the_list.load(MORTY.id, item.id)
+                    with self.subTest(check="pending notice time"):
+                        self.assertEqual(the_list.feedback_notice_time(pending), START)
+                    return replace(sent_notice, state="sent")
+
+                the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send)
+                delivered = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[feedback.request]
+                self.assertEqual((delivered.state, delivered.words), ("sent", saved_words))
+
+        with self.subTest(notice="picture answers become unreadable during feedback delivery"):
+            picture = self.register_list_picture("Delete during delivery")
+            original = f"Check {images.PAGE_PATH}#image={picture['id']}."
+            feedback = the_list.PageFeedback("unreadable-picture-feedback", original)
+            _ = the_list.save_feedback(MORTY.id, item.id, feedback)
+            sends: list[str] = []
+
+            def send_and_delete(_item: the_list.ListItem, notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                sends.append(notice.words)
+                image_store.write_answers(directory, image_store.new_answers(picture))
+                shutil.rmtree(directory / picture["id"])
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(images.main(["clean-links", "--write"]), 0)
+                answer_file, = directory.glob(f"*{picture['id']}.json")
+                answer_file.unlink()
+                answer_file.mkdir()
+                return replace(notice, state="sent")
+
+            def send_after_restart(_item: the_list.ListItem, notice: the_list.PageFeedback) -> the_list.PageFeedback:
+                sends.append(notice.words)
+                return replace(notice, state="sent")
+
+            def recover_notice(delivery: list_page.ListFeedbackDelivery) -> None:
+                if delivery.request == feedback.request:
+                    the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send_after_restart)
+
+            the_list.deliver_feedback(MORTY.id, item.id, feedback.request, send_and_delete)
+            list_page.recover_pending(reviews, send_notice=recover_notice)
+            self.assertEqual(sends, [original])
+            delivered = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[feedback.request]
+            self.assertEqual((delivered.state, delivered.words), ("sent", "Check (picture deleted)."))
 
     def test_list_reply_review_runs_before_the_write_lock(self) -> None:
         item = self.add()
@@ -5574,10 +5967,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
         answered = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
+        change_read = list_page.unread_item_replies(answered, list_page.ItemChangesSection()).read_data()
         request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, answered),
-                                                      list_page.form_secret(self.root))
+                                                      list_page.form_secret(self.root), change_read=change_read)
         body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request, "token": token,
-                          "action": "read", "words": "", "until": ""})
+                          "action": "read", "words": "", "until": "", "change_read": change_read})
 
         delivery, state = list_page.save_action(self.root, body, status, include_detail=True)
 
@@ -5775,6 +6169,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(read.log[-1].what, the_list.MarkedRead())
         self.assertEqual(the_list.feedback_requests(read), {})
 
+        with self.subTest(update="picture link removed"):
+            link = "/console/images.html#image=abcdef123456"
+            live = self.register_list_picture("Keep this picture")
+            asked = the_list.update(MORTY.id, item.id, {"next_step": link,
+                                   "evidence": f"See {images.PAGE_PATH}#image={live['id']}"}, source="morty")
+            with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(status.root)}), redirect_stdout(io.StringIO())):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            cleaned = the_list.load(MORTY.id, item.id)
+            self.assertEqual(cleaned.questions, asked.questions)
+            self.assertEqual(cleaned.next_step, "(picture deleted)")
+            read = self.page_read(cleaned, request="read-after-cleanup").item
+            self.assertEqual(read.log[-1].what, the_list.MarkedRead())
+
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_ask(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
@@ -5808,6 +6215,55 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 if page:
                     receipt = the_list.load(MORTY.id, item.id).log[-2].what
                     self.assertEqual(receipt, the_list.PageRequest("read", "read", ""))
+
+        key = "question/check-the-layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", START, RUNNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=RUNNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
+        updates = (
+            (RUNNER, "--latest-status", "The layout fits.", ()),
+            (MORTY, "--latest-status", "The labels fit.", ("--source", "morty")),
+            (MORTY, "--owner", OWNER.id, ("--source", "morty")),
+        )
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.ANSWERED):
+            # Retain the old Answered state of a record with a read reply.
+            stored = working.replace('state: "Working"\n', f'state: "{state.value}"\n', 1)
+            for caller, option, value, source_options in updates:
+                with self.subTest(state=state.value, caller=caller.name, option=option):
+                    _ = path.write_text(stored)
+                    before = the_list.load(row.keeper, identity)
+                    self.assertIs(before.state, state)
+                    self.assertIs(the_list.unread_update(before), the_list.NoUnreadUpdate.ABSENT)
+                    with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                        self.assertEqual(self.command("update", "--id", identity, option, value, *source_options),
+                                         (0, "", ""))
+                    saved = the_list.load(row.keeper, identity)
+                    self.assertEqual((saved.state, saved.latest_status, saved.owner),
+                                     (state, value if option == "--latest-status" else before.latest_status,
+                                      OWNER.id if option == "--owner" else before.owner))
+                    self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
+
+        _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
+        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        status = "The gate passed."
+        updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
+        before_update = path.read_text().rpartition("\n- ")[0]
+        stamp = updated.log[-1].time.isoformat(sep=" ")
+        for source, keeps_unread in (("nate", True), ("nate 13:20", True), ("nate via Studio", True),
+                                     ("nate via Studio 13:20", True), ("natemerge", False)):
+            with self.subTest(legacy_source=source):
+                _ = path.write_text(f'{before_update}\n- {stamp} Updated latest_status: "{status}" — {source}\n')
+                ask = the_list.add_ask(row.keeper, identity, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge.",
+                                       why="It needs nate.", config=False, requester=row.keeper, source="morty")
+                given = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate").item
+                self.assertEqual(the_list.open_asks(given), ())
+                self.assertEqual(isinstance(given.unread_since, datetime), keeps_unread)
 
     def test_page_item_actions_save_the_notice_in_the_same_write(self) -> None:
         cases: tuple[tuple[Literal["remove", "park"], the_list.Parking], ...] = (
