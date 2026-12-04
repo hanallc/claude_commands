@@ -4249,13 +4249,13 @@ class CostLedger:
                                             fetch=lambda start, end, _at, _fee: fetch(start, end))
 
     def refresh_account_charges(self, settings_path: Path, notice_at: int, *, clock: Callable[[], float],
-                                fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead]],
+                                fetch: Callable[[int, int, int, Decimal], Sequence[ChargeRead] | None],
                                 seconds_left: Callable[[], float] = lambda: inf,
                                 ) -> ChargeRead | MeasurementUnavailable:
-        """Refresh account bills when the tick can make a paid read."""
-        def send_spending_notice(event: LimitEvent) -> bool:
+        """Refresh account bills. A fetch result of None means the command did not start."""
+        def send_spending_notice(event: LimitEvent) -> bool | None:
             timeout = _notice_timeout(event.timeout_s, seconds_left)
-            return timeout > 0 and send_limit_event(replace(event, timeout_s=timeout))
+            return send_limit_event(replace(event, timeout_s=timeout)) if timeout else None
 
         delivery = self._deliver_pending(settings_path, _notice_clock(notice_at, time.monotonic), send_spending_notice)
         if delivery is not _LimitNoticeDelivery.NO_ATTEMPT:
@@ -4267,11 +4267,13 @@ class CostLedger:
                 # Reconcile saved days before checking when the next read is due.
                 last_good, complete = self._recover_saved_bills(state, settings)
                 now = int(clock())
-                if notice_lock is LockResult.BUSY or any(
+                if seconds_left() <= 0 or notice_lock is LockResult.BUSY or any(
                         event.delivery is DeliveryState.PENDING and event.retry_after <= now for event in state.events):
                     return last_good
                 due = not (complete and isinstance(last_good, ChargeRead)
                            and now < last_good.at + settings.cost_explorer_interval_seconds)
+                prior_reads = state.cost_explorer_reads
+                prior_notices = state.charge_read_limit_notices
                 now, can_read = self._count_read(state, settings, now, clock) if due else (now, False)
                 if not can_read:
                     _ = self._write_cost_read_status(state)
@@ -4286,7 +4288,16 @@ class CostLedger:
             start -= (settings.cost_explorer_watch_days - 1) * 86400
             with self._read_cost_explorer(settings, now, last_good, pending_limits,
                                          lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
-                                         seconds_left=seconds_left) as (state, readings):
+                                         seconds_left=seconds_left) as result:
+                if result is None:
+                    # The deadline passed between saving the count and starting the CLI.
+                    with self._locked() as state:
+                        state.cost_explorer_reads = prior_reads
+                        state.charge_read_limit_notices = prior_notices
+                        self._save(state)
+                        _ = self._write_cost_read_status(state)
+                    return last_good
+                state, readings = result
                 estimate_state = replace(state)
                 saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                                 for reading in readings if reading.day >= lookback_day]
@@ -4333,9 +4344,11 @@ class CostLedger:
     def _read_cost_explorer(self, settings: SpendingSettings, now: int,
                             last_good: ChargeRead | MeasurementUnavailable,
                             pending_limits: tuple[ChargeReadLimitPending, ...],
-                            fetch: Callable[[], Sequence[ChargeRead]], *, seconds_left: Callable[[], float] = lambda: inf,
-                            ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]]]:
-        """Read without the ledger lock. Hold it while saving the result."""
+                            fetch: Callable[[], Sequence[ChargeRead] | None], *,
+                            seconds_left: Callable[[], float] = lambda: inf,
+                            ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
+        """Read without the ledger lock. Hold it while saving a result from a started read."""
+        started = True
         clear_alert = False
         try:
             try:
@@ -4347,6 +4360,10 @@ class CostLedger:
                     print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
                           file=sys.stderr)
                 raise
+            if readings is None:
+                started = False
+                yield None
+                return
             with self._locked() as state:
                 if not isinstance(state.charge_read_notice, NoChargeReadNotice):
                     state.charge_read_notice = NoChargeReadNotice()
@@ -4360,7 +4377,8 @@ class CostLedger:
                     active.clear(COST_READ_FAILED_ALERT)
                 except OSError as error:
                     print(f'ledger: cannot clear the cost read alert: {error}', file=sys.stderr)
-            self._retry_read_limit_notices(settings, now, last_good, pending_limits, seconds_left)
+            if started:
+                self._retry_read_limit_notices(settings, now, last_good, pending_limits, seconds_left)
 
     def _retry_read_limit_notices(self, settings: SpendingSettings, now: int,
                                  last_good: ChargeRead | MeasurementUnavailable,
@@ -4645,14 +4663,19 @@ class CostLedger:
             print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
 
     def _deliver_pending(self, settings_path: Path, clock: Callable[[], float],
-                         notify: Callable[[LimitEvent], bool]) -> _LimitNoticeDelivery:
+                         notify: Callable[[LimitEvent], bool | None]) -> _LimitNoticeDelivery:
         attempted: set[str] = set()
         result = _LimitNoticeDelivery.NO_ATTEMPT
 
-        def attempt_send(event: LimitEvent) -> bool:
+        def attempt_send(event: LimitEvent) -> bool | None:
             nonlocal result
-            result = _LimitNoticeDelivery.ATTEMPTED
-            return notify(event)
+            try:
+                sent = notify(event)
+            except Exception:
+                sent = False
+            if sent is not None:
+                result = _LimitNoticeDelivery.ATTEMPTED
+            return sent
 
         def pending_ids() -> list[str]:
             if not self.path.exists():
@@ -4679,7 +4702,7 @@ class CostLedger:
         return result
 
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
-                        notify: Callable[[LimitEvent], bool]) -> None:
+                        notify: Callable[[LimitEvent], bool | None]) -> None:
         owner = DeliveryOwner(uuid4().hex)
 
         def save_if_owned(state: LedgerEvidence, event: LimitEvent) -> None:
@@ -4728,11 +4751,11 @@ class CostLedger:
 
             notice = replace(attempt, recipient=settings.notification_recipient,
                              timeout_s=settings.notification_timeout_s)
-            try:
-                sent = notify(notice)
-            except Exception:
-                sent = False
+            sent = notify(notice)
             with self._locked() as state:
+                if sent is None:
+                    save_if_owned(state, event)
+                    return
                 delivery = DeliveryState.DELIVERED if sent else DeliveryState.PENDING
                 if (delivery is DeliveryState.PENDING
                         and configuration.stamp == conf.file_stamp(configuration.source)

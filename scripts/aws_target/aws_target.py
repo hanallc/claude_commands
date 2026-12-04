@@ -732,6 +732,10 @@ def _account_refresh_seconds_left() -> float:
     return _ACCOUNT_REFRESH_DEADLINE.get() - monotonic()
 
 
+class _CostReadNotStarted(subprocess.TimeoutExpired):
+    """The tick has no time to start this Cost Explorer command."""
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
@@ -759,7 +763,7 @@ class AccountRefresh:
                            ) -> subprocess.CompletedProcess[str]:
         remaining = min(timeout, _account_refresh_seconds_left())
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(arguments, timeout)
+            raise _CostReadNotStarted(arguments, timeout)
         return self.execute(arguments, capture_output=capture_output, text=text, timeout=remaining, check=check, env=env)
 
     def refresh_charges(self, api: AwsCli, now: int, *,
@@ -767,9 +771,11 @@ class AccountRefresh:
                         ) -> ledger.ChargeRead | MeasurementUnavailable:
         """Use the request clock when the caller supplies one."""
 
-        def fetch(start: int, end: int, request_at: int, read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
+        def fetch(start: int, end: int, request_at: int, read_usd: Decimal) -> tuple[ledger.ChargeRead, ...] | None:
             try:
                 return fetch_account_charges(api, start, end, request_at, read_usd)
+            except _CostReadNotStarted:
+                return None
             except Exception as error:
                 code = refused_key_code(error)
                 if code:
@@ -821,7 +827,7 @@ def key_refusal_holds(directory: Path) -> bool:
 
 def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *,
                     lifecycle: Callable[[], object] | None = None, refresh: Callable[[], object] | None = None,
-                    clock: Callable[[], float] = time.time) -> int:
+                    clock: Callable[[], float] = time.time, deadline: float | None = None) -> int:
     """Recover lifecycle state before an independent account refresh attempt; make no call after a refused key."""
     started = monotonic()
     from scripts.aws_target.hana_box import HanaController
@@ -833,16 +839,18 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
 
     def account_step() -> object:
-        tick_timeout = conf.read(workload_path).whole('controller_tick_timeout_s')
-        # Keep one second for saving results and stopping timed-out commands.
-        deadline = _ACCOUNT_REFRESH_DEADLINE.set(started + tick_timeout - 1)
+        tick_deadline = deadline
+        if tick_deadline is None:
+            tick_deadline = started + conf.read(workload_path).whole('controller_tick_timeout_s')
+        # Keep one second to save results and stop timed-out commands.
+        limit = _ACCOUNT_REFRESH_DEADLINE.set(tick_deadline - 1)
         token = _ACCOUNT_REFRESH_CLOCK.set(clock)
         try:
             run = AccountRefresh(settings_path, directory).tick if refresh is None else refresh
             return run()
         finally:
             _ACCOUNT_REFRESH_CLOCK.reset(token)
-            _ACCOUNT_REFRESH_DEADLINE.reset(deadline)
+            _ACCOUNT_REFRESH_DEADLINE.reset(limit)
 
     for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
                        ('account refresh', account_step)):
@@ -881,9 +889,10 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = lifecycle_settings(conf.read(workload_path))
+        deadline = monotonic() + settings.controller_tick_timeout_s
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory), '--hana-settings', str(workload_path)],
+                '--directory', str(directory), '--hana-settings', str(workload_path), '--tick-deadline', str(deadline)],
                 timeout=settings.controller_tick_timeout_s, check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
@@ -962,6 +971,7 @@ def main() -> int:
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--hana-settings', type=Path)
+    _ = parser.add_argument('--tick-deadline', type=float, help=argparse.SUPPRESS)
     args = parser.parse_args(namespace=RefreshArguments())
     if args.command == 'open-gates':
         from scripts.aws_target.open_gates import report
@@ -970,7 +980,7 @@ def main() -> int:
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
         return serve(args.settings, args.directory, args.hana_settings)
-    return controller_tick(args.settings, args.directory, args.hana_settings)
+    return controller_tick(args.settings, args.directory, args.hana_settings, deadline=args.tick_deadline)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -980,6 +990,7 @@ class RefreshArguments(argparse.Namespace):
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
         self.hana_settings: Path = conf.path('hana_aws')
+        self.tick_deadline: float | None = None
 
 
 if __name__ == '__main__':

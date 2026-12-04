@@ -47,6 +47,7 @@ The guard attempts the first send even after the accounting period ends.
 The alert writer checks the period end under the lock before it replaces the record.
 An active monthly alert takes priority over a daily alert on row 21.
 The guard marks a failed notice as expired when its accounting period ends.
+A tick with less than one second for delivery leaves the notice pending without recording an attempt.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.
 The sender uses `--once-per-key` with the saved notice identity.
@@ -1243,6 +1244,8 @@ The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills without a paid read.
 The ledger saves the daily count before each refresh or probe read.
+An expired tick skips the paid read before it saves the count.
+If the deadline passes during reservation, the ledger restores the count and cap notice.
 If the count write crosses UTC midnight, the ledger counts the read on the new day.
 A refresh saves the returned bill before it saves the reconciliation.
 If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
@@ -1261,7 +1264,9 @@ If AWS refuses the key, the account refresh tries to save the credential hold be
 The account refresh uses the controller clock unless the caller supplies a refresh clock.
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
 The controller tries the hold write again if it sees the refusal code and finds no hold.
-The account refresh limits AWS calls and notice sends to the time left in the controller tick.
+The supervisor passes its monotonic deadline to the tick child.
+The account refresh uses that deadline for AWS calls and notice sends.
+The refresh keeps one second to save results and stop commands.
 The ledger records alert 68 before it attempts the failure notice.
 Alert 68 sends one notice per failure streak with a key from the first failure.
 The next failed read retries a pending notice with the same key.
