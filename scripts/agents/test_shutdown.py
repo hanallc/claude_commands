@@ -52,9 +52,12 @@ def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
 
 
 class StudioRoleOrderTests(StaffTestCase):
+    def _write_order_config(self, overrides: str) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "review_links.conf", overrides)
+
     def test_mac_sends_the_order_only_within_the_ssh_startup_allowance(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
                                  + "studio_order_reply_seconds=1\n")
         ready = self.root / "ready"
         _ = ready.write_text("studio-order-ready\n", encoding="utf-8")
@@ -110,6 +113,7 @@ class StudioRoleOrderTests(StaffTestCase):
                 ready_selector = MagicMock()
                 ready_selector.configure_mock(**{"__enter__.return_value": Mock(select=Mock(side_effect=select_ready))})
                 with (patch.object(shutdown, "time", clock),
+                      patch.object(operation_deadline, "time", clock),
                       patch.object(staff, "is_owner", return_value=False),
                       patch.object(shutdown, "other_machine", return_value="natedev"),
                       patch.object(selectors, "DefaultSelector", side_effect=[ready_selector, MagicMock()]),
@@ -130,8 +134,7 @@ class StudioRoleOrderTests(StaffTestCase):
                     apply.assert_not_called()
 
     def test_mac_rejects_an_order_write_that_finishes_after_the_startup_deadline(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
                                  + "studio_order_reply_seconds=1\n")
         started = 100.0
         now = started
@@ -181,8 +184,7 @@ class StudioRoleOrderTests(StaffTestCase):
 
     def _mac_order_report(self, report: Callable[[float, bytes], tuple[int, bytes]], *,
                           newline_seconds: float) -> shutdown.RoleOrderResult:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+        self._write_order_config("studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
                                  + "studio_order_reply_seconds=1\n")
         started = 100.0
         now = started
@@ -258,8 +260,7 @@ class StudioRoleOrderTests(StaffTestCase):
         self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
 
     def test_mac_recovers_an_expired_order_report_after_ssh_closes_both_output_pipes(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=3\n"
+        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=3\n"
                                  + "studio_order_reply_seconds=0.1\n")
         report = b'{"code": 1, "detail": "The studio role order expired.", "order": null, "deliveries": []}\n'
         program = ("import os, signal, sys\n"
@@ -269,11 +270,9 @@ class StudioRoleOrderTests(StaffTestCase):
                    + "os.close(1)\nos.close(2)\nsignal.pause()\n")
         launch = shutdown.StudioOrderSSH
 
-        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
-                      start_new_session: bool) -> subprocess.Popen[bytes]:
+        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
             self.assertEqual(command[0], "ssh")
-            return launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
-                          start_new_session=start_new_session)
+            return launch([sys.executable, "-c", program])
 
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(shutdown, "other_machine", return_value="natedev"),
@@ -282,8 +281,7 @@ class StudioRoleOrderTests(StaffTestCase):
         self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
 
     def test_mac_recovers_the_owner_report_while_an_ssh_helper_holds_stderr(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
+        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
                                  + "studio_order_reply_seconds=0.2\n")
         report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
         program = ("import os, signal, sys\n"
@@ -300,12 +298,10 @@ class StudioRoleOrderTests(StaffTestCase):
         processes: list[subprocess.Popen[bytes]] = []
         launch = shutdown.StudioOrderSSH
 
-        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
-                      start_new_session: bool = False) -> subprocess.Popen[bytes]:
+        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
             self.assertEqual(command[0], "ssh")
-            child = launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
-                           start_new_session=start_new_session)
-            processes.append(child)
+            child = launch([sys.executable, "-c", program])
+            processes.append(child.process)
             return child
 
         with (patch.object(staff, "is_owner", return_value=False),
@@ -324,8 +320,7 @@ class StudioRoleOrderTests(StaffTestCase):
             self.assertTrue(stream.closed)
 
     def test_mac_stops_an_ssh_helper_that_closes_its_output_pipes(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"),
-                                 "studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
+        self._write_order_config("studio_order_seconds=1\nstudio_order_ssh_start_seconds=2\n"
                                  + "studio_order_reply_seconds=0.2\n")
         report = b'{"code": 0, "detail": "Applied.", "order": null, "deliveries": []}\n'
         program = ("import os, signal, sys\n"
@@ -349,12 +344,10 @@ class StudioRoleOrderTests(StaffTestCase):
                   os.fdopen(write_fd, "wb") as helper_end, ExitStack() as faults):
                 children: list[subprocess.Popen[bytes]] = []
 
-                def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
-                              start_new_session: bool) -> subprocess.Popen[bytes]:
+                def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
                     self.assertEqual(command[0], "ssh")
-                    child = launch([sys.executable, "-c", program, str(write_fd)], stdin=stdin, stdout=stdout,
-                                   stderr=stderr, start_new_session=start_new_session, pass_fds=(write_fd,))
-                    children.append(child)
+                    child = launch([sys.executable, "-c", program, str(write_fd)], pass_fds=(write_fd,))
+                    children.append(child.process)
                     helper_end.close()
                     if fault == "pipe close":
                         assert child.stdout is not None

@@ -56,12 +56,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
-from functools import cached_property, partial
+from functools import partial
 from io import StringIO
 from math import inf
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Literal, TypedDict, NamedTuple, NotRequired, cast, override
+from typing import Literal, TypedDict, NamedTuple, NotRequired, cast, final
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
@@ -537,31 +537,31 @@ class _StudioOrderReplyBuffers(NamedTuple):
     stderr: bytearray
 
 
-class StudioOrderSSH(subprocess.Popen[bytes]):
+@final
+class StudioOrderSSH:
     """Read the owner report and keep the group leader until cleanup."""
 
     read_deadline: float = inf
 
-    @cached_property
-    def _reply_output(self) -> _StudioOrderReplyBuffers:
-        return _StudioOrderReplyBuffers(stdout=bytearray(), stderr=bytearray())
+    def __init__(self, command: list[str], *, pass_fds: tuple[int, ...] = ()) -> None:
+        self.process: subprocess.Popen[bytes] = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, pass_fds=pass_fds,
+        )
+        self.stdin, self.stdout = self.process.stdin, self.process.stdout
+        self._reply_output = _StudioOrderReplyBuffers(stdout=bytearray(), stderr=bytearray())
 
-    @override
     def kill(self) -> None:
         # Keep the leader's PID until group cleanup.
-        if self.returncode is None:
+        if self.process.returncode is None:
             with suppress(ProcessLookupError):
-                os.kill(self.pid, signal.SIGKILL)
+                os.kill(self.process.pid, signal.SIGKILL)
 
-    @override
-    def communicate(self, input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
-        if input is not None:
-            raise ValueError("Write the studio order before reading its report.")
-        assert self.stdout is not None and self.stderr is not None
+    def communicate(self, *, timeout: float) -> tuple[bytes, bytes]:
+        stderr = self.process.stderr
+        assert self.stdout is not None and stderr is not None
         output, errors = self._reply_output
-        pipes = {self.stdout.fileno(): output, self.stderr.fileno(): errors}
-        limit = inf if timeout is None else timeout
-        deadline = min(self.read_deadline, time.monotonic() + limit)
+        pipes = {self.stdout.fileno(): output, stderr.fileno(): errors}
         # Send EOF after the complete request.
         if self.stdin is not None and not self.stdin.closed:
             try:
@@ -573,10 +573,10 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
                 for fd in pipes:
                     _ = reader.register(fd, selectors.EVENT_READ)
                 while reader.get_map():
-                    remaining = deadline - time.monotonic()
-                    events = reader.select(None if timeout is None else max(0, remaining))
+                    remaining = self.read_deadline - time.monotonic()
+                    events = reader.select(max(0, remaining))
                     if not events or remaining <= 0:
-                        raise subprocess.TimeoutExpired(self.args, limit)
+                        raise subprocess.TimeoutExpired(self.process.args, timeout)
                     for key, _ in events:
                         data = os.read(key.fd, 65536)
                         if data:
@@ -584,17 +584,17 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
                         else:
                             _ = reader.unregister(key.fd)
         except subprocess.TimeoutExpired as error:
-            raise subprocess.TimeoutExpired(self.args, limit, bytes(output), bytes(errors)) from error
+            raise subprocess.TimeoutExpired(self.process.args, timeout, bytes(output), bytes(errors)) from error
         except OSError as error:
             _log_studio_order_ssh_error("collect report", error)
         return bytes(output), bytes(errors)
 
     def signal_group(self) -> None:
-        if self.returncode is not None:
+        if self.process.returncode is not None:
             return
         for _ in range(2):
             try:
-                process_group.send_process_group(self.pid, signal.SIGKILL)
+                process_group.send_process_group(self.process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 return
             except Exception as error:
@@ -604,17 +604,17 @@ class StudioOrderSSH(subprocess.Popen[bytes]):
 
     def close(self, *, deadline: float, stop_requested: bool) -> None:
         """Stop SSH and close every pipe without changing the report."""
-        if self.returncode is None:
+        if self.process.returncode is None:
             if not stop_requested:
                 _stop_studio_order_ssh(self)
             for _ in range(2):
                 try:
-                    _ = self.wait(timeout=max(0, deadline - time.monotonic()))
+                    _ = self.process.wait(timeout=max(0, deadline - time.monotonic()))
                 except Exception as error:
                     _log_studio_order_ssh_error("reap leader", error)
                 else:
                     break
-        for name, stream in (("stdin", self.stdin), ("stdout", self.stdout), ("stderr", self.stderr)):
+        for name, stream in (("stdin", self.stdin), ("stdout", self.stdout), ("stderr", self.process.stderr)):
             if stream is not None:
                 try:
                     if not stream.closed:
@@ -643,8 +643,7 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
     work_deadline = started + seconds
     deadline = work_deadline + reply_seconds
     try:
-        child = StudioOrderSSH(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True)
+        child = StudioOrderSSH(command)
     except OSError as error:
         raise StudioOrderNotSent("The studio role order was not sent. Cannot start SSH.") from error
     stop_requested = False

@@ -6682,10 +6682,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         if isinstance(message_key, str):
             arguments.extend(("--key", message_key))
         options = parse(arguments)
-        result = _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
-        if isinstance(receipt, OrdinaryWorkerMessage) and result.outcome == "sent":
-            return result._replace(detail=f"sent to {holder.name}")
-        return result
+        return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
 
     if not reason:
         try:
@@ -7442,6 +7439,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                                          excluded_session=options.excluded_session,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt)
             assert isinstance(result, Result)
+            if (announcement and key == f"studio-role-order:{options.to}" and result.outcome == "sent"
+                    and not isinstance(result, PaneTextDelivered) and (holder := membership.parent_of(route.row)) is not None):
+                result = result._replace(detail=f"sent to {holder.name}")
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float) -> Result:

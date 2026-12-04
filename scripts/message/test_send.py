@@ -10426,7 +10426,12 @@ class PaneWorkerMessageTests(unittest.TestCase):
         stopped = worker_panes.StoppedWorker(worker, "w1:p1", "terminal-w1:p1")
         with (mock.patch.object(worker_panes, "observe", return_value=[stopped]),
               mock.patch.object(send, "_send", return_value=send.Result("sent", "fixture")) as forward):
-            result = send.deliver_worker_text(worker, staff.snapshot(), "Pause.", sender="nate", timeout=1)
+            ordinary = send.deliver_worker_text(worker, staff.snapshot(), "Pause.", sender="nate", timeout=1)
+        self.assertEqual(ordinary, send.Result("sent", "fixture"))
+        address = f"staff:{worker.id}"
+        with mock.patch.object(send, "deliver_worker_text", return_value=ordinary):
+            result = self.deliver(address, shutdown.studio_role_message("pause", "workers"),
+                                  "--announcement", "--key", f"{shutdown.STUDIO_ORDER_QUEUE_KEY}:{address}")
         self.assertEqual(result, send.Result("sent", f"sent to {director.name}"))
         options = cast(send.Options, forward.call_args.args[0])
         self.assertEqual(options.selection, send.WorkerHolderRecipient(f"session:{director.current_session}", director.id))
@@ -10477,7 +10482,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 result = send.send(send.parse([*args, "--text", stdin]))
             return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
 
-        _ = write_config_fixture(conf.path("machines"))
+        _ = write_config_fixture(self.fixture.root / "conf/machines.conf")
         for is_peer in (False, True):
             with (self.subTest(is_peer=is_peer),
                   mock.patch.object(roster, "machine_name", return_value="natedev"),

@@ -17843,11 +17843,9 @@ addEventListener('DOMContentLoaded', async () => {
         finished = threading.Event()
         run_order = shutdown.run_role_order
 
-        def start_ssh(command: list[str], *, stdin: int, stdout: int, stderr: int,
-                      start_new_session: bool) -> subprocess.Popen[bytes]:
+        def start_ssh(command: list[str]) -> shutdown.StudioOrderSSH:
             self.assertEqual(command[0], "ssh")
-            return launch([sys.executable, "-c", program], stdin=stdin, stdout=stdout, stderr=stderr,
-                          start_new_session=start_new_session)
+            return launch([sys.executable, "-c", program])
 
         def apply_order(action: str, role: str, *, expected: str, key: str) -> shutdown.RoleOrderResult:
             try:
