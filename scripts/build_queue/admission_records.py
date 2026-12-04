@@ -755,6 +755,7 @@ class Waiter(TypedDict):
     build_history_current: NotRequired[bool]
     fresh_test: NotRequired[bool]
     memory_kill_retry: NotRequired[bool]
+    start: NotRequired[Literal["StartAtOnce"]]
     repo_identity: NotRequired[str]
     repository_name: NotRequired[str]
     legacy_name: NotRequired[str]

@@ -32,7 +32,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
@@ -40,7 +40,7 @@ from scripts.build_targets import build_targets
 from scripts.lib import conf
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment
+from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -59,6 +59,15 @@ NEXTEST_PLAN = '    Starting 1 test across 1 binary\n'
 def fake_tool_path(name: str, *, path: str | None = None) -> str:
     _ = path
     return name
+
+
+def install_gpu_route_fixture(root: Path, deployment: dict[str, object]) -> None:
+    """Give the CLI private settings and saved AWS grants."""
+    _ = write_config_fixture(conf.path('build_targets'),
+        'targets=natedev\npinned_targets=hana-gpu\nkind.hana-gpu=ssh\n'
+        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf')
+    (root / 'aws').mkdir(parents=True)
+    trial.write_json(root / 'aws/gate-deployment.json', deployment)
 
 
 class LogReadProbe:
@@ -91,7 +100,9 @@ class GpuTrialTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install_aws_fixture_settings(self.root / 'config')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / 'config'),
-                'HOME': str(self.root), 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})))
+                'HOME': str(self.root), 'XDG_STATE_HOME': str(self.root / 'state'),
+                'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets'),
+                'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})))
 
     def test_limits_follow_live_configuration(self) -> None:
         before = trial.settings()
@@ -378,6 +389,7 @@ elif name == 'cargo':
         self.assertEqual((manifest['toolchain'], manifest['nextest']), (toolchain, 'cargo-nextest 0.9.143'))
 
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
         override_fixture_settings(conf.path('cloud_gate'),
             'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
         holder = build_hold.Holder('fixture holder', datetime.now(UTC), 'fixture', build_hold.UnknownReleaseEta(), 'fixture')
@@ -418,6 +430,17 @@ elif name == 'cargo':
         self.assertEqual(trial.mapping(cast(object, json.loads(stdout.getvalue())))['attempt'], attempt)
         self.assertIn('held by fixture holder', stderr.getvalue())
         self.assertIn('Gate hold: released', stderr.getvalue())
+
+    def test_nextest_cli_refuses_aws_off_before_preparation(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
+        _ = write_config_fixture(conf.path('cloud_gate'), 'enabled=off')
+        errors = StringIO()
+        with (mock.patch.object(trial, 'prepare_locked') as prepare, redirect_stderr(errors)):
+            code = trial.main(['nextest', '--repo', str(self.root), '--commit', 'HEAD',
+                               '--instance-types', 'g6.2xlarge', '--', '--test', 'shader_variants'])
+        self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
+        self.assertIn(placement.CLOUD_GATE_OFF_REASON, errors.getvalue())
+        prepare.assert_not_called()
 
     def test_environment_removes_software_overrides(self) -> None:
         with mock.patch.dict(os.environ, {'VK_DRIVER_FILES': 'lavapipe.json', 'LIBGL_ALWAYS_SOFTWARE': '1',
@@ -479,6 +502,7 @@ elif name == 'cargo':
         self.assertEqual(trial.comparison(incomplete, same), 'incomplete')
 
     def test_nextest_service_supplies_the_user_runtime_directory(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
         request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
         trial_id = 'a' * 32
         manifest = trial.ValidatedTrialManifest(
@@ -513,6 +537,7 @@ elif name == 'cargo':
         stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)], env=mock.ANY)
 
     def test_nextest_worker_exit_without_manifest_keeps_the_exit_reason(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
         request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
         with (mock.patch.object(trial, 'prepare_locked'),
               mock.patch.object(trial, 'start_service', return_value=7),
@@ -740,7 +765,7 @@ elif name == 'cargo':
         place.assert_called_once_with('build', source,
             sizing=admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0),
             row=RepositoryProgramRow('hana'), before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-            trace_sampling=admission_wire.ProcessTreeTraceSampling())
+            trace_sampling=admission_wire.ProcessTreeTraceSampling(), start=admission_wire.StartAtOnce())
 
     def test_preparation_place_refuses_a_source_without_a_repository_name(self) -> None:
         with (mock.patch.object(repository, 'repo_name', return_value=None),
@@ -1450,6 +1475,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             {'region': candidate, 'template': 'lt-fixture', 'version': '1', 'image': 'ami-nixos',
              'security_group': 'sg-fixture', 'subnets': [{'id': 'subnet-fixture', 'zone': candidate + 'a'}]}
             for candidate in candidates], 'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge', 'g6.4xlarge']}
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state),
+            'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets')})))
+        install_gpu_route_fixture(self.root / 'targets', self.deployment)
 
     def execute(self) -> None:
         with redirect_stdout(StringIO()):

@@ -8474,6 +8474,28 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertIn(head.episode, fixture.server.reservations)
             self.assertNotIn(younger.episode, fixture.server.reservations)
 
+    def test_start_at_once_is_running_while_the_head_waits_for_room(self) -> None:
+        with AdmissionFixture() as fixture:
+            active = fixture.request(need=6 * GIB, owner=fixture.proc.spawn(used=0))
+            _ = only_admitted(fixture.server.handle_request(active))
+            fixture.clock.advance(5)
+            fixture.free(15 * GIB)
+            head = fixture.request(need=7 * GIB)
+            waiting, = fixture.server.handle_request(head)
+            assert isinstance(waiting, wire.Wait)
+            assert isinstance(waiting.reason, records.HeadAdmissionStatus)
+            self.assertIsInstance(waiting.reason.cause, records.NeedsMemory)
+            prep = replace(fixture.request(need=9 * GIB, step="build"), start=wire.StartAtOnce())
+            grant = only_admitted(fixture.server.handle_request(prep))
+            self.assertEqual(grant.need, 9 * GIB)
+
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            self.assertEqual([row.pid for row in reply.reading.view.waiting], [head.owner.pid])
+            running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
+            self.assertEqual(running.step, "build")
+
     def test_idle_services_do_not_block_the_alone_start(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.compiler(GIB // 10)
@@ -13835,6 +13857,16 @@ assert not hasattr(place, 'repository')
                 with self.subTest(identity=identity):
                     message = replace(request, run=identity)
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
+            for start in (wire.StartAtOnce(), wire.QueueOrder()):
+                with self.subTest(start=start):
+                    message = replace(request, start=start)
+                    encoded = wire.encode_request(message)
+                    data = cast(dict[str, dict[str, object]], json.loads(encoded))["data"]
+                    if isinstance(start, wire.QueueOrder):
+                        self.assertNotIn("start", data)
+                    else:
+                        self.assertEqual(data["start"], {"kind": "StartAtOnce"})
+                    self.assertEqual(wire.parse_request(encoded), message)
             _ = fixture.server.handle_request(request)
             state = service.read_state(fixture.state_dir)
             self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])

@@ -675,13 +675,13 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Gen
     first = step_estimator.memory_config().program_first_peaks.get('test-affected')
     if first is None:
         raise GateRefused(f"{conf.path('build_admission')}: program_first_peak_gib.test-affected is missing or invalid")
-    # A Hana row reads the test-affected first need: the Cargo first need of 12 GiB makes the first
-    # trial wait for no cause. No full preparation is measured yet; its learned need replaces this one.
+    # Use the test-affected first need until a measured preparation sets the need.
     sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
     try:
         with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling(),
+                         start=admission_wire.StartAtOnce()) as place:
             yield place
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
@@ -2200,6 +2200,17 @@ STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 launch: AssignedHanaGpuLaunch | StandaloneHanaGpuLaunch = STANDALONE_HANA_GPU_LAUNCH
                 ) -> HanaGpuNextestResult:
+    if isinstance(launch, StandaloneHanaGpuLaunch):
+        from scripts.aws_target import hana_placement
+        from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+
+        target = target_config.configured_ssh_target('hana-gpu')
+        transport = hana_placement.read_execution_transport(target)
+        if not isinstance(transport, HanaGpuNextestTransport):
+            raise ValueError('The configured target does not use the Hana GPU transport')
+        setup = hana_placement.gpu_setup(transport)
+        if isinstance(setup, hana_placement.HanaStepRefused):
+            raise ValueError(setup.reason)
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):

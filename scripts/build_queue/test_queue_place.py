@@ -764,19 +764,23 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                   "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}
         sizing = records.HistoryPeakSizing(4 * GIB, records.FirstProgramPeak(4 * GIB), 0.0)
         with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, verify):
-            cases: tuple[tuple[queue.ClaudeProgramRow | queue.RepositoryProgramRow, str, bool], ...] = (
-                (queue.CLAUDE_PROGRAM_ROW, str(Path.home() / ".claude"), True),
-                (queue.RepositoryProgramRow("hana"), "hana", False))
+            cases: tuple[tuple[queue.ClaudeProgramRow | queue.RepositoryProgramRow, str, bool, wire.StepStart], ...] = (
+                (queue.CLAUDE_PROGRAM_ROW, str(Path.home() / ".claude"), True, wire.QueueOrder()),
+                (queue.RepositoryProgramRow("hana"), "hana", False, wire.StartAtOnce()))
             source = fixture.root / "trial/source"
             source.mkdir(parents=True)
-            for row, repository, verified in cases:
+            for row, repository, verified, start in cases:
                 with self.subTest(repository=repository):
-                    with queue.queue_place("build", source, sizing=sizing, row=row):
+                    with queue.queue_place("build", source, sizing=sizing, row=row, start=start):
                         record, = fixture.admission.server.reservations.values()
                         self.assertEqual((record.repo, record.step, record.worktree, record.need),
                                          (repository, "build", str(source.resolve()), 4 * GIB))
                         self.assertEqual(record.queue_waiter.get("repository_name"), repository)
                         self.assertEqual("verify" in record.queue_waiter, verified)
+                        if isinstance(start, wire.StartAtOnce):
+                            self.assertEqual(record.queue_waiter.get("start"), "StartAtOnce")
+                        else:
+                            self.assertNotIn("start", record.queue_waiter)
 
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:

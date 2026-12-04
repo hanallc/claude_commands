@@ -3060,7 +3060,14 @@ Gate runs start with a ranked peak from their host's recorded peaks from the las
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
 
-The GPU trial preparation waits in the natedev line as a `build` row of its repository, such as `hana`.
+The GPU trial preparation sends `StartAtOnce` as a `build` row of its repository, such as `hana`.
+The first pass can start preparation without waiting for queue order, memory room, or start spacing.
+The repository run limit and GPU test slots do not delay preparation.
+It still waits during a `/build:hold` drain or a disk hold.
+A waiting preparation holds back no row.
+When it starts, its need reduces the room for rows behind it.
+The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+The hand command uses the same `gpu_setup` check before preparation.
 Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
 Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.

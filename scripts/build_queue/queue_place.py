@@ -56,6 +56,7 @@ class RepositoryProgramRow:
 
 CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
+_QUEUE_ORDER = wire.QueueOrder()
 
 
 class ProgramPurpose(Enum):
@@ -631,6 +632,7 @@ class PlaceSetup:
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                start: wire.StepStart = _QUEUE_ORDER,
                 row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
@@ -672,17 +674,17 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
             shown = row.repository if isinstance(row, RepositoryProgramRow) else str(Path.home() / ".claude")
             profile = (estimate if isinstance(estimate, admission_records.InferFromArgv) else
                        admission_records.ProgramProfile(name, shown, str(repo.resolve()), estimate))
-            start = admission_records.process_start_time(pid)
-            if start is None:
+            process_start = admission_records.process_start_time(pid)
+            if process_start is None:
                 raise QueuePlaceRefused("owner no longer exists")
-            owner, episode, since = wire.Owner(pid, start), uuid.uuid4().hex, time.time()
+            owner, episode, since = wire.Owner(pid, process_start), uuid.uuid4().hex, time.time()
 
             def refresh() -> wire.AdmitRequest:
                 request = admission_client.step_request(
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
                 if isinstance(row, RepositoryProgramRow):
                     request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
-                return replace(request, trace_sampling=trace_sampling)
+                return replace(request, trace_sampling=trace_sampling, start=start)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
 
@@ -692,10 +694,12 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                start: wire.StepStart = _QUEUE_ORDER,
                 row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, start=start,
+                      row=row) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:

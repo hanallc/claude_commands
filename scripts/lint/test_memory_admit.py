@@ -6574,6 +6574,30 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
+        path, preparation = inputs.ordered[1]
+        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "start": "StartAtOnce"}
+        inputs = replace(inputs, ordered=[inputs.ordered[0], (path, urgent), inputs.ordered[2]])
+        started = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        head, prep, following = started.rows
+        self.assertEqual(head, result.rows[0])
+        self.assertIsInstance(prep.admission, gate.ProposedAdmission)
+        self.assertEqual(following.decision.state, result.rows[2].decision.state)
+        self.assertEqual(following.decision.order_hold, result.rows[2].decision.order_hold)
+        self.assertEqual(following.decision.room.room, result.rows[2].decision.room.room - urgent["need"])
+
+    def test_disk_holds_start_at_once_without_making_it_an_order_hold(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", start="StartAtOnce", build_history_current=False)
+        _ = self.waiting(400, 2 * GIB, 5)
+        disk = admission_records.BuildSpaceLow(10, 20)
+        inputs = replace(self.snapshot_inputs(), build_space=disk)
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        prep, following = result.rows
+        assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
+        self.assertEqual(prep.reason.cause, disk)
+        self.assertEqual(following.reason, disk)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold"])
+        self.assertIsInstance(following.decision.order_hold, admission_records.NoOrderHold)
+
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
         # The head starts on another machine. It keeps its place and its need on natedev (List 705).
         _ = self.waiting(300, 20 * GIB, 20)

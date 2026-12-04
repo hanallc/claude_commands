@@ -2289,9 +2289,22 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
-        fresh = not estimate_expired(row, now, policy)
         local_route = can_use_natedev(row)
         local = local_route and isinstance(state, QueuedWaiter)
+        wait = inputs.local_waits.get(owner)
+        if row.get("start") == "StartAtOnce":
+            can_start = local and not remote_start_pending and disk_allows_start and wait is None
+            fits = readable and extra <= remaining
+            decision = AdmissionDecision("admit" if can_start else "hold",
+                extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
+                room=RoomCheck(extra, remaining, fits, basis=Fits() if fits else DoesNotFit()))
+            decisions.append(WaiterAdmission(row, decision, state))
+            if can_start:
+                memory_head_seen = True
+                remaining -= need
+                new_started |= not reused
+            continue
+        fresh = not estimate_expired(row, now, policy)
         repository = row.get("repository_name", "")
         verify_owner = inputs.verify_slot_requests.get(owner)
         limit: records.RepositoryRunLimit | records.NoRepositoryRunLimit = records.NoRepositoryRunLimit()
@@ -2327,7 +2340,6 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         room_passes = not isinstance(basis, DoesNotFit)
         spacing = (inputs.spacing.at if isinstance(inputs.spacing, NextStartAt) and not due else
                    next_start.at if new_started and now < next_start.at else 0.0)
-        wait = inputs.local_waits.get(owner)
         ready = (local and disk_allows_start and wait is None and not remote_start_pending and fresh
                  and (within or readable and clear and room_passes) and (reused or not spacing))
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
@@ -2479,11 +2491,21 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
             reason: WaitReason = entry.state
         else:
-            expired = estimate_expired(row, now, policy)
-            if (not remote_start_pending and can_use_natedev(row)
+            starts_at_once = row.get("start") == "StartAtOnce"
+            expired = not starts_at_once and estimate_expired(row, now, policy)
+            if starts_at_once:
+                if remote_start_pending:
+                    cause: HeadCause = BehindHead("remote startup", row["since"], "")
+                elif can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
+                    cause = inputs.build_space
+                elif isinstance(local_wait, placement.EvidenceNeeded):
+                    cause = ReadingUnavailable(local_wait.reason)
+                else:
+                    cause = ReadyForAdmission()
+            elif (not remote_start_pending and can_use_natedev(row)
                     and isinstance(inputs.build_space, records.BuildSpaceHold)):
                 if expired:
-                    cause: HeadCause = EstimateExpired(row.get("estimated_at", now))
+                    cause = EstimateExpired(row.get("estimated_at", now))
                 elif isinstance(decision.order_hold, HeldBehindHead):
                     cause = queue_order_reason(decision, RecordedQueueIdentities())
                 else:

@@ -4116,6 +4116,8 @@ class AdmissionServer:
             row["repo_identity"] = profile.repository.key
             row["legacy_name"] = profile.repository.legacy_name
         if isinstance(request, wire.AdmitRequest):
+            if isinstance(request.start, wire.StartAtOnce):
+                row["start"] = "StartAtOnce"
             row["package"] = step_estimator.test_package(list(request.argv))
             row["filters"] = list(step_estimator.test_filters(list(request.argv)))
             if isinstance(request.test_width, records.RequestedTestWidth):

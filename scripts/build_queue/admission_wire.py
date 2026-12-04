@@ -230,6 +230,19 @@ TraceSampling = ScopeTraceSampling | ProcessTreeTraceSampling
 
 
 @dataclass(frozen=True)
+class QueueOrder:
+    """Start this step under the normal queue rules."""
+
+
+@dataclass(frozen=True)
+class StartAtOnce:
+    """Start this local step without waiting for queue order or memory."""
+
+
+StepStart = QueueOrder | StartAtOnce
+
+
+@dataclass(frozen=True)
 class AdmitRequest(CallerCode):
     """The request holds the command, caller, run, and memory profile for admission."""
     episode: str
@@ -250,6 +263,7 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    start: StepStart = field(default=QueueOrder(), kw_only=True)
     # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
     memory_kill_retry: bool = field(default=False, kw_only=True)
 
@@ -890,6 +904,8 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
+    if record.get("kind") == "AdmitRequest" and record.get("start") == {"kind": "QueueOrder"}:
+        del record["start"]
     # An older reader has no retry mark; a first attempt leaves it out (List 888).
     if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
         del record["memory_kill_retry"]
