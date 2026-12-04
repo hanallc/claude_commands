@@ -93,6 +93,7 @@ scripts/herdr/worker_panes.py
 scripts/history/history.py
 scripts/history/rounds.py
 scripts/hooks/session-start-temp-root.py
+scripts/hooks/showrunner_guard_deadline.py
 scripts/hooks/showrunner_guard_writes.py
 scripts/lib/agent_program.py
 scripts/lib/agent_scope.py
