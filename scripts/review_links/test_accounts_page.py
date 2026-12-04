@@ -996,7 +996,7 @@ window.fetch=(path,options)=>{
         member = "c278a59b-8f28-4b73-9e28-32dbfca17648"
         failed = replace(move.members[1], member=moves.MoveMember(member, "praxis"))
         move = replace(move, members=(move.members[0], failed, *move.members[2:]))
-        arguments = moves.batch_move_arguments(member, "claude1", user_command=True)
+        arguments = ["batch", "--target", "claude1", "--user-command", "--why", "retry account move", "--", member]
         peer = accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
         for machine in ("", "Nates-MacBook-Pro-2023"):
             with self.subTest(machine=machine):
@@ -1152,8 +1152,9 @@ window.fetch=(path,options)=>{
                 server.shutdown()
                 worker.join(TEST_HANG_GUARD_SECS)
             ssh.assert_called_once_with(("group-move-retry-start", mac_move.batch_id, mac_identity), machine="mac")
-            detach.assert_called_once_with(["batch", "--target", "claude1", "--user-command", "--", identity],
-                                           "move", initiator=moves.MoveInitiator.CONSOLE)
+            detach.assert_called_once_with(
+                ["batch", "--target", "claude1", "--user-command", "--why", "retry account move", "--", identity],
+                "move", initiator=moves.MoveInitiator.CONSOLE)
 
     def login_card_reading(self) -> accounts.StatusReading:
         urgent = login_sittings.LoginEnd("mac", "claude2", AT + timedelta(days=1, hours=2))

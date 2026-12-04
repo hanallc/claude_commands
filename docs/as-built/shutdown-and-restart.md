@@ -120,6 +120,7 @@ Claude checks pending messages with `send.py pending`.
 Codex checks pending messages with `send.py pending "codex:$CODEX_THREAD_ID"`.
 Messages held for the pause stay held.
 Resume creates no pending continuation. You can start the director from its own pane.
+An account move also keeps a director's pause and sends the pause notice.
 Resume the live director to clear the pause and send the continuation.
 For a pause with `--keep-workers`, the continuation requires a live staff recipient.
 If the socket is unavailable, the send fails.
@@ -280,10 +281,20 @@ A move checks for a pending Code Mode takeover for each director, regardless of 
 If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
 The source stays stopped.
 A paused director's source pane can use a live replacement.
-If no live replacement is available, the continuation must start from another pane.
+For a pending takeover without a live replacement, start the move from another pane.
+New takeover openings for paused directors end with the pause notice.
 The restart reports worker restore failures separately after it confirms a takeover.
 If the replacement runs on a different account from the target, the move records the failure and the current account.
 Stopping the group move retains the replacement's account and creates no recovery request for it.
+
+A move without a pending takeover starts the paused director on the target account and leaves its workers in place.
+The first prompt gives the move reason, the source and target accounts, and the pause notice.
+The prompt omits the account sentence when the labels match.
+A retry uses the source account from the saved move request and gives the reason `retry account move`.
+Start the move from a different pane. The same-pane rule for a pending takeover still applies.
+If Herdr refuses the Codex pause notice, the move stays pending.
+If the paused director is live on the target account, each retry sends the notice to that session.
+The retry uses the live process even if the director already received the notice.
 
 For a Claude move, the start window ends when the registry proves the process is live. The `opening_prompt_seconds` window covers the native identity check and resume prompt submission. If Herdr confirms that it sent no prompt, the move sends the message through `send.py` to the session ID. Normal delivery uses the session's messaging socket when it can. If `send.py` confirms that the socket did not receive the message, it can save it for `send.py pending`. The move also saves the message in that queue when a known routing failure prevents delivery. A queued message, a failed send, or an unconfirmed prompt logs an anomaly.
 
