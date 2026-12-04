@@ -861,8 +861,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
         missing = self.add("Remove this fixture record", number=406)
-        closed = self.add("Close this check", number=512)
-        _ = self.add("Check the notice", number=713)
+        closed = self.add("Close this check", number=512, item_type=the_list.ItemType.ENHANCEMENT)
+        _ = self.add("Check the notice", number=713, item_type=the_list.NoItemType.ABSENT)
         shown = self.add("Close works after a feedback button", number=716)
         shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
@@ -878,6 +878,19 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
             ('#406 not found', '', '—'), ('#512 Close this check', 'Closed', '—'),
             ('#713 Check the notice', 'Working', FIXTURE_DATE),
         ])
+        typed, untyped = parsed.findall("ul/li/span[@class='link-item']/span")
+        icon = typed.find("span[@class='list-type']")
+        assert icon is not None
+        self.assertEqual(icon.attrib['aria-description'], 'Enhancement')
+        self.assertEqual(icon.attrib['tabindex'], '0')
+        self.assertEqual(icon.attrib['style'], 'color:#efbd63')
+        self.assertNotIn('title', icon.attrib)
+        symbol = icon.find('{*}svg/{*}use')
+        assert symbol is not None
+        self.assertEqual(symbol.attrib['href'], '#item-type-sparkles')
+        self.assertEqual(icon.tail, 'Close this check')
+        self.assertEqual(list(untyped), [])
+        self.assertEqual(untyped.text, 'Check the notice')
 
     def test_open_item_follows_the_approved_studio_design(self) -> None:
         """List 1084, 1088, 1089 and 1090: one column, the Tags column, the link row and the folded log."""
@@ -1156,7 +1169,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_items_open_and_refresh_with_the_page(self) -> None:
         closed = self.add("Close a linked item after the page shows the full title across several lines "
-                          + "and keeps its state in the same column as every other linked item", number=210)
+                          + "and keeps its state in the same column as every other linked item", number=210,
+                          item_type=the_list.NoItemType.ABSENT)
         open_item = self.add("Keep a linked item open", number=413)
         waiting = self.add("Ask for a decision", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=464)
         umbrella = self.add("The workflow is consistent and simple", number=494)
@@ -1165,6 +1179,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         _ = the_list.make_top_priority(MORTY.id, umbrella.id)
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
+        _ = the_list.update(MORTY.id, closed.id, {'item_type': the_list.ItemType.BUG}, source='morty')
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         fresh = self.render_card_fixture(root, include_counts=False).decode()
         steps = r'''
@@ -1185,11 +1200,19 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
   titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
   'The unfocused link is a bold number in the accent color with no underline.');
+ const typeIcon=number=>links().querySelector('[data-unlink-item="'+number+'"]').closest('li').querySelector('.list-type');
+ check(!typeIcon(210),'The first linked item starts without an icon.');
+ const focusedIcon=typeIcon(413);
+ focusedIcon.focus({preventScroll:true});
+ check(document.activeElement===focusedIcon,'The second linked item starts with focus on its icon.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  check(states()==='Closed,Working,Working,Needs me' && pageReads===1,'One page refresh updates the state badges.');
  check(heading()==='Linked items · 1 of 3 closed','The heading counts the Closed item after refresh.');
+ check(typeIcon(210)?.dataset.itemType==='bug','The earlier item gains an icon.');
+ check(!focusedIcon.isConnected && document.activeElement===typeIcon(413),
+  'Focus stays on the same linked item after the refresh replaces its icon.');
  const sectionRight=links().getBoundingClientRect().right;
  const badges=[...links().querySelectorAll('.list-state')].map(badge=>badge.getBoundingClientRect());
  const stateBadges=[...links().querySelectorAll('.list-state:not([data-item-mark])')];
@@ -3814,6 +3837,153 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(console.news(status.root, pages, 'review'), ())
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_row_has_three_verdict_icons_with_tooltips(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>change(1),'the change row');
+ const buttons=[...change(1).querySelectorAll('.change-verdicts button')];
+ const labels=['Works','Does not work','Showrunner checks'];
+ check(buttons.length===labels.length,'The Verdict column has three buttons.');
+ check(!change(1).querySelector('[data-change-open="feedback"],[data-change-open="question"]'),
+       'The change row has no feedback or question button.');
+ const colors=new Set(buttons.map(button=>getComputedStyle(button).color));
+ check(colors.size===1,'All unselected icons have the same color.');
+ for(const [index,button] of buttons.entries()){
+  const label=labels[index],tip=button.nextElementSibling;
+  check(button.getAttribute('aria-label')===label && button.getAttribute('aria-pressed')==='false' &&
+        button.querySelector('svg[aria-hidden="true"]'),'The button has an icon, label and unselected state.');
+  check(tip && tip.textContent===label && getComputedStyle(tip).display==='none','The tooltip starts hidden.');
+  button.focus();
+  check(tip && getComputedStyle(tip).display!=='none','Focus shows the tooltip.');
+ }
+ const itemForm=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ check(itemForm.querySelector('[value="tell"]') && itemForm.querySelector('[value="question"]'),
+       'Tell and Ask question stay on the item.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ itemWords().value='The window closes too soon.';
+ itemWords().dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(1,'not works').click();
+ await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the verdict');
+ check(itemWords().value==='','The confirmed verdict clears the item box.');
+ await openChange(2);
+ const changeWords=button(2,'not works').form.elements.feedback;
+ changeWords.value='This draft belongs to the review card.';
+ changeWords.dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(2,'not works').click();
+ await ready(()=>thumb(2,'not works').getAttribute('aria-pressed')==='true','the verdict with no item words');
+ await openChange(2);
+ check(itemWords().value==='','An empty item box stays empty.');
+ check(button(2,'not works').form.elements.feedback.value==='This draft belongs to the review card.',
+       'The review card keeps its draft.');
+ const edit=(field,words)=>{
+  field.value=words;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const fetchPage=window.fetch.bind(window);
+ for(const [number,sent,newer] of [[3,'The first label overlaps.',''],
+                                  [4,'The second label overlaps.','The zoom also matters.']]){
+  await openChange(number);
+  const changeDraft=()=>button(number,'not works').form.elements.feedback;
+  const previousDraft=changeDraft();
+  edit(changeDraft(),'Keep the words in the change card.');
+  edit(itemWords(),sent);
+  let releaseReceipt,receiveReceipt;
+  const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
+  const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  window.fetch=async(url,options)=>{
+   const response=await fetchPage(url,options);
+   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
+    receiveReceipt(await response.clone().json());
+    await delayReceipt;
+   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
+            (await response.clone().json()).words_saved===true){
+    return Response.json(null);
+   }
+   return response;
+  };
+  try{
+   thumb(number,'not works').click();
+   await ready(()=>change(number).querySelector('[data-change-notice]').textContent.includes('not known'),
+               'the unconfirmed verdict');
+   check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
+   if(newer) edit(itemWords(),newer);
+   const receipt=await receiptReady;
+   check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+  }finally{
+   releaseReceipt();
+   window.fetch=fetchPage;
+  }
+  await paint();
+  await refreshList();
+  await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
+  await openChange(number);
+  check(changeDraft()!==previousDraft,'The saved verdict refreshes the change card.');
+  check(itemWords().value===newer,'The late receipt clears only the sent item words for C'+number+'.');
+  check(changeDraft().value==='Keep the words in the change card.','The late receipt preserves the change draft for C'+number+'.');
+ }
+""")
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C1', 'C2')], ['not works: The window closes too soon.', 'not works'])
+            fault, = [delivery for delivery in deliveries if 'The window closes too soon.' in delivery.message]
+            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+            self.assertEqual([change_review.linked_verdict(change_page.answer_row(replace(page, rows=(row,)), row))
+                              for row in ('C3', 'C4')],
+                             ['not works: The first label overlaps.', 'not works: The second label overlaps.'])
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
+        with self.studio_linked_changes_fixture() as (_item, page, status, deliveries):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C3', 'The change is obsolete.', NOW,
+                                                       page.production))
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const icon=(number,label)=>change(number).querySelector('button[aria-label="'+label+'"]');
+ check(icon(1,'Works') && icon(2,'Showrunner checks'),'Both actions have an icon button.');
+ if(!icon(1,'Works') || !icon(2,'Showrunner checks')) return failures;
+ icon(1,'Works').click();
+ await ready(()=>icon(1,'Works').getAttribute('aria-pressed')==='true','the Works verdict');
+ check(!change(1).querySelector('details').open,'Works keeps the row collapsed.');
+ icon(2,'Showrunner checks').click();
+ await ready(()=>button(2,'validate'),'the check form');
+ await paint();
+ check(button(2,'validate').form.elements.feedback===document.activeElement,'The check form receives focus.');
+ press(2,'validate','Check the recipient hint.');
+ await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
+ check(heading()==='Changes · 1 of 5 closed','Only Works counts as closed.');
+ const details=change(2).querySelector('details');
+ if(details.open) details.querySelector('summary').click();
+ const fetchPage=window.fetch.bind(window),posts=[];
+ window.fetch=(url,options)=>{
+  if(url===reviewPagePath && options?.method==='POST') posts.push(options.body.get('outcome'));
+  return fetchPage(url,options);
+ };
+ try{
+  for(const [number,label] of [[2,'Showrunner checks'],[3,'Works'],[3,'Does not work']]){
+   const control=icon(number,label);
+   check(control.getAttribute('aria-disabled')==='true',label+' announces that it is unavailable.');
+   control.focus();
+   check(document.activeElement===control && getComputedStyle(control.nextElementSibling).display!=='none',
+         'Keyboard focus shows the '+label+' tooltip.');
+   control.click();
+  }
+  await paint();
+  check(!details.open && !posts.length,'Unavailable icons open no card and send no verdict.');
+ }finally{window.fetch=fetchPage;}
+""")
+            self.assertTrue(status.slots(page, 'C2').validation_requested)
+            check, = [delivery for delivery in deliveries if 'Check the recipient hint.' in delivery.message]
+            self.assertEqual(check.recipients, (OWNER.id,))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_changes_use_review_actions(self) -> None:
         with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
             browser = self.chrome()
@@ -3825,7 +3995,7 @@ window.fetch=()=>new Promise(resolve=>{
  turn();await paint();
  check(!document.querySelector('.studio-change-card'),'Refreshing closed change rows does not render a card.');
  check([...change(4).querySelectorAll('[aria-pressed]')].every(button=>button.getAttribute('aria-pressed')==='false'),
-       'A change without a verdict has two unselected thumbs.');
+       'A change without a verdict has unselected icons.');
  thumb(1,'works').click();
  await ready(()=>heading()==='Changes · 1 of 5 closed','the Works verdict');
  check(thumb(1,'works').getAttribute('aria-pressed')==='true' && !change(1).querySelector('details').open,
@@ -3837,7 +4007,7 @@ window.fetch=()=>new Promise(resolve=>{
        'The change has the amber Open badge.');
  check(change(2).querySelector('.review-box-meta time')?.textContent==='6 d','The change shows its age.');
  check(change(2).textContent.includes('Your verdict') && !button(2,'later'),'The card has Your verdict and no Later.');
- const words=button(2,'not works').form.elements.feedback;
+ const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The recipient picker still closes.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  thumb(2,'not works').click();
@@ -3968,6 +4138,7 @@ window.fetch=()=>new Promise(resolve=>{
             with the_list.lock_exchange_source(exchange.source_key) as source:
                 _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                             owner=OWNER.id, members=members)
+        _ = the_list.update(MORTY.id, the_list.load(MORTY.id, 'L3').id, {'related_to': (1,)}, source='morty')
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -3983,11 +4154,42 @@ window.fetch=()=>new Promise(resolve=>{
  show('answered').click();await paint();
  const item=row(3);
  check(item.querySelector('[data-new-answer]'),'The answer is unread.');
- const form=(await openRow(item)).querySelector('[data-question-read]'),words=form.elements.words;
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-question-read]'),words=form.elements.words;
  check(words.labels[0]?.textContent==='Your words','The words field has a visible label.');
  const submit=form.querySelector('[value="read"]');
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
+ const linkedIcon=detail.querySelector('[data-linked-items] .list-type');
+ for(const [target,description] of [[submit,'Mark read closes this question.'],[linkedIcon,'Question']]){
+  check(Boolean(target),'The tooltip has a control.');
+  if(!target) continue;
+  target.focus();
+  check(getComputedStyle(target,'::after').content===JSON.stringify(description),'Focus shows '+description);
+ }
+ const header=document.querySelector('.page-top'), savedScroll=scrollY, savedPadding=document.body.style.paddingBottom;
+ const hitTest=document.createElement('style');
+ hitTest.textContent='[data-linked-items] .list-type::after{pointer-events:auto!important}';
+ document.head.append(hitTest);
+ document.body.style.paddingBottom='100vh';
+ try{
+  scrollBy({top:linkedIcon.getBoundingClientRect().top-header.getBoundingClientRect().bottom-8,behavior:'instant'});
+  await paint();
+  const bounds=linkedIcon.getBoundingClientRect(), gap=bounds.top-header.getBoundingClientRect().bottom;
+  check(gap>=6 && gap<=10,'The icon sits just below the sticky header.');
+  const tip=getComputedStyle(linkedIcon,'::after');
+  const pixels=names=>names.reduce((sum,name)=>sum+(parseFloat(tip[name])||0),0);
+  const height=pixels(['height','paddingTop','paddingBottom','borderTopWidth','borderBottomWidth']);
+  const width=pixels(['width','paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']);
+  const x=bounds.left+pixels(['left']);
+  const y=tip.bottom==='auto' ? bounds.top+pixels(['top']) : bounds.bottom-pixels(['bottom'])-height;
+  check([x+5,x+width-5].every(left=>[y+5,y+height-5].every(top=>document.elementFromPoint(left,top)===linkedIcon)),
+   'The full tooltip is visible beside the sticky header.');
+ }finally{
+  hitTest.remove();
+  document.body.style.paddingBottom=savedPadding;
+  scrollTo({top:savedScroll,behavior:'instant'});
+ }
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
  check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';

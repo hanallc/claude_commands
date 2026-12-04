@@ -2859,6 +2859,11 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
    const needsBug=result.bug_pending===true && !filedBug;
    if(!needsBug) removeReport(attempt);
+   if(report.confirmItemWords){
+    if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result))
+     report.confirmItemWords();
+    return;
+   }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
    if(!reviewReceiptSavedWords(result)){
@@ -3218,10 +3223,10 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,sending,confirmedSave,saved,failed,
+ form,hold,receiver,button,url=location.pathname,saveOnly=false,sending,confirmItemWords,confirmedSave,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
 }){
- const key=data.get('row'),draft=reviewDrafts.get(key),edit=draft?.edit;
+ const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
  const routes=JSON.parse(form.dataset.reviewRecipients || '{}');
  const carriesOptionalWords=(action==='later' || action==='decline' ||
@@ -3243,7 +3248,7 @@ async function saveReviewAction(data,{
    if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown});
+  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords});
  };
  try{
   const later=action==='later';
@@ -3280,6 +3285,7 @@ async function saveReviewAction(data,{
    return;
   }
   confirmed=true;
+  confirmItemWords?.();
   confirmedSave?.(result);
    if(retrying){
     if(draft) delete draft.feedbackRetry;
