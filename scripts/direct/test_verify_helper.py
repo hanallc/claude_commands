@@ -461,15 +461,21 @@ coproc STATUS_HELPER {
 VERIFY_HELPER_PID=$STATUS_HELPER_PID
 read -r ready <&"${STATUS_HELPER[0]}"
 [[ "$ready" == ready ]]
-if [[ "$1" == replay ]]; then
-    exec 74>&2 2>"$2"
+if [[ "$1" == replay || "$1" == lost-diagnostics ]]; then
+    exec 74>&2
     VERIFY_EXIT_STDERR_FD=74
+    if [[ "$1" == replay ]]; then
+        exec 2>"$2"
+    else
+        exec 2>/dev/null
+    fi
 fi
 restart_verify_helper
+if [[ "$1" == lost-diagnostics ]]; then exec 2>&74; fi
 printf 'next diagnostic\n' >&2
 if [[ "$1" == replay ]]; then cat -- "$2" >&74; fi
 '''
-        for mode in ("pipe", "terminal", "replay"):
+        for mode in ("pipe", "terminal", "replay", "lost-diagnostics"):
             with self.subTest(mode=mode):
                 command = ["bash", "-c", script, "helper-test", mode, str(self.root / "diagnostics")]
                 if mode == "pipe":
