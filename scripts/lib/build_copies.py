@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 
 # Python writes these folders beside each imported module; they hold no work.
 _TOOL_OUTPUT_FOLDERS = ("__pycache__",)
-NO_CHILD_LEASE_FDS: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -466,7 +465,8 @@ class HeldNumberedCopyBusyMarks:
 BusyMarkScope = TemporaryFolderBusyMarks | NumberedCopyPathBusyMarks | HeldNumberedCopyBusyMarks
 
 
-def _busy_mark_check(path: Path, scope: BusyMarkScope, locks: ExitStack) -> Callable[[Path, set[str], set[str]], None]:
+def _busy_mark_check(path: Path, scope: BusyMarkScope, locks: ExitStack, *,
+                     probe_fds: list[int] | None = None) -> Callable[[Path, set[str], set[str]], None]:
     held: set[Path] = set()
 
     def hold(folder: Path, *, shared: bool = False, checked: build_folders.AuthorizedRemovalParent | None = None) -> None:
@@ -489,6 +489,8 @@ def _busy_mark_check(path: Path, scope: BusyMarkScope, locks: ExitStack) -> Call
         if not os.path.samestat(os.fstat(descriptor), status):
             raise BuildFolderInUse(f"{mark}: the busy mark changed")
         held.add(mark)
+        if probe_fds is not None:
+            probe_fds.append(descriptor)
 
     if isinstance(scope, HeldNumberedCopyBusyMarks):
         hold(scope.git.common.path, shared=True, checked=scope.git.common)
@@ -654,26 +656,24 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
                          sweeping: bool = False) -> build_folders.FolderRemovalResult:
     path = copy.path
     location = parent.canonical(path)
-    saved_removal = isinstance(build_folders.numbered_copy_record(path, parent=parent),
-                               build_folders.NumberedCopyRemovalPending)
-    if saved_removal:
-        _require_copy_process_idle(location)
-    with build_folders.hold_numbered_copy_git(copy) as held:
+    with build_folders.hold_numbered_copy_git(copy) as git, ExitStack() as held, ExitStack() as busy_marks:
+        scope = HeldNumberedCopyBusyMarks(git)
+
         def check(_lease: build_folders.HeldFolderRemovalLease) -> bool:
             parent.check_current(path)
-            build_folders.check_numbered_copy_git(copy, parent, held)
+            build_folders.check_numbered_copy_git(copy, parent, git)
             if verify_owner is not None:
                 verify_owner()
             return True
 
         def record_removal(tree: build_folders.CheckedRemovalTree) -> None:
-            if sweeping or saved_removal:
-                _require_copy_process_idle(location, ignored_self_fds=frozenset(tree.child_lease_fds))
             current = build_folders.numbered_copy_record(path, parent=parent)
-            if sweeping or isinstance(current, build_folders.NumberedCopyRemovalPending):
-                _require_no_staff_home(location, parent.build_root)
             if isinstance(current, build_folders.NumberedCopyRemovalPending) and current.copy == copy:
-                _recover_copy_stage(current, parent, claim.missing_alternates)
+                _recover_copy_stage(current, parent, claim.missing_alternates, scope, held, busy_marks,
+                                    tree.child_lease_fds)
+            else:
+                _require_copy_idle(copy, (location,), parent.build_root, claim.missing_alternates,
+                                   scope, held, busy_marks, tree.child_lease_fds)
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -687,8 +687,9 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
             tree.remove()
 
         def finish(_path: Path) -> None:
+            busy_marks.close()
             try:
-                _remove_worktree_entry(copy, parent, held.registration, claim.missing_alternates)
+                _remove_worktree_entry(copy, parent, git.registration, claim.missing_alternates)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise CopyGitFailure(str(error)) from error
 
@@ -698,35 +699,42 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
 
 
 def _recover_copy_stage(record: build_folders.NumberedCopyRemovalPending,
-                        parent: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path]) -> None:
+                        parent: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path],
+                        scope: BusyMarkScope, held: ExitStack, busy_marks: ExitStack,
+                        original_fds: tuple[int, ...] = ()) -> None:
     copy = record.copy
+    original = parent.canonical(copy.path)
 
     def delete(tree: build_folders.CheckedRemovalTree) -> None:
         stage = tree.authority.canonical(tree.path)
-        _require_no_staff_home(stage, parent.build_root)
-        _check_copy_borrowers(copy.path, (parent.canonical(copy.path), stage, copy.git_directory), known_missing)
-        _require_copy_process_idle(stage, ignored_self_fds=frozenset(tree.child_lease_fds))
+        _require_copy_idle(copy, (original, stage), parent.build_root, known_missing, scope, held, busy_marks,
+                           (*original_fds, *tree.child_lease_fds))
         tree.remove(repair_access=True)
 
-    if record.checkout_stage is not None and not record.checkout_stage.recover(copy.path, parent=parent, delete=delete):
+    def check_original() -> None:
+        _require_copy_idle(copy, (original,), parent.build_root, known_missing, scope, held, busy_marks, original_fds)
+
+    if record.checkout_stage is None:
+        check_original()
+    elif not record.checkout_stage.recover(copy.path, parent=parent, delete=delete, check_absent=check_original):
         raise BuildFolderInUse(f"{copy.path}: the staged checkout could not be removed")
+
+
+def _require_copy_idle(copy: build_folders.NumberedCopySource, names: tuple[Path, ...], root: Path,
+                       known_missing: frozenset[Path], scope: BusyMarkScope, held: ExitStack,
+                       busy_marks: ExitStack, child_fds: tuple[int, ...]) -> None:
+    busy_fds: list[int] = []
+    inspect = _busy_mark_check(names[0], scope, busy_marks, probe_fds=busy_fds)
+    for name in names:
+        inspect(name, set(), {build_folders.BUSY})
+    _check_copy_borrowers(copy.path, (*names, copy.git_directory), known_missing)
+    if reason := build_folders.copy_removal_use(names, root, held, frozenset((*child_fds, *busy_fds))):
+        raise BuildFolderInUse(f"{copy.path}: {reason}")
 
 
 def _require_no_staff_home(path: Path, root: Path) -> None:
     if reason := build_folders.staff_home_output_use(path, root):
         raise BuildFolderInUse(f"{path}: {reason}")
-
-
-def _require_copy_process_idle(path: Path, *, ignored_self_fds: frozenset[int] = NO_CHILD_LEASE_FDS) -> None:
-    from scripts.lint import tmp_sweep
-
-    uses = tmp_sweep.removal_process_paths(str(path), ignored_self_fds=ignored_self_fds)
-    if failure := tmp_sweep.removal_process_scan_failure(uses):
-        raise BuildFolderInUse(f"{path}: {' '.join(failure.split())}")
-    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
-    for name, pid, how in uses.paths:
-        if Path(name).is_relative_to(path):
-            raise BuildFolderInUse(f"{path}: pid {pid} {how} {name}")
 
 
 def _release_copy(path: Path, *, present: bool) -> CopyRelease:
@@ -757,8 +765,9 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
         with build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True):
             completed = build_folders.NumberedRegistrationRemoval.REMOVED
             if record.registration is not completed or record.checkout_stage is not None:
-                with build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True,
-                                                       parent=parent) as lease:
+                with (build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True,
+                                                         parent=parent) as lease,
+                      ExitStack() as held, ExitStack() as busy_marks):
                     if (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
                             or not isinstance(lease.reservation, build_folders.HeldFolderRemovalLease)):
                         return KeptCopy(path, "the copy lock is held")
@@ -768,17 +777,20 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
                         return KeptCopy(path, f"{path}: the original copy path is not free")
                     if verify_owner is not None:
                         verify_owner()
-                    _require_no_staff_home(parent.canonical(path), parent.build_root)
-                    _recover_copy_stage(record, parent, frozenset())
+                    scope: BusyMarkScope = TemporaryFolderBusyMarks()
+                    if record.registration is build_folders.NumberedRegistrationRemoval.UNSTAGED:
+                        git = held.enter_context(build_folders.hold_numbered_copy_git(record.copy))
+                        scope = HeldNumberedCopyBusyMarks(git)
+                    _recover_copy_stage(record, parent, frozenset(), scope, held, busy_marks)
+                    busy_marks.close()
                     if isinstance(record.registration, build_folders.SavedRegistrationRemoval):
                         if not sweeping:
                             _record_copy_removal(path)
                         _recover_worktree_entry(record.copy, parent, record.registration)
-                    elif record.registration is not completed:
-                        with build_folders.hold_numbered_copy_git(record.copy) as held:
-                            if not sweeping:
-                                _record_copy_removal(path)
-                            _remove_worktree_entry(record.copy, parent, held.registration, frozenset())
+                    elif isinstance(scope, HeldNumberedCopyBusyMarks):
+                        if not sweeping:
+                            _record_copy_removal(path)
+                        _remove_worktree_entry(record.copy, parent, scope.git.registration, frozenset())
 
             def verify(path: Path) -> None:
                 if build_folders.numbered_copy_record(path, parent=parent) != build_folders.NumberedCopyRemovalPending(
@@ -994,7 +1006,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
             if (unused_before != "any age"
                     and not isinstance(build_folders.numbered_copy_record(path, parent=parent),
                                        build_folders.NumberedCopyRemovalPending)
-                    and not build_folders.expired_folder(path, cutoff=unused_before, parent=parent)):
+                    and not build_folders.folders_with_old_use((path,), cutoff=unused_before)):
                 raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
             copy = _copy_source(path, parent=parent)
             result = _remove_claimed_copy(copy, claim, parent, expected, verify_owner=verify_owner,

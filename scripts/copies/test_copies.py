@@ -1475,6 +1475,10 @@ source_check_seconds=1
         _ = subprocess.run(["cp", "-a", "--", f"{self.fixture_seed}/.", str(self.base)], check=True)
         temporary = self.base / "temporary"
         _ = self.enterContext(mock.patch.object(tempfile, "tempdir", str(temporary)))
+        if sys.platform == "linux":
+            proc = self.base / "copy-proc"
+            proc.mkdir()
+            _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(proc)))
         home = self.base / "home"
         self.configuration = Path(self.copy_environment["CONF_DIR"]) / "copies.conf"
         self.settings = {"owner.verify": "verify",
@@ -4520,6 +4524,40 @@ with patch.object(subprocess, 'run', pause_clone):
             mock.call(str(tree), mock.ANY, "whole", "copy release", mock.ANY),
         ])
         self.assertEqual(output.getvalue(), f"removed {tree}\n")
+        self.assertFalse(tree.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process evidence")
+    def test_remove_keeps_an_unreadable_process_until_its_pid_exits(self) -> None:
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        proc = Path(tmp_sweep.PROC_DIR)
+        pid = 2**22
+        (proc / str(pid)).mkdir()
+        (proc / "self").mkdir()
+        _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
+        for probe_error in (PermissionError("cannot inspect live process"), None):
+            with self.subTest(probe_error=probe_error):
+                with mock.patch.object(os, "kill", return_value=None, side_effect=probe_error) as probe:
+                    kept = self.cli("remove", "--repo", str(self.source))
+                probe.assert_called_once_with(pid, 0)
+                self.assertEqual(kept.returncode, 0, kept.stderr)
+                self.assertIn("process use scan is incomplete", kept.stdout)
+                self.assertTrue(tree.is_dir())
+
+        _ = (proc / "self/status").write_text(f"NSpid:\t1234\t{os.getpid()}\n")
+        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
+            kept = self.cli("remove", "--repo", str(self.source))
+        probe.assert_not_called()
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        self.assertIn("process use scan is incomplete", kept.stdout)
+        self.assertTrue(tree.is_dir())
+
+        _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
+        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
+            removed = self.cli("remove", "--repo", str(self.source))
+        probe.assert_called_once_with(pid, 0)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(removed.stdout, f"removed {tree}\n")
         self.assertFalse(tree.exists())
 
     def test_owner_removal_deletes_a_gate_while_its_workspace_is_live(self) -> None:

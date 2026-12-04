@@ -4317,12 +4317,14 @@ window.fetch=()=>new Promise(resolve=>{
     def test_closed_work_item_shows_each_returned_reply_before_mark_read(self) -> None:
         item = self.add('Check the layout')
         closed = the_list.close(MORTY.id, item.id, 'The check is complete.', source='morty')
+        closed_update = closed.updated
+        assert isinstance(closed_update, datetime), 'Closing the item must set its update time.'
         destination = investigation.ListDestination(MORTY.id, item.number)
         for index, words in enumerate(('Use the wide layout.', 'Keep the height.'), start=1):
             reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, f'submission/question/closed-{index}',
                 'followup:1', list_exchange.Direction.ANSWER_TO_NATE, f'Question {index}', NOW,
                 list_exchange.Nate.USER, OWNER.id, list_exchange.ExchangeAnswer(
-                    words, closed.updated + timedelta(minutes=index), list_exchange.AnswerRead.UNREAD))
+                    words, closed_update + timedelta(minutes=index), list_exchange.AnswerRead.UNREAD))
             with the_list.lock_exchange_source(reply.source_key) as source:
                 _ = the_list.file_exchanges(source, (reply,), reply.question, linked=destination,
                                             owner=OWNER.id, members=staff.snapshot())
@@ -4396,9 +4398,10 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertIs(closed.question_kind, the_list.NoQuestionItem.ORDINARY)
             self.assertFalse(the_list.unread_answer_ids(closed))
             self.assertFalse(closed.filed_exchanges)
-            polled = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)['detail_html']
+            polled = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            assert 'detail_html' in polled, 'The poll response must include detail_html.'
             for words in ('The window stays open.', 'The dialog stays open.', 'The labels fit.'):
-                self.assertIn(f'<p>{words}</p>', polled)
+                self.assertIn(f'<p>{words}</p>', polled['detail_html'])
             self.open_studio_review_fixture(origin, '#show=answered')
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
@@ -4419,6 +4422,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
             saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
             self.assertEqual((saved['item_state'], saved['reply_chip'], saved['change_answer_time']), ('Closed', 'closed', 0))
+            assert 'detail_html' in saved, 'The poll response must include detail_html.'
             self.assertNotIn('value="read"', saved['detail_html'])
 
     def test_mark_read_of_a_linked_change_answer_keeps_a_waiting_item(self) -> None:
@@ -4490,6 +4494,7 @@ window.fetch=()=>new Promise(resolve=>{
                          ['Answer: The labels fit.'])
         assert saved is not None
         self.assertEqual(saved['reply_chip'], 'answered')
+        assert 'detail_html' in saved, 'The Mark read response must include detail_html.'
         block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
         self.assertIn('The labels fit.', block)
         self.assertIn('Keep the height.', block)
@@ -4565,6 +4570,7 @@ window.fetch=()=>new Promise(resolve=>{
 
             self.assertEqual(the_list.load(MORTY.id, item.id), linked)
             saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            assert 'detail_html' in saved, 'The poll response must include detail_html.'
             block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
             self.assertIn('The window stays open.', block)
             self.assertIn('The labels fit.', block)
@@ -4591,6 +4597,7 @@ window.fetch=()=>new Promise(resolve=>{
             saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
             self.assertEqual(saved['reply_chip'], 'answered')
             self.assertEqual(saved['change_answer_time'], 0)
+            assert 'detail_html' in saved, 'The poll response must include detail_html.'
             reply_block = saved['detail_html'].split('data-unread-replies>', 1)[1].split('</div>', 1)[0]
             self.assertIn(words, reply_block)
             self.assertIn('data-filed-answer=', reply_block)
@@ -4604,7 +4611,7 @@ window.fetch=()=>new Promise(resolve=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_open_item_shows_linked_replies_before_expansion(self) -> None:
         item = self.add('Check the layout')
-        _, page, status = self.linked_change_records(item)
+        _, page, _status = self.linked_change_records(item)
         with (patch.object(change_review, '_commit'), self.studio_review_server() as origin):
             for words in ('The window stays open.', 'The labels fit.'):
                 change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + words,
@@ -11423,8 +11430,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             waiting = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
             self.assertIn('data-question="Q1"', waiting)
             self.assertIn('value="read">Mark read</button>', waiting)
-            fields = {key: html.unescape(value) for key, value in
-                      re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', waiting)}
+            fields = {match[1]: html.unescape(match[2]) for match in
+                      re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', waiting)}
             _ = list_page.submit(root, urlencode({**stale, **fields}), status)
             self.assertIn('data-log-index="Q1-answered"',
                           list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", ""))
