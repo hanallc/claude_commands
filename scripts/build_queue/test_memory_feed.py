@@ -2412,14 +2412,14 @@ process.stdout.write($("leftover-rows").innerHTML);
         with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
-                 1800, "$0.20", 0, 0),
-                ("instance in ledger", priced, 1800, "$0.20", 1, 0),
+                 1800, "$0.200", 0, 0),
+                ("instance in ledger", priced, 1800, "$0.200", 1, 0),
                 ("older journal", {}, None, "—", 1, 0),
-                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.00", 1, 0),
+                ("clock tolerance limit", {**priced, "launched_at": now + 2}, 0, "$0.000", 1, 0),
                 ("beyond configured tolerance", {**priced, "launched_at": now + 2.5}, None, "—", 1, 0),
                 ("one day ahead", {**priced, "launched_at": now + 86_400}, None, "—", 1, 0),
-                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.00", 1, 5),
-                ("missing selection", priced, 1800, "$0.20", 1, 0),
+                ("launch after snapshot", {**priced, "launched_at": now + 4}, 0, "$0.000", 1, 5),
+                ("missing selection", priced, 1800, "$0.200", 1, 0),
             ):
                 with self.subTest(case=case):
                     if case == "missing selection":
@@ -2517,7 +2517,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                 owner=worker))
         ledger.write_spot_prices(book.directory, (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
         launch_id = sha256(f"{region}:{instance}".encode()).hexdigest()[:24]
-        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.20"), ({}, {}, "—")):
+        for timing, expected, cost in (({"launched_at": now - 1800}, {"elapsed_seconds": 1800}, "$0.200"), ({}, {}, "—")):
             with self.subTest(cost=cost):
                 _ = (folder / "launch.json").write_text(json.dumps({"instance": instance, "region": region, "zone": zone,
                     "arguments": {"InstanceType": size}, **timing}))
