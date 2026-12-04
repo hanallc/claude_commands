@@ -6173,17 +6173,28 @@ const refresh = createPageRefresh(tick);
             _ = fixture.run_pass()
             fixture.clock.advance(1)
             step = placement_request(fixture)
-            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            busy = placement.TemporaryExclusion("busy")
+            _ = publish_candidate(fixture, step, busy)
             request = replace(step,
                 identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)),
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
-            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            reason = reply.wait.reason
-            self.assertEqual(reason.cause if isinstance(reason, admission_records.HeadAdmissionStatus) else reason,
-                             admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host))
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.wait, wire.PlacementResourceWait("mac", "busy"))
+            assert isinstance(reply.wait, wire.PlacementResourceWait)
+            events: list[str] = []
+            with redirect_stderr(io.StringIO()) as output:
+                admission_client.WaitOutput(on_event=events.append, local_reason="").resource_wait(reply.wait)
+            self.assertEqual(events, ['resource {"resource":"mac","reason":"busy","holder":{"kind":"none"}}'])
+            self.assertEqual(output.getvalue().splitlines(), ["waiting for mac: busy"])
+            self.assertIn(placement.CandidateEligibility(step.constraints.candidates[0].destination, busy),
+                          reply.eligibility)
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
+            waiting, = view.reading.view.waiting
+            assert isinstance(waiting.reason, admission_records.HeadAdmissionStatus), waiting.reason
+            limit = admission_records.RunLimitWait(0, 0, "fixture", fixture.server.host)
+            self.assertEqual(waiting.reason.cause, limit)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
             snapshots = (snapshot(MAC, targets.Running((job,))), snapshot(NATEDEV, targets.Free()))
             with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)),
@@ -6195,6 +6206,7 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
+            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(limit)} · mac: busy")
 
     def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
@@ -6224,8 +6236,13 @@ const refresh = createPageRefresh(tick);
         page = self.mac_wait_during_local_pressure_page()
         expected = "natedev: memory pressure · mac: busy"
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        row, = cast(list[dict[str, object]], payload["waiters"])
+        order_note = "Newest eligible copy starts first"
+        row["order_note"] = order_note
         tips, table = self.render_assignment_table(payload)
         self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
+        self.assertEqual(table.count(expected), 1)
+        self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
         self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
 
     def verify_call_page(self) -> memory_feed.MemoryPage:

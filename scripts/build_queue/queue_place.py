@@ -541,17 +541,12 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
     """
     output = admission_client.WaitOutput(team_hint=team_hint)
     try:
-        with admission_client.placement_acquisition():
+        with admission_client.placement_acquisition(), output.placement_wait():
             while True:
                 answer = admission_client.acquire_placement(request)
-                if isinstance(answer, admission_client.LeftQueue):
+                if not isinstance(answer, wire.PlacementWait):
                     break
                 output.placement_notices(answer, placement_events=False)
-                if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
-                    output.finished(left=isinstance(answer, wire.Assignment))
-                    return answer
-                if isinstance(answer, wire.DispatchStatus):
-                    break
                 if isinstance(answer.wait, wire.Wait):
                     output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
@@ -562,6 +557,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+            output.placement_notices(answer, placement_events=False)
+            output.finished(left=isinstance(answer, wire.Assignment))
+            return answer
     except admission_client.RunReplaced:
         # The newer run holds this place now, so this run has no placement left to cancel.
         raise
