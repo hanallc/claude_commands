@@ -7801,6 +7801,16 @@ class PlacementRestartTests(unittest.TestCase):
 
 class AwsGateReportingTests(unittest.TestCase):
     @staticmethod
+    def second_scaler(fixture: PlacementFixture, first: placement.PlacementCandidate
+                      ) -> placement.PlacementCandidate:
+        registry = fixture.root / "build_targets.conf"
+        names = conf.read(registry).text("targets")
+        name = "fixture-scaler"
+        _ = write_config_fixture(registry, f"targets={name},{names}\n"
+            + f"kind.{name}=scaler\nenabled.{name}=on\nsettings.{name}=cloud_gate.conf\n")
+        return replace(first, destination=replace(first.destination, target=name, host=name))
+
+    @staticmethod
     def gate_request(fixture: PlacementFixture, candidates: tuple[placement.PlacementCandidate, ...],
                      exclusions: tuple[tuple[str, str], ...] = ()) -> wire.PlacementRequest:
         from scripts.build_queue.placement_test_support import placement_request
@@ -7880,6 +7890,67 @@ class AwsGateReportingTests(unittest.TestCase):
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([row.aws_gate_refusal for row in view.reading.view.waiting],
                              [records.AwsGateLimitReached(1, 1)] * 3)
+
+    def test_a_disabled_full_scaler_cannot_supply_an_enabled_scalers_refusal(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, publish_candidate, register_scaler,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=8)
+            full = register_scaler(fixture)
+            limited = self.second_scaler(fixture, full)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{full.destination.target}=off\n")
+            for _index in range(8):
+                cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+                _ = only_admitted(fixture.server.handle_request(cloud))
+            fixture.hold_starts()
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (full, limited, local))
+            _ = publish_candidate(fixture, request, service.CLOUD_SLOTS_FULL)
+            spending = placement.TemporaryExclusion("The AWS daily spending limit is full")
+            _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
+                candidates=(limited, full, local))), spending)
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
+            self.assertIn(placement.CandidateEligibility(full.destination, service.CLOUD_SLOTS_FULL), reply.eligibility)
+            self.assertIn(placement.CandidateEligibility(limited.destination, spending), reply.eligibility)
+            self.assertEqual(records.aws_gate_state_text(reply.wait.snapshot.aws_gate_refusal), "")
+
+    def test_one_pass_and_its_immediate_reply_read_shared_scaler_settings_once(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, publish_candidate, register_scaler,
+        )
+
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1)
+            first = register_scaler(fixture)
+            second = self.second_scaler(fixture, first)
+            cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(cloud))
+            local = local_candidate(fixture)
+            request = self.gate_request(fixture, (local, first, second))
+            _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
+            for scaler in (first, second):
+                _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
+                    candidates=(scaler,))), service.CLOUD_SLOTS_FULL)
+            settings = fixture.root / "cloud_gate.conf"
+            with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+                reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.PlacementResourceWait), reply
+            self.assertEqual(reply.wait.resource, "natedev")
+            self.assertEqual(sum(cast(Path, call.args[0]) == settings for call in opened.call_args_list), 1)
+            self.assertEqual(reply.wait.aws_gate_refusal, records.AwsGateLimitReached(1, 1))
+
+    def test_aws_reporting_requires_a_slot_count(self) -> None:
+        for name in ("_aws_gate_refusal", "_cloud_gate_limit_refusal"):
+            with self.subTest(name=name):
+                helper = cast(Callable[..., object], getattr(service.AdmissionServer, name))
+                signature = inspect.signature(helper)
+                self.assertIn("slots_used", signature.parameters)
+                parameters = signature.bind_partial()
+                parameters.apply_defaults()
+                self.assertNotIn("slots_used", parameters.arguments)
 
 
 class CloudAdmissionTests(unittest.TestCase):
@@ -11066,10 +11137,10 @@ class ServiceTests(unittest.TestCase):
             def admit_and_change_labels(waiters: list[service.WaitingAdmission], config: records.MemoryConfig,
                                         share_percent: int, *,
                                         cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
-                                        verify_slots: Mapping[str, service.VerifyRunSlot],
+                                        verify_slots: Mapping[str, service.VerifyRunSlot], slots_used: int,
                                         room: int | None = None, loan: int | None = None) -> None:
                 admit(waiters, config, share_percent, cargo_folder=cargo_folder, verify_slots=verify_slots,
-                      room=room, loan=loan)
+                      slots_used=slots_used, room=room, loan=loan)
                 labels[older.identity.session_id] = UnitLabels("older", unit="urgent")
                 labels[chosen.identity.session_id] = UnitLabels("chosen", unit="other")
                 del fixture.server.waiters[removed.episode]
