@@ -6354,6 +6354,113 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_not_called()
         self.kill.assert_not_called()
 
+    def _code_mode_move_director(self) -> staff.StaffRow:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n", encoding="utf-8")
+        row = fixture_member("showrunner", name="alpha", runtime_id=self.entry["session_id"],
+                             doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+        return staff.set_code_mode(row.id)
+
+    def test_move_keeps_the_live_takeover_on_its_account_and_does_not_start_the_source(self) -> None:
+        cases = (
+            ("active director", False, True, False),
+            ("paused director in the source pane", True, True, False),
+            ("worker restore fails", False, True, True),
+            ("paused director with a stopped replacement", True, False, False),
+        )
+        for index, (case, same_pane, replacement_live, restore_fails) in enumerate(cases):
+            with (self.subTest(case=case),
+                  patch.dict(os.environ, {"STAFF_FILE": str(self.root / f"staff-{index}.json"),
+                                          "HERDR_PANE_ID": "w1:p2" if same_pane else ""})):
+                self._check_move_with_pending_takeover(same_pane=same_pane, replacement_live=replacement_live,
+                                                       restore_fails=restore_fails)
+
+    def _check_move_with_pending_takeover(self, *, same_pane: bool, replacement_live: bool, restore_fails: bool) -> None:
+        moves.store_file().unlink(missing_ok=True)
+        self.client.prompts.clear()
+        self.launched.clear()
+        self.start.reset_mock()
+        row = self._code_mode_move_director()
+        if same_pane:
+            pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+            row = staff.set_hold(row.id, pause)
+            self.assertIsInstance(row.paused, staff.Paused)
+        else:
+            self.assertIsInstance(row.paused, staff.Active)
+
+        replacement = staff.native_id(fixture_runtime_id("move-code-mode-takeover"))
+        home = self.root / ".claude3"
+        pane = "w1:p9"
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
+        with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
+              self.assertRaises(InterruptedError)):
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+
+        def live(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            if replacement_live and identity == replacement:
+                return sessions.LiveSessionProcess(456)
+            return sessions.SessionNotLive()
+
+        self.live.side_effect = live
+
+        def conversation(identity: str, _kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+            if isinstance(process := live(identity), sessions.LiveSessionProcess):
+                return herdr.LiveConversation("claude", (process.pid,))
+            return herdr.StoppedConversation()
+
+        restore = (patch.object(restart, "_restore_workers",
+                                side_effect=restart.WorkerRestoreIncomplete("worker did not restore"))
+                   if restore_fails else nullcontext())
+        with (patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(herdr, "launch_prepared_agent") as launch,
+              restore, redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.move(row.name, "claude4", why="maintenance")
+
+        self.start.assert_not_called()
+        launch.assert_not_called()
+        self.kill.assert_not_called()
+        current = staff.by_id(row.id)
+        assert current is not None
+        if not replacement_live:
+            assert isinstance(result, stop_resume.ResumePending), result
+            self.assertIn("Resume the director from another pane", result.reason)
+            self.assertEqual(current.current_session, row.current_session)
+            self.assertEqual(self.client.prompts, [])
+            return
+        assert isinstance(result, stop_resume.StopFailed), result
+        self.assertIn("runs on claude3", result.reason)
+        self.assertIn("claude4", result.reason)
+        self.assertEqual((current.current_session, current.home), (replacement, staff.SessionHome(home)), repr(result))
+        self.assertEqual(stop_resume.pending_director_opening(current), code_mode.DirectorOpeningDelivery.COMPLETE)
+        self.assertEqual([target for target, _opening in self.client.prompts], [pane])
+        request, outcome = moves.read_moves()
+        self.assertEqual(request["kind"], "requested")
+        assert outcome["kind"] == "failed"
+        self.assertEqual(outcome["reason"], result.reason)
+        self.assertEqual(moves.pending_move_requests(), ())
+        member, = moves.read_move_progress()[0].members
+        assert isinstance(member.state, moves.MemberRetainedOnAccount), member.state
+        self.assertEqual((member.state.account, member.state.target, member.state.stopped), ("claude3", "claude4", False))
+        if restore_fails:
+            self.assertIn("worker restore failed: worker did not restore", errors.getvalue())
+
+    def test_move_resumes_the_director_in_its_saved_pane_when_no_takeover_is_pending(self) -> None:
+        row = self._code_mode_move_director()
+        result = stop_resume.move(row.name, "claude4", why="maintenance")
+
+        self.assertEqual(result, stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4"), repr(result))
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertEqual(command[command.index("exec") + 1], "claude4")
+        self.assertEqual(command[command.index("--resume") + 1], row.current_session)
+        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
+
     def test_a_live_process_completes_its_stay_at_the_clock_deadline(self) -> None:
         shutdown_config = self.root / "configuration" / "shutdown.conf"
         _ = write_config_fixture(shutdown_config, "stay_seconds=10\n")

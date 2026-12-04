@@ -274,7 +274,16 @@ It normalizes the account label and preserves the result and output.
 Each attempt has its own move ID and cause.
 Delegated callers and sessions proved live on the target write nothing.
 
-`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. Each member resumes in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. A normal move resumes the member in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+
+A move checks for a pending Code Mode takeover for each director, regardless of pause state.
+If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
+The source stays stopped.
+A paused director's source pane can use a live replacement.
+If no live replacement is available, the continuation must start from another pane.
+The restart reports worker restore failures separately after it confirms a takeover.
+If the replacement runs on a different account from the target, the move records the failure and the current account.
+Stopping the group move retains the replacement's account and creates no recovery request for it.
 
 For a Claude move, the start window ends when the registry proves the process is live. The `opening_prompt_seconds` window covers the native identity check and resume prompt submission. If Herdr confirms that it sent no prompt, the move sends the message through `send.py` to the session ID. Normal delivery uses the session's messaging socket when it can. If `send.py` confirms that the socket did not receive the message, it can save it for `send.py pending`. The move also saves the message in that queue when a known routing failure prevents delivery. A queued message, a failed send, or an unconfirmed prompt logs an anomaly.
 

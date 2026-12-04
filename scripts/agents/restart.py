@@ -34,7 +34,7 @@ from scripts.herdr import herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
-from scripts.accounts import accounts
+from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
@@ -143,6 +143,15 @@ class RestartDisposition(Enum):
 class RestartSuccessReport(Enum):
     START_ROW = "start_row prints the success line"
     CALLER = "the caller prints the success line"
+
+
+class PendingTakeoverMode(Enum):
+    STANDARD = "use the normal restart and worker restore rules"
+    ACCOUNT_MOVE = "report the director and worker restore results separately"
+    LIVE_REPLACEMENT_ONLY = "keep the source stopped and use only a live replacement"
+
+
+SAME_PANE_CONTINUATION_REFUSAL = "Resume the director from another pane to deliver its continuation."
 
 
 @dataclass(frozen=True)
@@ -1206,12 +1215,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
               live_worker_recovery: LiveWorkerRecovery = LiveWorkerRecovery.LEAVE_RUNNING,
               success_report: RestartSuccessReport = RestartSuccessReport.START_ROW,
               configuration: models_registry.LaunchModelConfiguration | None = None,
-              source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT) -> str:
+              source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
+              takeover_mode: PendingTakeoverMode = PendingTakeoverMode.STANDARD) -> str:
     paused_restart = isinstance(opening, PausedRestartNotice)
     restore_workers = (partial(_restore_workers, reports=resume_checks.worker_restores)
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
-    def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
+    def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
+                     *, takeover_confirmed: bool = False) -> str:
         try:
             client.remember_row_tab(str(row.id), pane)
             if present:
@@ -1222,8 +1233,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(resume_checks, DirectorResumeChecks) and isinstance(check, DirectorResumeCheck):
             resume_checks.checks.append(check)
         if worker_scope is WorkerRestartScope.FOLLOW_OWNER:
-            _ = (restore_workers(row, record) if observed is None else
-                 restore_workers(row, record, observed=observed))
+            try:
+                _ = (restore_workers(row, record) if observed is None else
+                     restore_workers(row, record, observed=observed))
+            except Exception as error:
+                if not takeover_confirmed or takeover_mode is PendingTakeoverMode.STANDARD:
+                    raise
+                _anomaly(row, f"worker restore failed: {moves.move_failure_reason(_error_reason(error))}")
         if success_report is RestartSuccessReport.START_ROW:
             print(f"{row.name}: restarted")
         return pane
@@ -1231,7 +1247,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         _finish_takeover_source(row, record, client, pending, pane, resume_checks)
-        result = finish_start(pane, check)
+        result = finish_start(pane, check, takeover_confirmed=True)
         pending.confirm()
         return result
 
@@ -1251,9 +1267,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     pending.session == row.current_session or isinstance(live, herdr.StoppedConversation)):
                 pane = stop_resume.confirm_director_opening(row, pending, pending_live, client)
                 return finish_takeover(pane, pending)
-            if pending.session != row.current_session and isinstance(live, herdr.StoppedConversation):
+            if (takeover_mode is not PendingTakeoverMode.LIVE_REPLACEMENT_ONLY
+                    and pending.session != row.current_session and isinstance(live, herdr.StoppedConversation)):
                 pending.confirm()
                 pending = code_mode.DirectorOpeningDelivery.COMPLETE
+        if takeover_mode is PendingTakeoverMode.LIVE_REPLACEMENT_ONLY:
+            raise OSError(SAME_PANE_CONTINUATION_REFUSAL)
         if isinstance(live, herdr.LiveConversation):
             if live.pids:
                 member_account.repair_home(row, live.kind, live.pids[0])
