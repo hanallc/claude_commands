@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -58,14 +57,14 @@ CI_CLIENT = "bbc8803f4"
 
 @contextmanager
 def pinned_snapshot_reader(revision: str = "7fdfd9a6a") -> Generator[tuple[Callable[[object, object], object], type, ModuleType]]:
-    """Load the schemas and codec of an older client directly from Git."""
+    """Load the saved schemas and codec of an older client."""
+    old_sources = Path(__file__).with_name("fixtures") / "old_commits" / revision
     names = ("snapshot_codec", "placement", "admission_records", "admission_wire", "admission_protocol")
     modules = {"_pinned_" + name: ModuleType("_pinned_" + name) for name in names}
     with mock.patch.dict(sys.modules, modules):
         for name, module in modules.items():
-            path = "scripts/build_queue/" + name.removeprefix("_pinned_") + ".py"
-            source = subprocess.run(["git", "show", revision + ":" + path],
-                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True).stdout
+            filename = name.removeprefix("_pinned_") + ".py"
+            source = (old_sources / f"{filename}.fixture").read_text(encoding="utf-8")
             for dependency in ("snapshot_codec", "placement", "admission_records"):
                 source = source.replace("from scripts.build_queue import " + dependency + " as ",
                                         "import _pinned_" + dependency + " as ")
@@ -76,7 +75,7 @@ def pinned_snapshot_reader(revision: str = "7fdfd9a6a") -> Generator[tuple[Calla
                                         "from _pinned_" + dependency + " import (")
             # The older codec shapes its records by module name, so it must know the pinned module names.
             source = source.replace('__module__ == "scripts.build_queue.', '__module__ == "_pinned_')
-            exec(compile(source, revision + ":" + path, "exec"), module.__dict__)
+            exec(compile(source, f"{revision}:scripts/build_queue/{filename}", "exec"), module.__dict__)
         setattr(modules["_pinned_admission_records"], "placement", modules["_pinned_placement"])
         setattr(modules["_pinned_admission_wire"], "records", modules["_pinned_admission_records"])
         setattr(modules["_pinned_admission_wire"], "placement", modules["_pinned_placement"])

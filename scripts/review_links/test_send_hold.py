@@ -261,6 +261,49 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(result.status, 503)
         self.assertIn(b"The held send failed", result.body)
 
+    def test_a_disconnected_list_replay_stays_active_until_its_handler_exits(self) -> None:
+        started, disconnected, finish = threading.Event(), threading.Event(), threading.Event()
+        bodies: list[bytes] = []
+        handlers: list[threading.Thread] = []
+
+        class ListHolds(Holds):
+            @override
+            def _release(self, hold_id: str) -> None:
+                try:
+                    super()._release(hold_id)
+                finally:
+                    disconnected.set()
+
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HoldReplayOutcome:
+            def write() -> None:
+                with holds.list_commit_handler(body.decode(), path, headers[send_hold.LIST_COMMIT_HEADER]) as accepted:
+                    if accepted is not None:
+                        bodies.append(accepted)
+                    started.set()
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=write)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(started.wait(5))
+            raise ConnectionResetError("Replay connection closed.")
+
+        holds = ListHolds(self.folder, replay)
+        hold_id = holds.hold("/list", {}, b"sequence unlink", 60, validate_list=lambda: None)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(disconnected.wait(5))
+            self.assertEqual(bodies, [b"sequence unlink"])
+            self.assertEqual(holds.active_bodies("/list"), (b"sequence unlink",))
+            self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
+            self.assertFalse(holds.stop_if_idle())
+        finally:
+            finish.set()
+            for handler in handlers:
+                handler.join(5)
+        self.assertEqual(holds.active_bodies("/list"), ())
+        self.assertEqual(holds.result(hold_id, wait=0), send_hold.failed("The held send failed: Replay connection closed."))
+
     def test_a_restart_sends_each_held_send_and_deletes_old_results(self) -> None:
         before = Holds(self.folder, Replays())
         waiting = before.hold("/review", {}, b"words", 60)["hold"]
