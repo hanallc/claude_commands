@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +28,7 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, git_exclude, process_group, process_stop, waiting_rows
+from scripts.lib import atomic_file, conf, git_exclude, operation_deadline, process_group, process_stop, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, sessions
@@ -177,6 +178,70 @@ class StudioRoleOrderTests(StaffTestCase):
             self.assertNotIn(b"\n", received)
             communicate.assert_not_called()
             kill.assert_called_once_with()
+
+    def _mac_order_report(self, report: Callable[[float, bytes], tuple[int, bytes]], *,
+                          newline_seconds: float) -> shutdown.RoleOrderResult:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "studio_order_seconds=60\nstudio_order_ssh_start_seconds=10\n"
+                                 + "studio_order_reply_seconds=1\n")
+        started = 100.0
+        now = started
+        clock = SimpleNamespace(monotonic=lambda: now)
+        input_read, input_write = os.pipe()
+        with os.fdopen(input_read, "rb") as request, os.fdopen(input_write, "wb") as stdin:
+            os.set_blocking(input_read, False)
+            poll = Mock(return_value=None)
+            child = MagicMock(stdin=stdin, poll=poll)
+
+            def write(descriptor: int, payload: memoryview[int]) -> int:
+                nonlocal now
+                if payload.tobytes() == b"\n":
+                    now = started + newline_seconds
+                return os.write(descriptor, payload)
+
+            def exchange(*, timeout: float) -> tuple[bytes, bytes]:
+                payload = os.read(request.fileno(), 4096)
+                self.assertTrue(payload.endswith(b"\n"))
+                code, output = report(timeout, payload)
+                child.returncode = code
+                poll.return_value = code
+                return output, b""
+
+            child.configure_mock(**{"__enter__.return_value": child, "communicate": Mock(side_effect=exchange)})
+            with (patch.object(shutdown, "time", clock),
+                  patch.object(staff, "is_owner", return_value=False),
+                  patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(shutdown, "_wait_for_role_order_ready", return_value=True),
+                  patch.object(shutdown, "os", Mock(wraps=os, write=Mock(side_effect=write))),
+                  patch.object(shutdown, "subprocess", Mock(wraps=subprocess, Popen=Mock(return_value=child),
+                                                           TimeoutExpired=subprocess.TimeoutExpired))):
+                return shutdown.run_role_order("pause", "units", expected="", caller=roster.CodexThread("mac-caller"))
+
+    def test_mac_returns_the_owner_report_when_only_the_final_newline_is_late(self) -> None:
+        def expired_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
+            self.assertEqual(timeout, 60)
+            output = io.StringIO()
+            with (patch.object(staff, "is_owner", return_value=True),
+                  patch.object(operation_deadline, "check", side_effect=TimeoutError("deadline passed")),
+                  patch.object(shutdown, "run_role_order") as apply,
+                  patch.object(sys, "stdin", io.StringIO(payload.decode())), redirect_stdout(output)):
+                code = shutdown.main(["_role-order-confirm"])
+            apply.assert_not_called()
+            ready, _, report = output.getvalue().partition("\n")
+            self.assertEqual(ready, shutdown.ROLE_ORDER_READY)
+            return code, report.encode()
+
+        result = self._mac_order_report(expired_report, newline_seconds=11)
+        self.assertEqual(result, shutdown.RoleOrderResult(1, "The studio role order expired."))
+
+    def test_mac_reports_unconfirmed_when_no_owner_report_arrives(self) -> None:
+        def no_report(timeout: float, payload: bytes) -> tuple[int, bytes]:
+            self.assertEqual(timeout, 62)
+            self.assertTrue(payload.startswith(b'["pause", "units",'))
+            raise subprocess.TimeoutExpired("ssh", timeout)
+
+        with self.assertRaisesRegex(TimeoutError, r"The studio role order is unconfirmed\. It may have been applied\."):
+            _ = self._mac_order_report(no_report, newline_seconds=9)
 
     def test_mac_reads_the_ready_line_above_file_descriptor_1023(self) -> None:
         limits = resource.getrlimit(resource.RLIMIT_NOFILE)

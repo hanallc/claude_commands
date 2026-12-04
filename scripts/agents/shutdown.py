@@ -476,7 +476,14 @@ ROLE_ORDER_READY = "studio-order-ready"
 
 
 class StudioOrderNotSent(Exception):
-    """The owner did not receive the order."""
+    """The Mac did not write a complete order to SSH."""
+
+
+class StudioOrderUnconfirmed(TimeoutError):
+    """The Mac wrote the complete order and has no report from the owner."""
+
+    def __init__(self) -> None:
+        super().__init__("The studio role order is unconfirmed. It may have been applied.")
 
 
 def _wait_for_role_order_ready(output_fd: int, deadline: float) -> bool:
@@ -511,7 +518,7 @@ def _write_role_order(input_fd: int, payload: bytes, deadline: float) -> bool:
                     pending = pending[os.write(input_fd, pending):]
                 except BlockingIOError:
                     continue
-        return time.monotonic() <= deadline
+    return True
 
 
 def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, startup_seconds: float) -> tuple[int, str]:
@@ -540,7 +547,10 @@ def _role_order_ssh(arguments: list[str], *, started: float, seconds: float, sta
             if not sent:
                 raise StudioOrderNotSent(
                     "The studio role order was not sent. The write exceeded the SSH startup allowance.")
-            output, _ = child.communicate(timeout=started + seconds - time.monotonic())
+            try:
+                output, _ = child.communicate(timeout=started + seconds - time.monotonic())
+            except OSError as error:
+                raise StudioOrderUnconfirmed() from error
             return child.returncode, output.decode("utf-8", errors="replace").rstrip("\n")
         finally:
             if child.poll() is None:
@@ -566,15 +576,15 @@ def _forward_role_order(action: str, role: str, expected: str | None, key: str |
         stdout = error.stdout
         output = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else stdout or ""
         code = 255
-    if code == 0:
-        return _decode_role_order_reply(output)
-    if code == 255:
+    if code in (0, 255):
         # A complete report can arrive before SSH finishes returning the exit status.
         try:
             return _decode_role_order_reply(output)
         except (ValueError, TypeError, KeyError) as error:
-            raise TimeoutError("The studio role order could not be confirmed before the time limit.") from error
-    return RoleOrderResult(code, output or "Cannot reach the staff owner.")
+            raise StudioOrderUnconfirmed() from error
+    if not output:
+        raise StudioOrderUnconfirmed()
+    return RoleOrderResult(code, output)
 
 
 def _confirm_role_order() -> int:
@@ -597,6 +607,9 @@ def _confirm_role_order() -> int:
                           "order": result.order.fields() if result.order is not None else None,
                           "deliveries": [delivery._asdict() for delivery in result.deliveries]}), flush=True)
         return 0
+    except TimeoutError:
+        print("The studio role order expired.")
+        return 1
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
         print(error)
         return 1

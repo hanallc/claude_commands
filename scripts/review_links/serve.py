@@ -4261,8 +4261,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 report.set_exception(error)
                 raise
             result = report.result(timeout=max(0, work_deadline + reply / 2 - time.monotonic()))
-        except TimeoutError:
-            result = shutdown.RoleOrderResult(1, "The studio role order could not be confirmed before the time limit.")
+        except TimeoutError as error:
+            detail = (str(error) if isinstance(error, shutdown.StudioOrderUnconfirmed)
+                      else "The studio role order could not be confirmed before the time limit.")
+            result = shutdown.RoleOrderResult(1, detail)
             with suppress(OSError, ValueError, staff.StaffRefused):
                 order = shutdown.current_role_order(deadline=work_deadline + reply)
                 if order is not None and order.key == key and not order.applying:
