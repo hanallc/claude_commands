@@ -2797,8 +2797,10 @@ const ordinalRules = new Intl.PluralRules("en", {type:"ordinal"});
 const ordinalSuffix = {one:"st", two:"nd", few:"rd", other:"th"};
 function machineWaitsTable(waits, placesPending) {
   const rows = waits.map(({machine, place, reason}) => {
-    const pending = placesPending && recorded(place);
-    const placeText = pending ? "Pending" : recorded(place) ? `${place}${ordinalSuffix[ordinalRules.select(place)]}` : "—";
+    // A named state (OutsideMemoryLine, ReservedCloudSlot) or a feed from before an upgrade has no positive place.
+    const unnumbered = !(Number.isInteger(place) && place > 0);
+    const pending = placesPending && !unnumbered;
+    const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
     return `<tr><td>${machineIcon(machine)}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
   }).join("");
   return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
@@ -4528,6 +4530,7 @@ function renderWalk(d) {
   const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
     : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
   rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${waitingCount + heldCount})</span></span>${rowMemory("room")}</div>`);
+  const firstNumberedWaiter = d.waiters.find(isNumberedWaiter);
   let localPosition = 0;
   queueRows(d.waiters, held).forEach((w, i) => {
     if (w.kind === "held") {
@@ -4544,8 +4547,8 @@ function renderWalk(d) {
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
-    if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
-    const place = w.kind === "cloud" ? "cloud" : String(localPosition);
+    if (isNumberedWaiter(w)) localPosition = w.place ?? localPosition + 1;
+    const place = w.kind === "cloud" ? "cloud" : w.place === 0 ? "—" : String(localPosition);
     const tip = `wait:${w.key}`;
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4556,8 +4559,9 @@ function renderWalk(d) {
     cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
+    const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.candidate_reasons || "";
-    const reason = (w === d.waiters[0] || w.show_reason) && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    const reason = showReason && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
@@ -4624,7 +4628,11 @@ function queueWithOrder(reading, line) {
     waiters:reading.waiters.map(row => row.move ? ordered[index++] : row)};
 }
 
-// Cloud waits have no numbered place.
+// Cloud waits and floor waits have no numbered place.
+function isNumberedWaiter(row) {
+  return row.kind !== "cloud" && row.place !== 0;
+}
+
 function queueRows(waiters, held) {
   const rows = [];
   let next = 0, position = 1;
@@ -4634,7 +4642,7 @@ function queueRows(waiters, held) {
       rows.push(held[next++]);
     }
     rows.push(row);
-    if (row.kind !== "cloud") position = (row.place ?? position) + 1;
+    if (isNumberedWaiter(row)) position = (row.place ?? position) + 1;
   }
   return [...rows, ...held.slice(next)];
 }

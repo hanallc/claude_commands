@@ -183,7 +183,17 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.Assignment)
             over_total, reply = submit("us-west-2")
             assert isinstance(reply, wire.PlacementWait), reply
-            self.assertIsInstance(reply.eligibility[0].eligibility, placement.TemporaryExclusion)
+            self.assertEqual(reply.eligibility[0].eligibility,
+                             placement.TemporaryExclusion("All Hana GPU claims are in use"))
+            assert isinstance(reply.wait, wire.PlacementResourceWait), reply
+            self.assertEqual((reply.wait.resource, reply.wait.reason), ("hana-gpu", "All Hana GPU claims are in use"))
+            with redirect_stderr(io.StringIO()) as output:
+                client.WaitOutput().resource_wait(reply.wait)
+            self.assertEqual(output.getvalue().strip(), "waiting for hana-gpu: All Hana GPU claims are in use")
+            inputs = fixture.server.last_inputs
+            assert isinstance(inputs, records.QueueInputs)
+            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.waiter_orders)
+            self.assertNotIn(over_total.episode, fixture.server.reservations)
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
             fixture.clock.advance(1)
@@ -206,7 +216,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertEqual(service.hana_gpu_capacity(region, {"automatic": UNPINNED}, 2, evidence),
                              placement.AllowedHost())
             self.assertEqual(service.hana_gpu_capacity(UNPINNED, {"automatic": UNPINNED}, 1, evidence),
-                             placement.TemporaryExclusion("busy"))
+                             placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT))
 
     def test_a_retained_hana_gpu_claim_leaves_other_runs_eligible(self) -> None:
         with PlacementFixture() as fixture:
@@ -516,6 +526,9 @@ class CargoFolderTests(unittest.TestCase):
                 waiting, = fixture.connect(with_cargo_folder(older, folder)).replies()
                 assert isinstance(waiting, wire.PlacementWait)
                 assert isinstance(waiting.wait, wire.Wait)
+                assert isinstance(waiting.wait.reason, records.HeadAdmissionStatus)
+                self.assertIsInstance(waiting.wait.reason.cause, placement.CargoFolderWait)
+                self.assertEqual(waiting.position, 1)
                 self.assertEqual(waiting.wait.text, "waits for the build in the same Cargo folder")
                 fixture.clock.advance(1)
 
@@ -8341,6 +8354,39 @@ NatedevCause = records.HeadCause | records.WaitReason | wire.CloudSlotWait | wir
 
 class NatedevOnlyHoldTests(unittest.TestCase):
     """Rule 9: a natedev guard holds natedev only. A free Mac takes a waiting run that allows the Mac."""
+
+    def mac_takes_the_follower(self, fixture: PlacementFixture) -> records.HeadCause:
+        head = local_cargo_request(fixture)
+        waiting, = fixture.connect(head).replies()
+        assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+        assert isinstance(waiting.wait.reason, records.HeadAdmissionStatus), waiting.wait
+        self.assertEqual(waiting.position, 1)
+
+        fixture.clock.advance(1)
+        mac_only = placement_request(fixture)
+        _ = publish_candidate(fixture, mac_only)
+        follower = replace(mac_only, constraints=replace(mac_only.constraints,
+            candidates=(local_candidate(fixture), *mac_only.constraints.candidates)))
+        reply, = fixture.connect(follower).replies()
+        assert isinstance(reply, wire.Assignment), reply
+        self.assertEqual(reply.assignment.destination, mac_only.constraints.candidates[0].destination)
+        self.assertEqual(fixture.queue_pids()[0], head.owner.pid)
+        self.assertNotIn(follower.episode, fixture.server.reservations)
+        return waiting.wait.reason.cause
+
+    def test_a_run_behind_a_natedev_build_space_wait_can_take_the_mac(self) -> None:
+        with mock.patch.object(store, "host_name", return_value="natedev"), PlacementFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", free_floor_gib="150")
+            hold = records.BuildSpaceLow(125, 150)
+            _ = fixture.enter_context(mock.patch.object(fixture.readings, "build_space", return_value=hold))
+            self.assertEqual(self.mac_takes_the_follower(fixture), hold)
+
+    def test_a_run_behind_a_natedev_memory_wait_can_take_the_mac(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.free(2 * GIB)
+            self.assertIsInstance(self.mac_takes_the_follower(fixture), records.NeedsMemory)
 
     def mac_takes_the_run_after_a_natedev_wait(
             self, fixture: PlacementFixture,
