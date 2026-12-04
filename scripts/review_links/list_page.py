@@ -397,8 +397,9 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
         if isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
             if isinstance(moment := item.unread_at, datetime):
                 updates.add(f"{entry.key}/{moment.isoformat()}")
-        elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
-              and isinstance(item.unread_since, datetime) and (not parked_for_delivery(item) or replies)):
+        elif (isinstance(item.unread_since, datetime)
+              and (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
+                   and (not parked_for_delivery(item) or replies) or the_list.question_read_kept_updates(item))):
             updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
         if changes and item.state is not the_list.ItemState.CLOSED:
             for key, answer in item_changes(entry, changes).unread_answers().items():
@@ -2819,7 +2820,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["report"] = item.report.kind.value
     if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
         attributes["question-item"] = question_kind.value
-        attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
+        updates = the_list.question_update_fingerprint(item, change_keys)
+        attributes["question-update"] = updates
+        attributes["question-read-update"] = the_list.question_read_update_fingerprint(item, change_keys, updates)
     keys = linked_review_keys(item)
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
@@ -6767,7 +6770,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','openFollowup','questionUpdate']){
+        'waitingForAnswer','openAsk','openFollowup','questionUpdate','questionReadUpdate']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
@@ -6883,6 +6886,10 @@ function studioQuestionUpdateIsPending(item){
  return pending?.item===item && tableView.openItem===item && pending.session===tableView.openSession &&
   pending.revision===item.dataset.detailRevision;
 }
+function studioQuestionReadNeedsUpdate(item){
+ return studioQuestionUpdateIsPending(item) &&
+  item.dataset.questionReadUpdate!==pendingStudioQuestionUpdate.latest.dataset.questionReadUpdate;
+}
 function clearStudioQuestionUpdate(item){
  if(pendingStudioQuestionUpdate?.item!==item) return;
  pendingStudioQuestionUpdate=undefined;
@@ -6911,7 +6918,7 @@ function offerStudioQuestionUpdate(item,latest){
   actions.prepend(toast);
  }
  const read=detail.querySelector('[data-feedback-form] [value="read"]');
- if(read) read.disabled=true;
+ if(read) read.disabled=studioQuestionReadNeedsUpdate(item) || Boolean(read.form.dataset.sending);
 }
 function markNewQuestionAnswers(shown,latest){
  const answerKey=marker=>{
@@ -7749,7 +7756,7 @@ function bindFeedbackForm(form,view=tableView){
   const works=form.querySelector('[value="works"]'),repairActions=form.querySelector('.list-repair-actions');
   const syncTell=()=>{
    const closed=closedKeys.has(key);
-   if(view===tableView && studioQuestionUpdateIsPending(item)){
+   if(view===tableView && studioQuestionReadNeedsUpdate(item)){
     const read=form.querySelector('[value="read"]');
     if(read) read.disabled=true;
    }
@@ -7916,7 +7923,7 @@ function bindFeedbackForm(form,view=tableView){
    const closesItem=action==='remove' ||
     (questionRead && current.dataset.questionItem===questionFromNate && current.dataset.state==='Answered');
    const saveAttempt=questionRead ? newSaveAttempt() : '';
-   if(questionRead && view===tableView && studioQuestionUpdateIsPending(current)) return;
+   if(questionRead && view===tableView && studioQuestionReadNeedsUpdate(current)) return;
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
     if(!words.value.trim()) return;
     showStudioQuestionUpdate(current);
@@ -8205,6 +8212,7 @@ function bindFeedbackForm(form,view=tableView){
     if(questionRead && !response.ok){
      refreshQuestionUpdate=currentRequest() && view===tableView && isActiveStudioQuestion(item) &&
       (result.reason==='The question changed. Check it again before marking it read.' ||
+       result.reason===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r''' ||
        result.reason===''' + json.dumps(the_list.NEW_ANSWER_REFUSAL) + r''');
      throw new Error(result.reason || 'HTTP '+response.status);
     }
@@ -8399,7 +8407,8 @@ function bindFeedbackForm(form,view=tableView){
       refreshRefusal=refused && !undone;
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const refusedWords=data.get('words') || data.get('schedule_words');
-      if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim()){
+      if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
+       error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
        const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
         ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
        const label='Item '+item.dataset.number;

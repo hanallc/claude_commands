@@ -3380,7 +3380,9 @@ After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
 Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
+If an ask or park arrives after the form opens, **Mark read** reads the shown reply and keeps the newer change unread.
 If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If the List cannot identify the change, Studio says “The question changed. Read it, then press Mark read again.”
 If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
