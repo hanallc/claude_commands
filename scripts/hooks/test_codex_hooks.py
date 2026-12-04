@@ -251,6 +251,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
+        _ = write_config_fixture(copies_config.with_name("showrunner_write_guard.conf"),
+                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=5\n")
         self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)

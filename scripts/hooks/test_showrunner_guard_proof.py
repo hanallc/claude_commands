@@ -11,18 +11,18 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import median
 from subprocess import CompletedProcess
 from time import perf_counter
-from typing import cast, override
+from typing import Literal, cast, override
 from unittest.mock import patch
 
-from scripts.accounts.accounts import ALWAYS_LINKED, SHARED, NamedAccount
+from scripts.accounts.accounts import ALWAYS_LINKED, CODEX_ALWAYS_LINKED, CODEX_WRITE_THROUGH, SHARED, NamedAccount
 from scripts.agents import member_account, member_launch, pane_record, remote, stop_resume
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import herdr, pane_launch, test_worker_panes, worker_panes
 from scripts.hooks.codex_hooks import HOOKS, SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.hooks.test_showrunner_guard import (
@@ -36,14 +36,14 @@ from scripts.hooks.test_showrunner_guard import (
     guard_group,
     json_object,
 )
-from scripts.lib import build_folders
+from scripts.lib import build_folders, models_registry, unit_runs
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
 from scripts.notify import review
 from scripts.production import (
     add_showrunner, production_admission, production_doc, promote_showrunner,
-    showrunners, staff, unit_lookup, update_registration,
+    showrunners, staff, staff_test_support, unit_lookup, update_registration, worker,
 )
 from scripts.production import add_unit_test_support, production_lifecycle
 from scripts.production.ci_points import REQUIRED_CI_JOB
@@ -82,9 +82,34 @@ else:
 
 if not fault:
     run_front()
-elif fault == "mac":
-    from scripts.hooks import showrunner_guard_writes
-    with patch.object(sys, "platform", "darwin"):
+elif fault == "staff import":
+    import builtins
+
+    read_module = builtins.__import__
+
+    def import_without_staff(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scripts.production" and "staff" in fromlist:
+            raise ImportError("fixture staff import failed")
+        return read_module(name, globals, locals, fromlist, level)
+
+    with patch.object(builtins, "__import__", import_without_staff):
+        run_front()
+elif fault == "discovery deadline":
+    from scripts.hooks import showrunner_guard_deadline, showrunner_guard_writes
+    from scripts.production import production_doc
+
+    resolve = production_doc.resolve_production_paths
+
+    def expire_discovery(document):
+        if document.name == "other-executor-production-live.md":
+            raise showrunner_guard_deadline.EnrollmentDeadline("fixture discovery deadline")
+        return resolve(document)
+
+    def expire_checkout(root, home, environment, deadline):
+        return showrunner_guard_writes._remaining(0)
+
+    with (patch.object(production_doc, "resolve_production_paths", expire_discovery),
+          patch.object(showrunner_guard_writes, "_checkout", expire_checkout)):
         run_front()
 elif event == "PreToolUse":
     effects = {"timeout": TimeoutError(), "error": RuntimeError("fixture policy error")}
@@ -144,23 +169,6 @@ for name in ("showrunner_guard", "hook_dispatch"):
     setattr(hooks, name, module)
     spec.loader.exec_module(module)
 """
-
-RESTORE_PANE = '''
-import json
-import sys
-from pathlib import Path
-from scripts.agents import pane_record
-from scripts.herdr import pane_launch
-from scripts.lib import atomic_file
-
-backup = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-entry = backup["pane"]
-path = pane_record.record_path(sys.argv[2])
-with pane_launch.locked(path):
-    entries = pane_launch.read_entries(path)
-    entries[entry["pane_id"]] = entry
-    atomic_file.write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\\n")
-'''
 
 CODEX_TOOLS = ("Bash", "apply_patch")
 OTHER_CLAUDE = guard_group("", CLAUDE_COMMANDS["PreToolUse"].replace("pre_tool_use", "stop"))
@@ -321,6 +329,9 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         for path, result in zip(paths, self.linked_edits(paths), strict=True):
             with self.subTest(path=path):
                 self.assert_allow(result)
+        for path in paths:
+            with self.subTest(client="Codex", path=path):
+                self.assert_allow(self.hook("Codex", "apply_patch", self.edit_input("apply_patch", path)))
         _ = memory.write_text("Updated memory.\n")
         self.assertEqual((self.project / "memory/new.md").read_text(), "Updated memory.\n")
 
@@ -342,16 +353,15 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                 (self.legacy_session, protected, None),
             ):
                 with self.subTest(client=client, session=session, target=target):
-                    if client == "Claude":
-                        result = self.hook(client, "Write", {"file_path": str(target)}, session=session)
-                    else:
-                        result = self.hook(client, "apply_patch", {
-                            "patch": f"*** Begin Patch\n*** Add File: {target}\n+fixture\n*** End Patch\n",
-                        }, session=session)
+                    tool = "Write" if client == "Claude" else "apply_patch"
+                    inputs = {"file_path": str(target)} if client == "Claude" else self.edit_input(tool, target)
+                    result = self.hook(client, tool, inputs, session=session, call="scope")
                     if expected is not None:
                         self.assertIn(str(expected), self.assert_deny(result))
                     else:
                         self.assert_allow(result)
+                        if session == self.legacy_session:
+                            self.assert_allow(self.hook(client, tool, inputs, session=session, call="scope", post=True))
         self.assertIn(AGENT_REASON, self.assert_deny(self.hook("Claude", "Agent", {"subagent_type": "Explore"})))
         self.assert_allow(self.hook("Claude", "Agent", {"subagent_type": "Explore"}, session=self.legacy_session))
 
@@ -359,13 +369,15 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         target = self.main / "scripts/hooks/hook_dispatch.py"
         inputs = self.edit_input("Edit", target)
         call = "mac-edit"
-        with patch.dict(self.environment):
+        configuration = Path(self.environment["CONF_DIR"])
+        _ = write_config_fixture(configuration / "machines.conf")
+        with patch.dict(self.environment, {"GUARD_PROOF_MACHINE": "mac"}):
             del self.environment["STAFF_FILE"]
-            self.assert_allow(self.hook("Claude", "Edit", inputs, session=self.legacy_session, call=call, fault="mac"))
+            self.assert_allow(self.hook("Claude", "Edit", inputs, session=self.legacy_session, call=call))
             with target.open("a") as output:
                 _ = output.write("\n# Mac fixture edit.\n")
             self.assert_allow(self.hook("Claude", "Edit", inputs, session=self.legacy_session,
-                                        call=call, post=True, fault="mac"))
+                                        call=call, post=True))
         self.assertTrue(target.read_text().endswith("# Mac fixture edit.\n"))
 
     def test_source_registrations_guard_edits_and_compare_the_snapshot(self) -> None:
@@ -375,17 +387,32 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         _ = config.write_text(config.read_text().replace("report_budget_seconds=0.1", "report_budget_seconds=2"))
         registry = self.codex_home / "hooks.json"
         _ = registry.write_text(json.dumps({"hooks": {event: [OTHER_CODEX] for event in CODEX_COMMANDS}}))
-        self.trust_registrations((self.codex_home,))
+        codex_account = self.home / ".codex1"
+        codex_account.mkdir()
+        numbered_registry = codex_account / registry.name
+        _ = shutil.copyfile(registry, numbered_registry)
+        for name in CODEX_ALWAYS_LINKED:
+            (self.codex_home / name).mkdir(exist_ok=True)
+        for name in CODEX_ALWAYS_LINKED | CODEX_WRITE_THROUGH:
+            (codex_account / name).symlink_to(self.codex_home / name)
+        self.trust_registrations((self.codex_home, codex_account))
         installer = self.main / "scripts/hooks/codex_hooks.py"
-        for action in ("install", "check"):
-            result = self.run_fixture([str(installer), action])
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for account in (self.codex_home, codex_account):
+            with patch.dict(self.environment, CODEX_HOME=str(account)):
+                for action in ("install", "check"):
+                    result = self.run_fixture([str(installer), action])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(registry.read_bytes(), numbered_registry.read_bytes())
+        with patch.dict(self.environment, CODEX_HOME=str(codex_account)):
+            self.check_registered_edits_and_snapshots(numbered_registry)
+
+    def check_registered_edits_and_snapshots(self, codex_registry: Path) -> None:
         tracked = self.main / "scripts/hooks/showrunner_guard.py"
         outside = self.outside / "note.txt"
         report = self.state / self.owner_notes.name / "guard-writes.log"
         for client, tool, registry, commands in (
             ("Claude", "Edit", self.account / "settings.json", CLAUDE_COMMANDS),
-            ("Codex", "apply_patch", self.codex_home / "hooks.json", CODEX_COMMANDS),
+            ("Codex", "apply_patch", codex_registry, CODEX_COMMANDS),
         ):
             hooks = json_object(json_object(cast(object, json.loads(registry.read_text())))["hooks"])
             for event, command in commands.items():
@@ -398,6 +425,12 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                     self.assertIsNotNone(re.fullmatch(matcher, tool))
             protected = self.edit_input(tool, tracked)
             self.assertIn(str(tracked), self.assert_deny(self.hook(client, tool, protected)))
+            permitted = self.edit_input(tool, self.owner_doc)
+            self.assert_allow(self.hook(client, tool, permitted, call=f"{client}-permitted"))
+            with self.owner_doc.open("a") as stream:
+                _ = stream.write("\nA permitted document edit.\n")
+            self.assert_allow(self.hook(client, tool, permitted, call=f"{client}-permitted", post=True))
+            self.assertFalse(report.exists())
             inputs = self.edit_input(tool, outside)
             self.assert_allow(self.hook(client, tool, inputs, call=client))
             with tracked.open("a") as stream:
@@ -442,6 +475,47 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                         self.assertIn("fixture report error" if fault == "error" else "NoneType", result.stderr)
                         self.assertFalse(report.exists())
 
+    def test_registered_fronts_report_unresolved_scope_and_discovery_deadlines(self) -> None:
+        config = self.main / "config/showrunner_write_guard.conf"
+        _ = config.write_text(config.read_text().replace("report_budget_seconds=0.1", "report_budget_seconds=2"))
+        report = self.state / self.owner_notes.name / "guard-writes.log"
+        protected = {"command": f"git -C {shlex.quote(str(self.main))} add -- commands/new.md"}
+        outside = {"command": f"git -C {shlex.quote(str(self.outside))} add -- note.md"}
+        for client in ("Claude", "Codex"):
+            for fault, session, detail in (
+                ("", "?", "the payload has no valid session ID"),
+                ("staff import", self.session_id, "fixture staff import failed"),
+            ):
+                with self.subTest(client=client, fault=detail):
+                    before = self.hook(client, "Bash", protected, session=session, fault=fault)
+                    self.assert_unknown(before, "identity")
+                    self.assertIn(detail, before.stderr)
+                    after = self.hook(client, "Bash", protected, session=session, post=True, fault=fault)
+                    self.assertEqual((after.returncode, after.stdout, after.stderr),
+                                     (0, "", f"showrunner guard report: {detail}\n"))
+                    self.assertFalse(report.exists())
+            with self.subTest(client=client, fault="unknown target"):
+                self.assert_unknown(self.hook(client, "Bash", {}), "target")
+                self.assert_allow(self.hook(client, "Bash", {}, call="unknown", post=True))
+                self.assert_partial_report(report, "unknown", "no matching snapshot")
+            with self.subTest(client=client, fault="discovery deadline"):
+                before = self.hook(client, "Bash", outside, fault="discovery deadline")
+                self.assert_unknown(before, "target")
+                self.assertIn("Protected checkout discovery exceeded its deadline.", before.stderr)
+                before = self.hook(client, "Bash", protected, fault="discovery deadline")
+                self.assertIn("Git add changes a protected checkout", self.assert_deny(before))
+                self.assert_allow(self.hook(client, "Bash", outside, call="deadline"))
+                self.assert_allow(self.hook(client, "Bash", outside, call="deadline", post=True,
+                                            fault="discovery deadline"))
+                self.assert_partial_report(report, "deadline", "report budget expired")
+
+    def assert_partial_report(self, report: Path, call: str, reason: str) -> None:
+        line, = report.read_text().splitlines()
+        entry = json_object(cast(object, json.loads(line)))
+        self.assertEqual((entry["session_id"], entry["tool_use_id"], entry["event"], entry["reason"]),
+                         (self.session_id, call, "partial coverage", reason))
+        report.unlink()
+
     def test_unit_write_and_commit_pass_in_an_unprotected_checkout(self) -> None:
         unit = self.outside / "unit"
         _ = self.git("worktree", "add", "-qb", "unit", str(unit))
@@ -455,6 +529,83 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         _ = self.git("-C", str(unit), "commit", "-m", "Unit work")
         self.assertEqual(self.git("-C", str(unit), "show", "HEAD:work.md"), "Unit work.")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.revision)
+
+    def test_registered_fronts_preserve_the_unit_workflow(self) -> None:
+        unit = self.outside / "unit"
+        _ = self.git("worktree", "add", "-qb", "unit", str(unit))
+        with patch.dict(os.environ, self.environment, clear=True):
+            row = fixture_member("unit", name="fixture-unit-work",
+                                 parent=staff.ReportsTo(staff.StaffId(self.owner_notes.name)),
+                                 worktree=staff.PresentWorktree(remote.local_machine(), unit))
+        report = self.state / self.owner_notes.name / "guard-writes.log"
+        for client, tool in (("Claude", "Edit"), ("Codex", "apply_patch")):
+            with self.subTest(client=client):
+                note = unit / f"{client}.md"
+                inputs = self.edit_input(tool, note)
+                call = f"{client}-edit"
+                self.assert_allow(self.hook(client, tool, inputs, cwd=unit, session=row.current_session, call=call))
+                _ = note.write_text(f"{client} unit work.\n")
+                self.assert_allow(self.hook(client, tool, inputs, cwd=unit, session=row.current_session,
+                                            call=call, post=True))
+                commands = ("add", "--", note.name), ("commit", "-m", f"Save {client} unit work")
+                for command in commands:
+                    fields = {"command": shlex.join(["git", "-C", str(unit), *command])}
+                    self.assert_allow(self.hook(client, "Bash", fields, cwd=unit, session=row.current_session,
+                                                call=command[0]))
+                    _ = self.git("-C", str(unit), *command)
+                    self.assert_allow(self.hook(client, "Bash", fields, cwd=unit, session=row.current_session,
+                                                call=command[0], post=True))
+                self.assertEqual(self.git("-C", str(unit), "show", f"HEAD:{note.name}"), f"{client} unit work.")
+                self.assertFalse(report.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.revision)
+
+    def test_registered_fronts_allow_the_read_only_review_worker_route(self) -> None:
+        config = self.main / "config/showrunner_write_guard.conf"
+        _ = config.write_text(config.read_text().replace("report_budget_seconds=0.1", "report_budget_seconds=2"))
+        report = self.state / self.owner_notes.name / "guard-writes.log"
+        self.assertNotIn("Agent", SHOWRUNNER_GUARD.matcher.split("|"))
+        self.assertNotIn("Agent", SHOWRUNNER_GUARD_POST.matcher.split("|"))
+        fixture = staff_test_support.StaffTestCase()
+        fixture.root = self.root
+        roles: tuple[tuple[staff.WorkerRole, Literal["claude", "codex"]], ...] = (
+            ("review", "claude"), ("astra-reviewer", "codex"),
+        )
+        with patch.dict(os.environ, self.environment, clear=True), ExitStack() as cleanup:
+            _ = cleanup.callback(fixture.doCleanups)
+            run = self.outside / "review-run"
+            run.mkdir()
+            owner = staff.set_run(staff.StaffId(self.owner_notes.name), staff.OpenRun(run))
+            world = test_worker_panes.PaneWorld()
+            staff_test_support.write_staff_launch_accounts(self.home)
+            world.setup(fixture)
+            world.add(owner, "w1:p0")
+            environment = {**os.environ, "CODEX_THREAD_ID": self.session_id}
+            with (patch.object(herdr, "launch_prepared_agent", side_effect=world.launch),
+                  patch.object(staff, "local_snapshot", side_effect=staff.snapshot),
+                  patch.object(unit_runs, "RUN_ROOT", self.root / "unit-runs")):
+                for role, family in roles:
+                    with self.subTest(role=role):
+                        arguments = ["add", role, "--name", role]
+                        command = ["scripts/lib/py", "scripts/production/worker.py", *arguments]
+                        fields = {"command": shlex.join(command)}
+                        for client in ("Claude", "Codex"):
+                            self.assert_allow(self.hook(client, "Bash", fields, cwd=self.main, call=role))
+                        selected = worker_panes.LaunchPolicy(models_registry.LaunchSettings(family, "fixture", "high", ""),
+                                                             "read-only", "plan")
+                        with patch.object(worker_panes, "checked_worker_policy",
+                                          return_value=worker_panes.CheckedRolePolicy(role, selected)):
+                            result = invoke_cli(worker, worker.main, arguments, environment, self.main)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        for client in ("Claude", "Codex"):
+                            self.assert_allow(self.hook(client, "Bash", fields, cwd=self.main, call=role, post=True))
+                        self.assertFalse(report.exists())
+                        backend, argv, _ = world.requests[-1]
+                        self.assertEqual((backend, world.launch_directories[-1]), (family, self.main))
+                        expected = ({"--tools": "Read,Grep,Glob", "--permission-mode": "plan"} if family == "claude"
+                                    else {"--sandbox": "read-only", "--ask-for-approval": "never"})
+                        for flag, value in expected.items():
+                            self.assertEqual(argv[argv.index(flag) + 1], value)
+                self.assertEqual(len(world.requests), len(roles))
 
     def test_registered_guard_allows_named_writers(self) -> None:
         notes = self.owner_notes
@@ -745,8 +896,6 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         backup = self.state / owner.id / "item154/launch.json"
         saved = json_object(cast(object, json.loads(backup.read_text())))
         old_entry = json_object(saved["pane"])
-        old_binding = staff.StaffRow.from_json(saved["staff"]).doc
-        assert isinstance(old_binding, staff.LiveDoc)
         launches: list[tuple[str, str]] = []
 
         def launch(_tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, *_args: object,
@@ -788,19 +937,13 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                              (owner.current_session, "Fixture launch failed in main."), failed.reason)
             self.assertEqual(pane_launch.read_entries(record_path)[pane], changed_entry)
             restored = subprocess.run(
-                ["scripts/lib/py", "scripts/production/staff.py", "set-doc", owner.id,
-                 "--machine", old_binding.machine, "--path", str(old_binding.path), "--state", "live",
-                 "--expected-machine", new_binding.machine, "--expected-path", str(new_binding.path),
-                 "--expected-state", "live"],
+                ["scripts/lib/py", "scripts/hooks/showrunner_guard.py", "restore-sdlc",
+                 str(backup), str(live_doc), client.session],
                 cwd=self.main, env=environment, capture_output=True, text=True, check=False,
                 timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
             self.assertEqual(staff.by_id(owner.id), owner)
-            restored_pane = subprocess.run(["scripts/lib/py", "-c", RESTORE_PANE, str(backup), client.session],
-                                           cwd=self.main, env=environment, capture_output=True, text=True,
-                                           check=False, timeout=TEST_HANG_GUARD_SECS)
-            self.assertEqual(restored_pane.returncode, 0, restored_pane.stdout + restored_pane.stderr)
             self.assertEqual(pane_launch.read_entries(record_path)[pane], old_entry)
             resumed = stop_resume.resume(owner.name, client=client, keep_workers=True)
             self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)

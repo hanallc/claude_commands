@@ -457,6 +457,52 @@ class GuardFixture(unittest.TestCase):
 class ShowrunnerGuardTests(GuardFixture):
     codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
 
+    def test_recovery_check_finds_the_revision_and_leaves_files_unchanged(self) -> None:
+        self.create_main()
+        settings = self.main / "settings.json"
+        dispatcher = self.main / "scripts/hooks/hook_dispatch.py"
+        dispatcher.parent.mkdir(parents=True)
+        _ = settings.write_text("{}\n")
+        _ = dispatcher.write_text("PRE_TOOL_USE = ()\n")
+        _ = self.git("add", "settings.json", "scripts/hooks/hook_dispatch.py")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-m", "Add the dispatcher")
+        revision = self.git("rev-parse", "HEAD")
+        _ = dispatcher.write_text("PRE_TOOL_USE = (\n    SHOWRUNNER_GUARD,\n)\n")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-am", "Register the guard")
+        _ = settings.write_text("{}\n\n")
+        _ = self.git("add", "settings.json")
+        with dispatcher.open("a") as stream:
+            _ = stream.write("# Local edit.\n")
+        proof = Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "guard-ready.json"
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        _ = proof.write_text('{"ready": true}\n')
+        numbered = self.home / ".codex2"
+        numbered.mkdir()
+        for home in (self.codex_home, numbered):
+            _ = (home / "hooks.json").write_text("{}\n")
+
+        before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
+        command = str(ROOT / "scripts/hooks/showrunner_guard.py")
+        result = self.run_fixture(["-B", command, "recover", "--check", "sdlc"])
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(f"Invalidate {proof}.", result.stdout)
+        self.assertIn(f"Restore settings.json, scripts/hooks/hook_dispatch.py from {revision}.", result.stdout)
+        self.assertIn(f"Remove the Codex guard entries from {self.codex_home}.", result.stdout)
+        self.assertIn(f"Remove the Codex guard entries from {numbered}.", result.stdout)
+        self.assertIn("Stop and resume sdlc.", result.stdout)
+        self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
+        print(result.stdout, end="")
+
+    def test_hook_io_allowance_uses_the_current_configuration(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "showrunner_write_guard.conf"
+        initial = config.read_text()
+        with patch.dict(os.environ, self.environment, clear=True):
+            for seconds in (0.25, 0.5):
+                _ = config.write_text(initial + f"# range: 0.001..\nhook_io_overhead_seconds={seconds}\n")
+                self.assertAlmostEqual(showrunner_guard.post_hook_timeout(), seconds + 0.1)
+
     def test_claude_checks_enrollment_and_each_protected_checkout(self) -> None:
         for label, session, target, denied in (
             ("own main", self.session_id, self.main / "source.py", True),

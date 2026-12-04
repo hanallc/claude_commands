@@ -14,7 +14,6 @@ if __name__ == "__main__":
     raise SystemExit(staff_cli.main())
 
 import fcntl
-import io
 import json
 import os
 import re
@@ -22,7 +21,7 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -31,11 +30,18 @@ from functools import cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
+from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
 from scripts.lib import git_files, ssh_text
-from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+from scripts.hooks import showrunner_guard_deadline
+from scripts.hooks.showrunner_guard_deadline import (
+    GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
+    GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
+    GuardMembership as GuardMembership,
+    declares_merge_checkout as declares_merge_checkout,
+    retain_local_staff_read as retain_local_staff_read,
+)
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -968,10 +974,6 @@ def _document_checkout(path: Path) -> CheckoutDocument | OutsideGitCheckout | Un
     return CheckoutDocument(checkout.common_dir, document.relative_to(checkout.toplevel))
 
 
-def declares_merge_checkout(lines: Sequence[str]) -> bool:
-    return any(line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**") for line in lines)
-
-
 class UnresolvedStaffName(Enum):
     UNLISTED = "unlisted"
     AMBIGUOUS = "ambiguous"
@@ -979,6 +981,20 @@ class UnresolvedStaffName(Enum):
 
 # A page shows this in place of a staff id that has no staff row.
 NAME_UNAVAILABLE = "Name unavailable"
+
+
+class StaffDesignFields(TypedDict, total=False):
+    design_workers: dict[str, StaffId]
+    sealed_design_starts: list[str]
+
+
+class StaffRecord(StaffDesignFields, total=False):
+    schema: Required[int]
+    rows: Required[list[dict[str, object]]]
+    pending_retire: list[StaffId]
+    inputs: list[str]
+    retirement_cleanup: dict[StaffId, object]
+    priority_request_proofs: dict[str, PriorityRequestOutcome]
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1030,7 @@ class StaffSnapshot:
         return self.rows
 
     def encode(self) -> str:
-        fields: dict[str, object] = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
+        fields: StaffRecord = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
                                      "pending_retire": list(self.pending_retire), "inputs": list(self.inputs),
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
@@ -1276,7 +1292,7 @@ class SeedInput:
 
 
 def _default_file() -> Path:
-    return Path.home() / ".local/state/staff/staff.json"
+    return showrunner_guard_deadline.default_staff_record_path()
 
 
 def _file_override() -> str:
@@ -1340,7 +1356,7 @@ def is_owner() -> bool:
     """An explicit STAFF_FILE is local state owned by this process."""
     from scripts.agents import remote
 
-    return bool(_file_override()) or remote.other_machine() != OWNER_MACHINE
+    return bool(_file_override()) or remote.local_machine().casefold() == OWNER_MACHINE
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -1912,7 +1928,7 @@ def _decode(text: str) -> object:
         raise StaffUnreadable(f"invalid staff JSON: {error}") from error
 
 
-def _rows(value: object, *, sort_by_id: bool = True) -> list[StaffRow]:
+def _rows(value: object) -> list[StaffRow]:
     if not isinstance(value, list):
         raise StaffUnreadable("staff rows must be a list")
     rows: list[StaffRow] = []
@@ -1929,38 +1945,18 @@ def _rows(value: object, *, sort_by_id: bool = True) -> list[StaffRow]:
         _validate(rows, unknown)
     except StaffRefused as error:
         raise StaffUnreadable(str(error)) from error
-    if sort_by_id:
-        rows.sort(key=lambda row: row.id)
+    rows.sort(key=lambda row: row.id)
     return rows
-
-
-_retained_local_reads: ContextVar[dict[Path, str] | None] = ContextVar("retained_staff_reads", default=None)
-
-
-@contextmanager
-def retain_local_staff_read() -> Generator[None]:
-    """Reuse the local staff file contents during one guard read phase."""
-    token = _retained_local_reads.set({})
-    try:
-        yield
-    finally:
-        _retained_local_reads.reset(token)
 
 
 def _local_text() -> str:
     path = _file()
-    retained = _retained_local_reads.get()
-    if retained is not None and path in retained:
-        return retained[path]
     try:
-        text = path.read_text(encoding="utf-8")
+        return showrunner_guard_deadline.read_staff_text(path)
     except FileNotFoundError as error:
         raise StaffAbsent(f"cannot read staff record: {error}") from error
     except (OSError, UnicodeError) as error:
         raise StaffUnreadable(f"cannot read staff record {path}: {error}") from error
-    if retained is not None:
-        retained[path] = text
-    return text
 
 
 def _record_fields(text: str) -> dict[str, object]:
@@ -2027,44 +2023,12 @@ def local_by_current_session(session_id: str) -> StaffRow | None:
     return None
 
 
-class GuardMembership(Enum):
-    UNENROLLED = "unenrolled"
-    NEEDS_AUTHORITY = "needs authority"
-
-
 def local_guard_member(session_id: str) -> StaffRow | GuardMembership:
     """Find the showrunner to check, or prove the session has no enrollment."""
     if not is_owner():
         return GuardMembership.NEEDS_AUTHORITY
-    fields = _local_fields()
-    # Let the full reader validate records that contain lifecycle state.
-    if (fields.get("pending_retire", []) != [] or fields.get("inputs", []) != []
-            or fields.get("retirement_cleanup", {}) != {} or fields.get("priority_request_proofs", {}) != {}
-            or fields.get("sealed_design_starts", []) != [] or fields.get("design_workers", {}) != {}):
-        return GuardMembership.NEEDS_AUTHORITY
-    diagnostics = io.StringIO()
-    with redirect_stderr(diagnostics):
-        rows = _rows(fields.get("rows"), sort_by_id=False)
-    if diagnostics.getvalue():
-        return GuardMembership.NEEDS_AUTHORITY
-    showrunner: StaffRow | GuardMembership = GuardMembership.UNENROLLED
-    for row in rows:
-        if isinstance(row.design_claim, DesignWorkerClaim):
-            return GuardMembership.NEEDS_AUTHORITY
-        if row.current_session == session_id and row.kind == "showrunner":
-            showrunner = row
-    return showrunner
-
-
-def local_proves_guard_unenrolled(session_id: str) -> bool:
-    """Prove a session has no guard enrollment from the local staff record."""
-    member = local_guard_member(session_id)
-    if isinstance(member, GuardMembership):
-        return member is GuardMembership.UNENROLLED
-    if not isinstance(member.doc, LiveDoc):
-        return False
-    lines = member.doc.path.expanduser().read_text(encoding="utf-8").splitlines()
-    return not declares_merge_checkout(lines)
+    member = showrunner_guard_deadline.guard_member(_local_fields(), session_id)
+    return StaffRow.from_json(member.fields) if isinstance(member, showrunner_guard_deadline.MatchingShowrunner) else member
 
 
 def backend(row: StaffRow) -> ClaudeBackend | CodexBackend | BackendUnavailable:
@@ -2193,8 +2157,8 @@ def _retirement_receipts_json(receipts: Mapping[StaffId, RetirementCleanupReceip
 
 
 def _design_worker_fields(workers: Mapping[DesignWorkerClaim, StaffId],
-                          sealed: frozenset[DesignWorkerClaim]) -> dict[str, object]:
-    fields: dict[str, object] = {}
+                          sealed: frozenset[DesignWorkerClaim]) -> StaffDesignFields:
+    fields: StaffDesignFields = {}
     if workers:
         fields["design_workers"] = {str(claim): identity for claim, identity in workers.items()}
     if sealed:
@@ -2595,7 +2559,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _validate(rows, unknown)
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: dict[str, object] = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
     if pending:
         document["pending_retire"] = sorted(pending)

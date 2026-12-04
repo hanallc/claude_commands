@@ -52,7 +52,7 @@ import time
 import traceback
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
 
@@ -62,17 +62,26 @@ PROCFD_GUARD_TIMEOUT_SECONDS = 5
 PRE_TOOL_USE_OVERHEAD_SECONDS = DISPATCH_OVERHEAD_SECONDS - PROCFD_GUARD_TIMEOUT_SECONDS
 
 
+@dataclass(frozen=True, kw_only=True)
+class HookBehavior:
+    check_enrollment: bool = False
+    show_diagnostics: bool = False
+    missing_report_is_fault: bool = False
+    resolve_timeout_in_child: bool = False
+
+
 @dataclass(frozen=True)
-class HookSpec:
+class HookSpec(HookBehavior):
     filename: str
     matcher: str | None
     timeout: float = 600
 
 
 @dataclass(frozen=True)
-class CopyPolicyHook:
+class CopyPolicyHook(HookBehavior):
     """The combined copy/scratch front, with a budget read at dispatch time."""
 
+    resolve_timeout_in_child: bool = True
     filename: str = "../copies/copy_guard.py"
     matcher: str = "Bash|Write|NotebookEdit"
 
@@ -83,9 +92,13 @@ class CopyPolicyHook:
 
 
 @dataclass(frozen=True)
-class ShowrunnerGuardHook:
+class ShowrunnerGuardHook(HookBehavior):
     """The dispatcher gives the guard time to report its own policy deadline."""
 
+    resolve_timeout_in_child: bool = True
+    check_enrollment: bool = True
+    show_diagnostics: bool = True
+    missing_report_is_fault: bool = True
     filename: str = "showrunner_guard.py"
     matcher: str = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
 
@@ -106,7 +119,10 @@ SHOWRUNNER_GUARD = ShowrunnerGuardHook()
 
 
 @dataclass(frozen=True)
-class ShowrunnerGuardPostHook:
+class ShowrunnerGuardPostHook(HookBehavior):
+    resolve_timeout_in_child: bool = True
+    check_enrollment: bool = True
+    show_diagnostics: bool = True
     filename: str = "showrunner_guard_writes.py"
     matcher: str = SHOWRUNNER_GUARD.matcher
 
@@ -127,6 +143,7 @@ class HookResult:
     exit_code: int
     stdout: str
     stderr: str
+    show_diagnostics: bool = False
 
 
 @dataclass(frozen=True)
@@ -314,7 +331,8 @@ def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> b
     return report
 
 
-def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600) -> HookResult:
+def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600, *,
+             missing_report_is_fault: bool = False) -> HookResult:
     """Execute a child and keep its report if it arrives within the budget."""
     path = path.resolve()
     deadline = time.monotonic() + (HOOK_SETUP_SECONDS if callable(timeout) else timeout)
@@ -335,7 +353,7 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
             else:
                 report = _read_hook_report(reader, deadline, pending)
         except HookDeadlineExpired:
-            if path.name == SHOWRUNNER_GUARD.filename:
+            if missing_report_is_fault:
                 return HookResult(path.name, 1, "", "The hook exceeded its deadline.")
             return HookResult(path.name, 0, "", "")
         finally:
@@ -344,12 +362,15 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
                     os.kill(pid, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
     if report:
-        code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
-        if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
-            raise ValueError("Invalid hook report.")
+        try:
+            code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
+            if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+                raise ValueError("Invalid hook report.")
+        except (TypeError, ValueError, RecursionError):
+            return HookResult(path.name, 1, "", "Invalid hook report.")
         return HookResult(path.name, code, stdout, stderr)
     code = os.waitstatus_to_exitcode(status)
-    if code == 0 and path.name == SHOWRUNNER_GUARD.filename:
+    if code == 0 and missing_report_is_fault:
         return HookResult(path.name, 1, "", "The hook exited without a report.")
     return HookResult(path.name, 128 - code if code < 0 else code, "", "")
 
@@ -437,7 +458,7 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
     """Combine script outcomes using the explicit policy in this module's docstring."""
     guard_reports = [
         line for result in results
-        if result.filename in (SHOWRUNNER_GUARD.filename, SHOWRUNNER_GUARD_POST.filename) and result.exit_code == 0
+        if result.show_diagnostics and result.exit_code == 0
         for line in result.stderr.splitlines()
         if line.startswith(("showrunner guard: unknown ", "showrunner guard report: "))
     ]
@@ -563,7 +584,7 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
-            if isinstance(spec, (ShowrunnerGuardHook, ShowrunnerGuardPostHook)):
+            if spec.check_enrollment:
                 from scripts.hooks import showrunner_guard_deadline
                 from scripts.hooks import showrunner_guard_writes as guard_writes
 
@@ -572,20 +593,22 @@ def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, sess
                     continue
                 if enrollment is guard_writes.GuardEnrollmentCheck.TIMED_OUT:
                     detail = showrunner_guard_deadline.ENROLLMENT_TIMEOUT
-                    if isinstance(spec, ShowrunnerGuardHook):
-                        results.append(_showrunner_result(HookResult(spec.filename, 1, "", detail), payload))
+                    if spec.missing_report_is_fault:
+                        result = _showrunner_result(HookResult(spec.filename, 1, "", detail), payload)
                     else:
-                        results.append(HookResult(spec.filename, 0, "", guard_writes.GUARD_REPORT_PREFIX + detail))
+                        result = HookResult(spec.filename, 0, "", guard_writes.GUARD_REPORT_PREFIX + detail)
+                    results.append(replace(result, show_diagnostics=spec.show_diagnostics))
                     continue
-            timeout = spec.timeout if isinstance(spec, HookSpec) else lambda spec=spec: spec.timeout
-            if not isinstance(spec, ShowrunnerGuardHook):
-                results.append(run_hook(HOOKS / spec.filename, payload, timeout))
-                continue
-            try:
+            timeout = (lambda spec=spec: spec.timeout) if spec.resolve_timeout_in_child else spec.timeout
+            if spec.missing_report_is_fault:
+                try:
+                    result = run_hook(HOOKS / spec.filename, payload, timeout, missing_report_is_fault=True)
+                except Exception as error:
+                    result = HookResult(spec.filename, 1, "", f"{type(error).__name__}: {error}")
+                result = _showrunner_result(result, payload)
+            else:
                 result = run_hook(HOOKS / spec.filename, payload, timeout)
-            except Exception as error:
-                result = HookResult(spec.filename, 1, "", f"{type(error).__name__}: {error}")
-            results.append(_showrunner_result(result, payload))
+            results.append(replace(result, show_diagnostics=spec.show_diagnostics))
     return combine_results(event, results)
 
 

@@ -18,19 +18,24 @@ The two fronts refuse a policy timeout, error, or invalid result for that call.
 They report an unknown identity or target.
 The Claude dispatcher also checks the scope after a PreToolUse child fault and applies the same rule.
 It uses the configured policy timeout for this check.
-The Mac skips the guard and its staff lookup because no showrunner is enrolled there.
-On the staff host, both clients use the 5 s hook I/O allowance to check the local staff record and the showrunner's document.
-A confirmed unenrolled session skips the full staff snapshot.
+Clients outside the staff host skip the guard when the machine configuration identifies the staff host.
+If the machine configuration is unreadable, the guard uses the full staff authority check.
+Both clients use `hook_io_overhead_seconds` to bound the enrollment and discovery reads.
+The local check reads the schema and scans the rows for a showrunner with the current session ID.
+It can prove that a session is unenrolled without importing `staff.py`.
+Claude also checks whether a matching showrunner's live document declares a merge checkout.
+The full staff check runs when the quick check cannot decide.
 Claude also skips the guard child and its capture files.
-Codex reads the staff file once for enrollment and again when protected checkout discovery starts.
+Codex retains one staff file read for enrollment and makes a fresh read when protected checkout discovery starts.
 Its enrollment check uses the production resolver to read the document.
 Both phases use one deadline.
-`scripts/hooks/showrunner_guard_deadline.py` installs and restores the alarm handler.
+`scripts/hooks/showrunner_guard_deadline.py` reads the enrollment fields and controls the read deadline.
 If discovery reaches the deadline, the guard applies policy to the roots it found.
 A denial takes precedence over an unknown target.
 An enrollment timeout sends PreToolUse to the guard fault rule and produces a report from PostToolUse.
 
 `production_lifecycle.py move-files --production <name>` uses the lifecycle move approval.
+The guard and lifecycle use the same approval check.
 Only the named executor can use the approval for the two recorded destinations during its open window.
 The executor can use `--reverse` for cargo-liner with the same approval and destinations after the window closes.
 
@@ -38,41 +43,17 @@ The PreToolUse hook saves one snapshot per session when the staff state folder a
 PostToolUse compares the protected paths, index entries, and branch state when both IDs match.
 It reports partial coverage if another call overwrites the snapshot or the comparison exceeds its budget.
 It records observed writes in `~/.local/state/showrunner/<staff-id>/guard-writes.log`.
-`config/showrunner_write_guard.conf` supplies the policy and report budgets.
+`config/showrunner_write_guard.conf` supplies the policy budget, the report budget, and the hook I/O allowance.
 
 ## Restore the sdlc binding and pane entry after a resume failure
 
-Use the staff ID and the old document path saved in the sdlc launch record.
-Run the command from `~/.claude` with the current live document path.
-The command restores the binding only if the current binding matches the expected values.
+Run the restore from `~/.claude`.
+Use the saved `launch.json`, the current live document path, and the Herdr session name.
+The command checks the current binding before it restores the saved binding and pane entry.
+Retry the resume after the restore.
 
 ```sh
-scripts/lib/py scripts/production/staff.py set-doc "<sdlc-staff-id>" \
-    --machine "<machine>" --path "<old-doc>" --state live \
-    --expected-machine "<machine>" --expected-path "<live-doc>" --expected-state live
-```
-
-Use the backup at `~/.local/state/showrunner/<sdlc-staff-id>/item154/launch.json`.
-Save the staff row in its `staff` field and the raw pane entry in its `pane` field before the move.
-Restore that pane entry in the same Herdr session before you retry the resume.
-
-```sh
-scripts/lib/py -c '
-import json
-import sys
-from pathlib import Path
-from scripts.agents import pane_record
-from scripts.herdr import pane_launch
-from scripts.lib import atomic_file
-
-backup = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-entry = backup["pane"]
-path = pane_record.record_path(sys.argv[2])
-with pane_launch.locked(path):
-    entries = pane_launch.read_entries(path)
-    entries[entry["pane_id"]] = entry
-    atomic_file.write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
-' "<launch.json>" "<Herdr session>"
+scripts/lib/py scripts/hooks/showrunner_guard.py restore-sdlc "<launch.json>" "<live-doc>" "<Herdr session>"
 ```
 
 ## Record the installation
@@ -97,46 +78,19 @@ Devtools records `<pre-guard-revision>` from `git -C "$HOME/.claude" rev-parse H
 
 ## Temporary recovery from a regular terminal
 
-1. Invalidate the guard proof.
+Run the command from `~/.claude` in a regular terminal.
+Supply each affected managed session name.
+Use `--check` to print the actions without applying them.
 
-   ```sh
-   printf '%s\n' '{}' > "$HOME/.local/state/showrunner/guard-ready.json"
-   ```
+```sh
+scripts/lib/py -B scripts/hooks/showrunner_guard.py recover <session> ...
+```
 
-2. Save unrelated local edits to the two Claude files.
-
-   ```sh
-   recovery_dir=$(mktemp -d)
-   git -C "$HOME/.claude" diff --binary -- settings.json scripts/hooks/hook_dispatch.py > "$recovery_dir/worktree.patch"
-   git -C "$HOME/.claude" diff --cached --binary -- settings.json scripts/hooks/hook_dispatch.py > "$recovery_dir/index.patch"
-   printf '%s\n' "$recovery_dir"
-   ```
-
-3. Restore the Claude files from the revision that devtools recorded before the merge.
-
-   ```sh
-   pre_guard_revision='<pre-guard-revision>'
-   git -C "$HOME/.claude" restore --source="$pre_guard_revision" -- settings.json scripts/hooks/hook_dispatch.py
-   ```
-
-4. Remove the Codex guard entries for each account home.
-   Set `codex_home` to the path of the account home each time.
-   The command preserves the other hooks and their trust.
-
-   ```sh
-   cd "$HOME/.claude"
-   codex_home='<absolute CODEX_HOME path>'
-   CODEX_HOME="$codex_home" scripts/lib/py scripts/hooks/codex_hooks.py remove-showrunner-guard
-   ```
-
-5. Reload each affected client.
-   For a managed session, use the following commands with its session name.
-
-   ```sh
-   session='<session name>'
-   agents stop "$session"
-   agents resume "$session" --why "item 154: temporary guard recovery"
-   ```
+The command finds the revision before the guard registration and lists the Codex account homes.
+It invalidates the proof and saves the staged and unstaged Claude edits to separate patches.
+It restores the Claude files from that revision and removes the Codex guard entries.
+It then stops and resumes each named session.
+Set `pre_guard_revision` and `recovery_dir` to the printed values before the revert.
 
 ## Land the revert
 

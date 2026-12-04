@@ -6,6 +6,7 @@ try:
 except FileNotFoundError:
     pass
 
+import argparse
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future
@@ -27,7 +29,7 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 from threading import Thread
-from typing import Literal, TypedDict, cast, final
+from typing import Literal, Protocol, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
 from scripts.hooks import showrunner_guard_deadline, showrunner_guard_writes
@@ -237,10 +239,11 @@ def hook_timeout() -> float:
 
 
 def post_hook_timeout() -> float:
+    overhead = showrunner_guard_deadline.hook_io_overhead()
     try:
-        return showrunner_guard_writes.report_budget() + showrunner_guard_deadline.HOOK_IO_OVERHEAD_SECONDS
+        return showrunner_guard_writes.report_budget() + overhead
     except (OSError, ValueError):
-        return showrunner_guard_deadline.HOOK_IO_OVERHEAD_SECONDS
+        return overhead
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | NotEnrolled:
@@ -295,16 +298,14 @@ def _transcript(payload: dict[str, object], session: str, home: Path) -> Path | 
 
 
 def _staff_read_phase(local_first: bool) -> Callable[[], AbstractContextManager[None]]:
-    if not local_first or not showrunner_guard_writes.guard_applies_here():
+    if not local_first:
         return nullcontext
-    deadline = time.monotonic() + showrunner_guard_deadline.HOOK_IO_OVERHEAD_SECONDS
+    deadline = time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
 
     @contextmanager
     def read() -> Generator[None]:
         with showrunner_guard_deadline.enrollment_read_limit(deadline):
-            from scripts.production import staff
-
-            with staff.retain_local_staff_read():
+            with showrunner_guard_deadline.retain_local_staff_read():
                 yield
 
     return read
@@ -313,23 +314,27 @@ def _staff_read_phase(local_first: bool) -> Callable[[], AbstractContextManager[
 def _enrollment(
     payload: dict[str, object], resolver: Resolver, *, local_first: bool = False,
 ) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
-    if not showrunner_guard_writes.guard_applies_here():
-        return NotEnrolled()
-    from scripts.production import staff
-
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return Unknown("identity", "the payload has no valid session ID")
     try:
-        local: staff.StaffRow | staff.GuardMembership = staff.GuardMembership.NEEDS_AUTHORITY
+        member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership
+        member = showrunner_guard_deadline.GuardMembership.NEEDS_AUTHORITY
         if local_first:
             try:
-                local = staff.local_guard_member(session)
+                member = showrunner_guard_deadline.local_guard_candidate(session)
             except Exception:
                 pass
-        if local is staff.GuardMembership.UNENROLLED:
+        if member is showrunner_guard_deadline.GuardMembership.UNENROLLED:
             return NotEnrolled()
-        row = local if isinstance(local, staff.StaffRow) else staff.by_current_session(session)
+
+        from scripts.production import staff
+
+        if not staff.is_owner():
+            return NotEnrolled()
+        row = (staff.StaffRow.from_json(member.fields)
+               if isinstance(member, showrunner_guard_deadline.MatchingShowrunner)
+               else staff.by_current_session(session))
     except Exception as error:
         return Unknown("identity", str(error))
     if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
@@ -504,9 +509,7 @@ def _refusal(operation: Operation) -> Deny:
 
 
 def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
-    from scripts.lib.showrunner_state import state_root
-    from scripts.production import production_doc, production_lifecycle as lifecycle, staff
-    from scripts.production.production_names import CARGO_LINER_PRODUCTION, MOVE_RECORD
+    from scripts.production import production_doc, production_lifecycle as lifecycle
 
     try:
         if call.script != Path(lifecycle.__file__).resolve():
@@ -525,20 +528,8 @@ def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
                 return Deny("Use move-files with one --production value.")
 
         production = production_doc.read_production(reference)
-        target = staff.native_id(production.owner.id)
-        approval = lifecycle.read_move_approval(state_root() / target / MOVE_RECORD)
-        if isinstance(approval, lifecycle.NoMoveApproval):
-            return Deny("The move approval is missing.")
-        if (approval.production != production.name or approval.target_staff_id != target
-                or approval.executor_staff_id != enrolled.staff_id):
-            return Deny("The move approval must name this production and executor.")
-        if not reverse:
-            _ = lifecycle.require_move_window(approval)
         plan = lifecycle.move_plan(production, lifecycle.doc_lines(production))
-        if approval.destinations != plan.destinations:
-            return Deny("The move approval must name both move destinations.")
-        if reverse and production.name != CARGO_LINER_PRODUCTION:
-            return Deny("Only cargo-liner has worktree records to reverse.")
+        _ = lifecycle.approved_move(production, enrolled.staff_id, plan, reverse=reverse)
     except (production_doc.Refusal, OSError, ValueError) as error:
         return Deny(f"Cannot run move-files. {error}")
     return Allow()
@@ -1917,6 +1908,7 @@ def _codex_registrations(
 GUARD_FILES = (
     "scripts/hooks/showrunner_guard.py",
     "scripts/hooks/showrunner_guard_writes.py",
+    "scripts/hooks/showrunner_guard_deadline.py",
     "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/post-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/hook_dispatch.py",
@@ -2022,6 +2014,157 @@ def _record_installed_guard() -> int:
                         home / ".local/state/showrunner/guard-ready.json")
 
 
+CLAUDE_RECOVERY_FILES = ("settings.json", "scripts/hooks/hook_dispatch.py")
+
+
+class GuardRegistrationMissing(ValueError):
+    """The checkout history has no commit that registers the guard."""
+
+
+def _pre_guard_revision(checkout: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), *args], env=_git_environment(), text=True, timeout=10,
+        ).strip()
+
+    registration = git("log", "--reverse", "--format=%H", "-G", "^ *SHOWRUNNER_GUARD,$", "HEAD",
+                       "--", CLAUDE_RECOVERY_FILES[1]).splitlines()
+    if not registration:
+        raise GuardRegistrationMissing(f"{checkout}: cannot find the commit that registered the guard")
+    return git("rev-parse", f"{registration[0]}^")
+
+
+def _account_homes() -> list[Path]:
+    from scripts.accounts import accounts
+    from scripts.whoami import agent_accounts
+
+    home = accounts.accounts_home()
+    numbered = sorted(accounts.codex_setup_home(path.name[1:]) for path in home.glob(".codex*")
+                      if re.fullmatch(r"\.codex[1-9][0-9]*", path.name) and path.is_dir())
+    workers = agent_accounts.observe_workers_home()
+    return list(dict.fromkeys((home / ".codex", *numbered, agent_accounts.codex_home().absolute(),
+                               *((workers,) if isinstance(workers, Path) else ()))))
+
+
+def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
+    """Recover both hook registrations and reload the selected managed sessions."""
+    from scripts.lib.atomic_file import write_text_atomic
+    from scripts.lib.showrunner_state import state_root
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(checkout), *args], env=_git_environment(), timeout=30,
+        )
+
+    proof = state_root() / "guard-ready.json"
+    if not sessions or any(not session or session.startswith("-") for session in sessions):
+        raise ValueError("Name each managed session to stop and resume.")
+    try:
+        revision = _pre_guard_revision(checkout)
+    except GuardRegistrationMissing:
+        source = Path(__file__).resolve().parents[2]
+        if not check or source == checkout.resolve():
+            raise
+        # The source worktree can check an installed checkout before the guard lands.
+        revision = _pre_guard_revision(source)
+    _ = git("cat-file", "-e", f"{revision}^{{commit}}")
+    for path in CLAUDE_RECOVERY_FILES:
+        _ = git("cat-file", "-e", f"{revision}:{path}")
+    diff = ("diff", "--binary", "--no-ext-diff", "--no-textconv")
+    working = git(*diff, "--", *CLAUDE_RECOVERY_FILES)
+    staged = git(*diff, "--cached", "--", *CLAUDE_RECOVERY_FILES)
+    homes = _account_homes()
+    print(f"Invalidate {proof}.")
+    print(f"Save worktree.patch and index.patch ({len(working)} and {len(staged)} bytes).")
+    print(f"Restore {', '.join(CLAUDE_RECOVERY_FILES)} from {revision}.")
+    for home in homes:
+        print(f"Remove the Codex guard entries from {home}.")
+    for session in sessions:
+        print(f"Stop and resume {session}.")
+    if check:
+        return 0
+
+    from scripts.production import staff
+
+    if staff.caller_identity() or os.environ.get("CLAUDECODE"):
+        raise ValueError("Run recovery from a regular terminal outside an agent session.")
+    agents = shutil.which("agents")
+    if agents is None:
+        raise FileNotFoundError("Cannot find the agents command.")
+    write_text_atomic(proof, "{}\n")
+    backup = Path(tempfile.mkdtemp(prefix="showrunner-guard-recovery-"))
+    _ = (backup / "worktree.patch").write_bytes(working)
+    _ = (backup / "index.patch").write_bytes(staged)
+    print(f"Saved patches in {backup}.", flush=True)
+    _ = git("restore", f"--source={revision}", "--worktree", "--", *CLAUDE_RECOVERY_FILES)
+    installer = vars(import_module("scripts.hooks.codex_hooks"))
+    remove = cast(Callable[[Sequence[Path]], int], installer["remove_showrunner_guard"])
+    if remove(homes):
+        return 1
+    for session in sessions:
+        _ = subprocess.run([agents, "stop", session], check=True)
+        _ = subprocess.run([agents, "resume", session, "--why", "item 154: temporary guard recovery"], check=True)
+    return 0
+
+
+def restore_sdlc(backup: Path, live_doc: Path, session: str) -> None:
+    """Restore the saved sdlc binding and its pane entry."""
+    from scripts.agents import pane_record
+    from scripts.herdr import pane_launch
+    from scripts.lib.atomic_file import write_text_atomic
+    from scripts.production import staff
+
+    if not SESSION_ID.fullmatch(session) or not live_doc.is_absolute():
+        raise ValueError("Supply an absolute live document path and a Herdr session name.")
+    saved = _read_object(backup)
+    owner = staff.StaffRow.from_json(saved["staff"])
+    if owner.kind != "showrunner" or owner.name != "sdlc" or not isinstance(owner.doc, staff.LiveDoc):
+        raise ValueError("The backup must contain the sdlc showrunner and its original live document.")
+    pane = _object(saved["pane"])
+    pane_id = pane.get("pane_id")
+    if not isinstance(pane_id, str) or not pane_id:
+        raise ValueError("The backup must contain a pane ID.")
+    path = pane_record.record_path(session)
+    with pane_launch.locked(path):
+        entries = pane_launch.read_entries(path)
+        try:
+            _ = staff.set_doc(owner.id, owner.doc, expected=staff.LiveDoc(owner.doc.machine, live_doc))
+        except staff.StaffRefused as error:
+            raise ValueError(str(error)) from error
+        entries[pane_id] = pane
+        write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+
+
+class RecoveryOptions(Protocol):
+    action: str
+    check: bool
+    sessions: list[str]
+    backup: Path
+    live_doc: Path
+    session: str
+
+
+def _recovery_command(arguments: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="showrunner_guard.py")
+    commands = parser.add_subparsers(dest="action", required=True)
+    recovery = commands.add_parser("recover")
+    _ = recovery.add_argument("--check", action="store_true")
+    _ = recovery.add_argument("sessions", nargs="*")
+    restore = commands.add_parser("restore-sdlc")
+    _ = restore.add_argument("backup", type=Path)
+    _ = restore.add_argument("live_doc", type=Path)
+    _ = restore.add_argument("session")
+    options = cast(RecoveryOptions, cast(object, parser.parse_args(arguments)))
+    try:
+        if options.action == "recover":
+            return recover(Path.home() / ".claude", options.sessions, check=options.check)
+        restore_sdlc(options.backup, options.live_doc, options.session)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"showrunner guard: {options.action}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(
     *,
     resolver: Resolver = resolve_production_paths,
@@ -2030,6 +2173,8 @@ def main(
 ) -> int:
     if sys.argv[1:] == ["record-ready"]:
         return _record_installed_guard()
+    if sys.argv[1:2] in (["recover"], ["restore-sdlc"]):
+        return _recovery_command(sys.argv[1:])
     emit(claude_front(sys.stdin.read(), resolver=resolver, policy=policy,
                       policy_timeout_seconds=policy_timeout_seconds))
     return 0

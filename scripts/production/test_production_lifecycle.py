@@ -164,9 +164,9 @@ class LifecycleTests(LifecycleFixture):
         self.assertIn("outside an agent session", from_agent.stdout + from_agent.stderr)
         self.assertEqual(approval_path.read_bytes(), original_approval)
         for caller, changes, diagnostic in (
-            (target, {}, "approval must name this production, executor, and both destinations"),
+            (target, {}, "approval must name this production and executor"),
             (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},
-             "approval must name this production, executor, and both destinations"),
+             "approval must name both move destinations"),
             (executor, {"window_start": (now.astimezone(UTC) + timedelta(minutes=1)).isoformat()},
              "requires an open approval within its window"),
         ):

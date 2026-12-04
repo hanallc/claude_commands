@@ -33,11 +33,6 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
-def guard_applies_here() -> bool:
-    """Use the guard on the staff host and in private test fixtures."""
-    return sys.platform != "darwin" or bool(os.environ.get("STAFF_FILE"))
-
-
 class GuardEnrollmentCheck(Enum):
     UNENROLLED = "unenrolled"
     NEEDS_GUARD = "needs guard"
@@ -46,18 +41,17 @@ class GuardEnrollmentCheck(Enum):
 
 def check_local_enrollment(session: object) -> GuardEnrollmentCheck:
     """Skip only when the local record proves the session has no enrollment."""
-    if not guard_applies_here():
-        return GuardEnrollmentCheck.UNENROLLED
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return GuardEnrollmentCheck.NEEDS_GUARD
     if not showrunner_guard_deadline.can_set_alarm():
         return GuardEnrollmentCheck.NEEDS_GUARD
     try:
-        deadline = time.monotonic() + showrunner_guard_deadline.HOOK_IO_OVERHEAD_SECONDS
+        deadline = time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
         with showrunner_guard_deadline.enrollment_read_limit(deadline):
-            from scripts.production import staff
-
-            if staff.local_proves_guard_unenrolled(session):
+            member = showrunner_guard_deadline.local_guard_candidate(session)
+            if (member is showrunner_guard_deadline.GuardMembership.UNENROLLED
+                    or isinstance(member, showrunner_guard_deadline.MatchingShowrunner)
+                    and showrunner_guard_deadline.legacy_showrunner(member)):
                 return GuardEnrollmentCheck.UNENROLLED
     except showrunner_guard_deadline.EnrollmentDeadline:
         return GuardEnrollmentCheck.TIMED_OUT

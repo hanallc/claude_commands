@@ -639,7 +639,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         config = self.root / "config"
         _ = write_config_fixture(config / "copies.conf", "guard_timeout_seconds=10\n")
         _ = write_config_fixture(config / "showrunner_write_guard.conf",
-                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\n")
+                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=5\n")
         self.environment["CONF_DIR"] = str(config)
 
     def test_matching_hooks_share_parent_imports_and_frozen_objects(self) -> None:
@@ -1117,6 +1117,24 @@ class CopyGuardDispatchTests(IsolatedHookTests):
                 self.assertNotIn("copies.py run", result.stderr)
 
 
+    def test_invalid_report_from_another_hook_stays_a_hook_error(self) -> None:
+        driver = textwrap.dedent("""
+            import os
+            from scripts.hooks import hook_dispatch as dispatch
+
+            def report(path, payload, output, timeout, deadline):
+                dispatch._write_frame(output, [None, "", ""])
+                os._exit(0)
+
+            dispatch._report_hook = report
+            dispatch.EVENTS["stop"] = (dispatch.HookSpec("fixture.py", None),)
+            dispatch.main()
+        """)
+        result = self.run_python(["-c", driver, "stop"], {})
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(parsed_output(result.stdout), {"systemMessage": "fixture.py hook error: Invalid hook report."})
+
+
 class ShowrunnerGuardDispatchTests(GuardFixture):
     def test_guard_child_faults_refuse_only_calls_with_known_protected_scope(self) -> None:
         driver = textwrap.dedent("""
@@ -1239,6 +1257,23 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
             """)
             self.assert_allow(self.run_fixture(["-c", driver], {"session_id": self.legacy_session}))
 
+    def test_missing_machine_configuration_uses_staff_authority(self) -> None:
+        default_record = self.home / ".local/state/staff/staff.json"
+        default_record.parent.mkdir(parents=True, exist_ok=True)
+        _ = default_record.write_bytes(Path(self.environment["STAFF_FILE"]).read_bytes())
+        driver = textwrap.dedent("""
+            import os
+            from scripts.agents import remote
+
+            remote.local_machine = lambda: "natedev"
+            os.environ.pop("STAFF_FILE")
+        """) + GUARD_DRIVER
+        result = self.run_fixture(["-c", driver, "dispatch", json.dumps(self.fixtures), ""], {
+            "session_id": self.session_id, "tool_name": "Edit", "cwd": str(self.main),
+            "tool_input": {"file_path": str(self.main / "commands/new.md")},
+        })
+        self.assertIn("commands/new.md", self.assert_deny(result))
+
     def test_fixture_registration_delivers_guard_decisions_for_matching_tools(self) -> None:
         target = self.main / "commands/new.md"
         cases: tuple[tuple[str, dict[str, object]], ...] = (
@@ -1257,29 +1292,33 @@ class ShowrunnerGuardDispatchTests(GuardFixture):
         self.assert_allow(self.run_front("dispatch", "Read", {"file_path": str(target)}))
         self.assert_unknown(self.run_front("dispatch", "Bash", {}), "target")
         driver = textwrap.dedent("""
-            import os, sys
+            import builtins, os, sys
             from scripts.hooks import hook_dispatch as dispatch
-            from scripts.production import staff
 
             host = sys.argv.pop()
             run_dispatch = dispatch.main
+            import_module = builtins.__import__
+
+            def refuse_staff_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "scripts.production.staff" or (name == "scripts.production" and "staff" in fromlist):
+                    raise AssertionError("The unenrolled check must skip the staff import.")
+                return import_module(name, globals, locals, fromlist, level)
 
             def run_without_guard():
                 if host == "unenrolled Mac":
-                    sys.platform = "darwin"
+                    from scripts.agents import remote
+                    remote.local_machine = lambda: "mac"
                     os.environ.pop("STAFF_FILE")
+                builtins.__import__ = refuse_staff_import
                 run_dispatch()
 
-            def unexpected_child(*args):
+            def unexpected_child(*args, **kwargs):
                 raise AssertionError("The guard must skip its child for an unenrolled session.")
 
-            def unexpected_snapshot():
-                raise AssertionError("The enrollment check must skip the full staff snapshot.")
-
             dispatch.run_hook = unexpected_child
-            staff.snapshot = unexpected_snapshot
             dispatch.main = run_without_guard
         """) + GUARD_DRIVER
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "machines.conf")
         for host, session in (
             ("unenrolled Mac", self.session_id),
             ("local producer", self.producer_session),

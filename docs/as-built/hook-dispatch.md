@@ -12,9 +12,13 @@ import cost again.
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
 The events are `pre_tool_use`, `post_tool_use` and `stop`.
 The dispatcher reads stdin once and starts the matching hooks in table order.
+It checks the local staff record without importing `staff.py`.
 It skips the showrunner guard when it confirms that the session has no enrollment.
 Each remaining hook runs in a child process.
-The decisions, the text to Claude and the user, and the exit codes stay the same.
+The registration marks which hooks can report guard diagnostics.
+The PreToolUse guard registration treats a missing report as a fault and runs the scope check.
+The dispatcher reports an invalid child frame as a hook error.
+The other hooks still treat a timeout as no result.
 
 ## The tables
 
@@ -35,12 +39,12 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 | --- | --- | --- |
 | `pre_tool_use` | heredoc-guard, tool-output-read, procfd-guard (5 s), showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
-| | `showrunner_guard.py` (policy budget and report budget plus 5 s) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
+| | `showrunner_guard.py` (policy budget, report budget, and hook I/O allowance) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
 | | push-delivered | `PushNotification` |
 | | sendmessage-miss | `SendMessage` |
-| | `showrunner_guard_writes.py` (report budget plus 5 s) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
+| | `showrunner_guard_writes.py` (report budget and hook I/O allowance) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
 | `stop` | compaction-marker-clear, conversation-pause, context-deferral (10 s), herdr_tab_title | — |
 
 `settings.json` has one dispatcher entry per event:
@@ -53,6 +57,7 @@ Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
 PreToolUse reserves one policy timeout for the scope check after a guard child fault.
 The PostToolUse timeout uses part of a retired hook budget for the showrunner report.
+The guard reads the hook I/O allowance from `config/showrunner_write_guard.conf`.
 The Stop timeout retains 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match
