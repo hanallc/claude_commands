@@ -101,12 +101,12 @@ If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
 When a relay owner exits with a pending delivery, the next release scans the director's transcripts in all Claude accounts.
-At the saved limit, the release scans the transcripts even if the relay owner is still live.
+At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan skips damaged transcript lines.
 A matching receipt confirms delivery and settles the group.
 At the saved limit, the release archives a group without a receipt.
-The release reports the group ID and archive path on standard error.
+The release records the group ID and archive path in the message log and reports them on standard error.
 The next group can proceed without another send of the archived group.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
