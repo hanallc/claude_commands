@@ -516,10 +516,6 @@ class LegacyWorkerPaneTarget(TypedDict):
     session: str
 
 
-class DirectorRelayRetryReceipt(RelayTranscriptReceipt):
-    limit_seconds: NotRequired[float]
-
-
 class KeyState(TypedDict):
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
@@ -535,8 +531,7 @@ class KeyState(TypedDict):
     codex_batch_queue: NotRequired[CodexBatchQueueTarget]
     legacy_worker_pane: NotRequired[LegacyWorkerPaneTarget]
     batch_submission: NotRequired[BatchSubmission]
-    director_relay_retry: NotRequired[DirectorRelayRetryReceipt]
-    director_receipt_unknown_since: NotRequired[float]
+    director_relay_failures: NotRequired[int]
 
 
 KeyStates = dict[str, KeyState]
@@ -750,7 +745,6 @@ class DirectRelayClaim:
     key: str
     recipient: str
     entry_id: str
-    receipt_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -2217,10 +2211,6 @@ class ClaimGranted:
     """This attempt can deliver the message."""
 
 
-class DirectorRelayRetry(ClaimGranted):
-    """Recheck the current director process before retrying the relay."""
-
-
 @dataclass(frozen=True)
 class RepeatAccepted:
     """An earlier attempt already accepted the message."""
@@ -2282,6 +2272,10 @@ class BatchSubmissionUnconfirmed(RepeatUnconfirmed):
 
 class DirectorRelayUndeliverable(BatchSubmissionUnconfirmed):
     """Archive the director group and notify its senders."""
+
+
+DIRECTOR_RECEIPT_NOT_CONFIRMED = "receipt not confirmed"
+DIRECTOR_RELAY_REFUSED_TWICE = "the director transport refused the group twice"
 
 
 def start_batch_submission(state: KeyState, pid: int, started: str) -> None:
@@ -2410,8 +2404,8 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayRecei
 
 def director_relay_receipts(state: KeyState) -> dict[tuple[str, str], RelayReceiptStatus]:
     receipts: dict[tuple[str, str], RelayTranscriptReceipt] = {}
-    if (retry := state.get("director_relay_retry")) is not None:
-        receipts[retry["session"], retry["text"]] = retry
+    if (legacy := _legacy_director_receipt(state)) is not None:
+        receipts[legacy["session"], legacy["text"]] = legacy
     for attempt in pending_deliveries(state).values():
         claim = attempt.get("postmaster")
         if (claim is not None and claim["stage"] == "relay-unconfirmed"
@@ -2421,16 +2415,32 @@ def director_relay_receipts(state: KeyState) -> dict[tuple[str, str], RelayRecei
     return {identity: director_relay_receipt_status(receipt) for identity, receipt in receipts.items()}
 
 
-def _director_receipt_wait(state: KeyState, status: RelayReceiptStatus, limit: float | None,
-                           at: datetime) -> BatchSubmissionUnconfirmed | None:
-    first_unknown = state.get("director_receipt_unknown_since")
-    if status is RelayReceiptStatus.UNKNOWN:
-        first_unknown = state.setdefault("director_receipt_unknown_since", at.timestamp())
-    if first_unknown is not None and (limit is None or at.timestamp() - first_unknown >= limit):
-        return DirectorRelayUndeliverable("receipt unknown")
-    if status is RelayReceiptStatus.UNKNOWN:
-        return BatchSubmissionUnconfirmed("the director relay transcript receipt is unknown")
-    return None
+def _legacy_director_receipt(state: KeyState) -> RelayTranscriptReceipt | None:
+    """Recover evidence from a group released by the former receipt retry rule."""
+    saved = as_dict(as_dict(state).get("director_relay_retry"))
+    session, text = as_str(saved.get("session")), as_str(saved.get("text"))
+    return RelayTranscriptReceipt(session=session, text=text) if session and text else None
+
+
+def _director_receipt_wait(pending: PendingDelivery) -> BatchSubmissionUnconfirmed:
+    limit = cast(object, pending.get("limit_seconds"))
+    started = as_str(pending.get("started", ""))
+    if isinstance(limit, (float, int)) and not isinstance(limit, bool) and math.isfinite(limit) and limit > 0:
+        try:
+            elapsed = (now() - datetime.fromisoformat(started)).total_seconds()
+        except (TypeError, ValueError):
+            pass
+        else:
+            if elapsed < limit:
+                return BatchSubmissionUnconfirmed("the director relay transcript receipt is unconfirmed")
+    return DirectorRelayUndeliverable(DIRECTOR_RECEIPT_NOT_CONFIRMED)
+
+
+def record_relay_refusal(state: KeyState) -> None:
+    """Release a batch submission after a definite refusal."""
+    _ = state.pop("batch_submission", None)
+    if "director_relay_failures" in state:
+        state["director_relay_failures"] += 1
 
 
 def relay_refusal_path(entry_id: str) -> Path:
@@ -2450,7 +2460,7 @@ def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
         return False
     if not refused:
         return False
-    _ = states[key].pop("batch_submission", None)
+    record_relay_refusal(states[key])
     _ = resolve_postmaster_claim(states, key, recipient, reservation, "failed")
     with suppress(OSError):
         path.unlink(missing_ok=True)
@@ -2490,39 +2500,14 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                     else RepeatPending(POSTMASTER_UNCONFIRMED))
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
-                (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
+                director_receipts is not None or (batch is not None and batch["stage"] == "submitting")
+                or "transcript_receipt" in reservation):
             if "transcript_receipt" in reservation:
                 receipt = reservation["transcript_receipt"]
                 if director_receipts is None:
                     present = relay_transcript_received(receipt)
                 else:
-                    status = director_receipts.get((receipt["session"], receipt["text"]), RelayReceiptStatus.UNKNOWN)
-                    present = status is RelayReceiptStatus.PRESENT
-                    if not present:
-                        at = now()
-                        limit = cast(object, pending.get("limit_seconds", 0))
-                        started = as_str(pending.get("started", ""))
-                        if (not isinstance(limit, (float, int)) or isinstance(limit, bool)
-                                or not math.isfinite(limit) or limit <= 0 or not started):
-                            return DirectorRelayUndeliverable("relay timing is missing or invalid")
-                        try:
-                            elapsed = (at - datetime.fromisoformat(started)).total_seconds()
-                        except (TypeError, ValueError):
-                            return DirectorRelayUndeliverable("relay timing is missing or invalid")
-                        if (wait := _director_receipt_wait(state, status, limit, at)) is not None:
-                            return wait
-                        if elapsed >= limit:
-                            if "director_relay_retry" in state:
-                                return DirectorRelayUndeliverable("receipt absent after retry")
-                            if (batch is not None and batch["stage"] == "submitting"
-                                    and batch["owner_pid"] == reservation["owner_pid"]
-                                    and batch["owner_start"] == reservation["owner_start"]):
-                                state["director_relay_retry"] = DirectorRelayRetryReceipt(**receipt, limit_seconds=limit)
-                                _ = state.pop("director_receipt_unknown_since", None)
-                                release_postmaster_claim(state, recipient, pending)
-                                del state["batch_submission"]
-                                return ClaimGranted()
-                            return DirectorRelayUndeliverable("relay submission has no matching owner")
+                    present = director_receipts.get((receipt["session"], receipt["text"])) is RelayReceiptStatus.PRESENT
                 if present:
                     started = pending.get("started") or state["last"].get(recipient) or now().isoformat()
                     pending["started"] = started
@@ -2530,6 +2515,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                     state["last"][recipient] = started
                     state["once_accepted"] = True
                     return RepeatAccepted("the transcript contains the relay receipt")
+            if director_receipts is not None:
+                return _director_receipt_wait(pending)
             return BatchSubmissionUnconfirmed(POSTMASTER_UNCONFIRMED)
         if reservation["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared":
             release_postmaster_claim(state, recipient, pending)
@@ -2623,6 +2610,8 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
                 state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
             if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
                 attempt["recipient"] = _attempt_record(message.claude_attempt)
+                if message.claude_attempt.director_group:
+                    _ = state.setdefault("director_relay_failures", 0)
             if previous is not None and "accepted_before" in previous:
                 attempt["accepted_before"] = previous["accepted_before"]
             state.setdefault("pending", {})[message.to] = attempt
@@ -2703,7 +2692,7 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
                         state, marker = saved
                         if marker.get("postmaster") in (reservation, unconfirmed):
                             release_postmaster_claim(state, claim.recipient, marker)
-                            _ = state.pop("batch_submission", None)
+                            record_relay_refusal(state)
                             write_key_states(states)
                     return
         except (OSError, ValueError):
@@ -2824,7 +2813,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         if result.outcome == "failed" or isinstance(result, RefusedRelayRequest):
             release_postmaster_claim(state, message.to, marker)
             if message.review_batch:
-                _ = state.pop("batch_submission", None)
+                record_relay_refusal(state)
             return True
         if result.outcome not in ("sent", "queued"):
             return False
@@ -3106,7 +3095,8 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "codex_batch_queue", "legacy_worker_pane", "batch_submission", "clearing", "clearings")):
+                "codex_batch_queue", "legacy_worker_pane", "batch_submission", "director_relay_failures",
+                "clearing", "clearings")):
             del states[key]
 
 
@@ -6584,7 +6574,7 @@ def delivery_preview(text: str, *, urgent: bool) -> str:
 
 
 def relay_batch_receipt_text(claim: DirectRelayClaim) -> str:
-    return claim.receipt_text or f"Batch receipt: {claim.entry_id}"
+    return f"Batch receipt: {claim.entry_id}"
 
 
 def agent_text(message: Message, *, via_relay: bool = False) -> str:
@@ -6674,13 +6664,9 @@ def once_relay_status(key: str, *, require_readable: bool = False,
     director_receipts = None if director_state is None else director_relay_receipts(director_state)
     with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
-        retry_status = RelayReceiptStatus.ABSENT
-        retry = state.get("director_relay_retry") if director_receipts is not None else None
-        if director_receipts is not None and retry is not None:
-            if state.get("once_accepted") or state.get("once_confirmed"):
-                return RepeatAccepted(ONCE_ACCEPTED)
-            retry_status = director_receipts.get((retry["session"], retry["text"]), RelayReceiptStatus.UNKNOWN)
-            if retry_status is RelayReceiptStatus.PRESENT:
+        legacy = None if director_receipts is None else _legacy_director_receipt(state)
+        if legacy is not None and director_receipts is not None:
+            if director_receipts.get((legacy["session"], legacy["text"])) is RelayReceiptStatus.PRESENT:
                 state["once_accepted"] = True
                 return RepeatAccepted("the transcript contains the relay receipt")
         for address, attempt in pending_deliveries(state).items():
@@ -6702,11 +6688,11 @@ def once_relay_status(key: str, *, require_readable: bool = False,
             return RepeatPending(BATCH_SUBMISSION_UNCONFIRMED)
         if batch is None and ("codex_batch_queue" in state or "legacy_worker_pane" in state):
             return BatchSubmissionUnconfirmed(BATCH_SUBMISSION_UNCONFIRMED)
-        if director_receipts is not None and (retry := state.get("director_relay_retry")) is not None:
-            if (wait := _director_receipt_wait(state, retry_status, retry.get("limit_seconds"), now())) is not None:
-                return wait
-            if isinstance(status, ClaimGranted):
-                return DirectorRelayRetry()
+        if director_receipts is not None and isinstance(status, ClaimGranted):
+            if legacy is not None:
+                return DirectorRelayUndeliverable(DIRECTOR_RECEIPT_NOT_CONFIRMED)
+            if state.get("director_relay_failures", 0) >= 2:
+                return DirectorRelayUndeliverable(DIRECTOR_RELAY_REFUSED_TWICE)
     return status
 
 
@@ -7397,11 +7383,16 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
             notices.add(row.id)
         else:
             complete = False
+    if reason == DIRECTOR_RECEIPT_NOT_CONFIRMED:
+        subject = "Grouped message receipt not confirmed"
+        body = f"Group {batch.id}. {reason}. The saved group is in {path}."
+    else:
+        subject = "Undeliverable grouped message"
+        body = f"Your grouped message is undeliverable. Group {batch.id}. {reason} The saved group is in {path}."
     for identity in sorted(notices):
         address = staff_queue_key(identity)
         notice_key = f"{batch.receipt}:undeliverable:{address}"
-        body = f"Your grouped message is undeliverable. Group {batch.id}. {reason} The saved group is in {path}."
-        result = send(Options(RosterLookup(address), "send.py", "Undeliverable grouped message", notice_key, None,
+        result = send(Options(RosterLookup(address), "send.py", subject, notice_key, None,
                               LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(), body, None,
                               once_per_key=True))
         if result.outcome not in ("sent", "queued", "kept") and not (
@@ -7535,10 +7526,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                 elif isinstance(prior, RepeatAccepted) or not remaining.messages:
                     result = Result("skipped", ONCE_ACCEPTED)
                 else:
-                    generation = (review_hold.NoDirectorBatchGeneration.UNPROVED
-                                  if isinstance(prior, DirectorRelayRetry) and row is not None
-                                  and not isinstance(owner, review_hold.NoDirectorBatchOwner)
-                                  else review_hold.director_batch_generation(key))
+                    generation = review_hold.director_batch_generation(key)
                     if row is not None:
                         membership = staff.authority_snapshot()
                         current = membership.by_id(row.id)
@@ -7559,6 +7547,11 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         result = Result("kept", f"the group is held in {hold.path}")
                     else:
                         result = route_director_batch(session, remaining, generation, owner, row, membership, stopped=stopped)
+                        if result.outcome in ("failed", "refused") and not isinstance(result, DirectorBatchUndeliverable):
+                            with locked():
+                                state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
+                            if state.get("director_relay_failures", 0) >= 2:
+                                result = DirectorBatchUndeliverable("failed", DIRECTOR_RELAY_REFUSED_TWICE)
                 if isinstance(result, DirectorBatchUndeliverable):
                     if not archive.exists():
                         write_atomic(archive, json.dumps({"reason": result.detail, **asdict(remaining)}), new_file_mode=0o600)
@@ -7569,11 +7562,13 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     try:
                         reported = report_undeliverable_director_batch(remaining, archive, result.detail)
                     except (Exception, RecipientResolutionFailed) as error:
-                        print(f"send.py: Group {batch.id}: undeliverable report failed: {error}", file=sys.stderr)
+                        print(f"send.py: Group {batch.id}: archive report failed: {error}", file=sys.stderr)
                     else:
                         if not reported:
-                            print(f"send.py: Group {batch.id}: some senders did not receive the undeliverable report.",
+                            print(f"send.py: Group {batch.id}: some senders did not receive the archive report.",
                                   file=sys.stderr)
+                    if result.detail == DIRECTOR_RECEIPT_NOT_CONFIRMED:
+                        return Result("failed", f"{result.detail}. The group is saved in {archive}.")
                     return Result("failed", f"{result.detail} The undeliverable group is saved in {archive}.")
                 if not transferred and result.outcome not in ("sent", "queued") and not (
                             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
@@ -8335,14 +8330,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             def relay_with_claim(attempt: Message, timeout: float, entry_id: str) -> Result:
                 nonlocal claim_result
                 if postmaster_identity.once_per_key and postmaster_identity.key is not None:
-                    receipt_text = ""
-                    if options.director_release:
-                        retry = read_key_states(require_readable=True).get(postmaster_identity.key, {"last": {}}).get(
-                            "director_relay_retry")
-                        if retry is not None:
-                            receipt_text = retry["text"]
                     attempt = replace(attempt, direct_relay_claim=DirectRelayClaim(
-                        postmaster_identity.key, postmaster_identity.to, entry_id, receipt_text))
+                        postmaster_identity.key, postmaster_identity.to, entry_id))
                 relayed = relay_and_queue(attempt, timeout)
                 if not complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed):
                     claim_result = RepeatPending("a later send took the key")

@@ -101,22 +101,17 @@ If an older group lacks proof of a sender's staff ID, the release logs the misse
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
 After an uncertain socket write, the group waits for the relay owner process to exit.
-The retry checks the exact receipt in the original conversation's transcripts across Claude accounts.
+The release checks the exact receipt in the original conversation's transcripts across Claude accounts.
 The check reads both plain and compressed copies.
 It checks Claude user records with a peer origin, including `isMeta` records.
 It also checks the peer message body in queued attachments.
-A receipt settles the group without another send.
+A receipt settles the group.
 Each scan starts at the beginning of the transcript because record timestamps can be out of order.
-An unreadable transcript or a scan timeout gives an unknown receipt.
-The first unknown result starts a wait for the saved relay limit.
-If the wait expires without a receipt, the release archives the group as undeliverable.
-After the saved relay limit passes, proved absence permits one retry when the recorded relay owner matches the submission owner.
-If the submission owner cannot be verified, the release archives the group as undeliverable.
-The retry uses the original group key and receipt.
-The retry checks the current director's process again, including after an account move.
-If the retry also has an uncertain result, the release checks for a receipt again.
-If the retry receipt is absent after its relay limit, the release archives the group as undeliverable.
-If relay timing is missing and receipt recovery cannot confirm delivery, the release archives the group as undeliverable.
+The group waits until the saved relay limit if the scan finds no receipt or the claim has no receipt to check.
+At the limit, the release archives the group and reports "receipt not confirmed".
+The release also archives the group if the receipt is unconfirmed and the saved relay timing is missing or invalid.
+The release resends a group once after a definite transport refusal.
+A second refusal archives the group and reports that the transport refused it twice.
 The release closes the reservation before it attempts to report the group ID and archive path to each sender.
 The release logs report failures and continues to schedule later groups.
 
