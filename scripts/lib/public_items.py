@@ -453,12 +453,13 @@ def _studio_approvals(accepted_names: Collection[set[str]]) -> set[str]:
     """Read Studio approvals in a child process while the caller holds the push lock."""
     root = Path(__file__).resolve().parents[2]
     python = root / "scripts/lib/py"
+    reader = root / "scripts/review_links/public_item_approvals.py"
     environment = os.environ.copy()
-    if review_root := environment.get("REVIEW_LINKS_ROOT"):
-        environment["REVIEW_LINKS_ROOT"] = str(Path(review_root).expanduser().absolute())
-    result = subprocess.run([str(python), "-m", "scripts.review_links.public_item_approvals"],
+    # Let the child select its checkout from its own entry script.
+    _ = environment.pop("VERIFY_PY_ENTRY", None)
+    result = subprocess.run([str(python), "-P", str(reader)],
                             input=json.dumps([sorted(names) for names in accepted_names]),
-                            cwd=root, env=environment, capture_output=True, encoding="utf-8", check=False)
+                            env=environment, capture_output=True, encoding="utf-8", check=False)
     if result.returncode:
         detail = result.stderr.strip().rpartition("\n")[2]
         raise PublicCheckError(f"Cannot read Studio approvals. {detail or f'Exit status {result.returncode}.'}")
