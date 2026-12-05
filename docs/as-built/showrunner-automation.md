@@ -301,7 +301,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 - **User bump.** `--bump` accepts only code checkpoints.
   It refuses `--shrink`, `--as-built`, and `--from-child` before merging.
   The normal path checks still apply.
-  Tests wait until after the push, including on a retry between merge and push.
+  Checkpoints that require tests run them after the push, including on a retry between merge and push.
   `start_gate` starts `bump_gate.py --record <step record>` before promotion.
   The checkpoint does not wait for its result.
   `copies.standing` supplies a checkout of the recorded pushed tip.
@@ -356,7 +356,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
   6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     It selects every changed path from the tip before the checkpoint merge through the prepared tip.
+     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
+     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
+     The docs-only rule requires every changed path to be a Markdown file under `docs/plans/` or `docs/as-built/`.
+     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
+     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+     When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
@@ -400,11 +405,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
      A resumed merge whose restored tip already holds the checkpoint runs no base check.
      A batch stops at its first red test step and returns every row with the failed step and the row's test selection.
-     A batch rerun publishes the merge tip only when the batch record names a green test run on that exact tip.
-     Otherwise, the gate starts from the current showrunner tip and merges and tests the pending rows again.
+     A batch rerun can reuse a test result when the batch record names a green test run on that exact tip.
+     Otherwise, the gate starts from the current showrunner tip and checks the pending rows again.
   9. *push and promote*: `tested_main_push` acquires `main_push_lock` and fetches main after tests.
      It publishes only when the candidate contains main.
-     If main moved, it keeps the lock, merges main, retests the new paths, and tries again.
+     If main moved, it keeps the lock and merges main. It retests the new paths when the checkpoint requires tests.
      A settings-only main move can publish without a retest under the approved settings exception.
      The first test run is outside this lock. Retests run inside it, so main cannot move under a tested tip.
      `push_git` pushes without another merge.
