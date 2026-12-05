@@ -3127,6 +3127,29 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Next report.", delivered.text)
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_director_group_settles_when_the_message_log_is_unwritable(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
+        self.assertEqual(self.send_director("Next report.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        log_error = PermissionError(errno.EACCES, "Permission denied", str(send.STATE / "log.jsonl"))
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        with (mock.patch.object(send, "append_record", side_effect=log_error) as append,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)):
+                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"], output.getvalue())
+            append.assert_called_once()
+            self.assertTrue(archive.is_file())
+            self.assertIn(f"Group {batch.id} is undeliverable.", errors.getvalue())
+            self.assertIn(str(archive), errors.getvalue())
+            self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+            self.assertEqual(self.relayed, [])
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)):
+                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), 0, output.getvalue())
+        delivered, = self.relayed
+        self.assertIn("Next report.", delivered.text)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
     def test_the_session_start_hook_records_an_undeliverable_group_in_the_message_log(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
