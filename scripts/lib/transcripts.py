@@ -38,13 +38,18 @@ class TranscriptEntry(TypedDict, total=False):
     toolDenialKind: str
 
 
-def transcript_entry(line: bytes) -> TranscriptEntry:
-    """Read one Claude transcript record."""
+def transcript_fields(line: bytes) -> dict[str, object] | None:
+    """Read the fields of one transcript record."""
     try:
         value = cast(object, json.loads(line))
     except ValueError:
-        return {}
-    return cast(TranscriptEntry, cast(object, value)) if isinstance(value, dict) else {}
+        return None
+    return cast(dict[str, object], value) if isinstance(value, dict) else None
+
+
+def transcript_entry(line: bytes) -> TranscriptEntry:
+    """Read one Claude transcript record."""
+    return cast(TranscriptEntry, cast(object, transcript_fields(line) or {}))
 
 
 def blocks_of(entry: TranscriptEntry) -> list[ContentBlock]:

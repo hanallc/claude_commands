@@ -851,6 +851,7 @@ class ScheduledUpdates(NamedTuple):
 
 DEFAULT_MINUTES = 15
 STALL_WATCH_INTERVAL_MINUTES = 1
+REFUSAL_SCAN_INTERVAL_MINUTES = 1
 
 
 class UpdatesOnDemand(NamedTuple):
@@ -938,6 +939,9 @@ def register(production: Production) -> None:
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"
         _ = notifier(["new", "stall-watch", "--every", str(STALL_WATCH_INTERVAL_MINUTES), "--run", run])
+    if isinstance(instance("refused-actions"), InstanceAbsent):
+        run = f"{Path.home()}/.claude/scripts/lib/py -m scripts.production.refused_actions scan"
+        _ = notifier(["new", "refused-actions", "--every", str(REFUSAL_SCAN_INTERVAL_MINUTES), "--run", run])
     report("register", "ok", f"{updates} registered; automatic reports are off")
 
 
@@ -1311,12 +1315,12 @@ def pending_review_reply(record: QuestionRecord) -> bool:
 
 
 @contextmanager
-def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False) -> Generator[None]:
+def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False, wait: bool = True) -> Generator[None]:
     """Lock Question stores in staff ID order."""
     with ExitStack() as locks:
         for owner in sorted(set(owners)):
-            _ = locks.enter_context(outstanding_lock(outstanding_path_for_owner(owner), existing_only=existing_only))
-            _ = locks.enter_context(_question_number_lock(owner, existing_only=existing_only))
+            _ = locks.enter_context(outstanding_lock(outstanding_path_for_owner(owner), existing_only=existing_only, wait=wait))
+            _ = locks.enter_context(_question_number_lock(owner, existing_only=existing_only, wait=wait))
         yield
 
 
@@ -1368,9 +1372,9 @@ def _known_question_paths(owner: staff.StaffId, *folders: Path, document: Path |
     return record_store.stored_paths(roots, strict=strict)
 
 
-def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False) -> AbstractContextManager[None]:
+def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[None]:
     return outstanding_lock(state_root() / "review-folders" / owner / "question-numbers",
-                            existing_only=existing_only)
+                            existing_only=existing_only, wait=wait)
 
 
 class UnreadableQuestionNumber(OSError):
@@ -1386,15 +1390,15 @@ def question_number_at(path: Path) -> str:
         raise UnreadableQuestionNumber(str(error)) from error
 
 
-def question_numbers(*, existing_only: bool = False) -> AbstractContextManager[record_store.LockedRecordNumbers]:
+def question_numbers(*, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[record_store.LockedRecordNumbers]:
     return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
-                                       existing_only=existing_only)
+                                       existing_only=existing_only, wait=wait)
 
 
 def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
-                      allow_unnumbered_reply: bool = False) -> str:
+                      allow_unnumbered_reply: bool = False, wait: bool = True) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
-    with _committed_question_writes() as closed, question_numbers() as numbers:
+    with _committed_question_writes() as closed, question_numbers(wait=wait) as numbers:
         identity = _numbered_question_id(record)
         if not identity:
             try:
@@ -1480,41 +1484,64 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
     _write_question_text(record, text)
 
 
-def file_refusal_question(owner: staff.StaffId, asker: staff.StaffId, title: str, since: str,
-                          refusals: dict[str, str], known: list[QuestionRecord]) -> QuestionRecord:
-    """Save the refusal IDs with the question that asks the user to decide."""
-    with wrap_question_locks(owner):
-        records = [record for record in known if record.asker == asker and "permission_refusals" in record.item]
-        for record in records:
-            if refusals.keys() <= set(record.item.get("permission_refusals", [])):
-                return record
-        remaining = {key: line for key, line in refusals.items()
-                     if not any(key in record.item.get("permission_refusals", []) for record in records)}
-        if not remaining:
-            return next(record for record in records if refusals.keys() & set(record.item.get("permission_refusals", [])))
+@dataclass(frozen=True)
+class RefusalQuestionRead:
+    closed_refusals: frozenset[str]
+    open_question: QuestionRecord | NoOpenRefusalQuestion
+
+
+class NoOpenRefusalQuestion(Enum):
+    ABSENT = "no open refusal question"
+
+
+def file_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
+                          refusals: dict[str, str], *, ready: bool) -> RefusalQuestionRead:
+    """Read and file refusal coverage under the owner and number locks."""
+    def ids(record: QuestionRecord) -> list[str]:
+        return [f"{asker.id}/{key}" if key.count("/") == 1 else key
+                for key in record.item.get("permission_refusals", [])]
+
+    document = owner.doc.path if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else None
+    with wrap_question_locks(owner.id, wait=False):
+        records = [record for record in question_records_for_owner(owner.id, strict=True, document=document)
+                   if record.asker == asker.id and "permission_refusals" in record.item]
+        closed = frozenset(key for record in records if record.status == "closed" for key in ids(record))
+        remaining = {key: line for key, line in refusals.items() if key not in closed}
         for record in records:
             if record.status != "open":
                 continue
-            current = read_question_record(record.path, owner)
-            if current.status == "open":
-                item = current.item.copy()
-                item["permission_refusals"] = list(dict.fromkeys((*item.get("permission_refusals", []), *remaining)))
-                lines = item.get("question", "").splitlines()
-                lines.extend(dict.fromkeys(line for line in remaining.values() if line not in lines))
-                item["question"] = "\n".join(lines)
-                updated = replace(current, item=item)
-                write_question_record(updated)
-                known[known.index(record)] = updated
-                return updated
+            item = record.item.copy()
+            covered = ids(record)
+            additions = {key: line for key, line in remaining.items() if key not in covered}
+            if not additions:
+                return RefusalQuestionRead(closed, record)
+            item["permission_refusals"] = [*covered, *additions]
+            lines = item.get("question", "").splitlines()
+            lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
+            item["question"] = "\n".join(lines)
+            updated = replace(record, item=item)
+            with question_numbers(wait=False) as numbers:
+                _write_question_text(updated, _question_text(updated), numbers)
+            return RefusalQuestionRead(closed, updated)
+        if not ready or not remaining:
+            return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
+        sessions_today = {key.rsplit("/", 1)[0] for record in records
+                          if record.item["since"][:10] == now.date().isoformat()
+                          for key in ids(record)}
+        remaining = {key: line for key, line in remaining.items() if key.rsplit("/", 1)[0] not in sessions_today}
+        if not remaining:
+            return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
+        title = f"How should {asker.name} proceed?"
         digest = hashlib.sha256(min(remaining).encode()).hexdigest()
-        folder = record_store.default_question_folder(owner)
-        path = folder / f"question-{asker}-refusal-{digest}.md"
-        item = OutstandingItem(since=since, text=title, asked_by=asker, permission_refusals=list(remaining),
-                               question=title + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
-        record = QuestionRecord(path, owner, asker, item, "open")
-        _ = _publish_question(record)
-        known.append(record)
-        return record
+        folder = record_store.default_question_folder(owner.id)
+        path = folder / f"question-{asker.id}-refusal-{digest}.md"
+        body = "The permission check refused these actions. The session has no recorded resume."
+        item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
+                               permission_refusals=list(remaining),
+                               question=title + "\n\n" + body + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
+        record = QuestionRecord(path, owner.id, asker.id, item, "open")
+        _ = _publish_question(record, wait=False)
+        return RefusalQuestionRead(closed, record)
 
 
 @contextmanager
@@ -1849,7 +1876,7 @@ _held_outstanding_locks: ContextVar[frozenset[Path]] = ContextVar("held_outstand
 
 
 @contextmanager
-def outstanding_lock(outstanding: Path, *, existing_only: bool = False) -> Generator[None]:
+def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
     """Lock the owner's records. Reuse the lock in the same call context."""
     path = outstanding.with_suffix(".lock").resolve()
     held = _held_outstanding_locks.get()
@@ -1862,7 +1889,7 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False) -> Gener
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         token = _held_outstanding_locks.set(held | {path})
         try:
             yield

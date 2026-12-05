@@ -25,7 +25,8 @@ from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStor
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff
+from scripts.production import staff, update_registration
+from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
 from scripts.review_links import change_browser, change_page, console, for_you, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
@@ -74,12 +75,37 @@ class ForYouTests(unittest.TestCase):
         self.store = ActionStore(self.root / "actions")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
+                                               "SHOWRUNNER_STATE_DIR": str(self.root / "production"),
+                                               "NOTIFY_STATE_DIR": str(self.root / "notify"),
+                                               "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
                                                "CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}))
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("staff-a"), "producer", "Alice", staff.StaffRoot(),
                                                     current_session=staff.StaffId("session-a")),))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
+
+    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
+                               current_session=staff.StaffId(fixture_runtime_id("owner-session")))
+        unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(owner.id),
+                              current_session=staff.StaffId(fixture_runtime_id("unit-session")),
+                              unit_type=staff.UnitDetails("direct"))
+        members = staff.StaffSnapshot((owner, unit))
+        now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        saved = update_registration.file_refusal_question(
+            owner, unit, now, {f"{unit.id}/{unit.current_session}/reset": "Bash git reset --hard"}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        row, = snapshot.open_rows
+        self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
+        self.assertIn(question.path.name, row.question_href)
+        self.assertEqual(self.store.list(), ())
+        with self.assertRaisesRegex(ValueError, "Answer the question"):
+            for_you.clear_card(row.clear_id)
+        update_registration.write_question_record(replace(question, status="closed"))
+        self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
 
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,

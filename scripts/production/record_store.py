@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from dataclasses import dataclass, field
 from enum import StrEnum
 from io import StringIO
@@ -1133,6 +1134,16 @@ def _read_high_water(path: Path) -> int:
         raise OSError(f"Cannot read the ID sequence {path}: {error}") from error
 
 
+@dataclass(frozen=True)
+class ListRefusalLink:
+    key: str
+    href: str
+    target: staff.StaffId
+    title: str
+    reason: str
+    opened: datetime
+
+
 def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan: bool = False,
                       sources: list[Path] | None = None) -> Iterator[Path]:
     """List the named paths below each directory in the state root."""
@@ -1347,10 +1358,10 @@ def record_number_lock(kind: RecordKind, *, wait: bool = True) -> Generator[None
 
 @contextmanager
 def record_numbers(kind: RecordKind, read_id: Callable[[Path], str], *,
-                   existing_only: bool = False) -> Generator[LockedRecordNumbers]:
+                   existing_only: bool = False, wait: bool = True) -> Generator[LockedRecordNumbers]:
     """Hold one sequence lock across its checks and native publication."""
     path = _sequence_path(kind)
-    lock = existing_writer_lock(path.with_suffix(".lock")) if existing_only else record_number_lock(kind)
+    lock = existing_writer_lock(path.with_suffix(".lock")) if existing_only else record_number_lock(kind, wait=wait)
     with lock:
         yield LockedRecordNumbers(kind, read_id, _read_high_water(path))
 
@@ -1477,10 +1488,12 @@ class NumberedRecords:
         return self.folder() / f"{identity}.md"
 
     @contextmanager
-    def locked(self, *, check: Callable[[], object] | None = None) -> Generator[None]:
+    def locked(self, *, check: Callable[[], object] | None = None, wait: bool = True) -> Generator[None]:
         lock = self.lock_path()
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with exclusive(lock):
+        with exclusive(lock, wait=wait) as result:
+            if result is LockResult.BUSY:
+                raise BlockingIOError(f"{self.noun} publication is in progress")
             if check is not None:
                 _ = check()
             yield

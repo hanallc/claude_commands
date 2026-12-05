@@ -1646,13 +1646,7 @@ def migrate_staff_ids() -> int:
     return result
 
 
-def refusal_progress(text: str) -> bool:
-    return any(match["kind"] in ("done", "gate") for match in TURN_END.finditer(text))
-
-
 def main() -> int:
-    from scripts.production import refused_actions, update_registration
-
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "lock").open("a+", encoding="utf-8") as lock:
         try:
@@ -1661,16 +1655,8 @@ def main() -> int:
             return 0
         if sys.argv[1:] == ["migrate-staff-ids"]:
             return migrate_staff_ids()
-        now = float(os.environ.get("STALL_WATCH_NOW_EPOCH") or time.time())
-        try:
-            seconds = refused_actions.scan_seconds()
-            interval = update_registration.STALL_WATCH_INTERVAL_MINUTES * 60
-            refused_actions.scan(now, projects=PROJECTS_DIR, folder=STATE_DIR / "refused-actions", send=SEND,
-                                 machine=machine_name(), deadline=time.monotonic() + seconds,
-                                 shows_progress=refusal_progress, filing_reserve=seconds + interval)
-        except Exception as error:
-            print(f"stall-watch: refusal scan: {type(error).__name__}: {error}", file=sys.stderr)
         began = time.monotonic()
+        now = float(os.environ.get("STALL_WATCH_NOW_EPOCH") or time.time())
         exit_code = tick(now, deadline=began + 110)
         # The pass also reminds the owner of each permission case still open after 30 minutes.
         rca.remind(datetime.fromtimestamp(now, ZoneInfo("UTC")), deadline=began + 110)

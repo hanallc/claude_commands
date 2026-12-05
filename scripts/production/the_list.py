@@ -663,6 +663,8 @@ class Ask:
     details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY
     status: AskStatus = AskOpen()
 
+    permission_refusals: tuple[str, ...] = ()
+
     def __post_init__(self) -> None:
         if self.kind is AskKind.APPROVAL and self.details is NoGoDetails.LEGACY:
             object.__setattr__(self, "details", NoGoDetails.APPROVAL)
@@ -2138,6 +2140,8 @@ def _validate_ask(ask: Ask) -> None:
     if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
         if not ask.go_id or any(char.isspace() for char in ask.go_id):
             raise ListError("a grant needs a go id without spaces")
+    if ask.permission_refusals and ask.kind is not AskKind.GO:
+        raise ListError("only a Go ask can record refusals")
     if ask.kind is AskKind.APPROVAL:
         if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
             raise ListError("an approval cannot have Go request fields")
@@ -2167,6 +2171,8 @@ def _stored_ask(ask: Ask) -> dict[str, object]:
         "ask_id": ask.ask_id, "kind": ask.kind.value, "what": ask.what, "why": ask.why, "target": ask.target,
         "config": ask.config, "opened": ask.opened.isoformat(), "closed": _time_text(ask.closed), "go_id": ask.go_id,
     }
+    if ask.permission_refusals:
+        fields["permission_refusals"] = list(ask.permission_refusals)
     if ask.withdrawn:
         fields["withdrawn"] = True
     if ask.kind is AskKind.GO:
@@ -2185,6 +2191,12 @@ def _read_ask(value: object) -> Ask:
     fields = _json_fields(value)
     withdrawn = fields.get("withdrawn") is True
     expected = set(_ASK_FIELDS)
+    refusals = fields.get("permission_refusals", [])
+    if "permission_refusals" in fields:
+        expected.add("permission_refusals")
+    if not isinstance(refusals, list):
+        raise ListError("invalid permission refusal IDs")
+    refusal_ids = tuple(_field_text(key, "permission refusal ID") for key in cast(list[object], refusals))
     if withdrawn:
         expected.add("withdrawn")
     explicit_state = "state" in fields
@@ -2216,7 +2228,7 @@ def _read_ask(value: object) -> Ask:
         raise ListError("invalid List ask")
     status = _read_ask_status(state, text, fields)
     ask = Ask(text["ask_id"], kind, text["what"], text["why"], staff.StaffId(text["target"]),
-              fields["config"], _required_time(text["opened"]), details, status)
+              fields["config"], _required_time(text["opened"]), details, status, refusal_ids)
     _validate_ask(ask)
     return ask
 
@@ -5419,14 +5431,14 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
             review_keys: tuple[str, ...] = (),
-            reply_cutoff: Callable[[], Timestamp] | None = None) -> ListEdit:
+            reply_cutoff: Callable[[], Timestamp] | None = None, wait: bool = True) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff)
+                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff, wait=wait)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -5467,12 +5479,12 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
                    review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
-                   locked_store: _LockedListStore | None = None) -> ListEdit:
+                   locked_store: _LockedListStore | None = None, wait: bool = True) -> ListEdit:
     store = _store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
     _ = store.path(identity)
-    with (store.locked() if locked_store is None else nullcontext()):
+    with (store.locked(wait=wait) if locked_store is None else nullcontext()):
         if assigned_to is AllItems.INCLUDED:
             item = load(keeper, identity)
         else:
@@ -9295,6 +9307,75 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
+
+
+def open_refusal_go_links(sources: list[Path], on_read_error: Callable[[Path, Exception], None]
+                          ) -> list[record_store.ListRefusalLink]:
+    """Project open refusal Go asks from the List."""
+    links: list[record_store.ListRefusalLink] = []
+    for record in display_list_records(include_closed=False, sources=sources, on_read_error=on_read_error):
+        for ask in record.item.asks:
+            if ask.is_open and ask.permission_refusals:
+                href = page_frame.LIST_PAGE_PATH + page_frame.list_item_fragment(record.keeper, record.item.number, only_item=True)
+                links.append(record_store.ListRefusalLink(f"list-go/{record.keeper}/{record.item.id}/{ask.ask_id}",
+                                                         href, ask.target, ask.what, ask.why, ask.opened))
+    return links
+
+
+class NoOpenRefusalGo(Enum):
+    ABSENT = "no open refusal Go ask"
+
+
+@dataclass(frozen=True)
+class RefusalGoRead:
+    closed_refusals: frozenset[str]
+    ask: Ask | NoOpenRefusalGo
+
+
+def file_refusal_go(keeper: staff.StaffId, identity: str, unit: staff.StaffRow, requester: staff.StaffId,
+                    refusals: dict[str, str], *, ready: bool, today: datetime) -> RefusalGoRead:
+    """Save a standalone unit's Go ask with its refusal IDs."""
+    result = RefusalGoRead(frozenset(), NoOpenRefusalGo.ABSENT)
+    created = False
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        nonlocal result, created
+        if requester not in (keeper, item.producer):
+            raise ListError("only the item's producer or morty can open an ask")
+        prior = [ask for ask in item.asks if ask.target == unit.id and ask.permission_refusals]
+        closed = frozenset(key for ask in prior if not ask.is_open for key in ask.permission_refusals)
+        result = RefusalGoRead(closed, NoOpenRefusalGo.ABSENT)
+        remaining = {key: line for key, line in refusals.items() if key not in closed}
+        if item.state is ItemState.CLOSED:
+            return item
+        for ask in prior:
+            if not ask.is_open:
+                continue
+            additions = {key: line for key, line in remaining.items() if key not in ask.permission_refusals}
+            reasons = " ".join(dict.fromkeys(additions.values()))
+            updated = (replace(ask, why=f"{ask.why} {reasons}",
+                               permission_refusals=(*ask.permission_refusals, *additions)) if additions else ask)
+            result = RefusalGoRead(closed, updated)
+            return _replace_ask(item, updated)
+        sessions = {key.rsplit("/", 1)[0] for ask in prior if ask.opened.astimezone(today.tzinfo).date() == today.date()
+                    for key in ask.permission_refusals}
+        remaining = {key: line for key, line in remaining.items() if key.rsplit("/", 1)[0] not in sessions}
+        if not ready or not remaining:
+            return item
+        ask = Ask(f"A{len(item.asks) + 1}", AskKind.GO, f"Tell {unit.name} how to proceed.",
+                  " ".join(dict.fromkeys(remaining.values())), unit.id, False, moment,
+                  permission_refusals=tuple(remaining))
+        result = RefusalGoRead(closed, ask)
+        created = True
+        return replace(item, asks=(*item.asks, ask))
+
+    def event(_item: ListItem) -> ListEvent:
+        ask = result.ask
+        assert isinstance(ask, Ask)
+        return AskOpened(ask) if created else FieldChange("Updated", {})
+
+    _ = _change(keeper, identity, edit, event, "refused-actions", wait=False)
+    return result
 
 
 def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str, *, caller: staff.StaffRow) -> None:

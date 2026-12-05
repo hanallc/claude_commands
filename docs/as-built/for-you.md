@@ -36,17 +36,24 @@ The filer updates a changed card and keeps its key, requester, and creation time
 An identical request keeps the existing record.
 
 Staff file a For you question at once when a refused action stops work.
-The stall watcher reads local Claude main and helper transcripts for units, showrunners, and producers.
-It saves a separate position for each transcript and checks earlier transcripts after a resume.
-`refusal_question_minutes` in `config/stall_watch.conf` sets the deadline for a question.
-The watcher allows one timer interval and the scan budget before that deadline.
-`refusal_scan_seconds` sets the time budget for the scan.
-A successful retry or progress on the same command target or file ends the wait.
-An existing question or action about the refusal also ends the wait.
-The watcher groups the remaining refusals into one Review question per staff member.
-It saves the refusal IDs with the question and adds a For you card that names the question.
-It alerts the showrunner after the question and card exist.
-Answer the question in Review to send the decision to the session.
+Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file` from the staff session.
+Use the `pending` command to list refusal IDs.
+Use `resumed <refusal-id>` on the same command to record a recovery.
+Use `resumed --all` when all refused work resumes.
+
+The notifier runs `refused-actions` every minute beside `stall-watch`.
+The refusal job reads local Claude main and helper transcripts.
+It saves each refusal by staff ID, session ID, and tool-use ID.
+Later tool results and status messages leave the refusal pending.
+The job uses the oldest refusal time across retries and session changes.
+`config/stall_watch.conf` sets the question deadline and the scan budget.
+The job processes saved refusals before it reads more transcripts.
+
+An open Review question groups refusals for its unit.
+For a standalone unit, the producer's List item holds the Go ask.
+For you reads the question or Go ask for as long as it stays open.
+The job sends the showrunner an alert after it files the Review question.
+A closed question or an explicit resume removes the covered refusals from the pending state.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:

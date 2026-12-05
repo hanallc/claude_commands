@@ -240,7 +240,7 @@ class ActionStore:
             reason: str, waits: str, concerns: str, dedupe_key: str, key: str = "",
             completion: ActionCompletion = "manual",
             decision: WordDecision | None = None, tab: str = "",
-            requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES, match_key_only: bool = False) -> UserAction:
+            requester_aliases: frozenset[str] = _NO_REQUESTER_ALIASES) -> UserAction:
         """Create an action or update the text of its open match."""
         now = datetime.now(timezone.utc).isoformat()
         identifier = action_id(key) if key else str(uuid4())
@@ -250,13 +250,7 @@ class ActionStore:
         requester_keys = requester_aliases | {requested_by}
         self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(self.folder / ".lock"):
-            if match_key_only:
-                try:
-                    records = (self.get(record.key),)
-                except ActionNotFound:
-                    records = ()
-            else:
-                records = self.list()
+            records = self.list()
             for existing in records:
                 if existing.key == record.key:
                     if existing.requested_by not in requester_keys or existing.dedupe_key != dedupe_key:

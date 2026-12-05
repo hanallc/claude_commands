@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from importlib import import_module
 from datetime import datetime, timezone
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
@@ -16,13 +17,14 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
 from typing import Literal, cast
+from urllib.parse import urlencode
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, REVIEW_PATH, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import staff
+from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
@@ -89,6 +91,7 @@ class ForYouRow:
     occurrence: str = ""
     decision: WordDecision | None = None
     tab: str = ""
+    question_href: str = ""
 
     @property
     def clear_id(self) -> str:
@@ -329,6 +332,8 @@ def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
 
 
 def validate_clear_id(card_id: str) -> None:
+    if card_id.startswith(("question/", "list-go/")):
+        raise ValueError("Answer the question to close it.")
     if card_id.startswith("action/"):
         _ = action_clear_parts(card_id)
     elif rebuild_clear_path(card_id) is None:
@@ -367,11 +372,63 @@ def action_source_paths() -> tuple[Path, Path, Path]:
     return ActionStore().folder, needs, needs / "done"
 
 
+def _refusal_question_paths(sources: list[Path]) -> list[Path]:
+    paths: list[Path] = []
+    for folder in record_store.owner_state_paths(record_store.state_root(), "questions", strict=True, sources=sources):
+        paths.extend(sorted(folder.glob("question-*-refusal-*.md")))
+    sources.extend(paths)
+    return paths
+
+
+def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
+                           unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+    rows: list[ForYouRow] = []
+    for path in _refusal_question_paths(sources):
+        try:
+            question = update_registration.read_question_record(path, path.parent.parent.name)
+        except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+            unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
+            continue
+        if question.status != "open" or "permission_refusals" not in question.item:
+            continue
+        key = f"question/{question.owner}/{path.name}"
+        href = REVIEW_PATH + "?" + urlencode({"body": key, "view": "card"})
+        rows.append(ForYouRow(key, "action", question.item["text"], href, "", "",
+                              names.get(question.asker, question.asker), question.item.get("question", ""),
+                              "", question.item["since"], "open", "automatic", "",
+                              requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
+                              question_href=href))
+    return rows
+
+
+def _standalone_go_rows(members: staff.StaffSnapshot, sources: list[Path],
+                        unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+    if not any(row.kind == "unit" and ((parent := members.parent_of(row)) is None or parent.kind == "producer")
+               for row in members.rows):
+        return []
+
+    def failed(path: Path, error: Exception) -> None:
+        unavailable.append(UnavailableSource(f"List item {path.name}", str(error), partial=True))
+
+    read = cast(Callable[[list[Path], Callable[[Path, Exception], None]], list[record_store.ListRefusalLink]],
+                import_module("scripts.production.the_list").open_refusal_go_links)
+    return [ForYouRow(link.key, "action", link.title, link.href, "", "", members.page_name(link.target),
+                      link.reason, "", link.opened.isoformat(), "open", "automatic", "",
+                      requester_reference=link.target, card_kind=CardKind(direction="Open the Go ask on the List."),
+                      question_href=link.href)
+            for link in read(sources, failed)]
+
+
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     """Watch the native action sources and the rebuild comparison."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
     actions, needs, completed = action_source_paths()
-    paths = (actions, actions / "cleared-rebuilds", needs, completed, config)
+    questions: list[Path] = []
+    try:
+        _ = _refusal_question_paths(questions)
+    except OSError:
+        pass
+    paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -462,6 +519,7 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
             return (), MissingCountPart()
         if check_github:
             records = complete_github_actions(store, records)
+        records = tuple(record for record in records if not record.dedupe_key.startswith("permission-refusals:"))
         count = sum(record.status == "open" for record in records)
         if skipped:
             # A skipped action file can hold an open action, so the count is a partial count.
@@ -598,6 +656,17 @@ def read(config: Path | None = None, *,
 
     records, actions_count = _read_actions(watch, unavailable, skipped_action, check_github=check_github)
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
+    sources: list[Path] = []
+    try:
+        refusal_rows = _refusal_question_rows(names, sources, unavailable)
+        refusal_rows.extend(_standalone_go_rows(members, sources, unavailable))
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal questions", str(error), partial=True))
+        refusal_rows = []
+    if watch is not None:
+        for path in sources:
+            watch.watch(path)
+    rows.extend(refusal_rows)
 
     with _requests_lock:
         try:
@@ -689,7 +758,7 @@ def read(config: Path | None = None, *,
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
-        count = replace(count, value=count.value - len(cleared))
+        count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
     return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
                           answer.comparison_deadline, rebuild_reasons, count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
