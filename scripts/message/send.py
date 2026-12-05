@@ -5737,6 +5737,9 @@ def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: se
         attempt = ClaudeDeliveryAttempt(mailbox, checked.pid, started, path, fallback_pane=checked.place)
         return RelayAttempt(replace(message, to=f"uds:{path}", claude_attempt=attempt))
     if isinstance(checked, unit_lookup.UnknownUnit):
+        if (isinstance(checked, session_staff.ConversationOwnerChanging)
+                and isinstance(mailbox, StaffClaudeRecipient) and not registry.unreadable):
+            return SessionIdWithoutLiveRecipient(mailbox)
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(checked.reason))
     if isinstance(checked, unit_lookup.ProvedAbsentUnit):
         if registry.unreadable:

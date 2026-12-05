@@ -946,6 +946,12 @@ class PaneHeldByNonAgents(ClaudeUnknown):
     __slots__: tuple[str, ...] = ()
 
 
+class PaneOwnerChanging(ClaudeUnknown):
+    """The pane or its process changed during the scan."""
+
+    __slots__: tuple[str, ...] = ()
+
+
 Claude = LiveClaude | ClaudeNotRunning | ClaudeUnknown
 
 
@@ -1091,6 +1097,11 @@ class NonAgentPaneHolders(UnknownUnit):
     """Resume can wait for the pane holders to exit."""
 
 
+@dataclass(frozen=True)
+class ConversationOwnerChanging(UnknownUnit):
+    """A change during the scan prevents an owner proof."""
+
+
 type UnitOwner = ProvedLiveUnit | ProvedAbsentUnit | UnknownUnit
 
 
@@ -1131,21 +1142,26 @@ class SessionLabelObservations:
         """Look for the exact conversation before considering absence."""
         failures = [problem.reason for problem in self.unreadable_pane_lists]
         failures.extend(self.registry_failures)
+        changing: list[PaneOwnerChanging] = []
         for pane in self.labels:
             if not isinstance(pane.empty, ShellNotObserved):
                 continue
-            if isinstance(pane.identity, LiveSession) and pane.identity.id == identity:
-                result = checked_unit_owner(pane)
-                if isinstance(result, ProvedLiveUnit):
-                    return result
-                if isinstance(result, UnknownUnit):
-                    failures.append(result.reason)
-            elif isinstance(pane.identity, UnprovedPaneIdentity):
-                result = checked_unit_owner(pane)
-                if isinstance(result, UnknownUnit):
-                    failures.append(result.reason)
+            exact = isinstance(pane.identity, LiveSession) and pane.identity.id == identity
+            if not exact and not isinstance(pane.identity, UnprovedPaneIdentity):
+                continue
+            result = checked_unit_owner(pane)
+            if exact and isinstance(result, ProvedLiveUnit):
+                return result
+            if isinstance(pane.claude, PaneOwnerChanging):
+                changing.append(pane.claude)
+            elif isinstance(result, UnknownUnit):
+                failures.append(result.reason)
         registered = self.registry_owners.get(identity)
-        return registered if registered is not None else checked_unit_owner(None, tuple(failures))
+        if registered is not None:
+            return registered
+        if changing and not failures:
+            return ConversationOwnerChanging(changing[0].reason)
+        return checked_unit_owner(None, tuple(failures))
 
 
 @dataclass(frozen=True)

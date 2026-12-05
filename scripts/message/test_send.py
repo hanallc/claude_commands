@@ -44,7 +44,7 @@ from uuid import uuid4
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
-from scripts.herdr import herdr_types
+from scripts.herdr import herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib import atomic_file, file_lock, session_folder
@@ -150,6 +150,7 @@ INIT: dict[str, object] = {"type": "system", "subtype": "init", "permissionMode"
 
 REAL_OPEN_CASE = rca.open_case
 REAL_RELAY = send.relay
+REAL_CHECKED_CONVERSATION = unit_lookup.checked_conversation
 REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 REAL_STAFF_AUTHORITY = staff.authority_snapshot
 
@@ -7819,6 +7820,71 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.relayed, [])
         self.assertFalse((self.root / "keys.json").exists())
         self.assertFalse((self.root / "queue").exists())
+
+    def test_staff_send_queues_when_the_recipient_restarts_during_lookup(self) -> None:
+        self.session("recipient", "Recipient")
+        fixture = self.root / "sessions" / "recipient.json"
+        replacement = sessions.read_session(fixture)
+        assert not isinstance(replacement, sessions.UnreadableSessionRecord)
+        fixture.unlink()
+        old_pid = os.getppid()
+        old_start = sessions.process_start(old_pid)
+        assert old_start is not None
+        new_pid = replacement["pid"]
+        old_file = fixture.with_name(f"{old_pid}.json")
+        new_file = fixture.with_name(f"{new_pid}.json")
+        place = HerdrPlace("fixture", "w1:p1")
+        process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
+        options = local_options(["--to", "Recipient", "--from", "fixture", "--urgent", "--text", "Restart message"])
+
+        def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
+            if pid == old_pid:
+                old_file.unlink()
+                raise herdr.NativeRegistryChanging(herdr.process_exit_reason(old_pid))
+            self.assertEqual(pid, new_pid)
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recipient"), replacement.get("procStart", ""), {})
+
+        for change in ("pane closed", "process exited", "new process"):
+            with self.subTest(change=change):
+                _ = old_file.write_text(json.dumps({**replacement, "pid": old_pid, "procStart": old_start}))
+                panes: list[dict[str, object]] = [{"pane_id": place.pane, "session_id": "recipient"}]
+
+                def list_panes(_kind: str) -> list[dict[str, object]]:
+                    return list(panes)
+
+                def process_info(*arguments: str) -> dict[str, object]:
+                    self.assertEqual(arguments, ("pane", "process-info", "--pane", place.pane))
+                    if change == "pane closed":
+                        panes.clear()
+                        old_file.unlink()
+                        raise herdr_types.HerdrFailure("herdr pane process-info: pane_not_found: pane not found",
+                                                       "pane_not_found")
+                    pid = old_pid
+                    if change == "new process":
+                        old_file.unlink()
+                        pid = new_pid
+                    return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
+
+                with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
+                      mock.patch.object(herdr, "herdr_binary", return_value="fixture"),
+                      mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+                      mock.patch.object(herdr, "herdr_processes", return_value=[process]),
+                      mock.patch.object(herdr.Herdr, "listed", side_effect=list_panes),
+                      mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
+                      mock.patch.object(herdr, "native_process", side_effect=read_native)):
+                    result = send.send(options)
+
+                self.assertEqual(result.outcome, "queued", result.detail)
+                self.assertEqual(self.relayed, [])
+                entry, = send.read_queue(send.queue_for("staff:recipient"))
+                self.assertEqual(entry["text"], "Restart message")
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
+                    with self.assertRaisesRegex(ValueError, "runs inside a live Claude session"):
+                        _ = send.pending(None)
+                    _ = new_file.write_text(json.dumps(replacement))
+                    self.assertEqual(send.pending(None).count("Restart message"), 1)
+                    self.assertEqual(send.pending(None), "")
+                new_file.unlink()
 
     def test_unknown_owner_with_socket_error_text_never_starts_recovery(self) -> None:
         canonical, row = self.canonical_recipient()

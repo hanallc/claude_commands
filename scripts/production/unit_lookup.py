@@ -756,8 +756,10 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                     reason = reason or checked.reason
                 else:
                     if not reason:
-                        # The native identity excludes other candidates. The registry details stay unknown.
-                        yield LabeledSession("", ClaudeUnknown("no live Claude registry record"), place,
+                        replaced = any(record["sessionId"] == identity.id for records in claudes.values() for record in records)
+                        state = (session_staff.PaneOwnerChanging("the Claude process changed during the scan")
+                                 if replaced else ClaudeUnknown("no live Claude registry record"))
+                        yield LabeledSession("", state, place,
                                              ObservedProcess(owner.pid, owner.kind), identity)
                     else:
                         yield _unproved_pane(place, holders, claudes, reason, pane,
@@ -768,7 +770,11 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                                    generation=session_staff.ProvedProcessGeneration(owner.pid, native.started))
             yield ProvedCodexOwner(owner.pid, native.started, identity.id, label)
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-            yield _unproved_pane(place, holders, claudes, problem or str(error), pane, registry_problem=problem)
+            label = _unproved_pane(place, holders, claudes, problem or str(error), pane, registry_problem=problem)
+            if not problem and isinstance(error, herdr_types.HerdrFailure) and (
+                    error.code == "pane_not_found" or isinstance(error.__cause__, herdr.NativeRegistryChanging)):
+                label = replace(label, claude=session_staff.PaneOwnerChanging(str(error)))
+            yield label
 
 
 def _reduce_owner_proofs(proofs: Iterable[ConversationProof]) -> dict[str, ConversationProof | UnknownUnit]:

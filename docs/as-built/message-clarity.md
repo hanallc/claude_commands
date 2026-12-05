@@ -223,8 +223,9 @@ A queue entry stores the native conversation or staff ID and the process generat
 The queue reader checks the current native owner before it prints the message.
 An explicit staff queue request reads the queue for that staff ID.
 The reader preserves the original bytes of entries with invalid, ambiguous, or conflicting recipient fields.
-An unknown owner or a peer mismatch fails the send.
-An offline staff queue requires proof of absence.
+Unreadable owner evidence or a peer mismatch fails the send.
+A staff send can queue when the scan finds no owner or observes a pane or process change.
+The restarted session reads the message from the staff queue after its registry record is current.
 SSH forwards native session addresses as conversations and staff addresses as staff IDs.
 
 Registered Claude delivery uses the checked relay. The Python postmaster records include the recipient PID and process start.
