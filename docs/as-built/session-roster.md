@@ -42,6 +42,21 @@ It returns open waits in start order; the newest wait on a target replaces its e
 `phase_waits.phase_waits` excludes unit waits.
 The Units board reads these reasons from the run events it already reads.
 
+A director's declared turn wait belongs to the phase when exactly one phase is open.
+With zero or several open phases, the declaration names the work in a unit wait.
+If a new declaration names different work, the recorder ends the old unit wait as `Unclosed` and starts a new wait.
+The recorder removes the status prefix from the work and capitalizes its first letter.
+The unit wait records the supplier's name or `the user` in `wait_by`.
+If the recorder cannot find one supplier name, it records `a peer`.
+The board uses `the answer arrives` as the condition for ending the wait.
+An explicit address prefix names the supplier.
+Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
+For other supplier declarations, the recorder uses the run's showrunner when available.
+A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+Typed input or a verified user relay from the showrunner ends a user wait.
+The prompt hook removes `turn_wait.json` when it ends either wait.
+Unit waits leave phase pause time and ETA unchanged.
+
 | Source | Where | Gives |
 |---|---|---|
 | Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket |
