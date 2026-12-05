@@ -267,7 +267,8 @@ Each local Promote checkout must exist before the command pushes.
 
 For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
-The serving merge unit uses the committed tip at `Merge checkout` to start a private gate checkout.
+The serving merge unit uses the committed tip at `Merge checkout` to start its retained gate checkout.
+It reuses that gate for each production it serves in the same Git repository.
 Run merges and merge tests in the gate checkout.
 Run the enrolled production's gate test commands in numbered test copies of the exact gate commit.
 The gate publishes from its private checkout.

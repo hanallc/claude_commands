@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -175,6 +175,7 @@ class GateProduction(Production):
 
     showrunner: Production
     start_tip: str
+    shared_gate: bool
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -389,19 +390,23 @@ def require_merge_branch(production: ProductionDocument) -> None:
                       + f"expected {production.merge_branch}")
 
 
-def open_gate_checkout(production: Production) -> GateProduction:
-    """Open the production's retained gate without replacing a possible green tip."""
+def open_gate_checkout(production: Production, record: staff.StaffSnapshot | None = None) -> GateProduction:
+    """Open the retained gate without replacing a possible green tip."""
     require_merge_branch(production)
     source = production.checkout.resolve()
     start_tip = good(git(source, "rev-parse", "HEAD"), "gate checkout")
+    with staff.supplied_snapshot(record) if record is not None else nullcontext():
+        merge_unit = staff.serving_merge_unit(production.owner.id)
+    owner_name = merge_unit.name if merge_unit is not None else production.name
     root = os.environ.get("MERGE_CHECKPOINT_GATE_ROOT")
-    checkout = (Path(root).expanduser() / production.name if root else
-                build_folders.worktree_path(build_folders.repo_word(source), production.name, "gate")).absolute()
+    checkout = (Path(root).expanduser() / owner_name if root else
+                build_folders.worktree_path(build_folders.repo_word(source), owner_name, "gate")).absolute()
     if checkout != checkout.resolve() or checkout.is_relative_to(source) or source.is_relative_to(checkout):
         raise Refusal(f"{checkout}: unsafe path for the gate checkout")
     common = Path(good(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"), "gate checkout"))
-    refusal = f"{checkout}: expected this production's private gate checkout"
-    expected_owner = f"{source}\n{production.name}\n"
+    refusal = f"{checkout}: expected the private gate checkout for {owner_name}"
+    owner_path = common if merge_unit is not None else source
+    expected_owner = f"{owner_path}\n{owner_name}\n"
     intent = checkout.with_name(checkout.name + ".checkpoint-gate-intent")
     intent_prefix = f"{expected_owner}{checkout}\n"
     if intent.is_symlink():
@@ -447,7 +452,7 @@ def open_gate_checkout(production: Production) -> GateProduction:
     if reason:
         intent.unlink()
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
-                          production.log, production.zone, production.owner, production, start_tip,
+                          production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
                           enrolled_main=production.enrolled_main)
 
 
@@ -2597,6 +2602,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
 def single_green_path(production: GateProduction, *, handoff: bool = False) -> Path:
     name = "checkpoint-handoff-green" if handoff else "checkpoint-green"
+    if production.shared_gate:
+        name = f"{name}-{production.owner.id}"
     return git_record_path(production.checkout, name, "gate checkout")
 
 
@@ -2631,7 +2638,7 @@ def run_single(request: MergeRequest) -> int:
     try:
         published = fetch_gate_base(request.production, "gate checkout")
         request = resolved_checkpoint(request)
-        production = open_gate_checkout(request.production)
+        production = open_gate_checkout(request.production, request.staff_record)
         request = request._replace(production=production, merge_tests=gate_merge_tests(production, request.merge_tests))
         if not request.bump:
             gate_start = retained_green_tip(production, request.commit, published)
@@ -3612,7 +3619,7 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
             "batch", "failed", f"fetch failed: {error}", "send this checkpoint again when origin is available")
         return finish_batch_stop(stop, batch_stop_notices(requests, stop), record_results=False)
     requests = resolve_batch_checkpoints(requests)
-    production = open_gate_checkout(requests[0].production)
+    production = open_gate_checkout(requests[0].production, requests[0].staff_record)
     requests = tuple(request._replace(production=production, cancel_prior=cancel_prior,
                                      merge_tests=gate_merge_tests(production, request.merge_tests))
                      for request in requests)
@@ -3751,6 +3758,7 @@ class ChildHandoffRequest(NamedTuple):
     flakes: frozenset[str]
     flaky_tests: frozenset[str]
     scratch: Path
+    staff_record: staff.StaffSnapshot
 
 
 def child_runner(action: str, *arguments: str) -> str:
@@ -3765,8 +3773,9 @@ def child_runner(action: str, *arguments: str) -> str:
 
 
 def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
-    production = read_production(cast(str, args.production))
-    name = owner_for(cast(str, args.from_child)).name
+    record = staff.snapshot()
+    production = read_production(cast(str, args.production), record)
+    name = owner_for(cast(str, args.from_child), record).name
     try:
         parent = child_runner("parent", name)
     except Refusal as error:
@@ -3776,7 +3785,7 @@ def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
         raise Refusal(f"{name} reports to {parent}; --root-self needs a root")
     if not root_self and parent != production.name:
         raise Refusal(f"{name} is not attached under {production.name}")
-    child = read_production(name)
+    child = read_production(name, record)
     lines = child.doc.read_text().splitlines()
     if production_field(lines, "Kind") != "style":
         raise Refusal(f"{name} is not a style production")
@@ -3794,7 +3803,7 @@ def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
     scratch = Path(os.environ.get("MERGE_CHECKPOINT_SCRATCH") or tempfile.gettempdir()).expanduser()
     return ChildHandoffRequest(production, child, checkpoint, policy.push, policy.merge_tests,
                                cast(str, args.started), policy.promotion,
-                               root_self, policy.flakes, policy.flaky_tests, scratch)
+                               root_self, policy.flakes, policy.flaky_tests, scratch, record)
 
 
 def merge_evidence(production: ProductionDocument, checkpoint: str) -> str:
@@ -3913,7 +3922,7 @@ def record_handoff_completion(request: ChildHandoffRequest, merge_head: str, tip
 
 
 def run_handoff(request: ChildHandoffRequest) -> int:
-    production = open_gate_checkout(request.production)
+    production = open_gate_checkout(request.production, request.staff_record)
     published_tip = fetch_gate_base(production, "gate checkout")
     checkout, branch, checkpoint = production.checkout, production.merge_branch, request.checkpoint
     request = request._replace(production=production, merge_tests=gate_merge_tests(production, request.merge_tests))
