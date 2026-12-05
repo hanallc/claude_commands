@@ -146,9 +146,9 @@ An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
-The card refreshes the dates as soon as the save succeeds.
+The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`, with the running agent's cache lifetime as a limit when known.
-The card note states that an unknown cache limit can end the unlock before the date shown.
+The card labels the end as an estimate on each machine with an unknown cache limit.
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.

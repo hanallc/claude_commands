@@ -13,10 +13,47 @@ from scripts.agents import remote
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console_theme, console_tune, settings_page
+from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.test_setting_controls import assert_shared_switches
 from scripts.whoami import github_unlock
 
 UNLOCK_DAYS = 12
+
+UNLOCK_REFRESH_PROBE = b"""<script>
+(async()=>{
+ const failures=[],fetchResults=window.fetch;
+ try{
+  const card=document.getElementById('github-unlock');
+  const oldRows=card.querySelector('.unlock-machines');
+  const go=document.getElementById('github-unlock-go');
+  const originalDate=oldRows.querySelector('time').dateTime;
+  let requested;
+  window.fetch=async(url,options)=>{
+   if(url===location.href){
+    requested=options.cache;
+    return {ok:true,text:async()=>'<section id="github-unlock"><ul class="unlock-machines">'
+     +'<li><time datetime="2026-12-06">Dec 6</time></li></ul></section>'};
+   }
+   if(options?.method==='POST'){
+    const choice=new URLSearchParams(options.body).get('value');
+    return {ok:true,json:async()=>({state:'saved',live_value:choice})};
+   }
+   return {ok:true,json:async()=>({token:'fixture-token'})};
+  };
+  card.querySelector('input[type=range]').value='5';
+  go.querySelector('[data-setting-go]').click();
+  const saved=new Promise(resolve=>go.addEventListener('setting-saved',resolve,{once:true}));
+  go.querySelector('[data-setting-save]').click();
+  await saved;
+  await new Promise(requestAnimationFrame);
+  const date=card.querySelector('.unlock-machines time').dateTime;
+  if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
+   failures.push('Settings did not show the new date after Go saved the setting.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetchResults('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
 
 
 class UndoTimeTests(TestCase):
@@ -122,6 +159,14 @@ class GitHubUnlockCardTests(TestCase):
         self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
         self.assertIn(f"({UNLOCK_DAYS} days left)", card)
         self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)
+
+        _ = (state / "mac.json").write_text(github_unlock.UnlockObservation(
+            now - timedelta(hours=1), github_unlock.UnavailableLifetime.UNKNOWN, github_unlock.SshCache.WARM, now)
+            .json_line(), encoding="utf-8")
+        with_estimate = settings_page.unlock_card()
+        self.assertIn("<b>natedev</b><span>unlocked until <time", with_estimate)
+        self.assertIn("<b>mac</b><span>estimated end <time", with_estimate)
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", UNLOCK_REFRESH_PROBE + b"</body>")), [[]])
 
     def test_the_go_route_accepts_only_whole_days_from_1_to_90(self) -> None:
         setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
