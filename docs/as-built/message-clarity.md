@@ -100,10 +100,16 @@ If staff admission reuses a sender's ID, the notice can reach the replacement (L
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
+After an uncertain socket write, the group waits for the relay owner process to exit.
+The retry checks the exact receipt in the original conversation's transcripts across Claude accounts.
+A receipt settles the group without another send.
+An unreadable transcript keeps the group pending until a receipt confirms delivery or a complete read proves absence.
+After the saved relay limit passes, proved absence permits one retry with the original group key and receipt.
+The retry checks the current director's process again, including after an account move.
+If the retry also has an uncertain result, the group waits for a receipt.
+
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
-If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
-After exit, a receipt can confirm one delivery.
 A final socket write can finish after a clear changes the conversation owner (List 2315).
 A director can retire after queue acceptance and leave an unread group in the mailbox (List 2315).
 

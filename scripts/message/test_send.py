@@ -2951,6 +2951,117 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(delivered.text.count("First report."), 1)
         self.assertEqual(delivered.text.count("Second report."), 1)
 
+    def test_director_timer_reconciles_a_relay_receipt_after_its_owner_exits(self) -> None:
+        at = self.director_batch()
+        read_start = process_start.process_start
+        previous_pid = 987654
+
+        def exited(pid: int) -> process_start.ProcessStart:
+            return process_start.Gone() if pid == previous_pid else read_start(pid)
+
+        for scenario in ("absent", "present", "unreadable", "moved", "retry-uncertain"):
+            with self.subTest(scenario=scenario), ExitStack() as context:
+                session = f"director-{scenario}"
+                self.session(session, session, listen=True)
+                self.staff_rows[session] = replace(self.staff_rows[session], kind="unit", unit_type=staff.UnitDetails("direct"))
+                key = review_hold.BatchRecipientKey.director(session)
+                self.assertEqual(self.send_director(f"Report for {scenario}.", recipient=session).outcome, "kept")
+                saved = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+                assert isinstance(saved, review_hold.ReservedMessageBatch)
+                if scenario == "absent":
+                    previous = cast(dict[str, object], json.loads(key.state_path.read_bytes()))
+                    previous["generation"] = {"pid": previous_pid, "started": "the original account lifetime"}
+                    _ = key.state_path.write_text(json.dumps(previous))
+                callback = FakeProducerTimers(self.root).active_callbacks()[-1]
+                entry = "0123456789abcdef0123456789abcdef"
+                marker = f"Batch receipt: {entry}"
+                owner = send.PostmasterOwner(entry_id=entry, owner_pid=previous_pid, owner_start="saved owner lifetime")
+                recipient = f"session:{session}"
+                with send.key_states() as states:
+                    states[saved.receipt] = {
+                        "last": {recipient: at.isoformat()},
+                        "batch_submission": {"stage": "submitting", "owner_pid": previous_pid,
+                                             "owner_start": owner["owner_start"]},
+                        "pending": {recipient: {"started": at.isoformat(), "limit_seconds": 40.0, "once_per_key": True,
+                            "postmaster": {"stage": "relay-unconfirmed", **owner,
+                                           "transcript_receipt": {"session": session, "text": marker}}}},
+                    }
+                first = self.root / ".claude2/projects/original" / f"{session}.jsonl"
+                moved = self.root / ".claude5/projects/resumed" / f"{session}.jsonl"
+                for path in (first, moved):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                ordinary = {"type": "user", "message": {"role": "user", "content": "An earlier prompt."}}
+                confirmation = {"type": "user", "message": {"role": "user", "content": f"Report\n{marker}"}}
+                _ = first.write_text(json.dumps(ordinary) + "\n")
+                if scenario == "present":
+                    _ = first.write_text(json.dumps(confirmation) + "\n")
+                if scenario == "moved":
+                    _ = moved.write_text(json.dumps(confirmation) + "\n")
+                    self.assertIn(moved, sessions.transcript_locations(session))
+                open_path = Path.open
+
+                def open_transcript(path: Path, *args: object, **kwargs: object) -> object:
+                    if path in (first, moved):
+                        if scenario == "present":
+                            with file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired:
+                                self.assertIsNot(acquired, file_lock.LockResult.BUSY)
+                        if path == first and scenario in ("unreadable", "moved"):
+                            raise PermissionError("the original transcript is unreadable")
+                    return cast(Callable[..., object], open_path)(path, *args, **kwargs)
+
+                _ = context.enter_context(mock.patch.object(Path, "open", open_transcript))
+                _ = context.enter_context(mock.patch.object(process_start, "process_start", new=exited))
+                self.relayed.clear()
+                if scenario == "absent":
+                    with mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)):
+                        self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+                        self.assertEqual(self.relayed, [])
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)):
+                    if scenario == "retry-uncertain":
+                        with mock.patch.object(send, "relay", side_effect=partial(self.lose_director_retry_reply, session)):
+                            self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+                        with send.key_states() as states:
+                            state = states[saved.receipt]
+                            retry_attempt, = send.pending_deliveries(state).values()
+                            reservation = retry_attempt.get("postmaster")
+                            assert reservation is not None
+                            self.assertEqual(reservation["stage"], "relay-unconfirmed")
+                            reservation["owner_pid"] = previous_pid
+                            attempt = state.get("batch_submission")
+                            assert attempt is not None and attempt["stage"] == "submitting"
+                            attempt["owner_pid"] = previous_pid
+                        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=100)):
+                            self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+                            self.assertEqual(len(self.relayed), 1)
+                            _ = first.write_text(json.dumps(confirmation) + "\n")
+                            self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+                            self.assertEqual(len(self.relayed), 1)
+                        self.assertTrue(send.once_accepted(saved.receipt))
+                        continue
+                    expected: send.Outcome = "sent" if scenario == "absent" else "pending" if scenario == "unreadable" else "skipped"
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(send.main(callback.callback), send.EXIT[expected], output.getvalue())
+                    self.assertEqual(send.main(callback.callback), send.EXIT["pending" if scenario == "unreadable" else "skipped"])
+                if scenario == "absent":
+                    delivered, = self.relayed
+                    self.assertEqual(delivered.key, saved.receipt)
+                    self.assertIn(marker, send.agent_text(delivered, via_relay=True).splitlines())
+                else:
+                    self.assertEqual(self.relayed, [])
+                self.assertEqual(send.once_accepted(saved.receipt), scenario != "unreadable")
+                self.assertEqual(review_hold.reserved_batch(key), saved if scenario == "unreadable"
+                                 else review_hold.NoReservedMessageBatch.EMPTY)
+                if scenario == "unreadable":
+                    self.assertIn("the director relay transcript receipt is unknown", output.getvalue())
+                    self.assertIn(callback, FakeProducerTimers(self.root).active_callbacks())
+
+    def lose_director_retry_reply(self, session: str, message: send.Message, _timeout: float) -> send.Result:
+        claim = message.direct_relay_claim
+        assert isinstance(claim, send.DirectRelayClaim)
+        _ = send.mark_direct_relay_write(claim, {"session": session, "text": send.relay_batch_receipt_text(claim)}, lambda: None)
+        self.relayed.append(message)
+        return send.UncertainRelayDelivery("failed", "the fixture lost the reply")
+
     def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
         at = self.producer_batch()
         row = self.staff_rows["recipient"]
