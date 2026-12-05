@@ -76,6 +76,8 @@ if platform := os.environ.get("GUARD_PROOF_PLATFORM"):
 
 if args:
     from scripts.hooks import hook_dispatch
+    if setup_seconds := os.environ.get("GUARD_PROOF_SETUP_SECONDS"):
+        hook_dispatch.HOOK_SETUP_SECONDS = float(setup_seconds)
     spec = hook_dispatch.SHOWRUNNER_GUARD if event == "PreToolUse" else hook_dispatch.SHOWRUNNER_GUARD_POST
     hook_dispatch.EVENTS[args[0]] = tuple(item for item in hook_dispatch.EVENTS[args[0]] if item == spec)
     run_front = hook_dispatch.main
@@ -178,6 +180,15 @@ OTHER_CLAUDE = guard_group("", CLAUDE_COMMANDS["PreToolUse"].replace("pre_tool_u
 OTHER_CODEX = guard_group("Bash", "fixture-other-hook")
 
 
+def allow_slow_guard_fixture(environment: dict[str, str]) -> None:
+    # Allow for a slow, loaded guest in tests that do not check the deadline.
+    config = Path(environment["CONF_DIR"]) / "showrunner_write_guard.conf"
+    source, count = re.subn(r"(?m)^hook_io_overhead_seconds=.*$", "hook_io_overhead_seconds=15", config.read_text())
+    assert count == 1
+    _ = config.write_text(source)
+    environment["GUARD_PROOF_SETUP_SECONDS"] = "30"
+
+
 class LinkedGuardProofTests(GuardReadinessFixture):
     account: Path = Path()
     integration: Path = Path()
@@ -200,6 +211,12 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.account = self.home / ".claude2"
         self.account.mkdir()
         configuration = self.main / "config"
+        if self._testMethodName not in {
+            "measure_hook_time",
+            "test_registered_fronts_report_timeout_error_and_invalid_results",
+            "test_registered_fronts_report_unresolved_scope_and_discovery_deadlines",
+        }:
+            allow_slow_guard_fixture(self.environment)
         _ = (configuration / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
         staff_config = configuration / "staff.conf"
         _ = staff_config.write_bytes((ROOT / "config/staff.conf").read_bytes())
@@ -229,7 +246,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         source = dispatcher.read_text()
         before = source.replace("    SHOWRUNNER_GUARD,\n", "").replace("    SHOWRUNNER_GUARD_POST,\n", "")
         _ = dispatcher.write_text(before)
-        _ = self.git("add", "--", settings.name, "scripts/hooks/hook_dispatch.py")
+        _ = self.git("add", "--", settings.name, "scripts/hooks/hook_dispatch.py", "config/showrunner_write_guard.conf")
         _ = self.git("commit", "-m", "Save the fixture settings without the guard")
         self.before_guard = self.git("rev-parse", "HEAD")
         _ = settings.write_text(json.dumps({"hooks": {
@@ -1435,6 +1452,7 @@ fixture_enrollment.check_local_enrollment = fixture_check_local_enrollment
         group, = groups
         self.assertIsNotNone(re.fullmatch(cast(str, group["matcher"]), "Bash"))
         _ = shutil.copyfile(ROOT / "config/showrunner_write_guard.conf", self.root / "showrunner_write_guard.conf")
+        allow_slow_guard_fixture(self.env)
         policy = self.checkout / "scripts/hooks/showrunner_guard.py"
         fixture_dispatcher = self.checkout / "scripts/hooks/hook_dispatch.py"
         defective = {file: file.read_bytes() for file in (policy, fixture_dispatcher)}
