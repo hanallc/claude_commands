@@ -758,7 +758,7 @@ def ensure_worktree(request: UnitLaunch) -> None:
             worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
             layout, owner=request.identity.unit, merge_branch=production.merge_branch,
             allow_existing=True, record_adoption=True)
-    except worktree_records.Refused as error:
+    except (worktree_records.Refused, worktrees.UnknownRepoWord) as error:
         raise Refusal(str(error)) from error
     if isinstance(request.plan, PlanGiven):
         destination = worktree / request.plan.path

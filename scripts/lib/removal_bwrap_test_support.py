@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 
-from scripts.lib import conf
+from scripts.lib import conf, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -127,6 +127,8 @@ class RemovalSandbox:
         _ = subprocess.run(["git", "-C", str(local_source), "remote", "add", "origin",
                             "https://example.invalid/proof.git"],
                            env=git_environment, check=True, capture_output=True, timeout=10)
+        with (config / "build_folders.conf").open("a", encoding="utf-8") as stream:
+            _ = stream.write("\n" + conf_fixture.main_checkout_setting("proof", source))
         producer = "11111111-1111-4111-8111-111111111111"
         showrunner = "33333333-3333-4333-8333-333333333333"
         unit = "22222222-2222-4222-8222-222222222222"

@@ -1099,6 +1099,13 @@ def create_checkout(path: Path, source: Path,
     """
     path = path.absolute()
     repo = main_checkout(source)
+    if isinstance(layout, RecordedWorktreeOutput):
+        word = build_folders.repo_word(repo)
+        if word not in build_folders.verified_main_checkouts():
+            raise UnknownRepoWord(f"repo name is not approved: {word}")
+        root = planned_root.path if planned_root is not None else build_folders.build_root()
+        if layout.output.parent != build_folders.unit_folder(word, layout.unit, root=root):
+            raise ValueError(f"{layout.output}: invalid worktree output in the record")
     with move_lock(), ExitStack() as allocation:
         checked_root = None
         if planned_root is not None:
@@ -1293,6 +1300,9 @@ class CheckedWorktreePaths:
 def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource, *,
          checked_paths: CheckedWorktreePaths | None = None) -> Path:
     """Make a named worktree from the selected source."""
+    configured = build_folders.verified_main_checkouts().get(repo)
+    if configured is None:
+        raise UnknownRepoWord(f"repo name is not approved: {repo}")
     path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
@@ -1300,7 +1310,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
         owner, merge_branch, start = unit, "", snapshot.commit
     else:
-        source = main_checkout_for_word(repo)
+        source = configured
         owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
         start = "HEAD"
     branch = extra_unit_branch(unit, short_name)

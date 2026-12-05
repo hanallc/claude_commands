@@ -27,6 +27,11 @@ type SettingsReader = Callable[[str], Mapping[str, FixtureSetting]]
 type NumberReader = Callable[[str], Decimal]
 
 
+def main_checkout_setting(word: str, checkout: Path) -> str:
+    """Set the main checkout for a fixture repo."""
+    return f"main_checkout.{word}={checkout}\n"
+
+
 def worktree_build_root_settings(root: Path) -> str:
     """Set a private build root and its removal templates for the current host."""
     from scripts.lib import conf, removal_guard

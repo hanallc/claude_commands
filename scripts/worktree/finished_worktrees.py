@@ -283,7 +283,9 @@ def main(arguments: list[str]) -> int:
     repo, unit, short_name = arguments
     try:
         checkout = build_folders.worktree_path(repo, unit, short_name)
-        source = worktree_records.main_checkout_for_word(repo)
+        source = build_folders.verified_main_checkouts().get(repo)
+        if source is None:
+            raise worktrees.UnknownRepoWord(f"repo name is not approved: {repo}")
         snapshot = worktrees.staff_record()
         finished = finished_worktrees(source, checkout.resolve(), unit, snapshot)
         if not finished:

@@ -17,7 +17,6 @@ import os
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -28,10 +27,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast, final
 
-from scripts.buildlog.repository import (
-    build_repository_name, checkout_git_environment, repository_git_timeout, source_git_dir, word_from_git_directory,
-)
-from scripts.lib import conf, git_files
+from scripts.buildlog.repository import build_repository_name, source_git_dir
+from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
@@ -150,99 +147,26 @@ class KnownNames:
         object.__setattr__(self, "units", names)
 
 
-def _registered_common_directory(path: Path) -> Path | None:
-    checkout = git_files.at(path)
-    if checkout.toplevel != path:
-        return None
-    if checkout.git_dir == checkout.common_dir or _registered_linked_worktree(checkout):
-        return checkout.common_dir
-    return None
-
-
-def _registered_linked_worktree(checkout: git_files.Checkout) -> bool:
-    registrations = checkout.common_dir / "worktrees"
-    if checkout.git_dir.parent != registrations:
-        return False
-    parent = os.open(registrations, DIRECTORY_FLAGS)
-    try:
-        return git_files.worktree_back_pointer(checkout.git_dir, parent=parent) == checkout.toplevel / ".git"
-    finally:
-        os.close(parent)
-
-
-def _document_main_directory(path: Path) -> Path | None:
-    if path.resolve(strict=True) != path or not path.is_file():
-        return None
-    checkout = git_files.locate(path.parent)
-    if checkout.git_dir == checkout.common_dir:
-        return checkout.common_dir
-    if not _registered_linked_worktree(checkout):
-        return None
-    result = subprocess.run(
-        ["git", "-C", str(checkout.toplevel), "worktree", "list", "--porcelain", "-z"],
-        check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-        env=checkout_git_environment(), timeout=repository_git_timeout(),
-    )
-    first = result.stdout.partition("\0")[0]
-    main_path = Path(first.removeprefix("worktree "))
-    if not first.startswith("worktree ") or not main_path.is_absolute():
-        return None
-    main = git_files.at(main_path)
-    if main.toplevel == main_path and main.git_dir == main.common_dir == checkout.common_dir:
-        return main.common_dir
-    return None
-
-
-def _staff_common_directories(rows: Sequence[staff.StaffRow]) -> Iterator[Path]:
-    from scripts.lib import machines
-
-    try:
-        workstations = machines.workstations()
-    except conf.Unusable:
-        workstations = ()
-    aliases = {conf.host_key_name(host): workstation.alias
-               for workstation in workstations for host in (workstation.alias, *workstation.host_names)}
-    local_host = conf.local_host_key_name()
-    local = aliases.get(local_host, local_host)
-
-    def on_this_host(machine: str) -> bool:
-        host = conf.host_key_name(machine)
-        return aliases.get(host, host) == local
-
-    for row in rows:
-        worktree = row.worktree
-        doc = row.doc
-        try:
-            if (row.kind in ("producer", "unit")
-                    and isinstance(worktree, (staff.PresentWorktree, staff.RemovedWorktree))
-                    and on_this_host(worktree.machine)
-                    and (directory := _registered_common_directory(worktree.path)) is not None):
-                yield directory
-        except (OSError, ValueError, RuntimeError):
-            pass
-        try:
-            if (row.kind in ("producer", "showrunner") and isinstance(doc, (staff.LiveDoc, staff.WrappedDoc))
-                    and on_this_host(doc.machine) and (directory := _document_main_directory(doc.path)) is not None):
-                yield directory
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            pass
+class _MainCheckoutReader(Protocol):
+    def verified_main_checkouts(self) -> dict[str, Path]: ...
 
 
 def known_names() -> KnownNames:
+    from importlib import import_module
+
     try:
         rows = staff.snapshot().all_rows
     except (OSError, staff.StaffRefused) as error:
         raise Refused(RefusalReason.UNAVAILABLE_STAFF, str(error)) from error
-    repositories: set[str] = set()
+    build_folders = cast(_MainCheckoutReader, cast(object, import_module("scripts.lib.build_folders")))
+    try:
+        repositories = build_folders.verified_main_checkouts()
+    except (OSError, conf.Unusable) as error:
+        raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
     mac_mirror_repositories: dict[str, str] = {}
-    for directory in dict.fromkeys(_staff_common_directories(rows)):
+    for name, checkout in repositories.items():
         try:
-            name = word_from_git_directory(directory)
-        except (OSError, ValueError):
-            continue
-        repositories.add(name)
-        try:
-            mirror = Path(source_git_dir(str(directory))).parent.name
+            mirror = Path(source_git_dir(str(checkout / ".git"))).parent.name
         except (OSError, ValueError):
             continue
         if mirror:

@@ -11,6 +11,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 
 import io
 import json
@@ -287,6 +288,27 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.configure_main_checkout(self.checkout)
+
+    def configure_main_checkout(self, checkout: Path) -> None:
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", checkout)
+
+    def test_admission_refuses_an_unapproved_repository_before_allocation(self) -> None:
+        config = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(config, "main_checkout.origin=\n")
+        before = self.repository_state(), self.staff.staff_file.read_bytes(), self.doc.read_bytes()
+
+        result = self.cli("alpha", "--brief", "Write a plan")
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("repo name is not approved: origin", result.stderr)
+        self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), self.doc.read_bytes()), before)
+        self.assertFalse(self.unit_tree("alpha").exists())
+        self.assertFalse((self.root / "build/origin").exists())
+
     def test_plan_unit_type_controls_admission_and_repeated_launch(self) -> None:
         with patch.dict(os.environ, self.env):
             production = read_production(self.production_name)
@@ -459,6 +481,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         main.parent.mkdir(parents=True, exist_ok=True)
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
+        self.configure_main_checkout(main)
         with patch.dict(os.environ, self.env):
             owner = read_production(self.production_name).owner
             assert isinstance(owner.doc, staff.LiveDoc)
@@ -485,7 +508,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 "owner_staff_id": row.id, "open_phases": [{"id": "1", "status": "active"}]}))
             _ = phase_reservation.enroll(phase, "1", "board_ready")
             _ = (phase / phase_reservation.FILES_FILE).write_text("docs/plans/given.md\n")
-            with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": row.current_session}),
+            with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": row.current_session, "CODEX_THREAD_ID": ""}),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 code = phase_reservation.main(["claim", "--session-dir", str(run), "--phase", "1",
                                                "--repo", str(worktree)])
@@ -745,7 +768,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
             _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(len(pending), 1)
         self.assertIsInstance(pending[0], add_unit.UnitAdmissionPending)
-        published = admit(requests[0])
+        with patch.dict(os.environ, self.env):
+            published = admit(requests[0])
         self.assertIsInstance(published, add_unit.UnitMembershipPublished)
         assert isinstance(published, add_unit.UnitMembershipPublished)
         self.assertEqual(published.row, staff.by_current_session(self.env["FAKE_CLAUDE_SESSION_ID"]))
@@ -1573,6 +1597,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         renamed = self.root / "project"
         _ = self.checkout.rename(renamed)
         self.checkout = renamed
+        self.configure_main_checkout(renamed)
         self.doc = renamed / "docs/plans/build-followups-production.md"
         self.plan = renamed / "docs/plans/given.md"
         _ = (Path(self.env["HOME"]) / ".claude2/.claude.json").write_text(json.dumps({

@@ -39,7 +39,7 @@ class SharedGitDirectoryTests(unittest.TestCase):
     def git(self, directory: Path, *args: str) -> None:
         _ = subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True, timeout=5)
 
-    def assert_registered_name(self, worktree: Path) -> None:
+    def assert_staff_checkout_gives_no_removal_name(self, worktree: Path) -> None:
         showrunner = "33333333-3333-4333-8333-333333333333"
         rows = [
             {"id": showrunner, "parent": None, "kind": "showrunner", "name": "claude"},
@@ -48,7 +48,8 @@ class SharedGitDirectoryTests(unittest.TestCase):
              "worktree": {"machine": conf.local_host_key_name(), "path": str(worktree), "state": "present"}},
         ]
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
-        self.assertEqual(removal_guard.known_names().repositories, frozenset({"claude"}))
+        self.assertEqual(repository.word_from_checkout(worktree), "claude")
+        self.assertEqual(removal_guard.known_names().repositories, frozenset())
 
     def test_linked_worktree_of_bare_repository_uses_the_shared_origin(self) -> None:
         bare = self.root / "bare.git"
@@ -56,10 +57,10 @@ class SharedGitDirectoryTests(unittest.TestCase):
         self.git(self.root, "clone", "-q", "--bare", ".", str(bare))
         self.git(bare, "remote", "set-url", "origin", "https://example.invalid/claude_commands.git")
         self.git(bare, "worktree", "add", "-q", "--detach", str(worktree))
-        self.assert_registered_name(worktree)
+        self.assert_staff_checkout_gives_no_removal_name(worktree)
 
     def test_checkout_with_separate_git_directory_uses_its_origin(self) -> None:
         worktree = self.root / "separate"
         self.git(self.root, "init", "-q", "--separate-git-dir", str(self.root / "metadata"), str(worktree))
         self.git(worktree, "remote", "add", "origin", "https://example.invalid/claude_commands.git")
-        self.assert_registered_name(worktree)
+        self.assert_staff_checkout_gives_no_removal_name(worktree)

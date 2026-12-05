@@ -456,15 +456,16 @@ class CopyGuardTests(unittest.TestCase):
         helper = scripts / "worktree/make_worktree.sh"
         workspace = self.root / "workspace"
         checkout = workspace / "origin/original/work"
+        repository = self.root / "rust/origin"
         config = self.root / "config"
         config.mkdir()
         _ = (config / "build_folders.conf").write_text(
             f"roots.workspace={workspace}\nroots.build={self.root / 'build'}\n"
             + conf_fixture.worktree_build_root_settings(self.root / "build")
+            + conf_fixture.main_checkout_setting("origin", repository)
             + "# range: 0..1\nlocks.probe_wait_seconds=0.05\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
         copies_config = config / "copies.conf"
         _ = copies_config.write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
-        repository = self.root / "rust/origin"
         repository.parent.mkdir()
         _ = self.repo.rename(repository)
         staff_file = self.root / "staff.json"

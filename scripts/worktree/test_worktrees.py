@@ -828,14 +828,16 @@ class WorktreeLifecycleTests(unittest.TestCase):
         return subprocess.CompletedProcess(["create_checkout", str(tree), branch], code,
                                            output.getvalue(), errors.getvalue())
 
-    def layout_fixture(self, mode: str = "enforce") -> None:
+    def layout_fixture(self, mode: str = "enforce", *, source: Path | None = None) -> None:
         config = Path(self.environment["CONF_DIR"])
         build = self.root / "build"
         scratch_root = self.root / "scratch"
         session_root = self.root / "session-root"
         host_key = conf.local_host_key_name()
+        main = source if source is not None else self.home / "rust/origin"
         _ = write_config_fixture(config / "build_folders.conf",
-            f"roots.workspace={self.trees}\nroots.build={build}\nroots.build.{host_key}={build}\n"
+            f"roots.workspace={self.trees}\nroots.build={build}\nmain_checkout.origin={main}\n"
+            + conf_fixture.worktree_build_root_settings(build)
             + f"roots.gate={self.root / 'gate'}\n"
             + f"roots.scratch={scratch_root}\nroots.scratch.{host_key}={scratch_root}\n"
             + f"roots.session={session_root}\nroots.session.{host_key}={session_root}\n"
@@ -4381,20 +4383,25 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def test_make_uses_the_exact_main_checkout_for_the_repo_word(self) -> None:
         self.layout_fixture()
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
-        with config.open("a") as handle:
-            _ = handle.write("repo_word.claude_commands=claude\n")
         main = self.migration_main()
         sibling = main.with_name("origin-version")
         _ = self.git(self.root, "clone", str(self.origin), str(sibling))
+        unregistered = self.home / "unregistered"
+        unregistered.mkdir()
+        _ = write_config_fixture(config, "repo_word.claude_commands=claude\n"
+                                 + f"main_checkout.{sibling.name}={sibling}\n"
+                                 + f"main_checkout.unregistered={unregistered}\n")
         claude = self.home / ".claude"
         _ = self.git(claude, "init", "-b", "main")
         _ = self.git(claude, "commit", "--allow-empty", "-m", "Fixture main")
         _ = self.git(claude, "remote", "add", "origin", "ssh://fixture/claude_commands.git")
-        for word, reason in (("missing", "no main checkout"), (sibling.name, "differs from origin"),
-                             ("claude_commands", "no main checkout")):
-            result = self.command(self.root, [sys.executable, str(WORKTREES), "make", word, "demo", "probe"])
-            self.assertEqual(result.returncode, 1)
-            self.assertIn(reason, result.stderr)
+        for word in ("missing", sibling.name, "unregistered", "claude_commands"):
+            with self.subTest(word=word):
+                result = self.command(self.root, [sys.executable, str(WORKTREES), "make", word, "demo", "probe"])
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), f"repo name is not approved: {word}")
+                self.assertFalse((self.trees / word).exists())
+                self.assertFalse((self.root / "build" / word).exists())
         for repo, source in (("origin", main), ("claude", self.home / ".claude")):
             result = self.command(self.root, [sys.executable, str(WORKTREES), "make", repo, "demo", "probe"])
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -4541,6 +4548,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertTrue(output.is_dir())
         self.assertEqual((checkout / "target").readlink(), output)
         self.assertFalse(other.exists())
+
+    def test_allocator_refuses_an_output_under_a_different_repo_word(self) -> None:
+        self.layout_fixture(source=self.repository)
+        with patch.dict(os.environ, self.environment, clear=True):
+            checkout = build_folders.worktree_path("origin", "fixture-unit", "probe")
+            layout = worktrees.output_record("foreign", "fixture-unit", "probe")
+            self.assertEqual(worktrees.checked_output(layout), layout.output)
+            branch = build_folders.NewWorktreeBranch("fixture-unit-probe", "HEAD")
+
+            with self.assertRaisesRegex(ValueError, "invalid worktree output in the record"):
+                _ = worktrees.create_checkout(checkout, self.repository, branch, layout)
+
+            self.assertFalse(checkout.exists())
+            self.assertFalse(layout.output.exists())
+            self.assertFalse(worktrees.has_branch(self.repository, branch.name))
 
     def test_make_leaves_the_build_root_absent_when_the_move_lock_is_held(self) -> None:
         self.layout_fixture()
@@ -4941,7 +4963,7 @@ raise SystemExit(2)
         self.assertEqual((old_output / "artifact").read_text(), "old output")
 
     def test_make_reuses_the_empty_directory_after_git_add_stops(self) -> None:
-        self.layout_fixture()
+        self.layout_fixture(source=self.repository)
         tree = self.trees / "origin/demo/probe"
         source = worktrees.FrozenWorktreeSource(self.repository, self.base)
         run_command = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
@@ -4978,7 +5000,7 @@ raise SystemExit(2)
         self.assertEqual((tree / "target").readlink(), self.root / "build/origin/demo/probe")
 
     def test_make_refuses_a_branch_name_that_origin_holds_at_another_commit(self) -> None:
-        self.layout_fixture()
+        self.layout_fixture(source=self.repository)
         source = worktrees.FrozenWorktreeSource(self.repository, self.base)
         # rca 261129-3: an old branch with the same name, which the new base does not contain.
         other = self.git(self.repository, "commit-tree", f"{self.base}^{{tree}}", "-m", "Old branch work")
@@ -5014,7 +5036,7 @@ raise SystemExit(2)
         self.assertEqual(worktree_records.read_record(self.record_path(tree)).base, moved)
 
     def test_frozen_make_again_refuses_a_moved_branch(self) -> None:
-        self.layout_fixture()
+        self.layout_fixture(source=self.repository)
         source = worktrees.FrozenWorktreeSource(self.repository, self.base)
         with patch.dict(os.environ, self.environment, clear=True):
             tree = worktrees.make("origin", "demo", "frozen", source)
@@ -5491,7 +5513,7 @@ raise SystemExit(2)
         self.assertEqual(self.repository_state(), before)
 
     def test_allow_existing_reuses_unrecorded_checkouts_without_adoption(self) -> None:
-        self.layout_fixture()
+        self.layout_fixture(source=self.repository)
         for owner, tree, merge_branch in (
             ("style", self.trees / "origin/style/worktree", ""),
             ("restored", self.root / "legacy-checkout", "integration"),
@@ -5511,7 +5533,7 @@ raise SystemExit(2)
                 self.assertFalse((tree / "target").is_symlink())
 
     def test_landed_worktree_lists_its_assigned_output(self) -> None:
-        self.layout_fixture()
+        self.layout_fixture(source=self.repository)
         tree, branch = self.trees / "origin/demo/probe", "demo-probe"
         with patch.dict(os.environ, self.environment, clear=True):
             layout = worktrees.output_record("origin", "demo", "probe")

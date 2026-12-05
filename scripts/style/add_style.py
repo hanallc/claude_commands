@@ -626,6 +626,9 @@ def main(argv: list[str]) -> int:
                       worktrees.output_record(repo_word, style.checkout.parent.name, style.checkout.name))
         else:
             layout = worktrees.unit_checkout_output(style.checkout, repo_word, style.name)
+        if isinstance(layout, worktree_records.RecordedWorktreeOutput):
+            if repo_word not in build_folders.verified_main_checkouts():
+                raise Refusal(f"repo name is not approved: {repo_word}")
         if (not style.doc.is_file() and not isinstance(style.enrollment, LegacyStyleEnrollment)
                 and not style.merge_branch.startswith(LEGACY_STYLE_BRANCH_PREFIX)):
             _record_branch_point(style)
