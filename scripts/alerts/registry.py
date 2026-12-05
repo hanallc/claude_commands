@@ -370,7 +370,7 @@ SECTIONS: tuple[Section, ...] = (
                                       tick=_seconds("hana_aws", "tick_interval_s")),), "bob",
               _fixed("Per streak"), "Next recorded read result", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
-              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
+              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Per streak"),
               "Next snapshot", "scripts/aws_target/aws_target.py"),
         Alert(28, "State backup failed", "The AWS history copy to the Mac fails", NONE, "Phone", _fixed("Once"),
               "Next backup", "scripts/backup/state_backup.py"),
