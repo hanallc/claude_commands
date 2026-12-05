@@ -106,10 +106,18 @@ The check reads both plain and compressed copies.
 It checks Claude user records with a peer origin, including `isMeta` records.
 It also checks the peer message body in queued attachments.
 A receipt settles the group without another send.
-An unreadable transcript keeps the group pending until a receipt confirms delivery or a complete read proves absence.
+The release reuses scan results for unchanged transcript files.
+When a plain transcript grows, the release resumes from the end of its last complete scan for an absent receipt.
+The release can verify a saved receipt by reading the matching record at its saved offset.
+An unreadable transcript or a scan timeout gives an unknown receipt.
+The first unknown result starts a wait for the saved relay limit.
+If the wait expires without a receipt, the release archives the group as undeliverable.
 After the saved relay limit passes, proved absence permits one retry with the original group key and receipt.
 The retry checks the current director's process again, including after an account move.
-If the retry also has an uncertain result, the group waits for a receipt.
+If the retry also has an uncertain result, the release checks for a receipt again.
+If the retry receipt is absent after its relay limit, the release archives the group as undeliverable.
+If relay timing is missing and receipt recovery cannot confirm delivery, the release archives the group as undeliverable.
+Each sender receives an undeliverable report with the group ID and archive path.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
