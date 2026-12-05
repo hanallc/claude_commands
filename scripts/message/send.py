@@ -2328,6 +2328,22 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     return False
 
 
+def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
+    match record:
+        case {"type": "attachment", "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "isMeta": True,
+            "origin": {"kind": "peer", "body": str(body)},
+        }}:
+            return text in body.splitlines()
+        case {"type": "user", "message": {"role": "user"}}:
+            from scripts.production import worker_admission
+
+            entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+            return entry.startswith("user:\n") and text in entry.splitlines()
+        case _:
+            return False
+
+
 def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayReceiptStatus:
     """Check each account and retain read errors until a receipt proves acceptance."""
     from scripts.production import worker_admission
@@ -2364,11 +2380,11 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayRecei
                 unreadable = True
                 continue
             try:
-                for entry in worker_admission.transcript_entries(source, set(), include_meta_user=True):
+                for record in worker_admission.transcript_records(source):
                     operation_deadline.check()
-                    if isinstance(entry, worker_admission.TornTranscriptRecord):
+                    if isinstance(record, worker_admission.TornTranscriptRecord):
                         unreadable = True
-                    elif entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+                    elif _director_receipt_in_record(record, receipt["text"]):
                         return RelayReceiptStatus.PRESENT
                 after = source.stat()
                 if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (

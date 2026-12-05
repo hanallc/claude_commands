@@ -307,13 +307,9 @@ def transcript_records(source: Path, *, offset: int = 0,
                 yield cast(dict[str, object], fields)
 
 
-def transcript_entries(source: Path, changed: set[str], *, include_meta_user: bool = False
-                       ) -> Generator[str | TornTranscriptRecord]:
+def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
     for fields in transcript_records(source):
-        if isinstance(fields, TornTranscriptRecord):
-            yield fields
-        else:
-            yield transcript_entry(fields, changed, include_meta_user=include_meta_user)
+        yield fields if isinstance(fields, TornTranscriptRecord) else transcript_entry(fields, changed)
 
 
 def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,

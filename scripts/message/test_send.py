@@ -2959,7 +2959,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def exited(pid: int) -> process_start.ProcessStart:
             return process_start.Gone() if pid == previous_pid else read_start(pid)
 
-        for scenario in ("absent", "present", "meta-user", "compressed-copy", "unreadable", "moved", "retry-uncertain"):
+        for scenario in ("absent", "present", "meta-user", "compressed-copy", "queued-peer",
+                         "unreadable", "moved", "retry-uncertain"):
             with self.subTest(scenario=scenario), ExitStack() as context:
                 session = f"director-{scenario}"
                 self.session(session, session, listen=True)
@@ -3002,6 +3003,15 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     compressed = subprocess.run(["zstd", "-q", "-c"], input=stream(confirmation).encode(),
                                                 capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
                     _ = first.with_suffix(".jsonl.zst").write_bytes(compressed.stdout)
+                if scenario == "queued-peer":
+                    body = f"Report\n{marker}"
+                    _ = first.write_text(stream({"type": "attachment", "attachment": {
+                        "type": "queued_command", "commandMode": "prompt", "isMeta": True,
+                        "prompt": f'<cross-session-message from-name="fixture">\n{body}\n</cross-session-message>',
+                        "origin": {"kind": "peer", "body": body, "from": "fixture", "fromMode": "prompting",
+                                   "msg_id": "fixture-message", "name": "fixture", "verifiedPeerPid": 1234,
+                                   "verifiedPeerProcStart": "fixture-start"},
+                    }}))
                 if scenario == "moved":
                     _ = moved.write_text(json.dumps(confirmation) + "\n")
                     self.assertIn(moved, sessions.transcript_locations(session))
@@ -3061,6 +3071,29 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 if scenario == "unreadable":
                     self.assertIn("the director relay transcript receipt is unknown", output.getvalue())
                     self.assertIn(callback, FakeProducerTimers(self.root).active_callbacks())
+
+    def test_director_receipt_scan_rejects_assistant_and_tool_records(self) -> None:
+        receipt: send.RelayTranscriptReceipt = {
+            "session": "director-receipt", "text": "Batch receipt: 0123456789abcdef0123456789abcdef",
+        }
+        source = self.root / ".claude2/projects/fixture/director-receipt.jsonl"
+        source.parent.mkdir(parents=True)
+        marker = receipt["text"]
+        records: tuple[dict[str, object], ...] = (
+            {"type": "assistant", "message": {"role": "assistant", "content": marker}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Search", "input": {"pattern": marker}},
+            ]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "fixture-tool", "content": [{"type": "text", "text": marker}]},
+            ]}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt", "isMeta": True,
+                                                 "prompt": marker, "origin": {"kind": "human", "body": marker}}},
+        )
+        for index, record in enumerate(records):
+            with self.subTest(record=index):
+                _ = source.write_text(stream(record))
+                self.assertIs(send.director_relay_receipt_status(receipt), send.RelayReceiptStatus.ABSENT)
 
     def lose_director_retry_reply(self, session: str, message: send.Message, _timeout: float) -> send.Result:
         claim = message.direct_relay_claim
