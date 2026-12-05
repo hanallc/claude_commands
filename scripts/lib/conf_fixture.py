@@ -240,6 +240,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "build_targets.conf": (
         "targets=hana-aws,mac,mac-linux,natedev\n"
+        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"
         "platform.hana-gpu=linux\n"
