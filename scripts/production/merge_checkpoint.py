@@ -175,6 +175,7 @@ class GateProduction(Production):
 
     showrunner: Production
     start_tip: str
+    shared_gate: bool
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -390,18 +391,21 @@ def require_merge_branch(production: ProductionDocument) -> None:
 
 
 def open_gate_checkout(production: Production) -> GateProduction:
-    """Open the production's retained gate without replacing a possible green tip."""
+    """Open the retained gate without replacing a possible green tip."""
     require_merge_branch(production)
     source = production.checkout.resolve()
     start_tip = good(git(source, "rev-parse", "HEAD"), "gate checkout")
+    merge_unit = staff.serving_merge_unit(production.owner.id)
+    owner_name = merge_unit.name if merge_unit is not None else production.name
     root = os.environ.get("MERGE_CHECKPOINT_GATE_ROOT")
-    checkout = (Path(root).expanduser() / production.name if root else
-                build_folders.worktree_path(build_folders.repo_word(source), production.name, "gate")).absolute()
+    checkout = (Path(root).expanduser() / owner_name if root else
+                build_folders.worktree_path(build_folders.repo_word(source), owner_name, "gate")).absolute()
     if checkout != checkout.resolve() or checkout.is_relative_to(source) or source.is_relative_to(checkout):
         raise Refusal(f"{checkout}: unsafe path for the gate checkout")
     common = Path(good(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"), "gate checkout"))
-    refusal = f"{checkout}: expected this production's private gate checkout"
-    expected_owner = f"{source}\n{production.name}\n"
+    refusal = f"{checkout}: expected the private gate checkout for {owner_name}"
+    owner_path = common if merge_unit is not None else source
+    expected_owner = f"{owner_path}\n{owner_name}\n"
     intent = checkout.with_name(checkout.name + ".checkpoint-gate-intent")
     intent_prefix = f"{expected_owner}{checkout}\n"
     if intent.is_symlink():
@@ -447,7 +451,7 @@ def open_gate_checkout(production: Production) -> GateProduction:
     if reason:
         intent.unlink()
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
-                          production.log, production.zone, production.owner, production, start_tip,
+                          production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
                           enrolled_main=production.enrolled_main)
 
 
@@ -2597,6 +2601,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
 def single_green_path(production: GateProduction, *, handoff: bool = False) -> Path:
     name = "checkpoint-handoff-green" if handoff else "checkpoint-green"
+    if production.shared_gate:
+        name = f"{name}-{production.owner.id}"
     return git_record_path(production.checkout, name, "gate checkout")
 
 

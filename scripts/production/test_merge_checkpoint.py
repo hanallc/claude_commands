@@ -271,6 +271,54 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), self.git("rev-parse", "HEAD"))
                 self.assertEqual(self.events("checkpoint-test"), [[]])
 
+    def record_serving_merge_unit(self, production: production_doc.Production) -> staff.StaffRow:
+        return staff.ensure("unit", name="example-merges", parent=staff.ReportsTo(production.owner.id),
+                            unit_type="merge", runtime_id=fixture_runtime_id("example-merges"))
+
+    def test_productions_share_the_serving_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ, self.env):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT")
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+            child_doc = self.promote / "child-production.md"
+            _ = child_doc.write_text("# Child production\n")
+            child = production_doc.read_production(recorded_showrunner("child", child_doc, "example"))
+            self.assertNotEqual(child.checkout, production.checkout)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+            child_gate = merge_checkpoint.open_gate_checkout(child)
+
+            expected = self.root / "workspaces" / build_folders.repo_word(self.checkout) / merge_unit.name / "gate"
+            self.assertEqual(gate.checkout, expected)
+            self.assertEqual(child_gate.checkout, expected)
+            self.assertNotEqual(merge_checkpoint.single_green_path(gate), merge_checkpoint.single_green_path(child_gate))
+
+    def test_gate_root_uses_the_serving_merge_unit_name(self) -> None:
+        with mock.patch.dict(os.environ, self.env):
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+
+        self.assertEqual(gate.checkout, self.root / "gates" / merge_unit.name)
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=gate.checkout))
+        common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.assertEqual((git_dir / "checkpoint-gate-owner").read_text(), f"{common}\n{merge_unit.name}\n")
+
+    def test_open_gate_checkout_reuses_the_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ, self.env):
+            production = production_doc.read_production("example")
+            _ = self.record_serving_merge_unit(production)
+            gate = merge_checkpoint.open_gate_checkout(production)
+            self.write(gate.checkout, "gate-note.txt", "Retained gate\n")
+
+            with mock.patch.object(build_folders, "create_build_folder") as create:
+                reopened = merge_checkpoint.open_gate_checkout(production)
+
+        create.assert_not_called()
+        self.assertEqual(reopened.checkout, gate.checkout)
+        self.assertEqual((reopened.checkout / "gate-note.txt").read_text(), "Retained gate\n")
+
     def test_checkpoint_refuses_an_unowned_registered_gate_and_keeps_its_edits(self) -> None:
         checkpoint = self.checkpoint()
         showrunner = self.showrunner_state()
@@ -282,7 +330,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_checkpoint(checkpoint).process
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("expected this production's private gate checkout", result.stdout)
+        self.assertIn("expected the private gate checkout for example", result.stdout)
         self.assertEqual((self.gate_checkout / tracked).read_text(), "Operator edit\n")
         self.assertEqual((self.gate_checkout / "operator-notes.txt").read_text(), "Operator notes\n")
         self.assertEqual(self.showrunner_state(), showrunner)
