@@ -24,11 +24,13 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 
 Review counts and holds use the staff ID from the current staff row.
 A session without a staff row uses its session ID.
+On the Mac, a count write can be lost in the seconds after a clear, before the staff record arrives.
 
 Run `scripts/lib/py scripts/adhoc_review/migrate_legacy.py --dry-run` on each machine to list the file moves.
 Run again without `--dry-run` before the current session IDs change.
 The command uses the local staff record.
-It keeps the newer file when both keys exist.
+It keeps the newer count when both keys exist.
+It combines pending messages from old holds and leaves delivery archives at their original paths.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

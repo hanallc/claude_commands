@@ -91,6 +91,62 @@ class MigrateLegacyTests(StaffTestCase):
         self.assertEqual(bad.read_text(encoding="utf-8"), "{invalid")
         self.assertEqual(unmatched.read_text(encoding="utf-8"), "9")
 
+    def test_merges_the_fixed_staff_hold_after_a_clear(self) -> None:
+        member = fixture_member("showrunner", name="cleared-review")
+        session = staff.native_id(fixture_runtime_id("cleared-review"))
+        _ = staff.update_current_session(member.id, session)
+        key = review_hold.BatchRecipientKey(member.id)
+        old = review_hold.SessionReviewHoldKey(member.id).state_path
+        held = write_legacy_hold(old, 10.0, report_for="staff hold")
+        saved = write_legacy_hold(key.state_path, 20.0, report_for="staff batch")
+        old_bytes, saved_bytes = old.read_bytes(), key.state_path.read_bytes()
+
+        self.assertIn(f"Would merge {old} -> {key.state_path}", self.migrate("--dry-run"))
+        self.assertEqual((old.read_bytes(), key.state_path.read_bytes()), (old_bytes, saved_bytes))
+        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
+        self.assertFalse(old.exists())
+        _ = old.write_bytes(old_bytes)
+        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
+        self.assertFalse(old.exists())
+
+        with review_hold.pause_lock(member.id):
+            batch = review_hold.reserve_producer_batch(key, 25.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertCountEqual((message.text for message in batch.messages), (*saved, *held))
+        self.assertEqual(self.migrate(), "")
+
+    def test_moves_the_unstaffed_hold_to_its_session_batch(self) -> None:
+        session = fixture_runtime_id("unstaffed-review")
+        key = review_hold.BatchRecipientKey(session)
+        old = review_hold.SessionReviewHoldKey(session).state_path
+        reports = write_legacy_hold(old, 10.0)
+        key.state_path.parent.mkdir(parents=True)
+        key.state_path.touch()
+
+        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
+        self.assertFalse(old.exists())
+        with review_hold.pause_lock(staff.StaffId(session)):
+            batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), reports)
+
+    def test_leaves_delivery_archives_at_their_original_paths(self) -> None:
+        member = fixture_member("showrunner", name="archive-owner")
+        session = staff.native_id(fixture_runtime_id("archived-review"))
+        _ = staff.update_current_session(member.id, session)
+        archive = review_hold.held_file(review_hold.BatchRecipientKey(session))
+        fixed_archive = review_hold.held_file(review_hold.BatchRecipientKey(member.id))
+        archive.parent.mkdir(parents=True)
+        _ = archive.write_text("Earlier notice.\n", encoding="utf-8")
+        _ = fixed_archive.write_text("Later notice.\n", encoding="utf-8")
+        os.utime(archive, ns=(1, 1))
+        os.utime(fixed_archive, ns=(2, 2))
+
+        self.assertEqual(self.migrate("--dry-run"), "")
+        self.assertEqual(self.migrate(), "")
+        self.assertEqual(archive.read_text(encoding="utf-8"), "Earlier notice.\n")
+        self.assertEqual(fixed_archive.read_text(encoding="utf-8"), "Later notice.\n")
+
 
 if __name__ == "__main__":
     _ = unittest.main()

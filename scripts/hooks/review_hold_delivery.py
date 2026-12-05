@@ -20,6 +20,6 @@ def key_in(record: staff.StaffSnapshot, session: str) -> review_hold.BatchRecipi
 
 
 def release_saved_review(record: staff.StaffSnapshot, session: str) -> None:
-    key = review_hold.saved_review_key(session, record.by_current_session(session))
-    if key is not None and review_hold.has_producer_batch(key):
+    keys = review_hold.saved_review_keys(session, record.by_current_session(session))
+    if any(review_hold.has_saved_review(key) for key in keys):
         review_hold.start_legacy_review_release(session)

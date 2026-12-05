@@ -7424,15 +7424,21 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False,
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot) -> Result:
     row = membership.by_current_session(session)
-    key = review_hold.saved_review_key(session, row)
-    if key is None or not review_hold.has_producer_batch(key):
-        return Result("skipped", "no old review messages are due")
-    identity = staff.StaffId(key.value)
+    keys = review_hold.saved_review_keys(session, row)
+    result = Result("skipped", "no old review messages are due")
+    if not any(key.state_path.exists() for key in keys):
+        return result
+    identity = staff.StaffId(session) if row is None else row.id
     with review_hold.pause_lock(identity):
         selection = RosterLookup(f"session:{session}") if row is None else FixedStaffLookup(identity, row.kind)
         current = staff.authority_snapshot().by_id(identity) if row is not None else None
         hold = review_hold.NoDirectorPause() if current is None else review_hold.director_pause(current, directory=STATE)
-        return release_saved_batch(key, selection, hold, legacy=True)
+        for key in keys:
+            if review_hold.has_saved_review(key):
+                released = release_saved_batch(key, selection, hold, legacy=True)
+                if result.outcome == "skipped" or released.outcome not in ("sent", "queued", "kept", "skipped"):
+                    result = released
+    return result
 
 
 def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:

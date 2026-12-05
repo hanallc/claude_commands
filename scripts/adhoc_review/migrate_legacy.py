@@ -8,8 +8,8 @@ except FileNotFoundError:
 
 import argparse
 import stat
-from collections.abc import Callable
 from contextlib import ExitStack
+from enum import Enum, auto
 from pathlib import Path
 from typing import cast
 
@@ -19,6 +19,13 @@ from scripts.production import staff
 from scripts.statusline import adhoc_items
 
 
+class LegacyFileKind(Enum):
+    COUNT = auto()
+    BATCH = auto()
+    PENDING_HOLD = auto()
+    PROMPT = auto()
+
+
 def _modified(path: Path) -> int:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
@@ -26,7 +33,14 @@ def _modified(path: Path) -> int:
     return info.st_mtime_ns
 
 
-def _move(source: Path, target: Path, locks: set[Path], validate: Callable[[Path], object] | None,
+def _validate_file(path: Path, kind: LegacyFileKind) -> None:
+    if kind is LegacyFileKind.COUNT:
+        _ = adhoc_items.read_row(path)
+    elif kind in (LegacyFileKind.BATCH, LegacyFileKind.PENDING_HOLD):
+        review_hold.validate_batch_file(path)
+
+
+def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
           preview: dict[Path, int] | None) -> None:
     with ExitStack() as scope:
         if preview is None:
@@ -35,8 +49,6 @@ def _move(source: Path, target: Path, locks: set[Path], validate: Callable[[Path
                 if scope.enter_context(file_lock.exclusive(lock, wait=False)) is file_lock.LockResult.BUSY:
                     raise OSError("file in use")
         written = _modified(source)
-        if validate is not None:
-            _ = validate(source)
         planned = preview is not None and target in preview
         if preview is not None and planned:
             saved = preview[target]
@@ -45,9 +57,21 @@ def _move(source: Path, target: Path, locks: set[Path], validate: Callable[[Path
                 saved = _modified(target)
             except FileNotFoundError:
                 saved = None
+        if kind is LegacyFileKind.PENDING_HOLD and saved is not None:
+            if planned:
+                _validate_file(source, kind)
+            else:
+                review_hold.merge_legacy_hold(source, target, dry_run=preview is not None)
+            if preview is None:
+                source.unlink()
+            action = "Merged" if preview is None else "Would merge"
+            print(f"{action} {source} -> {target}")
+            return
+
+        _validate_file(source, kind)
         if saved is not None and saved >= written:
-            if validate is not None and not planned:
-                _ = validate(target)
+            if not planned:
+                _validate_file(target, kind)
             if preview is None:
                 source.unlink()
             print(f"Skipped {source}: kept {target}")
@@ -73,31 +97,39 @@ def main() -> None:
 
     root = Path.home() / ".local/state/adhoc_review"
     batches, holds = root / ".batches", root / ".holds"
-    layouts: tuple[tuple[Path, Path, str, Callable[[Path], object] | None], ...] = (
-        (root, root, "", adhoc_items.read_row),
-        (batches, batches, ".json", review_hold.validate_batch_file),
-        (holds, batches, ".json", review_hold.validate_batch_file),
-        (holds, holds, ".prompt", None),
-        (holds, holds, ".held.md", None),
+    layouts = (
+        (root, root, "", LegacyFileKind.COUNT),
+        (batches, batches, ".json", LegacyFileKind.BATCH),
+        (holds, batches, ".json", LegacyFileKind.PENDING_HOLD),
+        (holds, holds, ".prompt", LegacyFileKind.PROMPT),
     )
-    for directory, destination, suffix, validate in layouts:
+    for directory, destination, suffix, kind in layouts:
         for source in sorted(directory.glob(f"[!.]*{suffix}")):
             if directory == root and source.is_dir():
                 continue
             identity = source.name.removesuffix(suffix)
             if directory == batches and identity.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
                 continue
-            member = record.by_current_session(identity)
-            if identity in record.rows_by_id and (directory != holds or suffix != ".json"):
-                continue
-            if member is None or (member.id != identity and identity in record.rows_by_id):
-                print(f"Skipped {source}: no matching legacy session")
-                continue
-            target = destination / (member.id + suffix)
+            if kind is LegacyFileKind.PENDING_HOLD:
+                member = record.by_member_reference(identity)
+                owner = staff.StaffId(identity) if member is None else member.id
+            else:
+                if identity in record.rows_by_id:
+                    continue
+                member = record.by_current_session(identity)
+                if member is None:
+                    print(f"Skipped {source}: no matching legacy session")
+                    continue
+                owner = member.id
+            target = destination / (owner + suffix)
             locks = ({root / ".counts.lock"} if directory == root else
-                     {directory / (identity + ".lock"), destination / (member.id + ".lock")})
+                     {directory / (identity + ".lock"), destination / (owner + ".lock")})
             try:
-                _move(source, target, locks, validate, preview)
+                with ExitStack() as scope:
+                    if preview is None and kind is LegacyFileKind.PENDING_HOLD:
+                        for recipient in sorted({staff.StaffId(identity), owner}):
+                            _ = scope.enter_context(review_hold.pause_lock(recipient))
+                    _move(source, target, locks, kind, preview)
             except review_hold.BATCH_READ_ERRORS as error:
                 reason = " ".join(str(error).splitlines())
                 print(f"Skipped {source}: {reason}")

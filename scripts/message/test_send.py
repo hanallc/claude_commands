@@ -2808,6 +2808,33 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 for body in (*reports, "Update after upgrade.", "Next update."):
                     self.assertEqual(delivery.count(body), 1)
 
+    def test_unstaffed_review_releases_both_hold_files(self) -> None:
+        for state in ("empty", "message-free", "pending", "bad"):
+            with self.subTest(state=state):
+                session = f"unstaffed-{state}"
+                self.session(session, session)
+                del self.staff_rows[session]
+                membership = staff.local_snapshot()
+                self.assertIsNone(membership.by_current_session(session))
+                modern = review_hold.BatchRecipientKey(session).state_path
+                modern.parent.mkdir(parents=True, exist_ok=True)
+                at = send.now().timestamp()
+                recent = write_legacy_hold(modern, at, report_for=f"{session} batch") if state == "pending" else ()
+                if state != "pending":
+                    _ = modern.write_text({"empty": "", "message-free": "{}", "bad": "{invalid"}[state], encoding="utf-8")
+                older = write_legacy_hold(review_hold.SessionReviewHoldKey(session).state_path, at,
+                                          report_for=f"{session} hold")
+                with redirect_stderr(io.StringIO()) as errors:
+                    result = send.release_legacy_review(session, membership)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                if state == "bad":
+                    self.assertIn(f"saved review messages: {modern}:", errors.getvalue())
+                delivered = "\n".join(self.batch_text(message) for message in self.relayed)
+                for report in (*recent, *older):
+                    self.assertEqual(delivered.count(report), 1)
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(send.release_legacy_review(session, membership).outcome, "skipped")
+
     def release_legacy_hold_from_hook(self, session: str, trigger: str) -> None:
         hooks = Path(__file__).resolve().parents[1] / "hooks"
         if trigger == "typed-prompt":

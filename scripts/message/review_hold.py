@@ -14,6 +14,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
@@ -162,13 +163,12 @@ class SessionReviewHoldKey(BatchRecipientKey):
         return _legacy_hold_directory() / (self.value + ".json")
 
 
-def saved_review_key(session: str, member: StaffRow | None) -> BatchRecipientKey | None:
-    if member is not None:
-        if isinstance(batch_wait(member.kind), NoBatchWait):
-            return BatchRecipientKey(member.id)
-        return None
-    key = BatchRecipientKey(session)
-    return key if key.state_path.exists() else SessionReviewHoldKey(session)
+def saved_review_keys(session: str, member: StaffRow | None) -> tuple[BatchRecipientKey, ...]:
+    if member is None:
+        return BatchRecipientKey(session), SessionReviewHoldKey(session)
+    if isinstance(batch_wait(member.kind), NoBatchWait):
+        return (BatchRecipientKey(member.id),)
+    return ()
 
 
 @dataclass(frozen=True)
@@ -348,9 +348,12 @@ def _try_file_lock(path: Path) -> Generator[bool]:
 
 def _read_batch_record(path: Path) -> dict[str, object]:
     try:
-        record = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
+    if not text.strip():
+        return {}
+    record = cast(object, json.loads(text))
     if not isinstance(record, dict):
         raise ValueError("review hold must be a JSON object")
     return cast(dict[str, object], record)
@@ -397,7 +400,7 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
         if isinstance(typed_at, float):
             _ = datetime.fromtimestamp(typed_at, timezone.utc)
         saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
-            f"{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
+            f"{path.parent.name}/{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
             for index, item in enumerate(saved))
     generation = cast(dict[str, object], value.get("generation") or {})
     pid, started = generation.get("pid"), generation.get("started")
@@ -448,10 +451,42 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def validate_batch_file(path: Path) -> None:
+def _validated_batch(path: Path) -> RecipientBatchState:
     state = _read_state(path)
     for message in state.saved:
         _ = datetime.fromtimestamp(message.sent, timezone.utc)
+    return state
+
+
+def validate_batch_file(path: Path) -> None:
+    _ = _validated_batch(path)
+
+
+def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
+    """Combine pending review messages under the migration command's locks."""
+    incoming = _validated_batch(source)
+    current = _validated_batch(target)
+    if dry_run:
+        return
+
+    releasing = current.releasing
+    if isinstance(releasing, NoReservedMessageBatch):
+        releasing = incoming.releasing
+    paused_receipts = {transfer.receipt for transfer in current.paused}
+    paused = (*current.paused, *(transfer for transfer in incoming.paused if transfer.receipt not in paused_receipts))
+    staged = replace(current, releasing=releasing, paused=paused)
+    saved = Counter(json.dumps(asdict(message), sort_keys=True) for message in staged.saved)
+    messages = list(staged.messages)
+    for message in incoming.saved:
+        identity = json.dumps(asdict(message), sort_keys=True)
+        if saved[identity]:
+            saved[identity] -= 1
+        else:
+            messages.append(message)
+    prompts = tuple(value for value in (current.typed_at, incoming.typed_at) if isinstance(value, float))
+    typed_at = max(prompts, default=NoTypedPrompt.UNRECORDED)
+    _write_state(target, replace(staged, typed_at=typed_at, messages=tuple(messages),
+                                 ready=current.ready or incoming.ready))
 
 
 def kept_once(key: str) -> bool:
@@ -1039,6 +1074,14 @@ def has_producer_batch(key: BatchRecipientKey) -> bool:
         return False
     with _locked(path):
         return bool(_read_state(path).saved)
+
+
+def has_saved_review(key: BatchRecipientKey) -> bool:
+    try:
+        return has_producer_batch(key)
+    except BATCH_READ_ERRORS as error:
+        print(f"saved review messages: {key.state_path}: {error}", file=sys.stderr)
+        return False
 
 
 def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) -> bool:
