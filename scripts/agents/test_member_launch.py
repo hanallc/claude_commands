@@ -33,14 +33,14 @@ from scripts.production import staff, worker_admission
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
                         + r"|\b(?:model_reasoning_effort|service_tier|projects)=")
 _SHELL_TOKEN = re.compile(
-    r"""(?P<space>[^\S\n]+)|(?P<boundary>[;&|()\n])"""
+    r"""(?P<space>[^\S\n]+)|(?P<arithmetic>\$?\(\()|(?P<boundary>[;&|()\n])"""
     + r"""|(?P<redirect>[0-9]*(?P<operator><<-|<<<|<<|>>|<>|>&|<&|>\||[<>]))"""
     + r"""|(?P<single>'[^']*')|(?P<double>"(?:\\[\s\S]|[^"\\])*")|(?P<backtick>`(?:\\[\s\S]|[^`\\])*`)"""
-    + r"""|(?P<escape>\\[\s\S])|(?P<bare>[^\s'"`\\;&|()<>]+)|(?P<other>.)""")
+    + r"""|(?P<escape>\\[\s\S])|(?P<bare>(?:[^\s'"`\\;&|()<>$]|\$(?!\(\())+)|(?P<other>.)""")
 _SHELL_SUBSTITUTION = re.compile(r"""\\.|\$\(([^()]*)\)|`([^`]*)`""")
 _SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
-_SHELL_PREFIXES = frozenset({"exec", "env", "command", "which", "if", "elif", "then", "else", "while", "until",
-                             "do", "time", "nohup", "local", "export", "!"})
+_SHELL_PREFIXES = frozenset({"exec", "env", "command", "which", "time", "nohup", "local", "export"})
+_SHELL_COMMAND_START = frozenset({"if", "elif", "then", "else", "while", "until", "do", "!"})
 _SHELL_DEPTH_LIMIT = 6
 _PROGRAM_LOOKUPS = frozenset({"which", "executable", "resolve_program", "_launch_program"})
 # Each entry gives the input kind, its positional index, and its keyword names.
@@ -51,7 +51,7 @@ _PROCESS_CALLS = {
                               ("exec_vector", ("v", "ve", "vp", "vpe")))
        for suffix in suffixes},
     **dict.fromkeys((f"subprocess.{name}" for name in ("Popen", "run", "call", "check_call", "check_output")),
-                    ("vector", 0, ("args", "executable"))),
+                    ("vector", 0, ("args",))),
     "os.posix_spawn": ("exec_vector", 0, ("path",)),
     "os.posix_spawnp": ("exec_vector", 0, ("path",)),
     "asyncio.create_subprocess_exec": ("exec_args", 0, ("program",)),
@@ -232,6 +232,20 @@ def _heredoc_launch_lines(body: str, depth: int) -> set[int]:
     return _python_launch_lines(tree, _python_scopes(tree), "") | _shell_launch_lines(body, depth)
 
 
+def _shell_arithmetic_end(source: str, cursor: int) -> int:
+    parentheses = 2
+    for token in _SHELL_TOKEN.finditer(source, cursor):
+        if token.lastgroup == "arithmetic":
+            parentheses += 2
+        elif token[0] == "(":
+            parentheses += 1
+        elif token[0] == ")":
+            parentheses -= 1
+            if not parentheses:
+                return token.end()
+    return len(source)
+
+
 def _shell_launch_lines(source: str, depth: int = 0) -> set[int]:
     """Find Codex launches in literal shell source and report their lines."""
     found: set[int] = set()
@@ -240,20 +254,22 @@ def _shell_launch_lines(source: str, depth: int = 0) -> set[int]:
     heredocs: list[tuple[str, bool]] = []
     command_line = word_line = 0
     redirect = ""
+    word_is_unquoted = True
 
     def finish_word() -> None:
-        nonlocal word_line, command_line, redirect
+        nonlocal word_line, command_line, redirect, word_is_unquoted
         if not word:
             return
         value = "".join(word)
         if redirect in ("<<", "<<-"):
             heredocs.append((value, redirect == "<<-"))
-        elif not redirect:
+        elif not redirect and (words or not word_is_unquoted or value not in _SHELL_COMMAND_START):
             command_line = command_line or word_line
             words.append(value)
         word.clear()
         word_line = 0
         redirect = ""
+        word_is_unquoted = True
 
     def finish_command() -> None:
         nonlocal command_line, redirect
@@ -275,6 +291,12 @@ def _shell_launch_lines(source: str, depth: int = 0) -> set[int]:
         cursor = token.end()
         line += raw.count("\n")
         kind = token.lastgroup
+        if kind == "arithmetic":
+            # Read shifts as arithmetic before the redirection check.
+            end = _shell_arithmetic_end(source, cursor)
+            line += source.count("\n", cursor, end)
+            raw = source[cursor:end]
+            cursor = end
         if kind == "space":
             finish_word()
         elif kind == "redirect":
@@ -297,14 +319,16 @@ def _shell_launch_lines(source: str, depth: int = 0) -> set[int]:
                 heredocs.clear()
         elif raw != "\\\n":
             word_line = word_line or token_line
+            word_is_unquoted &= kind == "bare"
             if kind in {"single", "double", "backtick"}:
                 raw = raw[1:-1]
-            if kind == "double":
+            if kind in {"double", "arithmetic"}:
                 for match in _SHELL_SUBSTITUTION.finditer(raw):
                     nested = match[1] or match[2]
                     if nested and (depth >= _SHELL_DEPTH_LIMIT or _shell_launch_lines(nested, depth + 1)):
                         found.add(token_line + raw.count("\n", 0, match.start()))
-                raw = re.sub(r"\\([\\$`\"\n])", lambda match: match[1].replace("\n", ""), raw)
+                raw = "0" if kind == "arithmetic" else re.sub(
+                    r"\\([\\$`\"\n])", lambda match: match[1].replace("\n", ""), raw)
             elif kind == "backtick" and (depth >= _SHELL_DEPTH_LIMIT or _shell_launch_lines(raw, depth + 1)):
                 found.add(token_line)
             elif kind == "escape":
@@ -334,17 +358,29 @@ def _call_name(node: ast.expr, names: dict[str, str]) -> str:
             return ""
 
 
-def _process_programs(call: ast.Call, name: str, found: set[int], native_vectors: set[ast.expr]) -> list[ast.expr]:
+def _process_programs(call: ast.Call, name: str, found: set[int], handled_vectors: set[ast.expr]) -> list[ast.expr]:
     invokes_shell = any(keyword.arg == "shell" and isinstance(keyword.value, ast.Constant)
                         and keyword.value.value is True for keyword in call.keywords)
     if name not in _PROCESS_CALLS and not invokes_shell:
         return []
     kind, index, keywords = _PROCESS_CALLS.get(name, ("shell", 0, ("args", "cmd", "command")))
     programs = call.args[index:index + 1] + [kw.value for kw in call.keywords if kw.arg in keywords]
+    executable = next((kw.value for kw in call.keywords if kw.arg == "executable"
+                       and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)), None)
     if kind == "shell" or invokes_shell:
+        handled_vectors.update(program for program in programs if isinstance(program, (ast.List, ast.Tuple)))
         programs = [program.elts[0] if isinstance(program, (ast.List, ast.Tuple)) and program.elts else program
                     for program in programs]
         found.update(program.lineno for program in programs if _shell_launch_lines(_command_text(program)))
+        if executable is not None and name.startswith("subprocess."):
+            programs.append(executable)
+    elif kind == "vector" and executable is not None and name.startswith("subprocess."):
+        for vector in programs:
+            if isinstance(vector, (ast.List, ast.Tuple)):
+                handled_vectors.add(vector)
+                if _argv_launch([_command_text(executable), *(_command_text(arg) for arg in vector.elts[1:])]):
+                    found.add(executable.lineno)
+        programs = [executable]
     elif programs and kind.startswith("exec_"):
         program = programs[0]
         if kind == "exec_vector":
@@ -353,7 +389,7 @@ def _process_programs(call: ast.Call, name: str, found: set[int], native_vectors
                 vector = next((kw.value for kw in call.keywords if kw.arg in {"args", "argv"}), None)
             arguments = []
             if isinstance(vector, (ast.List, ast.Tuple)):
-                native_vectors.add(vector)
+                handled_vectors.add(vector)
                 # The native call supplies the executable separately from argv[0].
                 arguments = vector.elts[1:]
         else:
@@ -430,8 +466,8 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
     nodes = list(ast.walk(tree))
     names = _import_names(nodes)
     calls = {node: _call_name(node.func, names) for node in nodes if isinstance(node, ast.Call)}
-    native_vectors: set[ast.expr] = set()
-    process_programs = {node: _process_programs(node, name, found, native_vectors) for node, name in calls.items()}
+    handled_vectors: set[ast.expr] = set()
+    process_programs = {node: _process_programs(node, name, found, handled_vectors) for node, name in calls.items()}
     data: set[ast.expr] = set()
     for node in nodes:
         if isinstance(node, ast.Compare):
@@ -446,7 +482,7 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
     for node in nodes:
         programs: list[ast.expr] = []
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts and node not in data:
-            if node not in native_vectors:
+            if node not in handled_vectors:
                 if _argv_launch([_command_text(element) for element in node.elts]):
                     found.add(node.elts[0].lineno)
                 programs.append(node.elts[0])
@@ -642,6 +678,40 @@ class CodexCommandTests(unittest.TestCase):
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:1: {source}"])
         source = "cd work # comment\ncodex resume thread"
         self.assertEqual(codex_launch_bypasses("launcher.sh", source), ["launcher.sh:2: codex resume thread"])
+
+    def test_guard_finds_launches_after_arithmetic_and_at_compound_command_starts(self) -> None:
+        for source, expected_line in (
+            ("((mask = 1 << 2))\ncodex resume thread", 2),
+            ("mask=$((1 + (2 << 3)))\ncodex resume thread", 2),
+            ("((mask = $(codex resume thread) << 2))", 1),
+            ("if true; then { codex resume thread; }; fi", 1),
+            ("if false; then true;\nelse { codex resume thread; }\nfi", 2),
+            ("while true; do { codex resume thread; break; }; done", 1),
+            ("until false; do\n! (codex resume thread)\ndone", 2),
+            ('if true; then\nco"dex" resume thread\nfi', 2),
+        ):
+            with self.subTest(source=source):
+                line = source.splitlines()[expected_line - 1]
+                self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:{expected_line}: {line}"])
+        for source in ('((codex <<= 2))', 'printf "%s" then codex', '"then" codex'):
+            with self.subTest(source=source):
+                self.assertEqual(codex_launch_bypasses("launcher.sh", source), [])
+
+    def test_guard_uses_the_subprocess_executable_with_its_arguments(self) -> None:
+        for source in (
+            'subprocess.run(["worker", "-c", "codex resume thread"], executable="bash")',
+            'subprocess.run(args=["worker", "-c", "codex resume thread"], executable="/bin/bash")',
+            'subprocess.run(["codex resume thread", "worker"], shell=True, executable="/bin/bash")',
+            'subprocess.run(["bash", "-c", "codex resume thread"], executable=None)',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(codex_launch_bypasses("launcher.py", source), [f"launcher.py:1: {source}"])
+        for source in (
+            'subprocess.run(["bash", "-c", "codex resume thread"], executable="/bin/echo")',
+            'subprocess.run(["printf ok", "codex resume thread"], shell=True, executable="/bin/bash")',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(codex_launch_bypasses("launcher.py", source), [])
 
     def test_guard_uses_the_native_executable_with_list_and_vector_arguments(self) -> None:
         for source in (
