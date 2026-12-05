@@ -31,7 +31,9 @@ from scripts.production.staff_test_support import isolated_staff_file, fixture_m
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.gate_test_support import gate_suites, nightly_child_checkout, nightly_child_process, wait_for_file
+from scripts.production.gate_test_support import (
+    gate_suites, nightly_child_checkout, nightly_child_process, wait_for_file, without_nightly_herdr_rules,
+)
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -466,6 +468,7 @@ class NightlyPushTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(without_nightly_herdr_rules())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = self.root / "config"
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", config)

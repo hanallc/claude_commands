@@ -42,7 +42,9 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
-from scripts.production.gate_test_support import nightly_child_checkout, nightly_child_process, write_nightly_child_fixture
+from scripts.production.gate_test_support import (
+    nightly_child_checkout, nightly_child_process, without_nightly_herdr_rules, write_nightly_child_fixture,
+)
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -1186,7 +1188,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                                       nightly_copy_commit=commit)
             assignment = placed('mac-linux')
             admitted = inherited_admission(assignment)
-            with (mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
+            with (without_nightly_herdr_rules(), mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                   mock.patch.object(gate, '_sweep_nightly_build_folders'),
                   mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                   mock.patch.object(gate, 'push_nightly_result') as publish,

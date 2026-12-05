@@ -544,7 +544,8 @@ def deliver(production_name: str, key: str, text: str, *, sender: str = "showrun
     address = current_address(production_name)
     if not address:
         return NoticeDelivery((f"{production_name} is not running: tell it when it starts",))
-    return send_to_address(address, key, text, recipient=production_name, sender=sender, once_per_key=once_per_key)
+    return send_to_address(address, key, text, recipient=production_name, sender=sender,
+                           **({"once_per_key": True} if once_per_key else {}))
 
 
 def tell(production_name: str, key: str, text: str, *, sender: str = "showrunners", once_per_key: bool = False) -> str:

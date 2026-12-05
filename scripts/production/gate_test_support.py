@@ -14,7 +14,7 @@ from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_envi
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
-from textwrap import dedent
+from textwrap import dedent, indent
 import json
 import contextlib
 import os
@@ -87,6 +87,13 @@ def write_nightly_child_fixture(checkout: Path) -> None:
             _ = path.write_text("raise SystemExit('Use the nightly fixture process boundary')\n")
 
 
+@contextlib.contextmanager
+def without_nightly_herdr_rules() -> Generator[None]:
+    """Keep the nightly fixture independent of the Herdr download."""
+    with mock.patch.object(gate, "report_nightly_herdr_rules", return_value=""):
+        yield
+
+
 def write_nightly_child_program(checkout: Path, body: str) -> None:
     """Run the gate code from the test source in a child with a fixture checkout."""
     shim = checkout / "scripts/lib/py"
@@ -101,11 +108,13 @@ def write_nightly_child_program(checkout: Path, body: str) -> None:
         sys.path.insert(0, {str(SCRIPT.resolve().parents[2])!r})
         sys.argv[0] = {str(SCRIPT.resolve())!r}
         from scripts.production import gate
+        from scripts.production.gate_test_support import without_nightly_herdr_rules
 
         sys.argv[0] = str(entry)
         gate.__file__ = str(entry)
 
-        """) + body)
+        with without_nightly_herdr_rules():
+        """) + indent(body, "    "))
 
 
 def run_nightly_child_fixture(arguments: Sequence[str], checkout: Path) -> int:
@@ -123,7 +132,7 @@ def nightly_child_checkout(checkout: Path) -> Generator[None]:
         del entry_checkout
         return run(args, checkout)
 
-    with mock.patch.object(gate, "nightly", side_effect=nightly):
+    with without_nightly_herdr_rules(), mock.patch.object(gate, "nightly", side_effect=nightly):
         yield
 
 

@@ -846,8 +846,8 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         self.assertEqual(list(delivery.lines), ["told top", "could not tell mid: offline"])
         self.assertEqual(delivery.failed, ("mid",))
         self.assertEqual(sender.call_args_list, [
-            mock.call("session:top", "notice", "hello", recipient="top", sender="showrunners", once_per_key=False),
-            mock.call("session:mid", "notice", "hello", recipient="mid", sender="showrunners", once_per_key=False),
+            mock.call("session:top", "notice", "hello", recipient="top", sender="showrunners"),
+            mock.call("session:mid", "notice", "hello", recipient="mid", sender="showrunners"),
         ])
         with self.assertRaises(FrozenInstanceError):
             setattr(delivery, "lines", ())
