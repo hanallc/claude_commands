@@ -1187,6 +1187,22 @@ Pane labels do not identify a consultation.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
 
+- **Codex status line.** `scripts/statusline/codex_footer.py` serves the footer through an MCP resource.
+  Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
+  The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
+  It gets the account label from the local Codex home and account notes.
+  Both footers use the same local row reader and `statusline.jq` formatter.
+  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
+  The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
+  The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
+  It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Merge the provider to main, then check the footer in a fresh Codex session.
+  After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
+  Codex draws its own shortcut hints and limits the space for status rows.
+  Codex 0.174.0 shows one status row in inline mode when the shortcut hints are visible.
+  Fullscreen mode can show three status rows with the shortcut hints.
+
 - **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
   It shows no production counts in any role, and the status line does not run `counts_row.py`.
 
