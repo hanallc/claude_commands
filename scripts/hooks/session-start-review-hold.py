@@ -24,8 +24,7 @@ def main() -> None:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
-    _ = review_hold.sweep_legacy_reviews(lambda: record)
-    review_hold_delivery.migrate_legacy_review(record, session)
+    review_hold_delivery.release_saved_review(record, session)
     row = record.by_current_session(session)
     if row is not None and row.kind in ("unit", "showrunner") and any(
             owner == row.id and conversation != session
@@ -39,5 +38,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, staff.StaffRefused) as error:
+    except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
         print(f"producer batch: {error}", file=sys.stderr)

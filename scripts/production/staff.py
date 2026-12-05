@@ -2498,111 +2498,31 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
     content = json.dumps(document, indent=2, sort_keys=True) + "\n"
-    path = _file()
-    for row in rows:
-        old = previous.rows_by_id.get(row.id)
-        if old is not None and old.current_session != row.current_session:
-            if _copies_staff_to_mac():
-                try:
-                    _ = atomic_file.create_text_atomic(path.with_name("mac-review-copies") / old.current_session, row.id)
-                except OSError as error:
-                    _log_mac_copy_failure(error)
-            migrate = cast(Callable[[StaffRow, str], None],
-                           import_module("scripts.message.review_hold").migrate_legacy_before_session_change)
-            migrate(old, row.current_session)
     if before_replace is None:
-        atomic_file.write_text_atomic(path, content)
+        atomic_file.write_text_atomic(_file(), content)
     else:
-        atomic_file.write_text_atomic(path, content, before_replace=before_replace)
+        atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
     _copy_to_mac()
 
 
-def _copies_staff_to_mac() -> bool:
-    from scripts.agents import remote
-
-    return "STAFF_FILE" not in os.environ and remote.local_machine() == OWNER_MACHINE
-
-
-def _log_mac_copy_failure(error: Exception) -> None:
-    print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
-
-
-def request_mac_review_copy(*, confirmed: bool = False) -> bool:
-    """Ask the authority to retry pending review copies without waiting for SSH."""
-    if sys.platform != "darwin" or "STAFF_FILE" in os.environ:
-        return False
-    import subprocess
-    from scripts.lib import file_lock
-
-    stamp = _default_file().with_name("mac-review-request")
-    with suppress(OSError, subprocess.SubprocessError):
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        with file_lock.exclusive(stamp.with_suffix(".lock"), wait=False) as acquired:
-            if acquired is file_lock.LockResult.BUSY:
-                return True
-            if not confirmed:
-                with suppress(FileNotFoundError):
-                    if time.time() - stamp.stat().st_mtime < 15:
-                        return True
-            code = "from scripts.production import staff; staff._copy_to_mac(review_only=True)"
-            _ = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5",
-                                  "-o", "ServerAliveCountMax=1", OWNER_MACHINE,
-                                  '"$HOME/.claude/scripts/lib/py" -c ' + shlex.quote(code)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-            stamp.touch()
-    return True
-
-
-def receive_mac_review_copy(payload: IO[str]) -> None:
-    """Install the staff copy and confirm legacy files that no longer need a move."""
-    from scripts.lib.atomic_file import write_text_atomic
-
-    pending: list[tuple[str, StaffId]] = []
-    line = payload.readline()
-    while line.startswith("review "):
-        _, session, owner = line.split()
-        if not (_valid_id(session) and _valid_id(owner)):
-            raise StaffUnreadable("invalid Mac review copy identity")
-        pending.append((session, StaffId(owner)))
-        line = payload.readline()
-    content = line + payload.read()
-    record = StaffSnapshot.decode(content)
-    migrate = cast(_MigrateReviewHandoff, import_module("scripts.message.review_hold").migrate_legacy_handoff)
-    confirmed: list[str] = []
-    for session, owner_id in pending:
-        row = record.by_member_reference(session) or record.rows_by_id.get(owner_id)
-        if migrate(row.id if row is not None else owner_id, session, row, schedule=True):
-            confirmed.append(f"review {session} {owner_id}")
-    write_text_atomic(_default_file(), content)
-    if confirmed:
-        print("\n".join(confirmed))
-
-
-class _MigrateReviewHandoff(Protocol):
-    def __call__(self, owner: str, session: str, row: StaffRow | None, *, schedule: bool) -> bool: ...
-
-
-def _copy_to_mac(*, detached: bool = True, review_only: bool = False) -> None:
+def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
     from scripts.agents import remote
 
     try:
-        if not _copies_staff_to_mac():
-            return
-        path = _file()
-        if review_only and not any(path.with_name("mac-review-copies").glob("[!.]*")):
+        if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
             return
         if detached:
             code = "from scripts.production import staff; staff._copy_to_mac(detached=False)"
             # A retained stderr pipe would make captured CLI callers wait for SSH.
-            with path.with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
+            with _default_file().with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
                 _ = subprocess.Popen(
                     [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", code], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
                 )
             return
+        path = _default_file()
         command = '''set -e
 directory="$HOME/.local/state/staff"
 mkdir -p "$directory"
@@ -2611,36 +2531,12 @@ trap 'rm -f "$temporary"' EXIT
 cat > "$temporary"
 mv -f "$temporary" "$directory/staff.json"
 '''
-        receive = 'import sys; from scripts.production import staff; staff.receive_mac_review_copy(sys.stdin)'
-        review_command = '"$HOME/.claude/scripts/lib/py" -c ' + shlex.quote(receive)
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
-        # Open the staff record before reading the queued receipts.
         # The holder keeps the lock if the copier exits before SSH.
         result = subprocess.run([
             "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
-            '''set -e
-exec 3< "$4"
-seconds=$1 host=$2 command=$3 review_command=$5
-set -- "${4%/*}/mac-review-copies/"*
-if [ ! -f "$1" ]; then
-    exec timeout -s KILL "$seconds" ssh -o BatchMode=yes "$host" "$command" <&3
-fi
-temporary=$(mktemp -d "${TMPDIR:-/tmp}/staff-mac-copy.XXXXXXXX")
-trap 'rm -f "$temporary/packet" "$temporary/confirmed"; rmdir "$temporary"' EXIT
-for receipt do
-    owner=$(cat "$receipt")
-    printf 'review %s %s\\n' "${receipt##*/}" "$owner"
-done > "$temporary/packet"
-cat <&3 >> "$temporary/packet"
-timeout -s KILL "$seconds" ssh -o BatchMode=yes "$host" "$review_command" < "$temporary/packet" > "$temporary/confirmed"
-for receipt do
-    owner=$(cat "$receipt")
-    if grep -Fxq "review ${receipt##*/} $owner" "$temporary/confirmed"; then
-        rm -f -- "$receipt"
-    fi
-done
-''',
-            "sh", str(seconds), remote.other_machine(), command, str(path), review_command,
+            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$2" "$3" < "$4"',
+            "sh", str(seconds), remote.other_machine(), command, str(path),
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
         if result.returncode in (124, 137):
             raise OSError(f"ssh timed out after {seconds:g} s")
@@ -2648,7 +2544,7 @@ done
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
     except (OSError, subprocess.SubprocessError) as error:
-        _log_mac_copy_failure(error)
+        print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
 
 
 def worktree_host(name: str) -> str:
@@ -2740,8 +2636,6 @@ def _staff_transaction(
                     and proofs == original.priority_request_proofs and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
-                if _copies_staff_to_mac() and any(path.with_name("mac-review-copies").glob("[!.]*")):
-                    _copy_to_mac()
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:

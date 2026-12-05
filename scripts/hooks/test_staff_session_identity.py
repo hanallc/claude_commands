@@ -15,9 +15,7 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scripts.hooks import staff_session_identity
-from scripts.lib import atomic_file, file_lock
 from scripts.message import review_hold, sessions
-from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
 from scripts.statusline import adhoc_items
@@ -259,9 +257,7 @@ class StaffSessionIdentityTests(StaffTestCase):
         with mock.patch.object(review_hold, "_run_timer", return_value=False):
             _ = review_hold.keep_producer_message(key, report, urgent=False)
 
-        with mock.patch.object(review_hold, "import_legacy_review") as migrate:
-            self.record_start()
-        migrate.assert_not_called()
+        self.record_start()
 
         current = staff.local_by_current_session(self.fixture.new_id)
         assert current is not None
@@ -272,90 +268,6 @@ class StaffSessionIdentityTests(StaffTestCase):
                 review_hold.BatchRecipientKey(current.id), 15.0, force=True, schedule=False)
         assert isinstance(batch, review_hold.ReservedMessageBatch)
         self.assertEqual(batch.messages, (report,))
-
-    def test_clear_moves_legacy_files_before_it_publishes_the_new_session(self) -> None:
-        owner = self.fixture.worker.id
-        previous = staff.native_id(fixture_runtime_id("before-legacy-review-clear"))
-        _ = staff.update_current_session(owner, previous)
-        count = adhoc_items.count_file(previous)
-        count.parent.mkdir(parents=True)
-        _ = count.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        key = review_hold.BatchRecipientKey(owner)
-        publish = atomic_file.write_text_atomic
-
-        def check_migration(path: Path, text: str, *, new_file_mode: int | None = None,
-                            before_replace: Callable[[], None] | None = None) -> None:
-            if path == self.staff_file:
-                self.assertFalse(count.exists())
-                self.assertEqual(adhoc_items.count_file(owner).read_text(encoding="utf-8"), "67")
-                self.assertTrue(key.state_path.exists())
-            publish(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
-
-        with mock.patch.object(atomic_file, "write_text_atomic", side_effect=check_migration):
-            self.record_start()
-
-        with review_hold.pause_lock(owner):
-            batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertEqual(tuple(item.text for item in batch.messages), reports)
-
-    def test_first_reader_sweeps_legacy_files_after_a_clear_with_busy_locks(self) -> None:
-        owner = self.fixture.worker.id
-        previous = staff.native_id(fixture_runtime_id("before-deferred-review-clear"))
-        _ = staff.update_current_session(owner, previous)
-        count = adhoc_items.count_file(previous)
-        count.parent.mkdir(parents=True)
-        _ = count.write_text("67", encoding="utf-8")
-        reports = write_legacy_hold(Path.home(), previous, 10.0)
-        key = review_hold.BatchRecipientKey(owner)
-        key.state_path.parent.mkdir(parents=True)
-        sibling = self.fixture.sibling
-        sibling_session = staff.native_id(fixture_runtime_id("another-review-session"))
-        _ = staff.update_current_session(sibling.id, sibling_session)
-        other_count = adhoc_items.count_file(sibling_session)
-        _ = other_count.write_text("5", encoding="utf-8")
-        prior_fixed_hold = write_legacy_hold(Path.home(), sibling.id, 10.0)
-
-        with (file_lock.exclusive(count.parent / ".counts.lock"),
-              file_lock.exclusive(key.state_path.with_suffix(".lock"))):
-            self.record_start()
-            current = staff.by_current_session(self.fixture.new_id)
-            assert current is not None
-            self.assertEqual(current.id, owner)
-            self.assertTrue(count.exists())
-            self.assertFalse(key.state_path.exists())
-
-        self.assertEqual(adhoc_items.row(self.fixture.new_id), "67 adhoc items")
-        self.assertFalse(count.exists())
-        self.assertFalse(other_count.exists())
-        self.assertEqual(adhoc_items.count_file(sibling.id).read_text(encoding="utf-8"), "5")
-        self.assertTrue(review_hold.sweep_legacy_reviews(staff.local_snapshot))
-        for identity, expected in ((owner, reports), (sibling.id, prior_fixed_hold)):
-            with review_hold.pause_lock(identity):
-                batch = review_hold.reserve_producer_batch(
-                    review_hold.BatchRecipientKey(identity), 15.0, force=True, schedule=False)
-            assert isinstance(batch, review_hold.ReservedMessageBatch)
-            self.assertEqual(tuple(item.text for item in batch.messages), expected)
-
-    def test_deferred_clear_does_not_restore_an_old_count_after_the_review_ends(self) -> None:
-        owner = self.fixture.worker.id
-        previous = staff.native_id(fixture_runtime_id("before-review-ends"))
-        _ = staff.update_current_session(owner, previous)
-        count = adhoc_items.count_file(previous)
-        count.parent.mkdir(parents=True)
-        _ = count.write_text("67", encoding="utf-8")
-        os.utime(count, ns=(1, 1))
-        with file_lock.exclusive(count.parent / ".counts.lock"):
-            self.record_start()
-            self.assertTrue(count.exists())
-        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.fixture.new_id}),
-              mock.patch("sys.argv", ["adhoc_items.py", "0"])):
-            adhoc_items.main()
-
-        self.assertEqual(adhoc_items.row(self.fixture.new_id), "")
-        self.assertFalse(count.exists())
-        self.assertEqual(adhoc_items.count_file(owner).read_text(encoding="utf-8"), "0")
 
     def test_clearing_a_worker_keeps_its_unit_and_same_folder_siblings_and_other_stores(self) -> None:
         staff_before = self.staff_file.read_bytes()

@@ -14,8 +14,8 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from collections.abc import Generator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -23,17 +23,18 @@ from enum import Enum
 from pathlib import Path
 from threading import get_ident
 from time import time
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 from uuid import uuid4
 
-from scripts.adhoc_review.legacy import READ_ERRORS, count_file, migrate_count, migrate_once
-from scripts.adhoc_review.legacy import review_root as _review_root
 from scripts.lib import conf, file_lock, operation_deadline
-from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
-    from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
+    from scripts.production.staff import Kind, StaffId, StaffRow
+
+
+BATCH_READ_ERRORS = (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError)
 
 
 URGENT_PREFIX = "URGENT:"
@@ -154,6 +155,23 @@ class BatchRecipientKey:
 
 
 @dataclass(frozen=True)
+class SessionReviewHoldKey(BatchRecipientKey):
+    @property
+    @override
+    def state_path(self) -> Path:
+        return _legacy_hold_directory() / (self.value + ".json")
+
+
+def saved_review_key(session: str, member: StaffRow | None) -> BatchRecipientKey | None:
+    if member is not None:
+        if isinstance(batch_wait(member.kind), NoBatchWait):
+            return BatchRecipientKey(member.id)
+        return None
+    key = BatchRecipientKey(session)
+    return key if key.state_path.exists() else SessionReviewHoldKey(session)
+
+
+@dataclass(frozen=True)
 class ProducerReleaseTime:
     epoch: float
 
@@ -238,8 +256,6 @@ class RecipientBatchState:
     ready: bool = False
     timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
     paused: tuple[SavedBatchPauseTransfer, ...] = ()
-    legacy_sources: tuple[str, ...] = ()
-    release_legacy: bool = False
     wait: BatchWait = BatchWait.GROUP
     generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
@@ -270,6 +286,10 @@ def producer_batch_minutes() -> float:
 
 def director_batch_bytes() -> int:
     return conf.read("send").whole("director_batch_bytes")
+
+
+def _review_root() -> Path:
+    return Path.home() / ".local/state/adhoc_review"
 
 
 def _legacy_hold_directory() -> Path:
@@ -383,8 +403,6 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     pid, started = generation.get("pid"), generation.get("started")
     return RecipientBatchState(typed_at, saved, releasing,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
-                              tuple(cast(list[str], value.get("legacy_sources", []))),
-                              value.get("release_legacy") is True,
                               next((wait for wait in BatchWait if wait.value == value.get("wait")), BatchWait.GROUP),
                               DirectorBatchGeneration(pid, started)
                               if isinstance(pid, int) and isinstance(started, str)
@@ -418,8 +436,6 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               "timer": {"unit": timer.unit, "epoch": timer.release.epoch}
               if isinstance(timer, ScheduledProducerTimer) else None,
               "paused": [asdict(transfer) for transfer in state.paused],
-              "legacy_sources": state.legacy_sources,
-              "release_legacy": state.release_legacy,
               "wait": state.wait.value}
     if isinstance(state.generation, DirectorBatchGeneration):
         record["generation"] = asdict(state.generation)
@@ -432,159 +448,10 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: bool, schedule: bool = True) -> bool:
-    """Move old review messages to their recipient's fixed batch."""
-    path = key.state_path
-    source = _legacy_hold_directory() / (BatchRecipientKey(session).value + ".json")
-
-    def move() -> None:
-        with _try_file_lock(path.with_suffix(".lock")) as acquired:
-            if not acquired:
-                return
-            record = _read_batch_record(source)
-            if not _is_legacy_review(record):
-                return
-            legacy = _decode_state(source, record)
-            state = _read_state(path)
-            identity = hashlib.sha256((source.stem + json.dumps(record, sort_keys=True)).encode()).hexdigest()
-            if identity not in state.legacy_sources:
-                typed = state.typed_at
-                if isinstance(legacy.typed_at, float):
-                    typed = legacy.typed_at if isinstance(typed, NoTypedPrompt) else max(typed, legacy.typed_at)
-                seen = {item.message_id for item in state.saved if item.message_id}
-                messages = tuple(item for item in legacy.messages if not item.message_id or item.message_id not in seen)
-                updated = replace(state, typed_at=typed, messages=(*state.messages, *messages),
-                                  legacy_sources=(*state.legacy_sources, identity),
-                                  ready=state.ready or release_now, release_legacy=release_now)
-                state = _schedule_pending(key, updated, time()) if schedule and not release_now else updated
-                if state is updated:
-                    _write_state(path, state)
-            elif schedule and not release_now:
-                _ = _schedule_pending(key, state, time())
-            source.unlink(missing_ok=True)
-
-    migrate_once(source, source.with_suffix(".lock"), move)
+def validate_batch_file(path: Path) -> None:
     state = _read_state(path)
-    return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
-
-
-def _deferred_clears() -> Path:
-    return _review_root() / ".legacy-clears"
-
-
-def _has_legacy_review(owner: str, session: str) -> bool:
-    paths = [_legacy_hold_directory() / (session + ".json")]
-    if session != owner:
-        paths.append(count_file(session))
-    for path in paths:
-        with suppress(FileNotFoundError):
-            _ = path.stat()
-            return True
-    return False
-
-
-def _move_legacy_review(row: StaffRow, session: str, *, schedule: bool = True) -> None:
-    migrate_count(count_file(session), count_file(row.id))
-    try:
-        _ = import_legacy_review(BatchRecipientKey(row.id), session,
-                                 release_now=row.kind != "producer", schedule=schedule)
-    except READ_ERRORS as error:
-        print(f"saved review messages: {error}", file=sys.stderr)
-
-
-def _record_deferred_clear(owner: str, session: str) -> None:
-    receipt = _deferred_clears() / session
-    if not receipt.exists():
-        _ = create_text_atomic(receipt, owner)
-
-
-def _update_deferred_clear(owner: str, session: str) -> bool:
-    receipt = _deferred_clears() / session
-    if _has_legacy_review(owner, session):
-        _record_deferred_clear(owner, session)
-        return False
-    receipt.unlink(missing_ok=True)
-    return True
-
-
-def migrate_legacy_handoff(owner: str, session: str, row: StaffRow | None, *, schedule: bool = False) -> bool:
-    """Move legacy files and confirm when no source files remain."""
-    with suppress(*READ_ERRORS):
-        if not _has_legacy_review(owner, session):
-            return _update_deferred_clear(owner, session)
-    with suppress(*READ_ERRORS):
-        _record_deferred_clear(owner, session)
-    if row is not None:
-        with suppress(*READ_ERRORS):
-            _move_legacy_review(row, session, schedule=schedule)
-    with suppress(*READ_ERRORS):
-        return _update_deferred_clear(owner, session)
-    return False
-
-
-def migrate_legacy_before_session_change(row: StaffRow, new_session: str) -> None:
-    """Move the old files without waiting for a lock or starting a timer."""
-    if row.current_session != new_session:
-        _ = migrate_legacy_handoff(row.id, row.current_session, row)
-
-
-def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
-                         message_kind: SessionMessageKind = SessionMessageKind.ORDINARY,
-                         count_path: Path | None = None) -> bool:
-    """Move legacy files. Return true when the requested count needs no retry."""
-    if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
-        return True
-    root = _review_root()
-    deferred = {path.name: path for path in _deferred_clears().glob("[!.]*")}
-    sessions = set(deferred)
-    sessions.update(path.name for path in root.glob("[!.]*") if path.is_file())
-    sessions.update(path.stem for path in _legacy_hold_directory().glob("[!.]*.json"))
-    from scripts.production import staff
-
-    if not sessions:
-        with suppress(OSError):
-            if count_path is not None and not count_path.exists():
-                _ = staff.request_mac_review_copy()
-        return True
-
-    unresolved = False
-    confirmed = False
-    try:
-        record = read_staff()
-    except staff.StaffAbsent:
-        _ = staff.request_mac_review_copy()
-        return False
-    except READ_ERRORS as error:
-        print(f"saved review messages: {error}", file=sys.stderr)
-        _ = staff.request_mac_review_copy()
-        return False
-    complete = True
-    for session in sorted(sessions):
-        try:
-            receipt = deferred.get(session)
-            row = record.by_member_reference(session)
-            if row is None and receipt is not None:
-                with suppress(FileNotFoundError):
-                    row = record.rows_by_id.get(staff.StaffId(receipt.read_text(encoding="utf-8")))
-            if row is None:
-                unresolved = True
-                continue
-            if receipt is None and not _has_legacy_review(row.id, session):
-                continue
-            _move_legacy_review(row, session)
-            moved = _update_deferred_clear(row.id, session)
-            confirmed |= moved and receipt is not None
-            if session != row.id and (count_path is None or count_path == count_file(row.id)):
-                complete &= not count_file(session).exists()
-        except READ_ERRORS as error:
-            print(f"saved review messages: {error}", file=sys.stderr)
-    missing_count = count_path is not None
-    if count_path is not None:
-        with suppress(OSError):
-            missing_count = not count_path.exists()
-    if (unresolved or missing_count or confirmed) and staff.request_mac_review_copy(confirmed=confirmed) and missing_count:
-        complete = False
-    return complete
+    for message in state.saved:
+        _ = datetime.fromtimestamp(message.sent, timezone.utc)
 
 
 def kept_once(key: str) -> bool:
@@ -594,7 +461,8 @@ def kept_once(key: str) -> bool:
             continue
         try:
             state = _read_state(path)
-        except READ_ERRORS:
+        except BATCH_READ_ERRORS as error:
+            print(f"saved review messages: {path}: {error}", file=sys.stderr)
             continue
         if any(item.key == key and item.once_per_key for item in state.saved):
             return True
@@ -1005,6 +873,7 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
               replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
     timer = state.timer
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
+            and timer.unit.startswith(_timer_prefix(key))
             and (timer.release == release or timer.release.epoch <= time()
                  or (state.ready or isinstance(state.releasing, ReservedMessageBatch)) and timer.release.epoch <= release.epoch)
             and _timer_active(timer.unit)):
@@ -1063,8 +932,6 @@ def _pause_transfer_needs_recovery(key: BatchRecipientKey, state: RecipientBatch
 
 
 def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: float) -> RecipientBatchState:
-    if state.release_legacy:
-        return state
     if isinstance(state.releasing, ReservedMessageBatch):
         return _schedule(key, state, ProducerReleaseTime(at + 30))
     if state.ready or _pause_transfer_needs_recovery(key, state):
@@ -1263,7 +1130,7 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
             return NoReservedMessageBatch.EMPTY
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
-        if schedule and not state.release_legacy:
+        if schedule:
             state = _schedule(key, state, ProducerReleaseTime(at + 30))
         batch = ReservedMessageBatch(uuid4().hex, state.messages, urgent_id)
         _write_state(path, replace(state, messages=(), releasing=batch, ready=False))

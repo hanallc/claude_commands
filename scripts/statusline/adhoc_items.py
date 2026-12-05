@@ -9,46 +9,38 @@ import os
 import sys
 from pathlib import Path
 
-from scripts.adhoc_review.legacy import count_file as count_file
-from scripts.adhoc_review.legacy import migrate_count, read_count_value
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 
 
-def count_paths(session_id: str, member: staff.StaffRow | None) -> tuple[Path, Path]:
-    legacy = count_file(session_id)
-    return (legacy if member is None else count_file(member.id)), legacy
+def count_file(identity: str) -> Path:
+    if not identity or Path(identity).name != identity or identity.startswith("."):
+        raise ValueError("invalid review session ID")
+    return Path.home() / ".local/state/adhoc_review" / identity
 
 
-def _session_count_paths(session_id: str) -> tuple[Path, Path]:
+def _session_count_file(session_id: str) -> Path:
     try:
         member = staff.local_by_current_session(session_id)
     except staff.StaffAbsent:
         member = None
-    return count_paths(session_id, member)
+    return count_file(session_id if member is None else member.id)
 
 
 def row(session_id: str) -> str:
-    from scripts.message import review_hold
-
     try:
-        path, legacy = _session_count_paths(session_id)
-        _ = review_hold.sweep_legacy_reviews(staff.local_snapshot, count_path=path)
-        return read_count(path, legacy)
+        return read_row(_session_count_file(session_id))
     except (OSError, ValueError, staff.StaffRefused):
         return ""
 
 
 def read_row(path: Path) -> str:
     """Read the count and report any read error to the caller."""
-    return format_count(read_count_value(path))
-
-
-def read_count(path: Path, legacy: Path) -> str:
-    """Read the staff count after moving any legacy count."""
-    migrate_count(legacy, path)
-    return read_row(path)
+    text = path.read_text(encoding="utf-8").strip()
+    if not text.isdecimal():
+        raise ValueError("The adhoc count must be a whole number.")
+    return format_count(int(text))
 
 
 def format_count(remaining: int) -> str:
@@ -58,7 +50,7 @@ def format_count(remaining: int) -> str:
 
 
 def main() -> None:
-    path, _ = _session_count_paths(os.environ["CLAUDE_CODE_SESSION_ID"])
+    path = _session_count_file(os.environ["CLAUDE_CODE_SESSION_ID"])
     remaining = max(0, int(sys.argv[1]))
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.parent / ".counts.lock"):

@@ -178,22 +178,17 @@ def main(*, budgeted: bool = False) -> None:
 
             finish_turn_wait(run, session_id, source=source.name, prompt=prompt)
         from scripts.message import review_hold
-        from scripts.production import staff
 
-        try:
-            _ = review_hold.sweep_legacy_reviews(staff.local_snapshot)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"saved review messages: {error}", file=sys.stderr)
         if typed:
             _record_typed_prompt()
             from scripts.hooks import review_hold_delivery
 
             try:
-                review_hold_delivery.migrate_legacy_review(record, session_id)
+                review_hold_delivery.release_saved_review(record, session_id)
                 key = review_hold_delivery.key_in(record, session_id)
                 if isinstance(key, review_hold.BatchRecipientKey):
                     review_hold.record_user_prompt(key, now)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except review_hold.BATCH_READ_ERRORS as error:
                 print(f"producer batch: {error}", file=sys.stderr)
 
         activity_source = activity_name(source, prompt)

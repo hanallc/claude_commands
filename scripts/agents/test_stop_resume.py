@@ -60,9 +60,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
 )
-from scripts.production.test_staff_mac_copy import copy_staff_to_fixture_mac
 from scripts.message.codex_test_support import write_codex_account
-from scripts.message.test_review_hold import write_legacy_hold
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
 from scripts.worktree import worktree_links
@@ -78,7 +76,6 @@ from scripts.direct import progress_history, step_record
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.statusline import adhoc_items
 
 RUN_IN_PANE = herdr.Herdr.run_in_pane
 ROLE_ACCOUNT = accounts.role_account
@@ -653,92 +650,6 @@ class StopResumeTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, "no unique native foreground process"):
                             _ = stop_resume.producer_adoption_launch(world.identity, world.pane, client)
-
-    def test_producer_resume_adopts_and_preserves_reviews_without_the_mac_staff_copy(self) -> None:
-        with producer_first_fixture("claude") as world:
-            root, client = world.case.root, world.case.client
-            folder = staff.PresentWorktree(remote.local_machine(), world.folder)
-            doc = staff.LiveDoc(folder.machine, folder.path)
-            row = fixture_member("producer", name="dwight", worktree=folder, doc=doc)
-            row = staff.set_home(row.id, staff.SessionHome(world.home))
-            old = staff.native_id(fixture_runtime_id("producer-review-source"))
-            row = staff.update_current_session(row.current_session, old)
-            authority = staff.record_path()
-            owner_home = root / "owner-home"
-            owner_home.mkdir()
-            mac_copy = root / ".local/state/staff/staff.json"
-            count = adhoc_items.count_file(old)
-            atomic_file.write_text_atomic(count, "67")
-            reports = write_legacy_hold(root, old, 10.0)
-            receipt = count.parent / ".legacy-clears" / old
-            queue = authority.with_name("mac-review-copies") / old
-            pending = stop_resume.producer_admission_record(row.name)
-            atomic_file.write_text_atomic(pending, json.dumps({"pane": world.pane, "terminal": "reserved-terminal",
-                "kind": world.kind, "home": str(world.home), "folder": str(world.folder)}))
-            entry = pane_record.launch(world.pane, world.identity, str(world.folder), {}, ["claude"])
-            entry["config_dir"] = str(world.home)
-            configured = member_launch.configured_launch(row.id)
-            read = staff.authority_snapshot
-
-            def read_owner() -> staff.StaffSnapshot:
-                with (patch.dict(os.environ, {"STAFF_FILE": str(authority)}),
-                      patch.object(staff, "is_owner", return_value=True)):
-                    return read()
-
-            def publish(arguments: list[str]) -> staff.StaffRow:
-                self.assertEqual(arguments[:4], ["ensure", "producer", "--name=dwight", f"--runtime-id={world.identity}"])
-                self.assertFalse(mac_copy.exists())
-                with (patch.dict(os.environ, {"HOME": str(owner_home), "STAFF_FILE": str(authority)}),
-                      patch.object(staff, "is_owner", return_value=True),
-                      patch.object(staff, "_copies_staff_to_mac", return_value=True),
-                      patch.object(staff, "_copy_to_mac")):
-                    return staff.ensure("producer", name=row.name, runtime_id=world.identity, worktree=folder, doc=doc)
-
-            with (patch.dict(os.environ, {"STAFF_FILE": str(mac_copy)}),
-                  patch.object(staff, "is_owner", return_value=False),
-                  patch.object(staff, "authority_snapshot", side_effect=read_owner),
-                  patch.object(staff, "producer_creation_registry", return_value=staff.ProducerCreationRegistryStatus.ABSENT),
-                  patch.object(staff, "_remote_row", side_effect=publish) as owner,
-                  patch.object(member_launch, "configured_launch", return_value=configured),
-                  patch.object(stop_resume, "producer_conflicts", return_value=[(world.identity, world.pane)]),
-                  patch.object(stop_resume, "producer_adoption_launch", return_value=entry) as launch,
-                  patch.object(client, "remember_row_tab")):
-                result = stop_resume.resume(row.name, client=client)
-            self.assertIsInstance(result, stop_resume.ClaudeUp, repr(result))
-            assert isinstance(result, stop_resume.ClaudeUp)
-            self.assertEqual((result.session_id, result.start_state), (world.identity, ClaudeStartState.ALREADY_RUNNING))
-            owner.assert_called_once()
-            launch.assert_called_once_with(world.identity, world.pane, client)
-            self.assertEqual(queue.read_text(encoding="utf-8"), row.id)
-            self.assertTrue(count.exists())
-            self.assertFalse(pending.exists())
-
-            _ = copy_staff_to_fixture_mac(root, reachable=False)
-            self.assertTrue(queue.exists())
-            self.assertFalse(mac_copy.exists())
-            spawn = subprocess.Popen
-
-            def retry_copy(command: list[str], **_options: object) -> None:
-                self.assertEqual(command[-2], staff.OWNER_MACHINE)
-                self.assertIn("_copy_to_mac(review_only=True)", command[-1])
-                with (patch.dict(os.environ, {"STAFF_FILE": str(authority)}),
-                      patch.object(subprocess, "Popen", spawn)):
-                    _ = copy_staff_to_fixture_mac(root)
-
-            with (patch.dict(os.environ), patch.object(sys, "platform", "darwin"),
-                  patch.object(subprocess, "Popen", side_effect=retry_copy) as retry):
-                _ = os.environ.pop("STAFF_FILE")
-                self.assertEqual(adhoc_items.row(world.identity), "")
-                self.assertEqual(adhoc_items.row(world.identity), "67 adhoc items")
-            retry.assert_called_once()
-            self.assertFalse(queue.exists())
-            self.assertFalse(count.exists())
-            self.assertFalse(receipt.exists())
-            key = review_hold.BatchRecipientKey(row.id)
-            with review_hold.pause_lock(row.id):
-                batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
-            assert isinstance(batch, review_hold.ReservedMessageBatch)
-            self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
     def test_producer_admission_refuses_an_incomplete_registry_before_reserving_a_pane(self) -> None:
         for missing in ("session registry", "creation record"):

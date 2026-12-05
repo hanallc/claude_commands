@@ -15,7 +15,6 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +31,6 @@ from scripts.for_you.action import ActionStore
 from scripts.lib import conf, conf_reads, file_lock
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.shell_test_support import fixture_zsh_environment
-from scripts.message import review_hold
 from scripts.production import session_labels, staff
 from scripts.rebuild import need
 from scripts.review_links import for_you
@@ -896,54 +894,7 @@ class ForYouStatusTests(unittest.TestCase):
 
 
 class AdhocItemsTests(unittest.TestCase):
-    def test_zero_written_before_the_staff_copy_updates_keeps_the_review_closed(self) -> None:
-        session = staff.StaffId("cleared-review-session")
-        member = replace(UNIT, current_session=session)
-        record = staff.StaffSnapshot((member,))
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
-            path = adhoc_items.count_file(member.id)
-            path.parent.mkdir(parents=True)
-            _ = path.write_text("67", encoding="utf-8")
-            os.utime(path, ns=(1, 1))
-            with (patch.object(staff, "local_by_current_session", return_value=None),
-                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
-                  patch.object(sys, "argv", ["adhoc_items.py", "0"])):
-                adhoc_items.main()
-
-            self.assertEqual(assignment.read_adhoc(session, record).value, "")
-            self.assertEqual(path.read_text(encoding="utf-8"), "0")
-            legacy = adhoc_items.count_file(session)
-            self.assertFalse(legacy.exists())
-            _ = legacy.write_text("68", encoding="utf-8")
-            os.utime(legacy, ns=(1, 1))
-            self.assertEqual(assignment.read_adhoc(session, record).value, "")
-            self.assertFalse(legacy.exists())
-            self.assertEqual(path.read_text(encoding="utf-8"), "0")
-
-    def test_read_after_the_staff_copy_updates_keeps_the_newer_count(self) -> None:
-        session = staff.StaffId("new-review-session")
-        member = replace(UNIT, current_session=session)
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
-            path = adhoc_items.count_file(member.id)
-            path.parent.mkdir(parents=True)
-            _ = path.write_text("67", encoding="utf-8")
-            os.utime(path, ns=(1, 1))
-            with (patch.object(staff, "local_by_current_session", return_value=None),
-                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
-                  patch.object(sys, "argv", ["adhoc_items.py", "66"])):
-                adhoc_items.main()
-            legacy = adhoc_items.count_file(session)
-            os.utime(legacy, ns=(2, 2))
-
-            self.assertEqual(assignment.read_adhoc(session, staff.StaffSnapshot((member,))).value, "66 adhoc items")
-            self.assertFalse(legacy.exists())
-            self.assertEqual(path.stat().st_mtime_ns, 2)
-            _ = legacy.write_text("65", encoding="utf-8")
-            os.utime(legacy, ns=(1, 1))
-            self.assertEqual(assignment.read_adhoc(session, staff.StaffSnapshot((member,))).value, "66 adhoc items")
-            self.assertFalse(legacy.exists())
-
-    def test_first_staff_read_moves_the_legacy_count_once(self) -> None:
+    def test_staff_count_read_leaves_the_session_file_untouched(self) -> None:
         member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
         record = staff.StaffSnapshot((member,))
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
@@ -951,12 +902,9 @@ class AdhocItemsTests(unittest.TestCase):
             legacy.parent.mkdir(parents=True)
             _ = legacy.write_text("67", encoding="utf-8")
             path = adhoc_items.count_file(member.id)
+            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "")
             self.assertFalse(path.exists())
-            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "67 adhoc items")
-            self.assertFalse(legacy.exists())
-            saved = path.stat().st_mtime_ns
-            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "67 adhoc items")
-            self.assertEqual(path.stat().st_mtime_ns, saved)
+            self.assertEqual(legacy.read_text(encoding="utf-8"), "67")
 
     def test_command_writes_the_session_count_and_zero_hides_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
@@ -1199,26 +1147,6 @@ class RoleTests(ConfiguredShellTests):
             return result.stdout
 
         return render
-
-    def test_shell_reuses_the_render_when_another_member_has_a_malformed_hold(self) -> None:
-        render = self.cache_shell()
-        root = self.home / ".local/state/adhoc_review"
-        hold = root / ".holds" / f"{OWNER.id}.json"
-        hold.parent.mkdir()
-        _ = hold.write_text("{invalid JSON", encoding="utf-8")
-        with (patch.dict(os.environ, {"HOME": str(self.home)}), redirect_stderr(io.StringIO()) as errors):
-            self.assertTrue(review_hold.sweep_legacy_reviews(lambda: staff.StaffSnapshot((OWNER, UNIT, WORKER))))
-        self.assertIn(hold.name, errors.getvalue())
-        receipt = root / ".legacy-clears" / OWNER.id
-        written = receipt.stat()
-
-        first = render(UNIT.current_session, "/bin/sh")
-        self.assertEqual(render(UNIT.current_session, "/bin/sh"), first)
-
-        self.assertEqual((self.home / "python-invocations").read_text(encoding="utf-8").splitlines(), ["Python"])
-        self.assertEqual(receipt.stat().st_ino, written.st_ino)
-        self.assertEqual(receipt.stat().st_mtime_ns, written.st_mtime_ns)
-        self.assertEqual(hold.read_text(encoding="utf-8"), "{invalid JSON")
 
     def test_shell_reuses_each_role_without_starting_python(self) -> None:
         render = self.cache_shell()

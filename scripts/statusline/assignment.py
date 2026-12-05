@@ -116,25 +116,19 @@ def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
-        from scripts.message import review_hold
         from scripts.statusline import adhoc_items
 
+        row = members.by_current_session(session_id)
         try:
-            path, legacy = adhoc_items.count_paths(session_id, members.by_current_session(session_id))
+            path = adhoc_items.count_file(session_id if row is None else str(row.id))
         except ValueError:
             sources.complete = False
             return RenderRead(value, sources)
         sources.watch(path)
-        if legacy != path:
-            sources.watch(legacy)
         try:
-            if not review_hold.sweep_legacy_reviews(lambda: members, count_path=path):
-                sources.mark_incomplete()
-            value = adhoc_items.read_count(path, legacy)
+            value = adhoc_items.read_row(path)
         except FileNotFoundError:
             sources.record(path, "missing")
-            if legacy != path and not sources.verified_absence(legacy):
-                sources.mark_incomplete()
         except (OSError, ValueError):
             sources.complete = False
     return RenderRead(value, sources)

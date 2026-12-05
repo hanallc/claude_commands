@@ -91,11 +91,10 @@ else:
         return [callback for callback in self.callbacks() if (self.root / f"{callback.unit}.timer").is_file()]
 
 
-def write_legacy_hold(root: Path, session: str, at: float, *, report_for: str = "") -> tuple[str, str]:
+def write_legacy_hold(path: Path, at: float, *, report_for: str = "") -> tuple[str, str]:
     """Write the two pending sections used by the former review hold."""
-    path = root / ".local/state/adhoc_review/.holds" / f"{session}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    label = report_for or session
+    label = report_for or path.stem
     first = f"Legacy reserved report for {label}."
     second = f"Legacy waiting report for {label}."
     _ = path.write_text(json.dumps({
@@ -242,43 +241,6 @@ class ProducerBatchTests(unittest.TestCase):
         batch = self.reserve(FIRST_AT)
         assert isinstance(batch, review_hold.ProducerBatch)
         self.assertEqual(batch.messages, (message,))
-
-    def test_first_staff_read_moves_the_legacy_hold_once(self) -> None:
-        session = "current-session"
-        reports = write_legacy_hold(self.root, session, FIRST_AT)
-        path = self.root / ".local/state/adhoc_review/.holds" / f"{session}.json"
-        self.assertFalse(BATCH_KEY.state_path.exists())
-        self.assertTrue(review_hold.import_legacy_review(BATCH_KEY, session, release_now=True))
-        self.assertFalse(path.exists())
-        self.assertTrue(review_hold.import_legacy_review(BATCH_KEY, session, release_now=True))
-        batch = self.reserve(FIRST_AT)
-        assert isinstance(batch, review_hold.ProducerBatch)
-        self.assertEqual(tuple(item.text for item in batch.messages), reports)
-
-    def test_sweep_moves_a_legacy_hold_when_its_member_appears_in_a_later_snapshot(self) -> None:
-        first = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
-                               current_session=staff.StaffId("current-session"))
-        later_id = staff.StaffId("later-fixed")
-        later = staff.StaffRow(later_id, "producer", "Director", staff.StaffRoot(),
-                               current_session=staff.StaffId("later-current"))
-        first_reports = write_legacy_hold(self.root, first.id, FIRST_AT)
-        later_reports = write_legacy_hold(self.root, later.id, FIRST_AT)
-        holds = self.root / ".local/state/adhoc_review/.holds"
-        later_batch_key = review_hold.BatchRecipientKey(later.id)
-
-        _ = review_hold.sweep_legacy_reviews(lambda: staff.StaffSnapshot((first,)))
-        self.assertFalse((holds / f"{first.id}.json").exists())
-        self.assertTrue((holds / f"{later.id}.json").exists())
-        self.assertFalse(later_batch_key.state_path.exists())
-        for _ in range(2):
-            _ = review_hold.sweep_legacy_reviews(lambda: staff.StaffSnapshot((first, later)))
-
-        self.assertFalse((holds / f"{later.id}.json").exists())
-        for key, reports in ((BATCH_KEY, first_reports), (later_batch_key, later_reports)):
-            with review_hold.pause_lock(staff.StaffId(key.value)):
-                batch = review_hold.reserve_producer_batch(key, FIRST_AT, force=True, schedule=False)
-            assert isinstance(batch, review_hold.ReservedMessageBatch)
-            self.assertEqual(tuple(item.text for item in batch.messages), reports)
 
     def test_session_start_requests_release_for_the_current_producer(self) -> None:
         before = staff.StaffRow(STAFF_ID, "producer", "Planner", staff.StaffRoot(),
