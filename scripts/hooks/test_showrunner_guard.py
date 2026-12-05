@@ -458,6 +458,19 @@ class GuardFixture(unittest.TestCase):
 class ShowrunnerGuardTests(GuardFixture):
     codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
 
+    def test_incomplete_staff_snapshot_cannot_prove_no_enrollment(self) -> None:
+        path = Path(self.environment["STAFF_FILE"])
+        fields = json_object(cast(object, json.loads(path.read_text())))
+        _ = path.write_text(json.dumps({**fields, "completeness": "incomplete"}))
+        tool_input = {"command": "git add source.py"}
+        for front in ("claude", self.codex_front):
+            with self.subTest(front=front):
+                result = self.run_front(front, "Bash", tool_input, session_id=fixture_runtime_id("unregistered"))
+                self.assert_unknown(result, "identity")
+                self.assertIn("the staff authority snapshot is incomplete", result.stderr)
+                self.assertIn("Git add changes a protected checkout", self.assert_deny(
+                    self.run_front(front, "Bash", tool_input)))
+
     def test_unenrolled_codex_fronts_skip_the_policy_import(self) -> None:
         driver = textwrap.dedent("""
             import builtins, runpy, sys

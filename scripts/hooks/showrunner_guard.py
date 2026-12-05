@@ -312,6 +312,7 @@ def _enrollment(
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return Unknown("identity", "the payload has no valid session ID")
+    unenrolled: NotEnrolled | Unknown = NotEnrolled()
     try:
         member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership | Unknown
         member = showrunner_guard_deadline.GuardMembership.NEEDS_AUTHORITY
@@ -332,13 +333,17 @@ def _enrollment(
 
         if not staff.is_owner():
             return NotEnrolled()
-        row = (staff.StaffRow.from_json(member.fields)
-               if isinstance(member, showrunner_guard_deadline.MatchingShowrunner)
-               else staff.by_current_session(session))
+        if isinstance(member, showrunner_guard_deadline.MatchingShowrunner):
+            row = staff.StaffRow.from_json(member.fields)
+        else:
+            record = staff.authority_snapshot()
+            if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+                unenrolled = Unknown("identity", "the staff authority snapshot is incomplete")
+            row = record.by_current_session(session)
     except Exception as error:
         return Unknown("identity", str(error))
     if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
-        return NotEnrolled()
+        return unenrolled
     try:
         paths = resolver(row.doc.path)
     except (OSError, ValueError) as error:
@@ -346,7 +351,7 @@ def _enrollment(
     except Exception as error:
         return Unknown("identity", str(error))
     if isinstance(paths, NotEnrolled):
-        return paths
+        return unenrolled
     home = (Path.home() / ".claude").resolve()
     return Enrolled(paths, session, row.id, home, _transcript(payload, session, home))
 

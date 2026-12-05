@@ -41,6 +41,7 @@ from scripts.agents.staff_record import (
     Kind as Kind,
     OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
+    StaffCompleteness as StaffCompleteness,
     UNIT_TYPES as UNIT_TYPES,
     UnitType as UnitType,
     declares_merge_checkout as declares_merge_checkout,
@@ -911,11 +912,6 @@ class UnresolvedStaffName(Enum):
 
 # A page shows this in place of a staff id that has no staff row.
 NAME_UNAVAILABLE = "Name unavailable"
-
-
-class StaffCompleteness(StrEnum):
-    COMPLETE = "complete"
-    INCOMPLETE = "incomplete"
 
 
 class PublicationOutcome(StrEnum):
@@ -2568,6 +2564,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     design_workers = _retain_design_workers(previous.design_workers, rows)
     document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    if retained.get("completeness", StaffCompleteness.COMPLETE) != StaffCompleteness.COMPLETE:
+        document["completeness"] = StaffCompleteness.INCOMPLETE
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:

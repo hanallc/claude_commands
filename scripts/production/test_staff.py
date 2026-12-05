@@ -880,6 +880,7 @@ class StaffTests(StaffCommandTestCase):
             "rows": rows,
             "priority_request_proofs": {"review:" + "0" * 64: "saved"},
             "design_workers": {claim: worker.id},
+            "publication_receipts": {str(uuid4()): ["unit location change", "committed"]},
         }
         _ = self.write_document(saved)
         with mock.patch.object(staff.StaffRow, "from_json", side_effect=AssertionError("parsed a staff row")):
@@ -887,6 +888,25 @@ class StaffTests(StaffCommandTestCase):
         with mock.patch.object(staff.StaffRow, "from_json", wraps=staff.StaffRow.from_json) as parse:
             self.assertEqual(staff.local_guard_member(runner.current_session), runner)
             parse.assert_called_once()
+
+    def test_guard_needs_authority_when_staff_completeness_is_unconfirmed(self) -> None:
+        runner, _, _ = self.tree()
+        row = runner.to_json()
+        for value in ("incomplete", "unknown", None):
+            with self.subTest(completeness=value):
+                _ = self.write_document({"schema": 2, "rows": [row], "completeness": value})
+                self.assertIs(staff.local_guard_member(MISSING_ID), staff.GuardMembership.NEEDS_AUTHORITY)
+                self.assertIs(staff.local_guard_member(runner.current_session), staff.GuardMembership.NEEDS_AUTHORITY)
+
+    def test_staff_write_preserves_incomplete_authority(self) -> None:
+        runner, _, _ = self.tree()
+        document = cast(dict[str, object], json.loads(staff.snapshot().encode()))
+        document["completeness"] = "incomplete"
+        _ = self.write_document(document)
+
+        self.assertEqual(staff.rename(runner.id, "renamed").name, "renamed")
+        self.assertIs(staff.authority_snapshot().completeness, staff.StaffCompleteness.INCOMPLETE)
+        self.assertIs(staff.local_guard_member(MISSING_ID), staff.GuardMembership.NEEDS_AUTHORITY)
 
     def test_guard_checks_the_owner_host_on_linux(self) -> None:
         with self.machine("mac"), mock.patch.object(sys, "platform", "linux"):
