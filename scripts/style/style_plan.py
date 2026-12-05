@@ -2702,7 +2702,7 @@ class PhaseTextInputs:
 
 
 def _pin_rule_files(plan: Path, texts: tuple[style_ledger.PinnedRuleText, ...], *,
-                    write: Callable[[Path, bytes], None] = atomic_write) -> dict[str, Path]:
+                    write: Callable[[Path, bytes], None]) -> dict[str, Path]:
     """Prepare each missing or changed rule file beside the plan."""
     rule_paths = {pinned.rule_id: plan.parent.parent / "rules" / (pinned.blob + ".md") for pinned in texts}
     for pinned in texts:
@@ -2732,12 +2732,12 @@ def write_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, 
     if ticket["kind"] == "proposal":
         held = ledger.named_held(ticket["finding_ids"])
     cells = ledger.proposal_cells(ticket["id"]) if ticket["kind"] == "proposal" else ()
-    rule_paths = _pin_rule_files(plan, texts)
+    rule_paths = _pin_rule_files(plan, texts, write=atomic_write)
     waived = _waived_ticket_findings(ledger, ticket, rule_paths, findings)
     review = ticket_review_scope(ledger.repo, ticket, held) if ticket["kind"] == "proposal" else ReviewScope.PRODUCTION
     needs_by_finding = {identity: ledger.finding_needs(identity) for identity in ticket["finding_ids"]}
     _write_phase_text(ticket, plan, text, PhaseTextInputs(texts, held, file_windows, crate_targets, cells, waived,
-                                                          review, needs_by_finding))
+                                                          review, needs_by_finding), write=atomic_write)
 
 
 def _read_phase_sources(repo: Path, commit: str, paths: list[str]) -> dict[str, str]:
@@ -2799,7 +2799,7 @@ def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRec
 
 
 def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, inputs: PhaseTextInputs, *,
-                      write: Callable[[Path, bytes], None] = atomic_write) -> None:
+                      write: Callable[[Path, bytes], None]) -> None:
     phase = phase_text(ticket, inputs.texts, plan, delegation_context(text), inputs.held, inputs.file_windows,
                        inputs.crate_targets, inputs.cells, inputs.waived, inputs.review,
                        needs_by_finding=inputs.needs_by_finding)
