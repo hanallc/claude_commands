@@ -30,11 +30,23 @@ from functools import cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
+from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
+from scripts.agents import staff_record
+from scripts.agents.staff_record import (
+    GUARD_ENROLLMENT_FIELDS as GUARD_ENROLLMENT_FIELDS,
+    GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
+    GuardMembership as GuardMembership,
+    Kind as Kind,
+    OWNER_MACHINE as OWNER_MACHINE,
+    STAFF_KINDS as _KINDS,
+    UNIT_TYPES as UNIT_TYPES,
+    UnitType as UnitType,
+    declares_merge_checkout as declares_merge_checkout,
+    retain_local_staff_read as retain_local_staff_read,
+)
 from scripts.lib import git_files, ssh_text
-from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -42,13 +54,8 @@ if TYPE_CHECKING:
     import argparse
     from scripts.accounts import role_map
 
-OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
-Kind = Literal["showrunner", "unit", "worker", "producer", "session"]
-_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session")
 PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
-UnitType = Literal["direct", "merge", "style"]
-UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 
 
 @dataclass(frozen=True)
@@ -142,12 +149,7 @@ BACKEND_UNAVAILABLE = BackendUnavailable()
 
 
 def _valid_id(value: str) -> bool:
-    try:
-        _ = native_id(value)
-        return True
-    except StaffRefused:
-        # Transitional records are readable only so the one-time migration can run.
-        return bool(re.fullmatch(r"s[a-z0-9]{11}", value))
+    return staff_record.valid_staff_id(value)
 
 
 def caller_identity() -> str:
@@ -765,56 +767,24 @@ class StaffRow:
 
     @classmethod
     def from_json(cls, value: object) -> StaffRow:
-        if not isinstance(value, dict):
-            raise StaffUnreadable("staff row must be an object")
+        try:
+            checked = staff_record.staff_row_fields(value)
+        except ValueError as error:
+            raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
-        if not {"id", "kind", "name", "parent"} <= set(fields):
-            raise StaffUnreadable("staff row must contain id, kind, name and parent")
-        staff_id, kind, name, parent = (fields[key] for key in ("id", "kind", "name", "parent"))
-        if not isinstance(staff_id, str) or not _valid_id(staff_id):
-            raise StaffUnreadable("invalid staff id")
-        if not isinstance(kind, str) or kind not in _KINDS:
-            raise StaffUnreadable("invalid staff kind")
-        unit_type: UnitDetails | NotUnit = NotUnit()
-        if kind == "unit":
-            raw_type = fields.get("unit_type", "direct")
-            if raw_type not in UNIT_TYPES:
-                raise StaffUnreadable("invalid unit_type")
-            unit_type = UnitDetails(raw_type)
-        if not isinstance(name, str):
-            raise StaffUnreadable("staff name must be a string")
-        if parent is not None and (not isinstance(parent, str) or not _valid_id(parent)):
-            raise StaffUnreadable("invalid staff parent id")
-        current = fields.get("current_session", staff_id)
-        if not isinstance(current, str) or not _valid_id(current):
-            raise StaffUnreadable("invalid current session")
-        run = fields.get("run")
-        if "run" in fields and (not isinstance(run, str) or not run):
-            raise StaffUnreadable("staff run must be a nonempty path string")
+        staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
+        unit_type = UnitDetails(checked.get("unit_type", "direct")) if kind == "unit" else NotUnit()
+        current = checked.get("current_session", staff_id)
+        run = checked.get("run")
         role, home = fields.get("role"), fields.get("home")
         parsed_role = (KnownWorkerRole(role)
                        if isinstance(role, str) and role in WORKER_ROLES else WorkerRoleUnknown())
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
-        former_names: list[str] = []
-        if "former_names" in fields:
-            raw_names = fields["former_names"]
-            if not isinstance(raw_names, list):
-                raise StaffUnreadable("invalid former_names")
-            for former_name in cast(list[object], raw_names):
-                if not isinstance(former_name, str):
-                    raise StaffUnreadable("invalid former_names")
-                former_names.append(former_name)
         design_claim: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM
         if "design_claim" in fields:
-            raw_claim = fields["design_claim"]
-            if kind != "worker" or not isinstance(raw_claim, str):
-                raise StaffUnreadable("invalid design worker claim")
-            try:
-                design_claim = DesignWorkerClaim.parse(raw_claim)
-            except StaffRefused as error:
-                raise StaffUnreadable("invalid design worker claim") from error
+            design_claim = DesignWorkerClaim.parse(cast(str, fields["design_claim"]))
             known_fields.add("design_claim")
         retirement: RetiredProducer | Active = Active()
         profile = fields.get(LEGACY_PRODUCER_MARK)
@@ -823,25 +793,14 @@ class StaffRow:
             known_fields.add(LEGACY_PRODUCER_MARK)
         top_item: TopItem | NoTopItem = NoTopItem()
         if "top_item" in fields:
-            number = fields["top_item"]
-            if kind != "producer" or not isinstance(number, int) or isinstance(number, bool) or number < 1:
-                raise StaffUnreadable("invalid producer top item")
-            try:
-                revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
-            except StaffRefused as error:
-                raise StaffUnreadable(str(error)) from error
-            top_item = TopItem(number, revision)
+            revision = read_priority_revision(fields.get("top_item_revision", LegacyTopPriority.UNVERSIONED))
+            top_item = TopItem(cast(int, fields["top_item"]), revision)
         clone_of: ProducerClone | NotAClone = NotAClone()
         if "clone_of" in fields:
-            source = fields["clone_of"]
-            if kind != "producer" or not isinstance(source, str) or not _valid_id(source) or source == staff_id:
-                raise StaffUnreadable("invalid producer clone source")
-            clone_of = ProducerClone(StaffId(source))
+            clone_of = ProducerClone(StaffId(cast(str, fields["clone_of"])))
             known_fields.add("clone_of")
         code_mode: CodeMode | NoCodeMode = NoCodeMode()
         if "code_mode" in fields:
-            if kind not in {"unit", "showrunner"} or fields["code_mode"] is not True:
-                raise StaffUnreadable("invalid code_mode")
             code_mode = CodeMode()
             known_fields.add("code_mode")
         invalid: list[str] = []
@@ -853,16 +812,10 @@ class StaffRow:
         if invalid:
             # _clean_parse finds this print from the data; a new parse print must update it too.
             print(f"anomaly: {staff_id}: unknown staff fields: {', '.join(invalid)}", file=sys.stderr)
-        worktree, doc = _row_locations(kind, fields)
+        worktree, doc = _row_locations(fields)
         showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED
         if "showrunner_log" in fields:
-            raw_log = fields["showrunner_log"]
-            if kind != "showrunner" or not isinstance(raw_log, str):
-                raise StaffUnreadable("invalid showrunner_log")
-            try:
-                showrunner_log = ShowrunnerLog(Path(raw_log))
-            except StaffRefused as error:
-                raise StaffUnreadable(str(error)) from error
+            showrunner_log = ShowrunnerLog(Path(cast(str, fields["showrunner_log"])))
             known_fields.add("showrunner_log")
         launch_folder: SessionLaunchFolder | NoSessionLaunchFolder = NoSessionLaunchFolder()
         if kind == "session":
@@ -877,7 +830,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
-                   former_names=tuple(former_names), unknown_fields=_unknown_fields(fields, known_fields))
+                   former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
 
 
 def unit_command(unit: StaffRow | UnitType) -> str:
@@ -891,44 +844,28 @@ def unit_command(unit: StaffRow | UnitType) -> str:
     return f"/unit:{unit}"
 
 
-def _row_locations(kind: str, fields: dict[str, object]) -> tuple[PresentWorktree | RemovedWorktree | WorktreeUnfilled, LiveDoc | WrappedDoc | DocUnfilled]:
+def _row_locations(fields: dict[str, object]) -> tuple[PresentWorktree | RemovedWorktree | WorktreeUnfilled, LiveDoc | WrappedDoc | DocUnfilled]:
     worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WorktreeUnfilled()
     doc: LiveDoc | WrappedDoc | DocUnfilled = DocUnfilled()
     for key in ("worktree", "doc"):
         if key not in fields:
             continue
-        if kind not in ("producer", "unit" if key == "worktree" else "showrunner"):
-            raise StaffUnreadable(f"{kind} cannot hold {key}")
-        raw = fields[key]
-        if not isinstance(raw, dict):
-            raise StaffUnreadable(f"{key} must be an object")
-        location = cast(dict[str, object], raw)
-        required = {"machine", "path", "state"}
-        if not required <= location.keys():
-            raise StaffUnreadable(f"{key} requires machine, path and state")
-        machine, path, state = (location.get(item) for item in ("machine", "path", "state"))
-        if not isinstance(machine, str) or not isinstance(path, str):
-            raise StaffUnreadable(f"invalid {key} location")
-        known = required | {"branch"} if key == "worktree" and state == "removed" else required
+        location = cast(dict[str, object], fields[key])
+        machine = cast(str, location["machine"])
+        path = Path(cast(str, location["path"]))
+        state = location["state"]
+        known = {"machine", "path", "state"}
+        if key == "worktree" and state == "removed":
+            known.add("branch")
         unknown_fields = _unknown_fields(location, known)
-        try:
-            if key == "worktree" and state in ("present", "removed"):
-                if state == "present":
-                    worktree = PresentWorktree(machine, Path(path), unknown_fields=unknown_fields)
-                else:
-                    branch: ParkedBranch | BranchUnrecorded = BranchUnrecorded()
-                    if "branch" in location:
-                        raw_branch = location["branch"]
-                        if not isinstance(raw_branch, str):
-                            raise StaffUnreadable("worktree.branch must be a string")
-                        branch = ParkedBranch(raw_branch)
-                    worktree = RemovedWorktree(machine, Path(path), branch, unknown_fields=unknown_fields)
-            elif key == "doc" and state in ("live", "wrapped"):
-                doc = LiveDoc(machine, Path(path), unknown_fields=unknown_fields) if state == "live" else WrappedDoc(machine, Path(path), unknown_fields=unknown_fields)
-            else:
-                raise StaffUnreadable(f"invalid {key} state: {state!r}")
-        except StaffRefused as error:
-            raise StaffUnreadable(str(error)) from error
+        if key == "doc":
+            factory = LiveDoc if state == "live" else WrappedDoc
+            doc = factory(machine, path, unknown_fields=unknown_fields)
+        elif state == "present":
+            worktree = PresentWorktree(machine, path, unknown_fields=unknown_fields)
+        else:
+            branch = ParkedBranch(cast(str, location["branch"])) if "branch" in location else BranchUnrecorded()
+            worktree = RemovedWorktree(machine, path, branch, unknown_fields=unknown_fields)
     return worktree, doc
 
 
@@ -965,10 +902,6 @@ def _document_checkout(path: Path) -> CheckoutDocument | OutsideGitCheckout | Un
     except (OSError, RuntimeError) as error:
         return UnreadableGitCheckout(path, str(error))
     return CheckoutDocument(checkout.common_dir, document.relative_to(checkout.toplevel))
-
-
-def declares_merge_checkout(lines: Sequence[str]) -> bool:
-    return any(line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**") for line in lines)
 
 
 class UnresolvedStaffName(Enum):
@@ -1008,6 +941,22 @@ ORDINARY_STAFF_WRITE = OrdinaryStaffWrite()
 class StaffPublicationReceipt:
     purpose: str
     outcome: PublicationOutcome
+
+
+class StaffDesignFields(TypedDict, total=False):
+    design_workers: dict[str, StaffId]
+    sealed_design_starts: list[str]
+
+
+class StaffRecord(StaffDesignFields, total=False):
+    schema: Required[int]
+    rows: Required[list[dict[str, object]]]
+    pending_retire: list[StaffId]
+    inputs: list[str]
+    retirement_cleanup: dict[StaffId, object]
+    priority_request_proofs: dict[str, PriorityRequestOutcome]
+    completeness: StaffCompleteness
+    publication_receipts: dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -1058,7 +1007,7 @@ class StaffSnapshot:
                     yield claim.recorded_path
 
     def encode(self) -> str:
-        fields: dict[str, object] = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
+        fields: StaffRecord = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
                                      "pending_retire": list(self.pending_retire), "inputs": list(self.inputs),
                                      "completeness": self.completeness,
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
@@ -1323,7 +1272,7 @@ class SeedInput:
 
 
 def _default_file() -> Path:
-    return Path.home() / ".local/state/staff/staff.json"
+    return staff_record.default_staff_record_path()
 
 
 def _file_override() -> str:
@@ -1387,7 +1336,7 @@ def is_owner() -> bool:
     """An explicit STAFF_FILE is local state owned by this process."""
     from scripts.agents import remote
 
-    return bool(_file_override()) or remote.other_machine() != OWNER_MACHINE
+    return remote.is_staff_host()
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -1976,16 +1925,18 @@ def _rows(value: object) -> list[StaffRow]:
         _validate(rows, unknown)
     except StaffRefused as error:
         raise StaffUnreadable(str(error)) from error
-    return sorted(rows, key=lambda row: row.id)
+    rows.sort(key=lambda row: row.id)
+    return rows
 
 
 def _local_text() -> str:
+    path = _file()
     try:
-        return _file().read_text(encoding="utf-8")
+        return staff_record.read_staff_text(path)
     except FileNotFoundError as error:
         raise StaffAbsent(f"cannot read staff record: {error}") from error
     except (OSError, UnicodeError) as error:
-        raise StaffUnreadable(f"cannot read staff record {_file()}: {error}") from error
+        raise StaffUnreadable(f"cannot read staff record {path}: {error}") from error
 
 
 def _record_fields(text: str) -> dict[str, object]:
@@ -2050,6 +2001,14 @@ def local_by_current_session(session_id: str) -> StaffRow | None:
                 row = StaffRow.from_json(fields)
                 return None if row.awaits_legacy_removal else row
     return None
+
+
+def local_guard_member(session_id: str) -> StaffRow | GuardMembership:
+    """Find the showrunner to check, or prove the session has no enrollment."""
+    if not is_owner():
+        return GuardMembership.NEEDS_AUTHORITY
+    member = staff_record.guard_member(_local_fields(), session_id)
+    return StaffRow.from_json(member.fields) if isinstance(member, staff_record.MatchingShowrunner) else member
 
 
 def backend(row: StaffRow) -> ClaudeBackend | CodexBackend | BackendUnavailable:
@@ -2205,8 +2164,8 @@ def _retirement_receipts_json(receipts: Mapping[StaffId, RetirementCleanupReceip
 
 
 def _design_worker_fields(workers: Mapping[DesignWorkerClaim, StaffId],
-                          sealed: frozenset[DesignWorkerClaim]) -> dict[str, object]:
-    fields: dict[str, object] = {}
+                          sealed: frozenset[DesignWorkerClaim]) -> StaffDesignFields:
+    fields: StaffDesignFields = {}
     if workers:
         fields["design_workers"] = {str(claim): identity for claim, identity in workers.items()}
     if sealed:
@@ -2607,7 +2566,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _validate(rows, unknown)
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: dict[str, object] = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
     if pending:
         document["pending_retire"] = sorted(pending)
@@ -5216,7 +5175,11 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
             if location is not None:
                 machine, path, state = location
                 value[key] = {"machine": machine, "path": path, "state": state}
-        worktree, doc = _row_locations(arguments.kind, value)
+        try:
+            staff_record.validate_staff_locations(value, arguments.kind)
+        except ValueError as error:
+            raise StaffUnreadable(str(error)) from error
+        worktree, doc = _row_locations(value)
         return ensure(arguments.kind, name=arguments.name, parent=_parent(arguments.parent),
                       worktree=worktree, doc=doc, runtime_id=arguments.runtime_id, unit_type=arguments.unit_type,
                       showrunner_log=arguments.log_binding())

@@ -1450,6 +1450,24 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIn("\n" + body + "\n", output.getvalue())
         self.assertEqual(self.entries()[0]["draft"], review.message_record(draft))
 
+    def test_sample_skips_bare_hyphens_before_applying_the_limit(self) -> None:
+        previous = "The first build passed."
+        body = "- The second build passed."
+        path = self.transcript("session.jsonl", [
+            ("2026-10-13T10:00:00Z", previous, "end_turn"),
+            ("2026-10-13T11:00:00Z", "-", "end_turn"),
+            ("2026-10-13T12:00:00Z", body, "end_turn"),
+            ("2026-10-13T13:00:00Z", " \n-\t ", "end_turn")])
+        draft = review.Draft("review.sample", "0", "", NoActionRequired(), body, False)
+        runner = FakeReviewer(verdict(draft))
+        since = datetime.fromisoformat("2026-10-12T00:00:00+00:00")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(review.sample([path], 1, since=since, runner=runner), 0)
+        self.assertIn("sample: 1 replies; passed: 1; failed: 0; unreviewed: 0", output.getvalue())
+        entry, = self.entries()
+        self.assertEqual(entry["draft"], review.message_record(draft))
+        self.assertEqual(entry["previous_reply"], previous)
+
     def test_sample_limit_selects_recent_non_question_replies_across_transcripts(self) -> None:
         paths = [self.transcript("one.jsonl", [
             ("2026-10-13T10:00:00Z", "The first build completed.", "end_turn"),

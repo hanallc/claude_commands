@@ -861,6 +861,38 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_guard_classifies_every_staff_record_field(self) -> None:
+        relevant = staff.GUARD_ENROLLMENT_FIELDS
+        unrelated = staff.GUARD_UNRELATED_FIELDS
+        self.assertFalse(relevant & unrelated)
+        self.assertEqual(relevant | unrelated, frozenset(staff.StaffRecord.__annotations__))
+
+    def test_guard_skips_priority_proofs_and_design_workers(self) -> None:
+        runner, _, worker = self.tree()
+        record = staff.snapshot()
+        claim = f"{runner.id}/designer"
+        rows = [row.to_json() for row in record.rows]
+        for row in rows:
+            if row["id"] == worker.id:
+                row["design_claim"] = claim
+        saved = {
+            **cast(dict[str, object], json.loads(record.encode())),
+            "rows": rows,
+            "priority_request_proofs": {"review:" + "0" * 64: "saved"},
+            "design_workers": {claim: worker.id},
+        }
+        _ = self.write_document(saved)
+        with mock.patch.object(staff.StaffRow, "from_json", side_effect=AssertionError("parsed a staff row")):
+            self.assertIs(staff.local_guard_member(worker.current_session), staff.GuardMembership.UNENROLLED)
+        with mock.patch.object(staff.StaffRow, "from_json", wraps=staff.StaffRow.from_json) as parse:
+            self.assertEqual(staff.local_guard_member(runner.current_session), runner)
+            parse.assert_called_once()
+
+    def test_guard_checks_the_owner_host_on_linux(self) -> None:
+        with self.machine("mac"), mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(staff.is_owner())
+            self.assertIs(staff.local_guard_member("session"), staff.GuardMembership.NEEDS_AUTHORITY)
+
     def retirement_document(self, runner: staff.StaffRow, filename: str) -> staff.StaffRow:
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
                                              "staff@example.invalid", {

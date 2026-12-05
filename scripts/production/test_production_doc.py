@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.agents import remote
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import production_doc, session_staff, showrunners, staff
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
@@ -223,6 +224,26 @@ class ProductionDocumentTests(StaffTestCase):
         with self.assertRaisesRegex(production_doc.Refusal, f"must name a Git checkout: {missing}"):
             _ = production_doc.read_production(member)
 
+    def test_publication_ignores_an_alias_document_row_without_a_log(self) -> None:
+        repository = self.root / "main"
+        repository.mkdir()
+        _ = self.fixture_git(repository, "init", "-qb", "main")
+        _ = self.fixture_git(repository, "commit", "--allow-empty", "-qm", "Fixture")
+        document = repository / "production-live.md"
+        enrolled_document(document, repository)
+        machine = remote.local_machine()
+        alias = "staff-alternate"
+        config = self.root / "config"
+        _ = write_config_fixture(config / "machines.conf", f"{machine}.hosts={machine} {alias}\n")
+        _ = write_config_fixture(config / "user_zone.conf", "zone=UTC\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            self.assertEqual(staff.worktree_host(alias), staff.worktree_host(machine))
+            _ = fixture_member("showrunner", name="exact", doc=staff.LiveDoc(machine, document))
+            _ = staff.ensure("showrunner", name="alternate", doc=staff.LiveDoc(alias, document),
+                             runtime_id=fixture_runtime_id("alternate"))
+
+            production_doc.require_no_live_file_conflicts(repository, "HEAD")
+
     def test_remote_merge_checkout_protection_reads_the_branch_with_git(self) -> None:
         document = self.root / "remote" / "production-live.md"
         integration = Path("/srv/fixture/integration")
@@ -275,20 +296,32 @@ class ProductionDocumentTests(StaffTestCase):
         no_matcher = [dict(entry) for entry in codex]
         del no_matcher[0]["matcher"]
         wrong_tool = [{**codex[0], "matcher": "apply_patch"}, *codex[1:]]
+        every_tool = [claude[0], {**claude[1], "matcher": "*"}]
+        installed_settings = json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "claude-PreToolUse"}]}],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "claude-PostToolUse"}]}],
+        }})
         with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), patch.object(production_doc, "GUARD_REPOSITORY", repo):
-            for case, tip, registry, rows in (
-                ("current", revision, installed, codex),
-                ("command changed", revision, installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash "), codex),
-                ("matcher changed", revision, installed.replace('"matcher": "Bash"', '"matcher": "Bash|Edit"'), codex),
-                ("missing matcher", revision, installed, no_matcher),
-                ("matcher omits tool", revision, registrations(wrong_tool), wrong_tool),
-                ("revision outside main", other, installed, codex),
+            for case, tip, registry, rows, claude_rows, claude_registry in (
+                ("current", revision, installed, codex, claude, registrations(claude)),
+                ("command changed", revision, installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash "), codex,
+                 claude, registrations(claude)),
+                ("matcher changed", revision, installed.replace('"matcher": "Bash"', '"matcher": "Bash|Edit"'), codex,
+                 claude, registrations(claude)),
+                ("missing matcher", revision, installed, no_matcher, claude, registrations(claude)),
+                ("matcher omits tool", revision, registrations(wrong_tool), wrong_tool, claude, registrations(claude)),
+                ("revision outside main", other, installed, codex, claude, registrations(claude)),
+                ("installed Claude group has no matcher", revision, installed, codex, every_tool,
+                 installed_settings),
+                ("Claude group for other tools", revision, installed, codex, every_tool, registrations(claude)),
             ):
                 with self.subTest(case=case):
+                    _ = settings.write_text(claude_registry)
                     _ = hooks.write_text(registry)
                     _ = proof.write_text(json.dumps({"version": 1, "revision": tip, "recorded_at": "2026-11-20T00:00:00Z",
-                                                     "claude": claude, "codex": rows}))
-                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), case == "current")
+                                                     "claude": claude_rows, "codex": rows}))
+                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady),
+                                     case in ("current", "installed Claude group has no matcher"))
 
 
 if __name__ == "__main__":
