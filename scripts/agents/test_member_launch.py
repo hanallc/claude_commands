@@ -26,6 +26,54 @@ from scripts.lib import models_registry, nix_env, relaunch, session_folder
 from scripts.production import staff, worker_admission
 
 
+class CodexCommandTests(unittest.TestCase):
+    def test_one_module_builds_codex_start_arguments(self) -> None:
+        scripts = Path(__file__).resolve().parents[1]
+        other_commands = {
+            "accounts/new_account.py": {("codex",)},
+            "agents/shutdown.py": {("resume", "--here")},
+            "buildlog/cli.py": {("resume",)},
+        }
+        bypasses: list[str] = []
+        for path in scripts.rglob("*.py"):
+            relative = path.relative_to(scripts).as_posix()
+            if (relative == "agents/member_launch.py" or path.name.startswith("test_")
+                    or path.name.endswith("_test_support.py")):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.List) or not node.elts:
+                    continue
+                first = node.elts[0]
+                if not isinstance(first, ast.Constant) or first.value not in ("codex", "resume", "fork"):
+                    continue
+                values = tuple(str(item.value) for item in node.elts[:2] if isinstance(item, ast.Constant))
+                if values not in other_commands.get(relative, set()):
+                    bypasses.append(f"{relative}:{node.lineno}: {ast.unparse(node)}")
+        self.assertEqual(bypasses, [])
+
+    def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
+        settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
+        home = Path("/fixture/selected-home")
+        environment = {"CODEX_HOME": "/fixture/old-home", "TERM": "fixture"}
+        start = member_launch.codex_command(settings=settings, sandbox="read-only", program="/fixture/codex",
+            environment=environment, codex_home=home)
+        resumed = member_launch.codex_command(("--sandbox", "read-only"), operation="resume", identity="thread",
+            settings=settings, environment=environment, codex_home=home)
+        forked = member_launch.codex_command(("--", "fixture words"), operation="fork", identity="thread",
+            settings=settings, environment=environment, codex_home=home)
+        self.assertEqual(start.argv[:2], ["/fixture/codex", "--no-daemon"])
+        self.assertEqual(resumed.argv[:3], ["codex", "resume", "thread"])
+        self.assertEqual(forked.argv[:3], ["codex", "fork", "thread"])
+        self.assertEqual(forked.arguments[-2:], ["--", "fixture words"])
+        self.assertEqual(environment["CODEX_HOME"], "/fixture/old-home")
+        for command in (start, resumed, forked):
+            self.assertEqual(command.environment, {"CODEX_HOME": str(home), "TERM": "fixture"})
+            self.assertIn("gpt-fixture", command.arguments)
+            self.assertIn('model_reasoning_effort="high"', command.arguments)
+            self.assertIn('service_tier="fast"', command.arguments)
+
+
 class ConfiguredLaunchTests(unittest.TestCase):
     root: Path = Path()
     unit: Path = Path()

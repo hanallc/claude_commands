@@ -1,4 +1,4 @@
-"""Read the current account, model and effort for a staff launch."""
+"""Read staff launch settings and build Codex commands."""
 from __future__ import annotations
 
 import json
@@ -28,10 +28,9 @@ class ConfiguredLaunch:
     effort: Effort
 
     def arguments(self) -> list[str]:
-        flags = ["--model", self.model]
         if self.account.tool == "claude":
-            return [*flags, "--effort", self.effort]
-        return [*flags, "-c", f"model_reasoning_effort={json.dumps(self.effort)}"]
+            return ["--model", self.model, "--effort", self.effort]
+        return codex_command(settings=self).arguments
 
 
 class LaunchConfigurationRefused(ValueError):
@@ -44,6 +43,53 @@ class LaunchWithoutStaff:
 
 
 LAUNCH_WITHOUT_STAFF = LaunchWithoutStaff()
+_EMPTY_ENVIRONMENT: Mapping[str, str] = {}
+
+
+@dataclass(frozen=True)
+class CodexCommand:
+    program: str
+    arguments: list[str]
+    environment: dict[str, str]
+
+    @property
+    def argv(self) -> list[str]:
+        return [self.program, *self.arguments]
+
+
+def codex_command(arguments: Sequence[str] = (), *,
+                  operation: Literal["start", "resume", "fork"] = "start",
+                  identity: str = "", program: str = "codex",
+                  settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  sandbox: str = "", trust_folder: Path | str = "",
+                  environment: Mapping[str, str] = _EMPTY_ENVIRONMENT,
+                  codex_home: Path | str = "") -> CodexCommand:
+    """Build the Codex command from the selected launch settings and account."""
+    options = list(arguments)
+    if isinstance(settings, ConfiguredLaunch):
+        options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",
+                   *without_settings("codex", options)]
+    elif isinstance(settings, models_registry.LaunchSettings):
+        if sandbox:
+            effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]
+            tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []
+            options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",
+                           *effort, "-c", "notice.hide_rate_limit_model_nudge=true", *tier]
+        else:
+            options[:0] = models_registry.codex_model_arguments(settings)
+    if trust_folder:
+        from scripts.agents.codex_trust import trust_config
+
+        folder = Path(trust_folder).resolve()
+        options[:0] = ["-C", str(folder), "-c", trust_config(folder)]
+    if sandbox:
+        options.insert(0, "--no-daemon")
+    if operation != "start":
+        options[:0] = [operation, identity]
+    env = dict(environment)
+    if codex_home:
+        env["CODEX_HOME"] = str(codex_home)
+    return CodexCommand(program, options, env)
 
 
 def without_settings(family: Family, arguments: Sequence[str]) -> list[str]:

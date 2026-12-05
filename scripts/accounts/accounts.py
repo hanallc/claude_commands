@@ -1681,7 +1681,7 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     if isinstance(_launch_member("codex", arguments, environment), member_launch.LaunchWithoutStaff):
         selected_label = role_account("workers").label if label == "workers" else label
         target = check_codex_target(selected_label, accounts_home() / ".codex")
-        environment["CODEX_HOME"] = str(target.home)
+        environment = member_launch.codex_command(environment=environment, codex_home=target.home).environment
     else:
         environment[LAUNCH_ACCOUNT_REQUEST] = label
     return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
@@ -1933,7 +1933,7 @@ def configured_launch_environment(launch: member_launch.ConfiguredLaunch) -> dic
     label = launch.account.label
     if launch.account.tool == "claude":
         return account.named_account_environment(claude_account_dir(label))
-    return {"CODEX_HOME": str(_codex_move_target(label).home)}
+    return member_launch.codex_command(codex_home=_codex_move_target(label).home).environment
 
 
 def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> AccountSelection:
@@ -1953,6 +1953,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
 
     try:
         environment = environment.copy()
+        codex_settings: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
         identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
@@ -1982,7 +1983,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 configured_env = prepare_claude_launch(label, resume=bool(member_launch.session_reference(tool, arguments))).variables
             else:
                 selected = check_codex_target(label, accounts_home() / ".codex")
-                configured_env = {"CODEX_HOME": str(selected.home)}
+                configured_env = member_launch.codex_command(codex_home=selected.home).environment
             kept = member_launch.without_settings(tool, arguments)
             previous = [key for key in ACCOUNT_LAUNCH_VARIABLES if key in environment
                         and environment[key] != configured_env.get(key)]
@@ -1998,15 +1999,23 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     configuration, models_registry.LaunchModelConfiguration) else environment
                 options = models_registry.claude_arguments(configured.arguments(), catalog)
                 arguments = [*kept[:separator], *options, *kept[separator:]]
-            else:
+            elif tool == "claude":
                 arguments = [*configured.arguments(), *kept]
+            else:
+                codex_settings = configured
         with ExitStack() as scope:
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
                     and session_folder.claude_starts_session(arguments)):
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
                 arguments = launch.arguments
-            os.execvpe(program, [program, *arguments], environment)
+            if tool == "codex":
+                command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
+                    environment=environment)
+                program, argv, environment = command.program, command.argv, command.environment
+            else:
+                argv = [program, *arguments]
+            os.execvpe(program, argv, environment)
     except (OSError, member_launch.LaunchConfigurationRefused) as error:
         raise AccountsError(f"accounts: could not start {tool}: {' '.join(str(error).splitlines())}") from error
 
