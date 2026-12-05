@@ -2307,7 +2307,8 @@ sys.exit(1)
                           (path.parent / ".start.lock").open("a") as admission,
                           contextlib.redirect_stderr(io.StringIO())):
                         fcntl.flock(admission, fcntl.LOCK_EX)
-                        reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                        reaped = detached_runs._reap_orphans_locked(  # pyright: ignore[reportPrivateUsage]
+                            path.parent, retry_slice_read=True)
                     self.assertEqual(reaped.run_ids, [path.stem])
                     self.assertEqual(reaped.pending_completions, [path])
                     saved = worker_lifecycle.read_json_object(path)
@@ -2849,6 +2850,27 @@ sys.exit(1)
             self.assertEqual(options.key, f"detached-run:{path.stem}:open-slice")
             self.assertIn(f"Run {path.stem} remains open.", options.text or "")
         self.assertEqual(self.sent, [])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_does_not_wait_for_an_unreadable_orphan_slice(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
+        events.unlink()
+        began = now = 10.0
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
+              patch.object(detached_runs, "_start_deferred_delivery"),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(time, "sleep", side_effect=advance),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.start(["next command"])[0].assert_called_once()
+        self.assertEqual(now, began)
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_reap_saves_a_controller_cleanup_error_after_the_supervisor_exits(self) -> None:
