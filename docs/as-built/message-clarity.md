@@ -110,6 +110,7 @@ A director can retire after queue acceptance and leave an unread group in the ma
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
 After an uncertain Codex submission, each release checks for a receipt in the saved threads.
+This check also runs before the release recovers an unfinished retry through Claude.
 `codex_batch_receipt_wait_seconds` in `config/send.conf` sets the wait after submission starts.
 For an older record without a start time, the wait starts at the first receipt check.
 Older pane records without a saved thread also use this wait.

@@ -6694,12 +6694,13 @@ def send_once(options: Options, key: str) -> Result:
     has_codex_target = "codex_batch_queue" in state or "codex_batch_pane" in state
     # An old Codex pane saved only the submission marker. Claude saved a postmaster claim or worker target.
     codex_waiting = batch["stage"] == "submitting" if batch is not None else has_codex_target
-    other_submission = pane is not None or any(attempt.get("once_per_key") for attempt in pending_deliveries(state).values())
-    if batch_release and not other_submission and (codex_waiting or may_repeat):
+    if batch_release and (codex_waiting or may_repeat):
         if codex_batch_received(state, timeout=options.timeout):
             record_once(key)
             return Result("skipped", ONCE_ACCEPTED)
-        if codex_waiting:
+        other_submission = pane is not None or any(
+            attempt.get("once_per_key") for attempt in pending_deliveries(state).values())
+        if codex_waiting and not other_submission:
             if not allow_codex_batch_retry(key):
                 return CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
             may_repeat = True

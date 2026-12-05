@@ -14,6 +14,7 @@ from scripts.lib.code_kind import is_test_code
 SCRIPTS = Path(__file__).resolve().parents[1]
 SENDER_MODULE = "scripts.message.send"
 WRAPPER_MODULE = "scripts.message.session_send"
+SENDER_PATH = "message/send.py"
 RELEASE_COMMANDS = {"release-producer-batch", "release-director-batch", "release-legacy-review"}
 SHELL_CONTROL_COMMANDS = {"clear-check", "repeat-notices", '"$job"'}
 
@@ -30,26 +31,28 @@ def bound_value(node: ast.expr, bindings: dict[str, ast.expr]) -> ast.expr:
     return node
 
 
-def path_text(node: ast.expr, bindings: dict[str, ast.expr], depth: int = 0) -> str:
+def path_text(node: ast.expr, bindings: dict[str, ast.expr], imports: dict[str, str], depth: int = 0) -> str:
     if depth > 12:
         return ""
     node = bound_value(node, bindings)
+    if qualified_name(node, imports) == WRAPPER_MODULE + ".SEND_SCRIPT":
+        return SENDER_PATH
     if isinstance(node, ast.JoinedStr):
-        return "".join(path_text(part, bindings, depth + 1) for part in node.values)
+        return "".join(path_text(part, bindings, imports, depth + 1) for part in node.values)
     if isinstance(node, ast.FormattedValue):
         if node.conversion in (-1, ord("s")) and node.format_spec is None:
-            return path_text(node.value, bindings, depth + 1) or "{value}"
+            return path_text(node.value, bindings, imports, depth + 1) or "{value}"
         return "{value}"
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        base = path_text(node.left, bindings, depth + 1)
-        part = path_text(node.right, bindings, depth + 1)
-        return f"{base}/{part}"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left = path_text(node.left, bindings, imports, depth + 1)
+        right = path_text(node.right, bindings, imports, depth + 1)
+        return f"{left}/{right}" if isinstance(node.op, ast.Div) else left + right
     if isinstance(node, ast.Call) and len(node.args) == 1:
         if isinstance(node.func, ast.Name) and node.func.id in {"str", "Path"}:
-            return path_text(node.args[0], bindings, depth + 1)
+            return path_text(node.args[0], bindings, imports, depth + 1)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "with_name":
-            filename = literal(node.args[0])
-            return "message/send.py" if filename == "send.py" else filename
+            filename = path_text(node.args[0], bindings, imports, depth + 1)
+            return SENDER_PATH if filename == "send.py" else filename
     return literal(node)
 
 
@@ -62,11 +65,8 @@ def qualified_name(node: ast.expr, imports: dict[str, str]) -> str:
 
 
 def sender_path(node: ast.expr, bindings: dict[str, ast.expr], imports: dict[str, str]) -> bool:
-    node = bound_value(node, bindings)
-    if qualified_name(node, imports) == WRAPPER_MODULE + ".SEND_SCRIPT":
-        return True
-    value = path_text(node, bindings)
-    return value == "message/send.py" or value.endswith("/message/send.py")
+    value = path_text(node, bindings, imports)
+    return value == SENDER_PATH or value.endswith("/" + SENDER_PATH)
 
 
 def command_parts(node: ast.expr, bindings: dict[str, ast.expr], depth: int = 0) -> list[ast.expr]:
@@ -88,21 +88,19 @@ def call_arg(call: ast.Call, index: int, keyword: str = "") -> ast.expr:
 
 def launches_sender(command: ast.expr, bindings: dict[str, ast.expr], imports: dict[str, str],
                     *, batch_release: bool, shell: bool = False) -> bool:
-    command = bound_value(command, bindings)
-    if isinstance(command, (ast.Constant, ast.JoinedStr)):
+    parts = command_parts(command, bindings)
+    if not parts:
         if not shell:
             return sender_path(command, bindings, imports)
         try:
-            parts = [ast.Constant(value=word) for word in shlex.split(path_text(command, bindings))]
+            parts = [ast.Constant(value=word) for word in shlex.split(path_text(command, bindings, imports))]
         except ValueError:
             return False
-    else:
-        parts = command_parts(command, bindings)
     if not parts:
         return False
     script_index = 0
     if not sender_path(parts[0], bindings, imports):
-        executable = Path(path_text(parts[0], bindings)).name
+        executable = Path(path_text(parts[0], bindings, imports)).name
         if executable not in {"", "{value}"} and re.fullmatch(r"py(?:thon(?:[0-9.]+)?)?", executable) is None:
             return False
         script_index = 1
@@ -240,40 +238,59 @@ class SessionSendTests(unittest.TestCase):
         self.assertEqual(python_sender_bypasses(source), [3, 4, 5, 8])
         self.assertEqual(shell_sender_bypasses('SEND=$root/message/send.py\n"$PY" "$SEND" "${args[@]}"'), [2])
 
-    def test_source_check_finds_an_f_string_command_and_a_direct_send(self) -> None:
+    def test_source_check_finds_direct_send_calls(self) -> None:
         source = (
             'from scripts.message import send as sender\n'
             + 'from scripts.message.send import send as deliver\n'
-            + 'subprocess.run([python, f"{scripts}/message/send.py", "--to", address])\n'
             + 'sender.send(options)\n'
             + 'deliver(options)\n'
-            + 'subprocess.run(f"{python} {scripts}/message/send.py --to fixture", shell=True)\n'
-            + 'subprocess.run(f"echo {scripts}/message/send.py --to fixture", shell=True)\n'
         )
-        self.assertEqual(python_sender_bypasses(source), [3, 4, 5, 6])
+        self.assertEqual(python_sender_bypasses(source), [3, 4])
 
-    def test_source_check_follows_a_typed_path_to_the_call(self) -> None:
-        source = (
-            'import subprocess as proc\n'
-            + 'sender: Path = root / "message" / "send.py"\n'
-            + 'command = [python, str(sender), "--to", address]\n'
-            + 'save_paths([sender])\n'
-            + 'proc.run(args=command)\n'
-            + 'proc.run(["cat", str(sender)])\n'
+    def test_source_check_resolves_paths_at_launch_sites(self) -> None:
+        setup = (
+            'import subprocess as proc',
+            'from scripts.message import session_send, session_send as wrapper',
+            'from scripts.message.session_send import SEND_SCRIPT as sender_script',
+            'root = Path("/example/scripts")',
+            'sender: Path = root / "message" / "send.py"',
         )
-        self.assertEqual(python_sender_bypasses(source), [5])
-
-    def test_source_check_resolves_the_sender_path_inside_an_f_string(self) -> None:
-        source = (
-            'root = Path("/example/scripts")\n'
-            + 'message = root / "message"\n'
-            + 'sender = message / "send.py"\n'
-            + """subprocess.run([python, f"{root / 'message' / 'send.py'}", "--to", address])\n"""
-            + """subprocess.run(f"python3 '{sender}' --to fixture", shell=True)\n"""
-            + 'saved = [f"{sender}"]\n'
-            + 'subprocess.run(["cat", f"{sender}"])\n'
+        expressions = (
+            '"scripts/message/send.py"', 'root / "message" / "send.py"', 'root.with_name("send.py")',
+            'Path("scripts/message/send.py")', 'str(sender)', 'sender', 'f"{root}/message/send.py"',
+            'session_send.SEND_SCRIPT', 'wrapper.SEND_SCRIPT', 'sender_script',
         )
-        self.assertEqual(python_sender_bypasses(source), [4, 5])
+        process_ops = ("run", "Popen", "call", "check_call", "check_output")
+        exec_ops = (("execv", ""), ("execve", ", env"), ("execvp", ""), ("execvpe", ", env"),
+                    ("posix_spawn", ", env"), ("posix_spawnp", ", env"))
+        launches = (
+            *(f"subprocess.{op}([sys.executable, {{path}}, '--to', address])" for op in process_ops),
+            "proc.run(args=[sys.executable, {path}, '--to', address])",
+            "proc.run(args=command)",
+            "subprocess.run({path})",
+            *(f"os.{op}({{path}}, [{{path}}]{env})" for op, env in exec_ops),
+            *(f"os.{op}(sys.executable, [sys.executable, {{path}}]{env})" for op, env in exec_ops),
+            "runpy.run_path({path})", "run_path({path})", "_start_detached(purpose, {path})",
+        )
+        shell_launches = (
+            *(f"subprocess.{op}({{command}}, shell=True)" for op in process_ops),
+            "os.system({command})",
+        )
+        for expression in expressions:
+            for path in (expression, f"f'{{{expression}}}'"):
+                statements = (
+                    *(launch.format(path=path) for launch in launches),
+                    *(launch.format(command=f'"python3 " + str({path}) + " --to fixture"')
+                      for launch in shell_launches),
+                    *(launch.format(command=f'''f"{{python}} '{{{path}}}' --to fixture"''')
+                      for launch in shell_launches),
+                )
+                reads = (f"saved = [{path}]", f'proc.run(["cat", {path}])',
+                         f'proc.run("cat " + str({path}), shell=True)')
+                source = "\n".join((*setup, f"command = [sys.executable, {path}]", *statements, *reads))
+                first_line = len(setup) + 2
+                with self.subTest(path=path):
+                    self.assertEqual(python_sender_bypasses(source), list(range(first_line, first_line + len(statements))))
 
     def test_sender_callers_install_the_guard_in_set_up_module(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
