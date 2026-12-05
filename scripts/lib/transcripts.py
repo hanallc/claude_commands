@@ -4,12 +4,55 @@ from __future__ import annotations
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import pwd
 import re
 import subprocess
 import tempfile
-from typing import BinaryIO
+from typing import BinaryIO, TypedDict, cast
+
+
+class ContentBlock(TypedDict, total=False):
+    type: str
+    text: str
+    id: str
+    name: str
+    input: dict[str, object]
+    tool_use_id: str
+    content: object
+    is_error: bool
+
+
+class TranscriptMessage(TypedDict, total=False):
+    content: list[ContentBlock] | str
+
+
+class TranscriptEntry(TypedDict, total=False):
+    type: str
+    timestamp: str
+    message: TranscriptMessage
+    isApiErrorMessage: bool
+    cwd: str
+    gitBranch: str
+    toolDenialKind: str
+
+
+def transcript_entry(line: bytes) -> TranscriptEntry:
+    """Read one Claude transcript record."""
+    try:
+        value = cast(object, json.loads(line))
+    except ValueError:
+        return {}
+    return cast(TranscriptEntry, cast(object, value)) if isinstance(value, dict) else {}
+
+
+def blocks_of(entry: TranscriptEntry) -> list[ContentBlock]:
+    message = entry.get("message")
+    content: object = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [cast(ContentBlock, cast(object, block)) for block in cast(list[object], content) if isinstance(block, dict)]
 
 
 def uncompressed_path(path: Path) -> Path:
@@ -47,6 +90,11 @@ def transcript_paths(root: Path, pattern: str = "**/*.jsonl") -> list[Path]:
         for path in root.glob(pattern + suffix):
             found[uncompressed_path(path)] = path
     return sorted(found.values(), key=str)
+
+
+def claude_helper_transcripts(projects: Path, session_id: str) -> list[Path]:
+    """Find helper transcripts within the main session's folders."""
+    return transcript_paths(projects, f"*/{session_id}/subagents/agent-*.jsonl")
 
 
 def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator[Path]:
@@ -88,6 +136,12 @@ def transcript_source(path: Path) -> Path:
     return path
 
 
+def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None) -> None:
+    """Decode a compressed transcript within the caller's time budget."""
+    _ = subprocess.run(["zstd", "-q", "-d", "-c", "--", str(source)],
+                       stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+
+
 @contextmanager
 def open_transcript(path: Path) -> Generator[BinaryIO]:
     """Keep decompression outside memory and permit existing readers to seek."""
@@ -98,8 +152,7 @@ def open_transcript(path: Path) -> Generator[BinaryIO]:
         return
     with tempfile.TemporaryFile() as stream:
         try:
-            _ = subprocess.run(["zstd", "-q", "-d", "-c", "--", str(source)],
-                               stdout=stream, stderr=subprocess.PIPE, check=True)
+            decompress_transcript(source, stream, timeout=None)
         except subprocess.CalledProcessError as error:
             if not source.exists():
                 raise FileNotFoundError(source) from error

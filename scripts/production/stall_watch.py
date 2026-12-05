@@ -55,7 +55,8 @@ from scripts.whoami import account, usage_store
 from scripts.hooks import context_usage  # noqa: E402
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import rca  # noqa: E402
-from scripts.message.rca import TranscriptEntry as TranscriptEntry, blocks_of  # noqa: E402
+from scripts.lib.transcripts import TranscriptEntry as TranscriptEntry  # noqa: E402
+from scripts.lib.transcripts import blocks_of, claude_helper_transcripts, transcript_entry  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 
 from scripts.herdr import herdr, worker_panes  # noqa: E402
@@ -418,7 +419,7 @@ def login_limited(pid: int, session_id: str, pattern: re.Pattern[str]) -> LoginV
         for line in lines_from_end(transcript):
             if b'"assistant"' not in line:
                 continue
-            entry = rca.transcript_entry(line)
+            entry = transcript_entry(line)
             if entry.get("type") != "assistant":
                 continue
             text = "\n".join(block.get("text", "") for block in blocks_of(entry) if block.get("type") == "text")
@@ -502,7 +503,7 @@ def transcript_turn_end(session_id: str) -> re.Match[str] | None:
         for line in lines_from_end(transcript):
             if b'"assistant"' not in line and (not skipping_peer_turn or b'"user"' not in line):
                 continue
-            entry = rca.transcript_entry(line)
+            entry = transcript_entry(line)
             blocks = blocks_of(entry)
             if entry.get("type") == "user":
                 if not any(block.get("type") == "tool_result" for block in blocks):
@@ -531,8 +532,7 @@ def pending_tool(session_id: str) -> PendingTool | None:
     session's pane, so its call is the one the prompt holds when it is the newest.
     """
     try:
-        paths = [path for directory in PROJECTS_DIR.glob(f"*/{session_id}/subagents")
-                 for path in directory.glob("agent-*.jsonl")]
+        paths = [path for path in claude_helper_transcripts(PROJECTS_DIR, session_id) if path.suffix == ".jsonl"]
         main = sessions.latest_transcript(session_id, PROJECTS_DIR)
     except OSError:
         return None
@@ -563,7 +563,7 @@ def transcript_pending(transcript: Path) -> PendingTool | None:
         for line in lines_from_end(transcript):
             if b'"tool_result"' not in line and b'"assistant"' not in line:
                 continue
-            entry = rca.transcript_entry(line)
+            entry = transcript_entry(line)
             if entry.get("type") == "user":
                 answered.update(block.get("tool_use_id", "") for block in blocks_of(entry)
                                 if block.get("type") == "tool_result")
@@ -1651,7 +1651,7 @@ def refusal_progress(text: str) -> bool:
 
 
 def main() -> int:
-    from scripts.production import refused_actions
+    from scripts.production import refused_actions, update_registration
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "lock").open("a+", encoding="utf-8") as lock:
@@ -1661,14 +1661,16 @@ def main() -> int:
             return 0
         if sys.argv[1:] == ["migrate-staff-ids"]:
             return migrate_staff_ids()
-        began = time.monotonic()
         now = float(os.environ.get("STALL_WATCH_NOW_EPOCH") or time.time())
         try:
+            seconds = refused_actions.scan_seconds()
+            interval = update_registration.STALL_WATCH_INTERVAL_MINUTES * 60
             refused_actions.scan(now, projects=PROJECTS_DIR, folder=STATE_DIR / "refused-actions", send=SEND,
-                                 machine=machine_name(), deadline=began + delivery_reserve_seconds(),
-                                 shows_progress=refusal_progress)
-        except (OSError, ValueError) as error:
-            print(f"stall-watch: refusal scan: {error}", file=sys.stderr)
+                                 machine=machine_name(), deadline=time.monotonic() + seconds,
+                                 shows_progress=refusal_progress, filing_reserve=seconds + interval)
+        except Exception as error:
+            print(f"stall-watch: refusal scan: {type(error).__name__}: {error}", file=sys.stderr)
+        began = time.monotonic()
         exit_code = tick(now, deadline=began + 110)
         # The pass also reminds the owner of each permission case still open after 30 minutes.
         rca.remind(datetime.fromtimestamp(now, ZoneInfo("UTC")), deadline=began + 110)

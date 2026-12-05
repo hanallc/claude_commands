@@ -36,15 +36,17 @@ The filer updates a changed card and keeps its key, requester, and creation time
 An identical request keeps the existing record.
 
 Staff file a For you question at once when a refused action stops work.
-The stall watcher also reads local Claude transcripts for units, showrunners, and producers.
-`refusal_question_minutes` in `config/stall_watch.conf` sets the delay for the automatic question.
-A successful retry or later work in the same folder and branch ends the wait.
-The watcher treats a file edit, a Git publication step, or a `done` or `gate` status as progress.
-An existing question or action about the refused action also ends the wait.
-The watcher groups the remaining refusals into one For you action per staff member.
-It alerts the showrunner after the action exists.
-The card shows the refused action as context and asks for a decision.
-The watcher saves its transcript position and the refusals it already covered.
+The stall watcher reads local Claude main and helper transcripts for units, showrunners, and producers.
+It saves a separate position for each transcript and checks earlier transcripts after a resume.
+`refusal_question_minutes` in `config/stall_watch.conf` sets the deadline for a question.
+The watcher allows one timer interval and the scan budget before that deadline.
+`refusal_scan_seconds` sets the time budget for the scan.
+A successful retry or progress on the same command target or file ends the wait.
+An existing question or action about the refusal also ends the wait.
+The watcher groups the remaining refusals into one Review question per staff member.
+It saves the refusal IDs with the question and adds a For you card that names the question.
+It alerts the showrunner after the question and card exist.
+Answer the question in Review to send the decision to the session.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:

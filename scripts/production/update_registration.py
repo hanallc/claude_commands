@@ -311,7 +311,11 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         fields = cast(dict[str, object], entry)
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
-                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal"}, where)
+                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
+                            "permission_refusals"}, where)
+        refusals = fields.get("permission_refusals", [])
+        if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
+            raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -443,6 +447,7 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 
 class OutstandingItem(TypedDict):
+    permission_refusals: NotRequired[list[str]]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
     review_log: NotRequired[str]
@@ -845,6 +850,7 @@ class ScheduledUpdates(NamedTuple):
 
 
 DEFAULT_MINUTES = 15
+STALL_WATCH_INTERVAL_MINUTES = 1
 
 
 class UpdatesOnDemand(NamedTuple):
@@ -931,7 +937,7 @@ def register(production: Production) -> None:
     _ = notifier(["stop", updates])
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"
-        _ = notifier(["new", "stall-watch", "--every", "1", "--run", run])
+        _ = notifier(["new", "stall-watch", "--every", str(STALL_WATCH_INTERVAL_MINUTES), "--run", run])
     report("register", "ok", f"{updates} registered; automatic reports are off")
 
 
@@ -1253,8 +1259,9 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
 
 
 def question_records_for_owner(owner: staff.StaffId, *, statuses: tuple[str, ...] = (),
-                               owner_ids: set[staff.StaffId] | None = None, strict: bool = False) -> list[QuestionRecord]:
-    paths = sorted(_known_question_paths(owner, strict=strict))
+                               owner_ids: set[staff.StaffId] | None = None, strict: bool = False,
+                               document: Path | None = None) -> list[QuestionRecord]:
+    paths = sorted(_known_question_paths(owner, document=document, strict=strict))
     return selected_question_records(paths, statuses, owner_ids, owner=owner, strict=strict)
 
 
@@ -1471,6 +1478,43 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
     if before_write is not None:
         before_write()
     _write_question_text(record, text)
+
+
+def file_refusal_question(owner: staff.StaffId, asker: staff.StaffId, title: str, since: str,
+                          refusals: dict[str, str], known: list[QuestionRecord]) -> QuestionRecord:
+    """Save the refusal IDs with the question that asks the user to decide."""
+    with wrap_question_locks(owner):
+        records = [record for record in known if record.asker == asker and "permission_refusals" in record.item]
+        for record in records:
+            if refusals.keys() <= set(record.item.get("permission_refusals", [])):
+                return record
+        remaining = {key: line for key, line in refusals.items()
+                     if not any(key in record.item.get("permission_refusals", []) for record in records)}
+        if not remaining:
+            return next(record for record in records if refusals.keys() & set(record.item.get("permission_refusals", [])))
+        for record in records:
+            if record.status != "open":
+                continue
+            current = read_question_record(record.path, owner)
+            if current.status == "open":
+                item = current.item.copy()
+                item["permission_refusals"] = list(dict.fromkeys((*item.get("permission_refusals", []), *remaining)))
+                lines = item.get("question", "").splitlines()
+                lines.extend(dict.fromkeys(line for line in remaining.values() if line not in lines))
+                item["question"] = "\n".join(lines)
+                updated = replace(current, item=item)
+                write_question_record(updated)
+                known[known.index(record)] = updated
+                return updated
+        digest = hashlib.sha256(min(remaining).encode()).hexdigest()
+        folder = record_store.default_question_folder(owner)
+        path = folder / f"question-{asker}-refusal-{digest}.md"
+        item = OutstandingItem(since=since, text=title, asked_by=asker, permission_refusals=list(remaining),
+                               question=title + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
+        record = QuestionRecord(path, owner, asker, item, "open")
+        _ = _publish_question(record)
+        known.append(record)
+        return record
 
 
 @contextmanager
@@ -2980,6 +3024,8 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
     """Keep the parts and follow-ups that a showrunner's list does not carry."""
     if "parts" in stored:
         entry["parts"] = stored["parts"]
+    if "permission_refusals" in stored:
+        entry["permission_refusals"] = stored["permission_refusals"]
     if "followup" in stored:
         entry["followup"] = stored["followup"]
     if "followups" in stored:
