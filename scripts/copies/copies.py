@@ -39,7 +39,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, copy_record, file_lock, git_files, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
@@ -1383,6 +1383,147 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
             yield tree
         finally:
             ADMISSION_SOURCE_COPIES.reset(token)
+
+
+@dataclass(frozen=True)
+class CapturedMount:
+    live: Path
+    stored: Path
+
+    def bind(self, root: Path, *, read_only: bool = False) -> list[str]:
+        return ["--ro-bind" if read_only else "--bind", str(root / self.stored), str(self.live)]
+
+
+@dataclass(frozen=True)
+class CapturedGitObjects:
+    live: Path
+    stores: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class CapturedWorktrees:
+    mounts: tuple[CapturedMount, ...]
+    objects: tuple[CapturedGitObjects, ...]
+
+    def bind_objects(self) -> list[str]:
+        return [argument for store in sorted({path for item in self.objects for path in item.stores})
+                for argument in ("--ro-bind", str(store), str(store))]
+
+
+def _capture_checkout_files(checkout: git_files.Checkout, target: Path,
+                            documents: set[Path], excluded_file: Path) -> None:
+    target.mkdir(parents=True)
+    names = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(checkout.toplevel), "ls-files", "-z", "--cached",
+         "--others", "--exclude-standard"], capture_output=True, check=True,
+        timeout=build_folders.repository_git_timeout()).stdout
+    files = {checkout.toplevel / os.fsdecode(name) for name in names.split(b"\0") if name}
+    files.update(path for path in documents if path.is_relative_to(checkout.toplevel))
+    files.update(checkout.toplevel / name for name in (".unit.toml", "rustfmt.toml", ".gitignore", ".git"))
+    for path in sorted(files):
+        # A replaced directory can contain a symlink in a tracked path's parent.
+        if path == excluded_file or path.parent.resolve() != path.parent:
+            continue
+        if path.is_symlink() or path.is_file():
+            destination = target / path.relative_to(checkout.toplevel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(path, destination, follow_symlinks=False)
+
+
+def _capture_git_metadata(source: Path, target: Path, excluded_file: Path) -> None:
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        path = Path(directory)
+        return {name for name in names if name.endswith(".lock") or path / name == excluded_file
+                or (path == source and name == "objects")}
+
+    _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
+
+
+def _capture_git_object(source: str, destination: str) -> str:
+    # Git publishes a pack or loose object by creating a new file.
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EMLINK, errno.EPERM, errno.EOPNOTSUPP):
+            raise
+        return shutil.copy2(source, destination)
+    return destination
+
+
+def _capture_object_store(source: Path, destination: Path) -> None:
+    destination.mkdir(parents=True)
+    for folder in source.iterdir():
+        if folder.name == "pack" or re.fullmatch("[0-9a-f]{2}", folder.name):
+            _ = shutil.copytree(folder, destination / folder.name, copy_function=_capture_git_object,
+                                ignore=shutil.ignore_patterns("*.lock", "tmp_*"))
+
+
+@dataclass(frozen=True)
+class LiveWorktreeCapture:
+    """One leased folder holds the inputs and the writable copies for selection trials."""
+
+    root: Path
+
+    def save_checkouts(self, paths: set[Path], documents: set[Path], excluded_file: Path) -> CapturedWorktrees:
+        mounts: dict[Path, CapturedMount] = {}
+        objects: list[CapturedGitObjects] = []
+        saved_stores: dict[Path, Path] = {}
+        alternates: dict[Path, git_files.AlternateEvidence] = {}
+        missing: set[Path] = set()
+
+        def mount(path: Path) -> Path:
+            entry = CapturedMount(path, Path("mounts") / str(len(mounts)))
+            mounts[path] = entry
+            return self.root / "before" / entry.stored
+
+        with cancellation.deferred_stops():
+            for path in sorted(paths):
+                cancellation.check()
+                checkout = git_files.at(path)
+                if checkout.toplevel in mounts:
+                    continue
+                with _git_source_use(checkout.toplevel):
+                    _capture_checkout_files(checkout, mount(checkout.toplevel), documents, excluded_file)
+                    if checkout.common_dir not in mounts:
+                        _capture_git_metadata(checkout.common_dir, mount(checkout.common_dir), excluded_file)
+                        live = checkout.common_dir / "objects"
+                        stores, _, unreadable = git_files.object_stores(
+                            live, alternates, time.monotonic() + build_folders.repository_git_timeout(),
+                            on_missing_alternate=missing.add)
+                        if unreadable:
+                            raise CopyError(f"{live}: {unreadable}")
+                        directories = sorted({store.resolve() for store in stores - missing})
+                        for directory in directories:
+                            cancellation.check()
+                            if directory not in saved_stores:
+                                saved = self.root / "objects" / str(len(saved_stores))
+                                _capture_object_store(directory, saved)
+                                saved_stores[directory] = saved
+                        objects.append(CapturedGitObjects(live, tuple(saved_stores[store] for store in directories)))
+                    if checkout.git_dir not in mounts and not checkout.git_dir.is_relative_to(checkout.common_dir):
+                        _capture_git_metadata(checkout.git_dir, mount(checkout.git_dir), excluded_file)
+        return CapturedWorktrees(tuple(mounts.values()), tuple(objects))
+
+    def copy_trial_mounts(self, target: Path, checkouts: CapturedWorktrees) -> None:
+        _ = shutil.copytree(self.root / "before" / "mounts", target / "mounts", symlinks=True)
+        metadata = {mount.live: target / mount.stored for mount in checkouts.mounts}
+        for objects in checkouts.objects:
+            info = metadata[objects.live.parent] / "objects" / "info"
+            info.mkdir(parents=True)
+            _ = (info / "alternates").write_bytes(b"".join(os.fsencode(path) + b"\n" for path in objects.stores))
+
+
+@contextmanager
+def live_worktree_capture() -> Generator[LiveWorktreeCapture]:
+    """Lease one numbered capture until selection finishes."""
+    with ExitStack() as cleanup:
+        with conf_reads.without_recording():
+            folder = cleanup.enter_context(build_folders.tool_folder("selection-capture"))
+        try:
+            yield LiveWorktreeCapture(folder)
+        finally:
+            with conf_reads.without_recording():
+                cleanup.close()
 
 
 @dataclass(frozen=True)

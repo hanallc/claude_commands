@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast, override
@@ -22,6 +22,8 @@ from unittest import mock
 
 from scripts.lib import conf_reads
 from scripts.lib.git_blob import git_blob_id
+from scripts.production import staff
+from scripts.production.staff_test_support import isolated_staff_file
 from scripts.style import selection_compare, style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id
 from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
@@ -57,6 +59,36 @@ class SelectionProcessTests(unittest.TestCase):
                                                     dict(os.environ))
         self.assertEqual(stopped.exception.signum, signal.SIGTERM)
         self.assertEqual([child.returncode for child in children], [-signal.SIGKILL])
+
+
+class LiveStaffRecordTests(unittest.TestCase):
+    def test_a_replaced_record_with_the_original_bytes_counts_as_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / "staff.json"
+            with isolated_staff_file(record, {}):
+                original = b'{"schema": 2, "rows": []}\n'
+                _ = record.write_bytes(original)
+                with selection_compare.live_staff_record() as live:
+                    self.assertFalse(live.changed())
+                    for contents in (b"{}", original):
+                        replacement = record.with_suffix(".new")
+                        _ = replacement.write_bytes(contents)
+                        _ = replacement.replace(record)
+                    self.assertEqual(record.read_bytes(), original)
+                    self.assertTrue(live.changed())
+                    record.unlink()
+                    with self.assertRaisesRegex(ValueError, "inconclusive: cannot read the live staff record"):
+                        _ = live.changed()
+
+    def test_compare_refuses_remote_staff_before_reading_a_record(self) -> None:
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "record_path") as record_path,
+              mock.patch.object(selection_compare, "_bubblewrap", return_value="fixture-bwrap"),
+              redirect_stderr(io.StringIO()) as errors):
+            code = selection_compare.main(["run", "--repo", ".", "--unit", "names"])
+        self.assertEqual(code, 2)
+        self.assertIn("selection requires a local staff authority", errors.getvalue())
+        record_path.assert_not_called()
 
 
 class SelectionCompareFixture(StylePlanFixture):
@@ -243,6 +275,71 @@ class SelectionCompareTests(SelectionCompareFixture):
         self.assertIn(f"{self.tip!r}, {self.tip!r}", held_changes[1])
         self.assertIn("table rust_only\n  python: None\n", changes)
         self.assertIn(f"file {archive}\n  python: b'# Closed\\n'\n  rust: None\n", changes)
+
+    def test_both_trials_see_the_live_staff_file_under_tmp_read_only(self) -> None:
+        run_selection = selection_compare.run_selection
+        selection_process = selection_compare.selection_process
+        with tempfile.TemporaryDirectory(prefix="selection-staff-", dir="/tmp") as temporary:
+            record = Path(temporary) / "staff.json"
+            contents = (self.root / "staff.json").read_bytes()
+            _ = record.write_bytes(contents)
+            seen: list[style_config.ReaderSource] = []
+
+            def observe(saved: selection_compare.SelectionSnapshot, folder: Path,
+                        source: style_config.ReaderSource, bwrap: str) -> selection_compare.SelectionRun:
+                if source is style_config.ReaderSource.RUST:
+                    replacement = record.with_suffix(".new")
+                    _ = replacement.write_bytes(contents + b"\n")
+                    _ = replacement.replace(record)
+                expected = record.read_bytes()
+                private = folder / source.value
+
+                def probe(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(environment["STAFF_FILE"], str(record))
+                    view = selection_compare.selection_view(saved, folder, private, source, bwrap)
+                    program = (
+                        "import errno, os, sys\n"
+                        + "from pathlib import Path\n"
+                        + "path = Path(os.environ['STAFF_FILE'])\n"
+                        + "assert path.read_bytes() == bytes.fromhex(sys.argv[1])\n"
+                        + "try:\n    os.close(os.open(path, os.O_WRONLY))\n"
+                        + "except OSError as error:\n    assert error.errno == errno.EROFS, error\n"
+                        + "else:\n    raise AssertionError('STAFF_FILE is writable')\n"
+                    )
+                    result = selection_process([*view.mounts, sys.executable, "-c", program, expected.hex()],
+                                               environment)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    seen.append(source)
+                    return selection_process(command, environment)
+
+                with mock.patch.object(selection_compare, "selection_process", new=probe):
+                    return run_selection(saved, folder, source, bwrap)
+
+            with (mock.patch.dict(os.environ, {"STAFF_FILE": str(record)}),
+                  mock.patch.object(selection_compare, "run_selection", new=observe)):
+                self.assertTrue(self.command().endswith(" same\n"))
+            self.assertEqual(seen, [style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST])
+
+    def test_a_difference_after_staff_replacement_keeps_its_evidence(self) -> None:
+        run_selection = selection_compare.run_selection
+        record = self.root / "staff.json"
+
+        def changed_reply(saved: selection_compare.SelectionSnapshot, folder: Path,
+                          source: style_config.ReaderSource, bwrap: str) -> selection_compare.SelectionRun:
+            result = run_selection(saved, folder, source, bwrap)
+            if source is style_config.ReaderSource.RUST:
+                replacement = record.with_suffix(".new")
+                _ = replacement.write_bytes(record.read_bytes())
+                _ = replacement.replace(record)
+                result = replace(result, effects=replace(result.effects, output="different Rust reply\n"))
+            return result
+
+        with mock.patch.object(selection_compare, "run_selection", new=changed_reply):
+            output = self.command()
+        live = style_ledger.ledger_location(self.repo).database.parent
+        self.assertTrue(output.endswith(" staff changed\n"), output)
+        self.assertEqual((live / selection_compare.COMPARE_LOG).read_text(), output)
+        self.assertIn("different Rust reply", (live / selection_compare.DIFFERENCES_LOG).read_text())
 
 
 
@@ -475,9 +572,8 @@ class SelectionMeasureTests(SelectionCompareFixture):
             ("board unavailable: fixture\n", 4, "blocked", {"unavailable": 1}),
             ("resume 1\n", 0, "store unusable", {}),
         ):
-            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temporary:
-                folder = Path(temporary).resolve()
-                _, saved = selection_compare.private_snapshot(folder, self.repo, "names")
+            with self.subTest(reply=reply), selection_compare.private_snapshot(self.repo, "names") as (_, saved, _record):
+                folder = saved.capture.root
                 calls = 0
 
                 def fixture_scope(command: list[str], _environment: dict[str, str],

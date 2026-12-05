@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -15,17 +16,19 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from io import BufferedReader
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import build_folders, conf, conf_reads, git_files
+from scripts.copies import copies
+from scripts.copies.copies import CapturedMount
+from scripts.lib import build_folders, cancellation, conf, conf_reads, git_files
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
@@ -57,21 +60,6 @@ class CaptureStart(Enum):
 
 
 @dataclass(frozen=True)
-class MountedCopy:
-    live: Path
-    stored: Path
-
-    def bind(self, root: Path, *, read_only: bool = False) -> list[str]:
-        return ["--ro-bind" if read_only else "--bind", str(root / self.stored), str(self.live)]
-
-
-@dataclass(frozen=True)
-class SharedObjects:
-    live: Path
-    private_name: Path
-
-
-@dataclass(frozen=True)
 class SelectionSnapshot:
     """One starting state for both selection runs."""
 
@@ -84,12 +72,13 @@ class SelectionSnapshot:
     ledger_relative: Path
     staff_file: Path
     binary: Path
-    mounts: tuple[MountedCopy, ...]
-    configuration: tuple[MountedCopy, ...]
+    capture: copies.LiveWorktreeCapture
+    checkouts: copies.CapturedWorktrees
+    mounts: tuple[CapturedMount, ...]
+    configuration: tuple[CapturedMount, ...]
     configuration_directory: Path
     configuration_uses_default: bool
     configuration_commits: dict[str, str]
-    objects: tuple[SharedObjects, ...]
     effect_paths: tuple[Path, ...]
 
     def private_path(self, root: Path, path: Path) -> Path:
@@ -109,68 +98,6 @@ def copy_entry(source: Path, target: Path) -> None:
         _ = shutil.copy2(source, target, follow_symlinks=False)
 
 
-def copy_worktree(checkout: git_files.Checkout, target: Path, documents: set[Path]) -> None:
-    target.mkdir(parents=True)
-    names = git(checkout.toplevel, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    files = {checkout.toplevel / os.fsdecode(name) for name in names.split(b"\0") if name}
-    files.update(path for path in documents if path.is_relative_to(checkout.toplevel))
-    files.update((checkout.toplevel / ".unit.toml", checkout.toplevel / "rustfmt.toml",
-                  checkout.toplevel / ".gitignore"))
-    dot_git = checkout.toplevel / ".git"
-    if dot_git.is_dir():
-        (target / ".git").mkdir()
-    else:
-        files.add(dot_git)
-    for path in sorted(files):
-        # A replaced directory can contain a symlink in a tracked path's parent.
-        if path.parent.resolve() == path.parent:
-            copy_entry(path, target / path.relative_to(checkout.toplevel))
-
-
-def copy_git_directory(source: Path, target: Path, root: Path) -> SharedObjects:
-    """Keep the original refs, worktree indexes and private state beside shared objects."""
-    _ = git(source.parent, "clone", "--quiet", "--shared", "--mirror", "--", str(source), str(target))
-    for entry in target.iterdir():
-        if entry.name != "objects":
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
-    for entry in source.iterdir():
-        if entry.name == "objects" or entry.name.endswith(".lock"):
-            continue
-        destination = target / entry.name
-        if entry.is_dir() and not entry.is_symlink():
-            _ = shutil.copytree(entry, destination, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
-        else:
-            copy_entry(entry, destination)
-    alias = root / "shared-objects" / target.name
-    alias.mkdir(parents=True)
-    return SharedObjects(source / "objects", alias)
-
-
-def copy_checkouts(root: Path, paths: set[Path], documents: set[Path]) -> tuple[tuple[MountedCopy, ...], tuple[SharedObjects, ...]]:
-    mounts: dict[Path, MountedCopy] = {}
-    objects: list[SharedObjects] = []
-
-    def mount(path: Path) -> Path:
-        entry = MountedCopy(path, Path("mounts") / str(len(mounts)))
-        mounts[path] = entry
-        return root / "before" / entry.stored
-
-    (root / "before" / "mounts").mkdir(parents=True)
-    for path in sorted(paths):
-        checkout = git_files.at(path)
-        if checkout.toplevel in mounts:
-            continue
-        copy_worktree(checkout, mount(checkout.toplevel), documents)
-        if checkout.common_dir not in mounts:
-            objects.append(copy_git_directory(checkout.common_dir, mount(checkout.common_dir), root))
-        if checkout.git_dir != checkout.common_dir and not checkout.git_dir.is_relative_to(checkout.common_dir):
-            _ = shutil.copytree(checkout.git_dir, mount(checkout.git_dir), symlinks=True)
-    return tuple(sorted(mounts.values(), key=lambda entry: entry.live.parts)), tuple(objects)
-
-
 def proposal_folders(record: staff.StaffSnapshot, database: Path, configured: Path) -> tuple[Path, ...]:
     """Give proposal writers private folders at their recorded paths."""
     kind = record_store.RecordKind.PROPOSAL
@@ -187,8 +114,8 @@ def proposal_folders(record: staff.StaffSnapshot, database: Path, configured: Pa
     return tuple(sorted({path.resolve() for path in folders}))
 
 
-def freeze_folders(root: Path, mounts: tuple[MountedCopy, ...], proposals: tuple[Path, ...],
-                   catalog: Path, vault: Path, state: Path) -> tuple[MountedCopy, ...]:
+def freeze_folders(root: Path, mounts: tuple[CapturedMount, ...], proposals: tuple[Path, ...],
+                   catalog: Path, vault: Path, state: Path, excluded_file: Path) -> tuple[CapturedMount, ...]:
     """Save the rules and records once, also when Git ignores a proposal folder."""
     captured = {mount.live: mount for mount in mounts}
     folders: dict[Path, frozenset[str]] = {
@@ -200,14 +127,15 @@ def freeze_folders(root: Path, mounts: tuple[MountedCopy, ...], proposals: tuple
         path = Path(directory)
         selected = folders.get(path, frozenset())
         excluded = {".git", "target"} if path == catalog else {".git"}
-        return {name for name in names if name in excluded or (selected and name not in selected)}
+        return {name for name in names if name in excluded or (selected and name not in selected)
+                or path / name == excluded_file}
 
     for path in sorted(folders):
         if not path.is_dir():
             continue
         mount = captured.get(path)
         if mount is None:
-            mount = MountedCopy(path, Path("mounts") / str(len(captured)))
+            mount = CapturedMount(path, Path("mounts") / str(len(captured)))
             captured[path] = mount
         target = root / "before" / mount.stored
         _ = shutil.copytree(path, target, symlinks=True, dirs_exist_ok=True, ignore=remove_unrelated_entries)
@@ -221,6 +149,8 @@ def freeze_folders(root: Path, mounts: tuple[MountedCopy, ...], proposals: tuple
             if not entry.is_symlink():
                 continue
             resolved = (path / entry.relative_to(directory)).resolve()
+            if resolved == excluded_file:
+                continue
             parent = max((mount for mount in captured.values() if resolved.is_relative_to(mount.live)),
                          key=lambda mount: len(mount.live.parts), default=None)
             if parent is not None:
@@ -228,13 +158,15 @@ def freeze_folders(root: Path, mounts: tuple[MountedCopy, ...], proposals: tuple
                 if not target.exists():
                     copy_entry(resolved, target)
             elif resolved.is_file():
-                mount = MountedCopy(resolved, Path("mounts") / str(len(captured)))
+                mount = CapturedMount(resolved, Path("mounts") / str(len(captured)))
                 captured[resolved] = mount
                 copy_entry(resolved, root / "before" / mount.stored)
     return tuple(sorted(captured.values(), key=lambda mount: mount.live.parts))
 
 
-def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocation) -> SelectionSnapshot:
+def snapshot(capture: copies.LiveWorktreeCapture, repo: Path, unit: str,
+             live: style_ledger.LedgerLocation, staff_file: Path) -> SelectionSnapshot:
+    root = capture.root
     tip = git(repo, "rev-parse", "HEAD").decode().strip()
     record = staff.snapshot()
     config = style_config.config_for_unit(unit, record)
@@ -266,22 +198,24 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
     catalog = style_rules.NATE_STYLE_DIR.resolve()
     if (catalog / ".git").exists():
         paths.add(catalog)
-    mounts, objects = copy_checkouts(root, paths, documents)
-    staff_file = root / "staff.json"
-    _ = staff_file.write_text(record.encode(), encoding="utf-8")
+    excluded_file = staff_file.resolve()
+    checkouts = capture.save_checkouts(paths, documents, excluded_file)
     proposals = proposal_folders(record, database, style_config.proposals_folder(config.route.doc))
     vault = (Path.home() / "rust/hanadocs").resolve()
     state = record_store.state_root().resolve()
-    mounts = freeze_folders(root, mounts, proposals, catalog, vault, state)
-    configuration: list[MountedCopy] = []
+    mounts = freeze_folders(root, checkouts.mounts, proposals, catalog, vault, state, excluded_file)
+    configuration: list[CapturedMount] = []
     # Git recovery uses the original checkout of the resolved directory.
     configuration_directory = conf.directory().resolve()
     config_paths = tuple(sorted({configuration_directory, (conf.repository_root() / "config").resolve()}))
     configuration_commits = conf.capture_recovery_commits(config_paths)
+    def exclude_staff(directory: str, names: list[str]) -> set[str]:
+        return {name for name in names if (Path(directory) / name).resolve() == excluded_file}
+
     for path in config_paths:
         if path.is_dir():
-            mount = MountedCopy(path, Path("configuration") / str(len(configuration)))
-            _ = shutil.copytree(path, root / mount.stored, ignore_dangling_symlinks=True)
+            mount = CapturedMount(path, Path("configuration") / str(len(configuration)))
+            _ = shutil.copytree(path, root / mount.stored, ignore_dangling_symlinks=True, ignore=exclude_staff)
             configuration.append(mount)
     pending = style_ledger.publication_path(row.worktree, "pending-sync")
     effects = (*proposals, pending, plan.parent.parent / "rules",
@@ -289,19 +223,66 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
     if git(repo, "rev-parse", "HEAD").decode().strip() != tip:
         raise style_ledger.LedgerError(f"{repo}: HEAD changed while copying the selection inputs")
     return SelectionSnapshot(repo, plan, row.unit, row.staff_id, row.worktree.resolve(), tip, location,
-                             staff_file, style_reader.reader_binary().resolve(), mounts, tuple(configuration),
-                             configuration_directory, "CONF_DIR" not in os.environ, configuration_commits, objects, effects)
+                             staff_file, style_reader.reader_binary().resolve(), capture, checkouts, mounts,
+                             tuple(configuration), configuration_directory, "CONF_DIR" not in os.environ,
+                             configuration_commits, effects)
 
 
-def private_snapshot(folder: Path, repo: Path, unit: str) -> tuple[style_ledger.LedgerLocation, SelectionSnapshot]:
-    with conf_reads.record_reads(folder / "snapshot-config-reads"):
-        shift_log = str(folder / "snapshot-config-shifts") if conf_reads.shift_reads_enabled() else ""
-        previous = conf_reads.set_shift_read_log(shift_log)
+@dataclass(frozen=True)
+class StaffRecordIdentity:
+    device: int
+    inode: int
+    digest: bytes
+
+    @classmethod
+    def read(cls, record: BufferedReader) -> StaffRecordIdentity:
+        status = os.fstat(record.fileno())
+        return cls(status.st_dev, status.st_ino, hashlib.file_digest(record, "sha256").digest())
+
+
+@dataclass(frozen=True)
+class LiveStaffRecord:
+    path: Path
+    initial: StaffRecordIdentity
+
+    def changed(self) -> bool:
         try:
-            live = style_ledger.ledger_location(repo)
-            return live, snapshot(folder, live.repo, unit, live)
-        finally:
-            _ = conf_reads.set_shift_read_log(previous)
+            with self.path.open("rb") as record:
+                return StaffRecordIdentity.read(record) != self.initial
+        except OSError as error:
+            raise style_ledger.LedgerError(f"inconclusive: cannot read the live staff record {self.path}: {error}") from error
+
+
+@contextmanager
+def live_staff_record() -> Generator[LiveStaffRecord]:
+    if not staff.is_owner():
+        raise style_ledger.LedgerError("selection requires a local staff authority. Run on the staff owner host.")
+    path = staff.record_path().absolute()
+    try:
+        record = path.open("rb")
+    except OSError as error:
+        raise style_ledger.LedgerError(f"inconclusive: cannot open the live staff record {path}: {error}") from error
+    with record:
+        try:
+            identity = StaffRecordIdentity.read(record)
+        except OSError as error:
+            raise style_ledger.LedgerError(f"inconclusive: cannot read the live staff record {path}: {error}") from error
+        yield LiveStaffRecord(path, identity)
+
+
+@contextmanager
+def private_snapshot(repo: Path, unit: str) -> Generator[
+        tuple[style_ledger.LedgerLocation, SelectionSnapshot, LiveStaffRecord]]:
+    with live_staff_record() as record, copies.live_worktree_capture() as capture:
+        with conf_reads.record_reads(capture.root / "snapshot-config-reads"):
+            shift_log = str(capture.root / "snapshot-config-shifts") if conf_reads.shift_reads_enabled() else ""
+            previous = conf_reads.set_shift_read_log(shift_log)
+            try:
+                live = style_ledger.ledger_location(repo)
+                saved = snapshot(capture, live.repo, unit, live, record.path)
+            finally:
+                _ = conf_reads.set_shift_read_log(previous)
+        yield live, saved, record
 
 
 class SelectionInterrupted(BaseException):
@@ -316,7 +297,7 @@ def stop_on_signal() -> Generator[None]:
         del frame
         for item in STOP_SIGNALS:
             _ = signal.signal(item, signal.SIG_IGN)
-        raise SelectionInterrupted(signum)
+        cancellation.stop(SelectionInterrupted(signum))
 
     previous = {item: signal.signal(item, stop) for item in STOP_SIGNALS}
     try:
@@ -364,16 +345,13 @@ def read_effect_files(report: Path) -> dict[Path, bytes | str]:
     return {Path(path): bytes.fromhex(data) if kind == "bytes" else data for path, kind, data in rows}
 
 
-def prepare_worktree_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
-    _ = shutil.copytree(folder / "before" / "mounts", private / "mounts", symlinks=True)
+def prepare_worktree_copy(saved: SelectionSnapshot, private: Path) -> None:
+    saved.capture.copy_trial_mounts(private, saved.checkouts)
     (private / "tmp").mkdir()
-    for objects in saved.objects:
-        alternates = saved.private_path(private, objects.live) / "info" / "alternates"
-        _ = alternates.write_bytes(os.fsencode(objects.private_name) + b"\n")
 
 
 def prepare_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
-    prepare_worktree_copy(saved, folder, private)
+    prepare_worktree_copy(saved, private)
     _ = shutil.copytree(folder / "before" / "ledger", private / "ledger")
 
 
@@ -401,18 +379,18 @@ def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
         # Bubblewrap needs a writable parent to create the missing mount point.
         arguments.extend(("--overlay-src", str(parent), "--tmp-overlay", str(parent)))
     arguments.extend(("--bind", str(private), str(private)))
-    for objects in saved.objects:
-        arguments.extend(("--ro-bind", str(objects.live), str(objects.private_name)))
+    arguments.extend(saved.checkouts.bind_objects())
     for mount in saved.mounts:
         arguments.extend(mount.bind(private))
     for mount in saved.configuration:
         arguments.extend(mount.bind(folder, read_only=True))
     arguments.extend(("--tmpfs", str(locks)))
+    arguments.extend(("--ro-bind", str(saved.staff_file.resolve(strict=True)), str(saved.staff_file)))
     # Redirect config traces inside the namespace, where the trial can write them.
     for name in (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG):
         if os.environ.get(name):
             arguments.extend(("--setenv", name, str(private / "tmp" / name)))
-    environment = {**os.environ, "STAFF_FILE": str(saved.staff_file), "STYLE_READER_BINARY": str(saved.binary),
+    environment = {**os.environ, "STYLE_READER_BINARY": str(saved.binary),
                    "STYLE_TEST_SELECTION_SOURCE": source.value, "STYLE_LEDGER_STATE_DIR": str(private / "ledger"),
                    "XDG_CACHE_HOME": str(private / "cache"), "GIT_OPTIONAL_LOCKS": "0",
                    "TMPDIR": str(private / "tmp"),
@@ -439,7 +417,7 @@ def drop_open_tickets(repo: Path, unit: staff.StaffId) -> None:
 def prepare_new_work(saved: SelectionSnapshot, folder: Path) -> None:
     """Drop open tickets and clear the pending sync in the private capture."""
     private = folder / "new-work"
-    prepare_worktree_copy(saved, folder, private)
+    prepare_worktree_copy(saved, private)
     ledger = private / "ledger"
     ledger.mkdir()
     view = selection_view(saved, folder, private, style_config.ReaderSource.PYTHON, _bubblewrap())
@@ -493,9 +471,8 @@ def _bubblewrap() -> str:
 
 def compare(repo: Path, unit: str, start: CaptureStart = CaptureStart.CURRENT) -> str:
     bwrap = _bubblewrap()
-    with tempfile.TemporaryDirectory(prefix="selection-compare-") as temporary:
-        folder = Path(temporary).resolve()
-        live, saved = private_snapshot(folder, repo, unit)
+    with private_snapshot(repo, unit) as (live, saved, record):
+        folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
         python = run_selection(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
@@ -504,7 +481,8 @@ def compare(repo: Path, unit: str, start: CaptureStart = CaptureStart.CURRENT) -
                 run.effects.output.rstrip().endswith("queued main sync") for run in (python, rust)):
             raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
         changes = tuple(differences(python.effects, rust.effects))
-    status = "differ" if changes else "same"
+        staff_changed = record.changed()
+    status = ("staff changed" if staff_changed else "differ") if changes else "same"
     stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
     label = f"{stamp} tip {saved.tip}"
     if changes:
@@ -659,9 +637,8 @@ def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope:
         raise FileExistsError(f"measurement report already exists: {report}")
     lines: list[str] = []
     failed = False
-    with tempfile.TemporaryDirectory(prefix="selection-measure-") as temporary:
-        folder = Path(temporary).resolve()
-        _, saved = private_snapshot(folder, repo, unit)
+    with private_snapshot(repo, unit) as (_, saved, _record):
+        folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
         measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "scenarios": {}}
@@ -730,7 +707,7 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
             print(compare(args.repo, args.unit, args.start))
     except SelectionInterrupted as stop:
         return 128 + stop.signum
-    except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError,
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, copies.CopyError,
             production_doc.Refusal, style_reader.ReaderError) as error:
         print(f"selection_compare: {error}", file=sys.stderr)
         return 2

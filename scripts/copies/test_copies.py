@@ -11,6 +11,7 @@ from pathlib import Path
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
+from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -1530,6 +1531,62 @@ source_check_seconds=1
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(path), *arguments], capture_output=True,
                               text=True, check=True, timeout=10).stdout.strip()
+
+    def test_live_capture_keeps_shared_git_state_for_independent_trials(self) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-qb", "linked", str(linked))
+        checkout = git_files.at(linked)
+        tracked = linked / "tracked.txt"
+        _ = tracked.write_text("staged change\n")
+        _ = self.git(linked, "add", "tracked.txt")
+        staged_blob = self.git(linked, "rev-parse", ":tracked.txt")
+        _ = tracked.write_text("unstaged change\n")
+        _ = (linked / "new.txt").write_text("untracked file\n")
+        _ = (linked / "ignored.txt").write_text("ignored file\n")
+        _ = (linked / "plan.md").write_text("plan file\n")
+        record = linked / "staff.json"
+        _ = record.write_text("live staff record\n")
+        with copies.live_worktree_capture() as capture:
+            checkouts = capture.save_checkouts({self.source, linked}, {linked / "plan.md"}, record)
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            self.assertEqual(set(mounts), {self.source, linked, checkout.common_dir})
+            self.assertEqual(len(checkouts.objects), 1)
+            with copies.live_worktree_capture() as other:
+                self.assertNotEqual(capture.root, other.root)
+                self.assertGreaterEqual(build_folders.build_folder_lock_fd(capture.root), 0)
+            original = tracked.read_bytes()
+            _ = tracked.write_text("new live change\n")
+            blob = checkout.common_dir / "objects" / staged_blob[:2] / staged_blob[2:]
+            blob.unlink()
+            _ = self.git(self.source, "branch", "added-after-capture")
+            for name in ("python", "rust"):
+                with self.subTest(trial=name):
+                    trial = capture.root / name
+                    capture.copy_trial_mounts(trial, checkouts)
+                    tree = trial / mounts[linked]
+                    common = trial / mounts[checkout.common_dir]
+                    registration = common / checkout.git_dir.relative_to(checkout.common_dir)
+                    self.assertEqual((tree / ".git").read_bytes(), (linked / ".git").read_bytes())
+                    self.assertEqual((tree / "tracked.txt").read_bytes(), original)
+                    self.assertEqual((tree / "new.txt").read_text(), "untracked file\n")
+                    self.assertEqual((tree / "plan.md").read_text(), "plan file\n")
+                    self.assertFalse((tree / "ignored.txt").exists())
+                    self.assertFalse((tree / record.name).exists())
+                    self.assertEqual(self.git(tree, "--git-dir", str(registration), "--work-tree", str(tree),
+                                              "show", ":tracked.txt"), "staged change")
+                    self.assertEqual(self.git(tree, "--git-dir", str(registration), "branch", "--list",
+                                              "added-after-capture"), "")
+                    _ = (tree / "tracked.txt").write_text(f"{name} result\n")
+        self.assertFalse(capture.root.exists())
+        self.assertEqual(tracked.read_text(), "new live change\n")
+
+    def test_live_capture_releases_its_lease_on_term(self) -> None:
+        with self.assertRaises(copies.RunTerminated), copies.term_ends_run(), copies.live_worktree_capture() as capture:
+            self.assertTrue(capture.root.is_dir())
+            signal.raise_signal(signal.SIGTERM)
+        self.assertFalse(capture.root.exists())
+        with copies.live_worktree_capture() as next_capture:
+            self.assertEqual(next_capture.root, capture.root)
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return invoke_cli(copies, lambda: copies.main(list(arguments)), list(arguments),
