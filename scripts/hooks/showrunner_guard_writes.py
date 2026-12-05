@@ -16,10 +16,13 @@ from pathlib import Path
 from typing import TypedDict, cast
 from uuid import uuid4
 
+from scripts.hooks.showrunner_guard_deadline import (
+    GUARD_REPORT_PREFIX as GUARD_REPORT_PREFIX,
+    SESSION_ID as SESSION_ID,
+)
 from scripts.lib import git_files
 from scripts.lib.showrunner_state import state_root
 
-GUARD_REPORT_PREFIX = "showrunner guard report: "
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _RUNTIME_FOLDERS = frozenset(("debug", "telemetry", "cache", "backups", "jobs"))
 _RUNTIME_FILES = frozenset(("stats-cache.json", "daemon.log"))
@@ -53,7 +56,7 @@ def matched_tools(matcher: str, tools: frozenset[str]) -> set[str]:
         return set()
 
 
-def report_fault(error: Exception) -> None:
+def report_fault(error: BaseException) -> None:
     print(GUARD_REPORT_PREFIX + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
@@ -100,15 +103,22 @@ def _entries(output: bytes) -> Generator[str]:
     return (os.fsdecode(entry) for entry in output.split(b"\0") if entry)
 
 
-def _status(root: Path, env: dict[str, str], deadline: float) -> bytes:
+def git_without_filters(root: Path, env: dict[str, str], deadline: float) -> dict[str, str]:
+    """Set command-scope configuration that disables external filters."""
     # The settings clean filter writes a local file. Keep all external filters off.
-    keys = _git(root, env, deadline, "config", "--null", "--name-only", "--get-regexp",
-                r"^filter\..*\.(clean|process|required)$", no_config_match=True)
-    overrides: list[str] = []
-    for key in _entries(keys):
-        value = "false" if key.endswith(".required") else ""
-        overrides.extend(("-c", f"{key}={value}"))
-    return _git(root, env, deadline, *overrides, "status", "--porcelain=v1", "-z", "--no-renames",
+    output = _git(root, env, deadline, "config", "--null", "--name-only", "--get-regexp",
+                  r"^filter\..*\.(clean|smudge|process|required)$", no_config_match=True)
+    keys = list(_entries(output))
+    overrides = {**env, "GIT_CONFIG_COUNT": str(len(keys))}
+    for index, key in enumerate(keys):
+        overrides[f"GIT_CONFIG_KEY_{index}"] = key
+        overrides[f"GIT_CONFIG_VALUE_{index}"] = "false" if key.endswith(".required") else ""
+    return overrides
+
+
+def _status(root: Path, env: dict[str, str], deadline: float) -> bytes:
+    env = git_without_filters(root, env, deadline)
+    return _git(root, env, deadline, "status", "--porcelain=v1", "-z", "--no-renames",
                 "--untracked-files=all", "--ignore-submodules=dirty")
 
 
