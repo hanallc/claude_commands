@@ -266,7 +266,7 @@ A stage must prove its source and operation. A generic short name grants no auth
 Keep existing reports and removal guards. Matching a form permits allocation after the caller checks its own authority.
 
 Set the repo authority before enforcing the matcher in makers.
-Keep the current staff-derived names as the default. If approved, use verified configured main checkouts in both checks.
+Use verified configured main checkouts in both checks (nate, Dec 5 00:58 EST). Staff checkouts give no names.
 Verify each configured checkout against Git registration and its origin word. A configuration key alone gives no authority.
 
 `admit_unit` calls `ensure_worktree` before publishing the first staff row (`scripts/production/add_unit.py:1234–1252`).
@@ -379,6 +379,8 @@ Start with the matcher in `removal_guard.py` and its tests. Cover named outputs,
 Integrate with `build_folders.py`, `worktrees.py`, `cargo_folder.py`, `copies.py`, and `add_unit.py`.
 Start the service form inventory in parallel. Enable each additional maker after its form and name authority are approved.
 
+P5 part 2 (nate, Dec 5 00:58 EST): the maker and the removal check read repo names only from the configured main checkouts. Verify each checkout against Git registration and its origin word. Remove the staff checkout source of names.
+
 1. In `test_removal_guard.py`, test `test_make_and_removal_agree_on_repo_unit_and_form`. Check the three refusal messages.
 2. In `test_make_worktree.py`, test the selected List 182 disposition against a private root.
 3. In `test_add_unit.py`, test `test_first_unit_creates_output_under_checked_name_reservation`.
@@ -402,7 +404,7 @@ Check mixed-version refusal before enabling any changed receiver.
 ## 6. Decisions for the showrunner
 
 Answered by bob through builds, 2026-12-04 12:41 EST:
-1. Repo authority: staff-derived names stay the default. A verified main checkout needs nate's word (bob adhoc point 490). The P5 matcher takes repo authority as one input, so that answer changes the input, not the structure.
+1. Repo authority: nate decided "yes" (bob tab, Dec 5 00:58 EST) to one list in the config for both tools. The build folder maker and the removal check both read the repo names from the configured main checkouts. Each checkout passes the Git registration and origin checks. No names come from staff checkouts. P5 part 2 does this work.
 2. Service and stage forms: send the list to builds for bob after the P5 inventory. A form that needs a config key change goes to nate.
 3. P4 drain window: a hold needs nate's explicit request. When P3 is at its tip, send the window length and the work that stops on each host.
 4. OS boundary for direct admin moves: not in this item. The line stays in section 7.
