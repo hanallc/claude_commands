@@ -5,6 +5,7 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,31 +27,114 @@ from scripts.lib import models_registry, nix_env, relaunch, session_folder
 from scripts.production import staff, worker_admission
 
 
+_CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
+                        + r"|\b(?:model_reasoning_effort|service_tier|projects|CODEX_HOME)="
+                        + r"|\b(?:agents_codex_args|codex_model_arguments)\b")
+_CODEX_NAME = re.compile(r"(?:^|[/_'\"\s])codex(?:['\"\s)]|$)")
+_CODEX_OPTION = re.compile(r"(?:^|['\"\s])(?:--model|-m|resume|fork|exec)(?:['\"\s=]|$)")
+_SHELL_CODEX_COMMAND = re.compile(r"(?:^|[/\s'\"])codex['\"]?\s+(?:--model|-m|resume|fork|exec)\b")
+
+# Keep exceptions on the exact lines that inspect arguments or supply other commands.
+_NON_LAUNCH_FLAGS = {
+    "accounts/accounts.py": {
+        """command = 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" update >&2 && "$HOME/.local/bin/codex" --version'""",
+        'return f"CODEX_HOME={shlex.quote(str(selected.home))}"',
+        'login = (f"run CODEX_HOME={shlex.quote(str(status.home))} codex login" if isinstance(status, CodexStatus)',
+        'return f"env CODEX_HOME={shlex.quote(str(home))} codex login"',
+        'step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()',
+    },
+    "accounts/new_account.py": {
+        'return ["env", f"CODEX_HOME={directory}", "codex", "login"]',
+        """return f'env CODEX_HOME="$HOME/.{self.account.label}" codex login'""",
+        'return f"env CODEX_HOME={self.account.folder} codex logout"',
+    },
+    "agents/codex_trust.py": {'return "projects={" + projects + "}"'},
+    # This compatibility function prints fragments for the model registry tests.
+    "agents/models_config.sh": {
+        'agents_codex_args() {',
+        r'''printf ' %s %s' '-c' "model_reasoning_effort=\"$AGENT_EFFORT\""''',
+        r'''printf ' %s %s' '-c' "service_tier=\"$AGENT_SERVICE_TIER\""''',
+    },
+    "herdr/herdr.py": {
+        '"-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",',
+        'elif option in {"--no-daemon", "--no-alt-screen", "--full-auto", "--search", "--oss",',
+        'if "--no-daemon" not in arguments:',
+    },
+    "herdr/pane_launch.py": {
+        'if option in {"--sandbox", "--ask-for-approval", "-c"}:',
+        'if option != "-c" or not value.startswith("projects="):',
+    },
+    "herdr/worker_panes.py": {
+        'service_tier=recorded["service_tier"])',
+        'if _argument_values(arguments, frozenset({"--sandbox", "-s"})) != [READ_ONLY_SANDBOX]:',
+        'if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:',
+        'required = ("--model", "--sandbox", "--ask-for-approval") if policy.settings.kind == "codex" else ("--model", "--permission-mode")',
+        'same_permissions = (["--sandbox", policy.sandbox] in pairs and ["--ask-for-approval", "never"] in pairs',
+        'sandbox, permission = pairs.get("--sandbox", ""), pairs.get("--permission-mode", "")',
+        '(not sandbox or pairs.get("--ask-for-approval") != "never") or owner.kind == "claude" and not permission):',
+    },
+    "lib/agent_program.py": {'"-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",'},
+    "lib/live_state_tests.py": {
+        """'self.set_processes(f"{os.getppid()} 1 claude claude", f"40 {os.getppid()} codex codex exec task")'),""",
+    },
+    # Only member_launch calls this model option helper.
+    "lib/models_registry.py": {
+        'def codex_model_arguments(settings: LaunchSettings) -> list[str]:',
+        'arguments.extend(("-c", f"model_reasoning_effort={json.dumps(settings.effort)}"))',
+        'arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))',
+    },
+    "lib/nix_env.py": {
+        'assignment.startswith("CODEX_HOME=") and Path(target).is_absolute()',
+        'environment["CODEX_HOME"] = assignment.removeprefix("CODEX_HOME=")',
+    },
+    "whoami/account.py": {
+        'if entry.startswith(b"CODEX_HOME="):',
+        'return ProcessCodexHome(Path(os.fsdecode(entry.removeprefix(b"CODEX_HOME="))))',
+    },
+    "whoami/agent_accounts.py": {
+        'step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()',
+    },
+}
+
+
+def codex_launch_bypasses(path: str, source: str) -> list[str]:
+    lines = source.splitlines()
+    allowed = {line.strip() for line in _NON_LAUNCH_FLAGS.get(path, ())}
+    found = {index for index, line in enumerate(lines, 1) if not line.lstrip().startswith("#")
+             and line.strip() not in allowed and (_CODEX_FLAG.search(line) or _SHELL_CODEX_COMMAND.search(line))}
+    if path.endswith(".py") and "codex" in source:
+        for node in ast.walk(ast.parse(source, filename=path)):
+            if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
+                continue
+            if _CODEX_NAME.search(ast.unparse(node.elts[0])) and any(
+                    _CODEX_OPTION.search(ast.unparse(part)) for part in node.elts[1:]):
+                found.add(node.lineno)
+    return [f"{path}:{index}: {lines[index - 1].strip()}" for index in sorted(found)]
+
+
 class CodexCommandTests(unittest.TestCase):
     def test_one_module_builds_codex_start_arguments(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
-        other_commands = {
-            "accounts/new_account.py": {("codex",)},
-            "agents/shutdown.py": {("resume", "--here")},
-            "buildlog/cli.py": {("resume",)},
-        }
         bypasses: list[str] = []
-        for path in scripts.rglob("*.py"):
+        for path in sorted(scripts.rglob("*")):
             relative = path.relative_to(scripts).as_posix()
-            if (relative == "agents/member_launch.py" or path.name.startswith("test_")
-                    or path.name.endswith("_test_support.py")):
+            if (path.suffix not in {".py", ".sh"} or relative == "agents/member_launch.py"
+                    or path.name.startswith("test_") or path.name.endswith("_test_support.py")):
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.List) or not node.elts:
-                    continue
-                first = node.elts[0]
-                if not isinstance(first, ast.Constant) or first.value not in ("codex", "resume", "fork"):
-                    continue
-                values = tuple(str(item.value) for item in node.elts[:2] if isinstance(item, ast.Constant))
-                if values not in other_commands.get(relative, set()):
-                    bypasses.append(f"{relative}:{node.lineno}: {ast.unparse(node)}")
+            bypasses.extend(codex_launch_bypasses(relative, path.read_text(encoding="utf-8")))
         self.assertEqual(bypasses, [])
+
+    def test_guard_finds_commands_with_different_program_forms(self) -> None:
+        examples = (
+            ("launcher.py", 'command = ("codex", "resume", thread)'),
+            ("launcher.py", 'command = [resolve_program("codex"), "--model", model]'),
+            ("launcher.py", 'command = ["/usr/bin/codex", "fork", thread]'),
+            ("launcher.py", 'command = [program, "--sandbox", sandbox]'),
+            ("launcher.sh", 'exec "$HOME/bin/codex" --model "$model"'),
+        )
+        for path, source in examples:
+            with self.subTest(source=source):
+                self.assertEqual(codex_launch_bypasses(path, source), [f"{path}:1: {source}"])
 
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
@@ -72,6 +156,14 @@ class CodexCommandTests(unittest.TestCase):
             self.assertIn("gpt-fixture", command.arguments)
             self.assertIn('model_reasoning_effort="high"', command.arguments)
             self.assertIn('service_tier="fast"', command.arguments)
+
+    def test_shell_exec_keeps_the_extra_arguments_and_reads_the_prompt_from_stdin(self) -> None:
+        settings = models_registry.LaunchSettings("codex", "gpt-fixture", "", "flex")
+        command = member_launch.codex_command(("--add-dir", "/extra"), operation="exec",
+            settings=settings, sandbox="read-only", working_dir="/work", output="result", codex_home="/home/workers")
+        self.assertEqual(command.arguments, ["exec", "-m", "gpt-fixture", "-c", 'service_tier="flex"',
+            "--add-dir", "/extra", "--ephemeral", "--sandbox", "read-only", "-C", "/work", "-o", "result", "-"])
+        self.assertEqual(command.environment, {"CODEX_HOME": "/home/workers"})
 
 
 class ConfiguredLaunchTests(unittest.TestCase):

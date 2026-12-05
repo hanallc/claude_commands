@@ -28,7 +28,7 @@ agents_exec_main() {
     local prompt_file="$4"
     local output_file="$5"
     local log_file="$6"
-    local script_dir prompt family_args_line worker_window claude_code workers_home extraction_code program
+    local script_dir family_args_line worker_window claude_code workers_home extraction_code program preview
     local -a family_args window_args extra_args command
 
     if [[ ! -f "$prompt_file" ]]; then
@@ -49,7 +49,6 @@ agents_exec_main() {
     models_launch_configuration || return 1
     agents_resolve "$task"
 
-    prompt="$(cat "$prompt_file")"
     if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
         # Whitespace-split with no quote interpretation; arguments cannot contain spaces, matching resolver emitters.
         read -r -a extra_args <<< "$AGENT_EXEC_EXTRA_ARGS"
@@ -58,39 +57,20 @@ agents_exec_main() {
     case "$AGENT_FAMILY" in
         codex)
             workers_home="$(agents_workers_home)" || return 1
-            family_args_line="$(agents_codex_args)"
-            read -r -a family_args <<< "$family_args_line"
-            program="$(_agents_program codex)" || return 1
             [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
-            command=("$script_dir/../lib/py" "$script_dir/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" exec "${family_args[@]}")
+            command=("$script_dir/../lib/py" "$script_dir/member_launch.py" "$mode" "$workers_home"
+                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" "$working_dir" "$output_file")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi
-            command+=(--ephemeral)
-            if [[ "$mode" == "write" ]]; then
-                command+=(--sandbox danger-full-access)
-            else
-                command+=(--sandbox read-only)
-            fi
-            # The prompt goes in on stdin, never as an argument: a broad review
-            # prompt carries the whole phase diff, and Linux caps one argv
-            # string at 128 KiB, so an argument form dies with
-            # "Argument list too long" (exit 126) before codex starts.
-            command+=(-C "$working_dir" -o "$output_file" -)
 
+            # Pass the prompt on stdin to support prompts larger than one argument.
             if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
-                printf 'cd '
-                printf '%q' "$working_dir"
-                printf ' && '
-                agents_exec_print_argv "${command[@]}"
-                printf ' < '
-                printf '%q' "$prompt_file"
-                printf ' > '
-                printf '%q' "$log_file"
-                printf ' 2>&1\n'
+                preview="$("${command[@]}")" || return $?
+                printf 'cd %q && %s < %q > %q 2>&1\n' "$working_dir" "$preview" "$prompt_file" "$log_file"
                 return 0
             fi
-            ( cd -- "$working_dir" && models_agent_environment && "${command[@]}" ) < "$prompt_file" > "$log_file" 2>&1
+            ( models_agent_environment && "${command[@]}" ) < "$prompt_file" > "$log_file" 2>&1
             ;;
         claude)
             if [[ -n "${AGENT_EXEC_CLAUDE_MODEL:-}" ]]; then
