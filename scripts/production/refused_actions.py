@@ -7,22 +7,22 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import BinaryIO, NotRequired, TypedDict, cast
 
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.message import rca, session_send
-from scripts.production import record_store, staff, the_list, update_registration
+from scripts.production import record_store, staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
@@ -45,6 +45,7 @@ class UnitRefusals(TypedDict):
     sessions: list[str]
     last_seen: NotRequired[dict[str, float]]
     resumed_through: NotRequired[float]
+    next_source: NotRequired[str]
     positions: dict[str, TranscriptPosition]
     refusals: dict[str, PendingRefusal]
     resumed: dict[str, float]
@@ -61,10 +62,6 @@ class RefusalScan:
     now: float
     deadline: float
     delay: float
-
-    @cached_property
-    def list_items(self) -> tuple[the_list.ScannedListRow, ...]:
-        return the_list.scan_list_records()
 
     @cached_property
     def question_owners(self) -> dict[str, tuple[staff.StaffId, ...]]:
@@ -108,6 +105,9 @@ def _locked_state(folder: Path, member: staff.StaffId) -> Generator[UnitRefusals
         finally:
             if json.dumps(state) != before:
                 _save_state(path, state)
+            for marker in staff.refusal_handoff_paths(member):
+                if marker.name in state["sessions"]:
+                    marker.unlink(missing_ok=True)
 
 
 def _label(block: transcripts.ContentBlock) -> str:
@@ -160,27 +160,78 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         state["first_at"] = min(state["first_at"] or at, at)
 
 
-def _decoded_path(path: Path, target: Path, deadline: float) -> Path:
-    if target.is_file():
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(dir=target.parent)
-    temporary = Path(name)
+def _source_key(path: Path, stat: os.stat_result) -> str:
+    key = f"{path}:{stat.st_dev}:{stat.st_ino}"
+    return f"{key}:{stat.st_mtime_ns}" if path.suffix == ".zst" else key
+
+
+def _archive_cache(folder: Path, source: str) -> Path:
+    return folder / hashlib.sha256(source.encode()).hexdigest()
+
+
+def _decode_archive(path: Path, source: str, folder: Path) -> None:
+    """Publish decoded bytes while a separate service reads the archive."""
+    target = _archive_cache(folder, source)
+    failed = target.with_suffix(".failed")
+    if target.is_file() or failed.is_file() or _source_key(path, path.stat()) != source:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".partial")
     try:
-        with os.fdopen(descriptor, "wb") as output:
-            transcripts.decompress_transcript(path, output, timeout=max(0.001, deadline - time.monotonic()))
-        _ = temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return target
+        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as output:
+            transcripts.decompress_transcript(path, output)
+        if _source_key(path, path.stat()) == source:
+            _ = partial.replace(target)
+        else:
+            partial.unlink(missing_ok=True)
+    except subprocess.CalledProcessError as error:
+        write_text_atomic(failed, f"{error}\n", new_file_mode=0o600)
+        partial.unlink(missing_ok=True)
+        print(f"refused-actions: {path}: {error}", file=sys.stderr)
+
+
+def _queue_decode(path: Path, source: str, folder: Path, deadline: float) -> None:
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        return
+    launcher = Path(__file__).resolve().parents[1] / "lib/py"
+    # The service keeps the decoder open across scans. systemd allows one decoder at a time.
+    _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
+                        "--unit=refused-actions-decode", "--setenv=PATH=" + os.environ.get("PATH", os.defpath),
+                        str(launcher), "-m", "scripts.production.refused_actions", "decode", str(path), source, str(folder)],
+                       capture_output=True, check=False, timeout=budget)
+
+
+class ArchiveReadState(Enum):
+    COMPLETE = "complete archive"
+    DECODING = "archive decode in progress"
+    WAITING = "archive decode has yet to start"
+
+
+@contextmanager
+def _open_archive(path: Path, source: str, folder: Path, deadline: float
+                  ) -> Generator[tuple[BinaryIO, ArchiveReadState] | ArchiveReadState]:
+    target = _archive_cache(folder, source)
+    if target.with_suffix(".failed").exists():
+        raise ValueError("Archive decompression failed.")
+    if not target.is_file():
+        _queue_decode(path, source, folder, deadline)
+    for candidate, progress in ((target, ArchiveReadState.COMPLETE),
+                                (target.with_suffix(".partial"), ArchiveReadState.DECODING)):
+        try:
+            stream = candidate.open("rb")
+        except FileNotFoundError:
+            continue
+        with stream:
+            yield stream, progress
+        return
+    yield ArchiveReadState.WAITING
 
 
 def _read_transcript(path: Path, state: UnitRefusals, member: staff.StaffId, session: str, deadline: float, cache_dir: Path) -> bool:
     stat = path.stat()
-    source = f"{path}:{stat.st_dev}:{stat.st_ino}"
+    source = _source_key(path, stat)
     compressed = path.suffix == ".zst"
-    if compressed:
-        source += f":{stat.st_mtime_ns}"
     position = state["positions"].setdefault(str(transcripts.uncompressed_path(path)),
                                              TranscriptPosition(source="", offset=0, complete=False, calls={}))
     if source != position["source"] or (not compressed and stat.st_size < position["offset"]):
@@ -188,32 +239,49 @@ def _read_transcript(path: Path, state: UnitRefusals, member: staff.StaffId, ses
     if (compressed and position["complete"]) or (not compressed and stat.st_size == position["offset"]):
         return True
     position["complete"] = False
-    decoded = _decoded_path(path, cache_dir / hashlib.sha256(source.encode()).hexdigest(), deadline) if compressed else path
-    with decoded.open("rb") as stream:
-        _ = stream.seek(position["offset"])
-        while time.monotonic() < deadline:
-            line = stream.readline()
-            if not line:
-                position["complete"] = True
-                if compressed:
-                    decoded.unlink(missing_ok=True)
-                return True
-            if not compressed and not line.endswith(b"\n"):
+    if compressed:
+        with _open_archive(path, source, cache_dir, deadline) as archive:
+            if isinstance(archive, ArchiveReadState):
                 return False
-            position["offset"] = stream.tell()
-            if any(marker in line for marker in _RECORD_MARKERS):
-                _observe(state, position, transcripts.transcript_entry(line), member, session)
+            stream, progress = archive
+            complete = _read_lines(stream, state, position, member, session, deadline,
+                                   archive_complete=progress is ArchiveReadState.COMPLETE)
+        if complete and progress is ArchiveReadState.COMPLETE:
+            position["complete"] = True
+            _archive_cache(cache_dir, source).unlink(missing_ok=True)
+        return position["complete"]
+    with path.open("rb") as stream:
+        return _read_lines(stream, state, position, member, session, deadline)
+
+
+def _read_lines(stream: BinaryIO, state: UnitRefusals, position: TranscriptPosition,
+                member: staff.StaffId, session: str, deadline: float, *, archive_complete: bool = False) -> bool:
+    _ = stream.seek(position["offset"])
+    while time.monotonic() < deadline:
+        line = stream.readline()
+        if not line:
+            return True
+        if not archive_complete and not line.endswith(b"\n"):
+            return False
+        position["offset"] = stream.tell()
+        if any(marker in line for marker in _RECORD_MARKERS):
+            _observe(state, position, transcripts.transcript_entry(line), member, session)
     return False
 
 
-def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) -> None:
-    session = member.current_session
-    if session and session not in state["sessions"]:
-        state["sessions"].append(session)
+class Discovery(Enum):
+    COMPLETE = "transcripts read"
+    INCOMPLETE = "transcripts left to read"
+
+
+def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) -> Discovery:
+    sessions = (member.current_session, *(path.name for path in staff.refusal_handoff_paths(member.id)))
+    state["sessions"].extend(session for session in sessions if session and session not in state["sessions"])
     seen = state.setdefault("last_seen", {})
+    discovered: list[tuple[str, Path]] = []
     for session in list(state["sessions"]):
         if time.monotonic() >= scan.deadline:
-            return
+            return Discovery.INCOMPLETE
         sources = (*transcripts.transcript_paths(scan.projects, f"*/{session}.jsonl"),
                    *transcripts.claude_helper_transcripts(scan.projects, session))
         if sources or session == member.current_session:
@@ -229,13 +297,27 @@ def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) ->
             logical = Path(saved)
             if logical.stem == session or (logical.parent.name == "subagents" and logical.parent.parent.name == session):
                 del state["positions"][saved]
-        for path in sources:
-            if time.monotonic() >= scan.deadline:
-                return
-            try:
-                _ = _read_transcript(path, state, member.id, session, scan.deadline, scan.folder / "decoded")
-            except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
-                print(f"refused-actions: {path}: {error}", file=sys.stderr)
+        discovered.extend((session, path) for path in sources)
+    next_source = state.pop("next_source", "")
+    start = next((index for index, (_, path) in enumerate(discovered)
+                  if str(transcripts.uncompressed_path(path)) == next_source), 0)
+    ordered = discovered[start:] + discovered[:start]
+    outcome = Discovery.COMPLETE
+    for index, (session, path) in enumerate(ordered):
+        if time.monotonic() >= scan.deadline:
+            state["next_source"] = str(transcripts.uncompressed_path(path))
+            return Discovery.INCOMPLETE
+        try:
+            if not _read_transcript(path, state, member.id, session, scan.deadline, scan.folder / "decoded"):
+                outcome = Discovery.INCOMPLETE
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+            print(f"refused-actions: {path}: {error}", file=sys.stderr)
+            outcome = Discovery.INCOMPLETE
+        if time.monotonic() >= scan.deadline:
+            next_path = ordered[(index + 1) % len(ordered)][1]
+            state["next_source"] = str(transcripts.uncompressed_path(next_path))
+            return Discovery.INCOMPLETE
+    return outcome
 
 
 def _prune_decoded(scan: RefusalScan) -> None:
@@ -281,70 +363,35 @@ def _notify(state: UnitRefusals, scan: RefusalScan, key: str, args: list[str]) -
         print(f"refused-actions: {result.stderr.decode(errors='replace').strip()}", file=sys.stderr)
 
 
-def _standalone(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan, now: datetime,
-                reasons: dict[str, str], *, ready: bool) -> None:
-    items = scan.list_items
-    prior = [row for row in items if any(ask.target == member.id and ask.permission_refusals for ask in row.item.asks)]
-    closed = frozenset(key for row in prior for ask in row.item.asks
-                       if ask.target == member.id and (not ask.is_open or row.item.state is the_list.ItemState.CLOSED)
-                       for key in ask.permission_refusals)
-    _discard(state, closed)
-    reasons = {key: reason for key, reason in reasons.items() if key not in closed}
-    if not reasons:
-        return
-    opened = [row for row in prior if row.item.state is not the_list.ItemState.CLOSED
-              and any(ask.target == member.id and ask.is_open and ask.permission_refusals for ask in row.item.asks)]
-    owned = [row for row in items if row.item.owner == member.id and row.item.state is not the_list.ItemState.CLOSED]
-    working = [row for row in owned if row.item.state is the_list.ItemState.WORKING]
-    choices = opened or working or owned
-    if not ready and not opened:
-        return
-    if not opened:
-        today = {key.rsplit("/", 1)[0] for row in prior for ask in row.item.asks
-                 if ask.target == member.id and ask.opened.astimezone(now.tzinfo).date() == now.date()
-                 for key in ask.permission_refusals}
-        reasons = {key: reason for key, reason in reasons.items() if key.rsplit("/", 1)[0] not in today}
-        if not reasons:
-            return
-    if len(choices) != 1:
-        raise ValueError("The standalone unit does not have one identifiable List item for its Go ask.")
-    target, = choices
-    saved = the_list.file_refusal_go(target.keeper, target.item.id, member, target.item.producer, reasons,
-                                    ready=ready, today=now)
-    _discard(state, saved.closed_refusals)
-    if isinstance(saved.ask, the_list.Ask) and member.current_session:
-        _notify(state, scan, f"permission-refusal:{target.item.id}/{saved.ask.ask_id}",
-                ["--to", "user", "--text-id", "session.needs_go", "--refusal-go", "--value", f"session={member.current_session}",
-                 "--value", f"item={target.item.number}", "--value", f"ask={saved.ask.ask_id}"])
+def _question_owner(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
+    owner = _showrunner(member, members)
+    if owner is not None:
+        return owner
+    settings = conf.read_or_repository("console", missing_keys_from_repository=True)
+    identity = staff.StaffId(settings.values("owner.default").get("owner.default", ""))
+    owner = members.by_id(identity)
+    if owner is None or owner.kind != "showrunner":
+        raise ValueError("The configured default Review owner is unavailable.")
+    return owner
 
 
 def _settle(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSnapshot, scan: RefusalScan,
-            *, manual: bool = False) -> None:
+            *, manual: bool = False) -> bool:
     if not state["refusals"]:
-        return
+        return False
     ready = manual or state["first_at"] + scan.delay <= scan.now
     now = datetime.fromtimestamp(scan.now, user_zone())
     reasons = {key: f"- {refusal['label']}. {refusal['reason']}" for key, refusal in state["refusals"].items()}
-    prior_owners = scan.question_owners.get(member.id, ())
-    current_owner = _showrunner(member, members)
-    owner = current_owner
-    if owner is None:
-        owner = next((row for prior in prior_owners if (row := members.by_id(prior)) is not None), None)
-    if owner is None:
-        _standalone(state, member, scan, now, reasons, ready=ready)
-        return
-    saved = update_registration.file_refusal_question(owner, member, now, reasons,
-                                                      ready=ready and current_owner is not None, prior_owners=prior_owners)
+    owner = _question_owner(member, members)
+    saved = update_registration.file_refusal_question(owner, member, now, reasons, ready=ready,
+                                                      prior_owners=scan.question_owners.get(member.id, ()))
     state["resumed"].update(dict.fromkeys(saved.closed_refusals & state["refusals"].keys(), scan.now))
     _discard(state, saved.closed_refusals)
-    if current_owner is None and isinstance(saved.open_question, update_registration.NoOpenRefusalQuestion):
-        remaining = {key: reason for key, reason in reasons.items() if key not in saved.closed_refusals}
-        if remaining:
-            _standalone(state, member, scan, now, remaining, ready=ready)
-        return
-    if isinstance(saved.open_question, update_registration.QuestionRecord) and owner.current_session:
-        number = saved.open_question.item.get("review_id", "")
-        question = saved.open_question
+    question = saved.open_question
+    if isinstance(question, update_registration.NoOpenRefusalQuestion):
+        return False
+    if owner.current_session:
+        number = question.item.get("review_id", "")
         reopened_by = question.item.get("permission_refusal_reopened_by", "")
         key = f"permission-refusal:{question.owner}/{number}"
         if reopened_by:
@@ -352,6 +399,7 @@ def _settle(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSna
         _notify(state, scan, key,
                 ["--to", f"session:{owner.current_session}", "--from", "refused-actions", "--once-per-key", "--text",
                  f"For you has question {number} about a permission refusal in {member.name}."])
+    return True
 
 
 def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
@@ -360,6 +408,8 @@ def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
 
 def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     """File known cases before the scan reads more transcripts."""
+    if job.machine != "natedev":
+        return
     job.folder.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(job.folder / ".scan.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
@@ -384,7 +434,7 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             continue
         try:
             with _locked_state(job.folder, member.id) as state:
-                _settle(state, member, members, job)
+                _ = _settle(state, member, members, job)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                 update_registration.RegistrationFailure) as error:
             _log_member_error(member, error)
@@ -399,9 +449,9 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
         try:
             with _locked_state(job.folder, member.id) as state:
                 before = set(state["refusals"])
-                _discover(state, member, job)
+                _ = _discover(state, member, job)
                 if set(state["refusals"]) != before and time.monotonic() < job.deadline:
-                    _settle(state, member, members, job)
+                    _ = _settle(state, member, members, job)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                 update_registration.RegistrationFailure) as error:
             _log_member_error(member, error)
@@ -416,7 +466,7 @@ def _job() -> RefusalScan:
     settings = conf.read_or_repository("stall_watch", missing_keys_from_repository=True)
     seconds = settings.number("refusal_scan_seconds")
     interval = update_registration.REFUSAL_SCAN_INTERVAL_MINUTES * 60
-    delay = max(0, settings.whole("refusal_question_minutes") * 60 - interval - seconds)
+    delay = max(0, settings.whole("refusal_question_minutes") * 60 - 2 * interval - seconds)
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
     send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
@@ -427,6 +477,9 @@ class RefusalArguments(argparse.Namespace):
     command: str = ""
     identity: str = ""
     all: bool = False
+    archive: Path = Path()
+    source: str = ""
+    cache: Path = Path()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -435,6 +488,10 @@ def main(argv: list[str] | None = None) -> int:
     _ = commands.add_parser("scan", help="file questions for unresolved refusals")
     _ = commands.add_parser("pending", help="list the current unit's refusal IDs")
     _ = commands.add_parser("file", help="file a question when a refusal stops work")
+    decode = commands.add_parser("decode", help="decode an archive for the refusal scan service")
+    _ = decode.add_argument("archive", type=Path)
+    _ = decode.add_argument("source")
+    _ = decode.add_argument("cache", type=Path)
     resume = commands.add_parser("resumed", help="record that the refused work resumed")
     selection = resume.add_mutually_exclusive_group(required=True)
     _ = selection.add_argument("identity", nargs="?", help="one refusal ID from pending")
@@ -442,6 +499,11 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv, namespace=RefusalArguments())
     try:
         command = options.command
+        if local_machine() != "natedev":
+            raise ValueError("Refusal questions are available on natedev.")
+        if command == "decode":
+            _decode_archive(options.archive, options.source, options.cache)
+            return 0
         job = _job()
         members = staff.snapshot()
         if command == "scan":
@@ -456,12 +518,14 @@ def main(argv: list[str] | None = None) -> int:
                 state["resumed_through"] = cutoff
                 _discard(state, frozenset(key for key, refusal in state["refusals"].items() if refusal["at"] <= cutoff))
                 return 0
-            _discover(state, member, job)
+            discovery = _discover(state, member, job)
             if command == "pending":
                 for identity, refusal in state["refusals"].items():
                     print(f"{identity} {refusal['label']}")
             elif command == "file":
-                _settle(state, member, members, job, manual=True)
+                filed = _settle(state, member, members, job, manual=True)
+                if not filed and discovery is Discovery.INCOMPLETE:
+                    raise ValueError("The scan is incomplete. Retry file after the scan reads more transcripts.")
             else:
                 targets = frozenset((options.identity,))
                 if targets - state["refusals"].keys() - state["resumed"].keys():

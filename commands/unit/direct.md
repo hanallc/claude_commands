@@ -265,7 +265,7 @@ The closed list:
   With no showrunner, report the action if auto mode refused it.
   Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   Read the send rule in `send.py --help`.
-  If `file` cannot find your List item, have its producer open the Go ask with
+  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.

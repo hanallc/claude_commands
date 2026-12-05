@@ -141,10 +141,13 @@ def transcript_source(path: Path) -> Path:
     return path
 
 
-def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None) -> None:
-    """Decode a compressed transcript within the caller's time budget."""
-    _ = subprocess.run(["zstd", "-q", "-d", "-c", "--", str(source)],
-                       stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
+    """Decode a compressed transcript to the caller's stream."""
+    command = ["zstd", "-q", "-d", "-c", "--", str(source)]
+    if timeout is None:
+        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True)
+    else:
+        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
 
 
 @contextmanager
@@ -157,7 +160,7 @@ def open_transcript(path: Path) -> Generator[BinaryIO]:
         return
     with tempfile.TemporaryFile() as stream:
         try:
-            decompress_transcript(source, stream, timeout=None)
+            decompress_transcript(source, stream)
         except subprocess.CalledProcessError as error:
             if not source.exists():
                 raise FileNotFoundError(source) from error

@@ -312,12 +312,15 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
-                            "permission_refusals", "permission_refusal_reopened_by"}, where)
+                            "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
         if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
             raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
+        settled = fields.get("permission_refusals_settled", [])
+        if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
+            raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -450,6 +453,7 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 class OutstandingItem(TypedDict):
     permission_refusals: NotRequired[list[str]]
+    permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
@@ -699,6 +703,8 @@ def answer_relay(production: QuestionScope, name: str, asker: QuestionAsker,
 
 
 def question_relay(record: QuestionRecord, production: QuestionScope, identities: QuestionStaff) -> AnswerRelay:
+    if "permission_refusals" in record.item and (asker := identities.record.by_id(record.asker)) is not None:
+        return AnswerRelay(f"relay: to {asker.name} (staff {asker.id})", asker.id, asker.name)
     return answer_relay(production, production.name, question_asker(record.item, OpenItemWithoutAsker(), identities),
                         identities)
 
@@ -1319,7 +1325,9 @@ def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False, wai
     """Lock Question stores in staff ID order."""
     with ExitStack() as locks:
         for owner in sorted(set(owners)):
-            _ = locks.enter_context(outstanding_lock(outstanding_path_for_owner(owner), existing_only=existing_only, wait=wait))
+            path = outstanding_path_for_owner(owner)
+            _ = locks.enter_context(outstanding_lock(path, existing_only=existing_only) if wait else
+                                    outstanding_lock(path, existing_only=existing_only, wait=False))
             _ = locks.enter_context(_question_number_lock(owner, existing_only=existing_only, wait=wait))
         yield
 
@@ -1373,8 +1381,8 @@ def _known_question_paths(owner: staff.StaffId, *folders: Path, document: Path |
 
 
 def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[None]:
-    return outstanding_lock(state_root() / "review-folders" / owner / "question-numbers",
-                            existing_only=existing_only, wait=wait)
+    path = state_root() / "review-folders" / owner / "question-numbers"
+    return outstanding_lock(path, existing_only=existing_only) if wait else outstanding_lock(path, existing_only=existing_only, wait=False)
 
 
 class UnreadableQuestionNumber(OSError):
@@ -1391,14 +1399,17 @@ def question_number_at(path: Path) -> str:
 
 
 def question_numbers(*, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[record_store.LockedRecordNumbers]:
-    return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
-                                       existing_only=existing_only, wait=wait)
+    kind = record_store.RecordKind.QUESTION
+    if wait:
+        return record_store.record_numbers(kind, question_number_at, existing_only=existing_only)
+    return record_store.record_numbers(kind, question_number_at, existing_only=existing_only, wait=False)
 
 
 def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
                       allow_unnumbered_reply: bool = False, wait: bool = True) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
-    with _committed_question_writes() as closed, question_numbers(wait=wait) as numbers:
+    sequence = question_numbers() if wait else question_numbers(wait=False)
+    with _committed_question_writes() as closed, sequence as numbers:
         identity = _numbered_question_id(record)
         if not identity:
             try:
@@ -1509,6 +1520,15 @@ def file_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: dat
             lines.extend(("", "The work stopped again.", ""))
             lines.extend(dict.fromkeys(additions.values()))
             item["permission_refusal_reopened_by"] = min(additions)
+            item["permission_refusals_settled"] = ids(record)
+            _ = item.pop("after", None)
+            _ = item.pop("followup", None)
+            item["waiting_why"] = ""
+            if (withdrawal := item.pop("list_withdrawal", None)) is not None:
+                log = review_events.decode(item.get("review_log", ""))
+                event = review_events.ReviewLog(datetime.fromisoformat(withdrawal["closed_at"]), withdrawal["caller"],
+                                                "Withdrawn: " + withdrawal["words"])
+                item["review_log"] = review_events.encode(review_events.append(log, event))
         else:
             lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
         item["question"] = "\n".join(lines)
@@ -1524,7 +1544,8 @@ def file_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: dat
                    for path in record_store.stored_paths((record_store.default_question_folder(identity),), strict=True)
                    if path.name.startswith(prefix)]
         records = [record for record in records if record.asker == asker.id and "permission_refusals" in record.item]
-        closed = frozenset(key for record in records if record.status == "closed" for key in ids(record))
+        closed = frozenset(key for record in records for key in
+                           (ids(record) if record.status == "closed" else record.item.get("permission_refusals_settled", [])))
         remaining = {key: line for key, line in refusals.items() if key not in closed}
         for record in records:
             if record.status != "open":
@@ -1537,16 +1558,8 @@ def file_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: dat
         daily = [record for record in records if record.item["since"][:10] == now.date().isoformat()]
         sessions = {key.rsplit("/", 1)[0] for key in remaining}
         for record in daily:
-            if not sessions.intersection(key.rsplit("/", 1)[0] for key in ids(record)):
-                continue
-            answered = record.item.get("answered_at") or any(event.words.lower().startswith("answer: ")
-                       for event in review_events.decode(record.item.get("review_log", "")))
-            if answered and "list_withdrawal" not in record.item:
+            if sessions.intersection(key.rsplit("/", 1)[0] for key in ids(record)):
                 return RefusalQuestionRead(closed, append(record, remaining, reopen=True))
-        sessions_today = {key.rsplit("/", 1)[0] for record in daily for key in ids(record)}
-        remaining = {key: line for key, line in remaining.items() if key.rsplit("/", 1)[0] not in sessions_today}
-        if not remaining:
-            return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
         title = f"How should {asker.name} proceed?"
         digest = hashlib.sha256(min(remaining).encode()).hexdigest()
         folder = record_store.default_question_folder(owner.id)
@@ -2658,7 +2671,9 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         if action == "followup":
             return followup_relay
         if action == "answer":
-            relay = answer_relay(production, name, question_asker(updated, OpenItemWithoutAsker(), identities), identities)
+            relay = (question_relay(replace(selected, item=updated), production, identities)
+                     if isinstance(selected, QuestionRecord) and "permission_refusals" in updated else
+                     answer_relay(production, name, question_asker(updated, OpenItemWithoutAsker(), identities), identities))
             print(relay.line)
             report(action, "ok", f"{name}: {title}")
             return relay

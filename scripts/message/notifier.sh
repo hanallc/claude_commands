@@ -529,6 +529,7 @@ ensure_production_backup() {
 
 ensure_refused_actions() {
   [[ -z ${NOTIFIER_STATE_DIR:-} || ${NOTIFIER_REFUSED_ACTIONS:-} == 1 ]] || return 0
+  [[ $(hostname -s) == natedev ]] || return 0
   local name=refused-actions
   [[ ! -r $STATE_DIR/$name/conf || ! -r $STATE_DIR/$name/state ]] || return 0
   cmd_new "$name" --every 1 --run "${(q)PY} -m scripts.production.refused_actions scan" >/dev/null
@@ -550,6 +551,7 @@ cmd_tick() {
     [[ ${state[ENABLED]:-0} == 1 && ${state[NEXT_DUE]:-0} == <0-> ]] || continue
     (( NOW >= state[NEXT_DUE] )) || continue
     name=${dir:t}
+    [[ $name != refused-actions || $(hostname -s) == natedev ]] || continue
     read_conf
     if [[ -n ${conf[RUN]:-} ]]; then
       if ! launch_run "$name"; then

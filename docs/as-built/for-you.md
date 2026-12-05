@@ -42,19 +42,22 @@ Use `resumed <refusal-id>` on the same command to record a recovery.
 Use `resumed --all` when all refused work resumes.
 This command records a cutoff that also covers refusals the scan has yet to read.
 
-The notifier installs `refused-actions` on its first tick and runs it every minute.
-The refusal job reads local Claude main and helper transcripts.
+The refusal scan runs every minute on natedev for the units of the model.
+The scan reads local Claude main and helper transcripts.
 It saves each refusal by staff ID, session ID, and tool-use ID.
+The staff registry retains the outgoing session at each handoff until the scan saves it.
+The archive decoder keeps its output between passes while the scan rotates through transcripts.
 Later tool results and status messages leave the refusal pending.
 The job uses the oldest refusal time across retries and session changes.
 `config/stall_watch.conf` sets the question deadline and the scan budget.
-The job processes saved refusals before it reads more transcripts.
+The scan processes saved refusals first and allows a filing retry within the deadline.
+The `file` command reports an incomplete scan when it has more transcripts to read and no saved question.
 
 An open Review question groups refusals for its unit.
-If the user answered today's question, a new stop in the same session reopens it and keeps the answer.
-For a standalone unit, the producer's List item holds the Go ask.
-For you reads the question or Go ask for as long as it stays open.
-The job sends the showrunner an alert after it files the Review question.
+A second stop in the same session reopens that day's closed question and keeps its history.
+The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+For you links to each open question. Review sends the answer to the stopped unit.
+The scan alerts the Review owner after filing the question.
 A closed question or an explicit resume removes the covered refusals from the pending state.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.

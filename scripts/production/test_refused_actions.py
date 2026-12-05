@@ -1,6 +1,8 @@
 """Exercise refusal outcomes with private stores and a fake sender."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -8,6 +10,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +18,8 @@ from typing import BinaryIO, override
 from unittest.mock import patch
 
 from scripts.lib import transcripts
-from scripts.message import rca, send
-from scripts.production import refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.message import rca
+from scripts.production import investigation, refused_actions, staff, stall_watch, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import review_events, review_items
 
@@ -52,19 +55,28 @@ class RefusedActionTests(unittest.TestCase):
         _ = (config / "stall_watch.conf").write_text(
             "# whole: 1..\nrefusal_question_minutes=60\n# range: 0.001..\nrefusal_scan_seconds=10\n")
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
-        _ = (config / "send.conf").write_text("# range: 0.001..\ndelivery_timeout=10\n")
-        _ = (config / "console.conf").write_text(f"page.list.owner={PRODUCER.id}\n")
+        _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
             "SHOWRUNNER_STATE_DIR": str(self.root / "production"), "NOTIFY_STATE_DIR": str(self.root / "notify"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "REVIEW_LINKS_ROOT": str(self.root / "links"),
             "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"), "CLAUDE_CODE_SESSION_ID": UNIT.current_session,
             "CODEX_THREAD_ID": "", "STALL_WATCH_STATE_DIR": str(self.folder.parent),
-            "STALL_WATCH_PROJECTS_DIR": str(self.projects), "STALL_WATCH_SEND": str(self.root / "send.py")}))
+            "STALL_WATCH_PROJECTS_DIR": str(self.projects), "STALL_WATCH_SEND": str(self.root / "send.py"),
+            "STAFF_FILE": str(self.root / "staff.json")}))
         self.members = staff.StaffSnapshot((OWNER, UNIT))
         self.alerts = []
         _ = self.enterContext(patch.object(refused_actions, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
-            run=self.send, SubprocessError=subprocess.SubprocessError)))
+            run=self.send, SubprocessError=subprocess.SubprocessError, CalledProcessError=subprocess.CalledProcessError)))
+        _ = self.enterContext(patch.object(refused_actions, "_queue_decode", side_effect=self.decode_inline))
+
+    def decode_inline(self, path: Path, source: str, folder: Path, deadline: float) -> None:
+        target = folder / hashlib.sha256(source.encode()).hexdigest()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile() as output:
+            transcripts.decompress_transcript(path, output, timeout=deadline - time.monotonic())
+            _ = output.seek(0)
+            _ = target.write_bytes(output.read())
 
     def send(self, command: list[str], *, capture_output: bool, check: bool,
              timeout: float) -> subprocess.CompletedProcess[bytes]:
@@ -97,7 +109,7 @@ class RefusedActionTests(unittest.TestCase):
     def test_status_after_a_refused_reset_still_files_at_the_hour(self) -> None:
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
         self.call("status", "git status", NOW - 58 * MINUTE, refused=False)
-        self.scan(NOW - MINUTE)
+        self.scan(NOW - 2 * MINUTE)
         self.assertEqual(self.questions(), [])
         self.scan()
         question, = self.questions()
@@ -171,7 +183,7 @@ class RefusedActionTests(unittest.TestCase):
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
         old = self.path
         resumed = staff.StaffId(fixture_runtime_id("resumed-session"))
-        self.scan(NOW - MINUTE)
+        self.scan(NOW - 2 * MINUTE)
         self.members = staff.StaffSnapshot((OWNER, replace(UNIT, current_session=resumed)))
         self.path = old.with_name(f"{resumed}.jsonl")
         self.call("retry", "git reset --hard", NOW - 15 * MINUTE)
@@ -208,7 +220,10 @@ class RefusedActionTests(unittest.TestCase):
         self.call("move", "mv old new", NOW - 10)
         self.run_command("file")
         only, = self.questions()
-        self.assertEqual(only.status, "closed")
+        self.assertEqual(only.status, "open")
+        self.assertEqual(only.path, question.path)
+        self.assertEqual(only.item.get("permission_refusals_settled"), [f"{UNIT.id}/{UNIT.current_session}/reset"])
+        self.assertIn("mv old new", only.item.get("question", ""))
         path = self.folder / f"{UNIT.id}.json"
         self.assertNotIn("git reset --hard", path.read_text())
 
@@ -229,6 +244,123 @@ class RefusedActionTests(unittest.TestCase):
         self.assertEqual(len(reopened.item.get("permission_refusals", [])), 2)
         self.assertIn("answer", review_items.question_item(reopened, self.members).actions)
         self.assertNotEqual(self.alerts[0][-1], self.alerts[1][-1])
+
+    def test_second_stop_reopens_a_question_after_feedback(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan()
+        first, = self.questions()
+        feedback = review_events.ReviewLog(datetime.fromtimestamp(NOW, timezone.utc), "nate", "feedback sent: Keep both files.")
+        log = review_events.encode((feedback,))
+        update_registration.write_question_record(replace(first, status="closed", item={**first.item, "review_log": log}))
+        self.call("second", "mv next archive", NOW + MINUTE)
+        self.scan(NOW + 59 * MINUTE)
+        reopened, = self.questions()
+        self.assertEqual((reopened.path, reopened.status), (first.path, "open"))
+        self.assertEqual(reopened.item.get("review_log"), log)
+        self.assertEqual(reopened.item.get("permission_refusals_settled"), [f"{UNIT.id}/{UNIT.current_session}/first"])
+
+    def test_second_stop_reopens_a_question_with_a_withdrawal_receipt(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan()
+        first, = self.questions()
+        withdrawal = update_registration.ListQuestionWithdrawal(investigation.ListDestination(PRODUCER.id, 1),
+            PRODUCER.id, "List", "The first stop was settled.", datetime.fromtimestamp(NOW, timezone.utc),
+            update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(OWNER.id):
+            _ = update_registration.save_list_question_withdrawal(first, withdrawal)
+        self.call("second", "mv next archive", NOW + MINUTE)
+        self.scan(NOW + 59 * MINUTE)
+        question, = self.questions()
+        self.assertEqual((question.path, question.status), (first.path, "open"))
+        self.assertNotIn("list_withdrawal", question.item)
+        self.assertIn(withdrawal.words, question.item.get("review_log", ""))
+        self.assertIn("answer", review_items.question_item(question, self.members).actions)
+
+    def test_handoff_retains_a_session_replaced_between_scans(self) -> None:
+        self.scan(NOW - 59 * MINUTE)
+        middle = staff.StaffId(fixture_runtime_id("middle-session"))
+        latest = staff.StaffId(fixture_runtime_id("latest-session"))
+        _ = staff.record_path().write_text(json.dumps({"schema": 2, "rows": [OWNER.to_json(), UNIT.to_json()]}))
+        _ = staff.update_current_session(UNIT.current_session, middle)
+        self.path = self.path.with_name(f"{middle}.jsonl")
+        self.call("middle", "mv old new", NOW - 58 * MINUTE)
+        _ = staff.update_current_session(middle, latest)
+        self.members = staff.snapshot()
+        self.scan()
+        question, = self.questions()
+        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{middle}/middle"])
+        self.assertEqual(staff.refusal_handoff_paths(UNIT.id), [])
+
+    def test_partial_archive_advances_across_scans(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.call("second", "mv next archive", NOW - 58 * MINUTE)
+        lines = self.path.read_bytes().splitlines(keepends=True)
+        archive = self.path.with_suffix(".jsonl.zst")
+        _ = self.path.rename(archive)
+        cache = self.folder / "decoded"
+        cache.mkdir(parents=True)
+        source = refused_actions._source_key(archive, archive.stat())  # pyright: ignore[reportPrivateUsage]
+        target = refused_actions._archive_cache(cache, source)  # pyright: ignore[reportPrivateUsage]
+        partial = target.with_suffix(".partial")
+        _ = partial.write_bytes(b"".join(lines[:2]) + lines[2][:20])
+        with patch.object(refused_actions, "_queue_decode"):
+            self.scan()
+            first, = self.questions()
+            self.assertEqual(first.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/first"])
+            _ = partial.write_bytes(b"".join(lines))
+            self.scan(NOW + MINUTE)
+            second, = self.questions()
+            self.assertEqual(second.path, first.path)
+            self.assertEqual(len(second.item.get("permission_refusals", [])), 2)
+            self.assertTrue(partial.is_file())
+
+    def test_next_source_runs_after_a_slow_transcript(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        first = self.path
+        self.path = first.parent / UNIT.current_session / "subagents" / "agent-helper.jsonl"
+        self.path.parent.mkdir(parents=True)
+        self.call("helper", "mv next archive", NOW - 58 * MINUTE)
+        real = refused_actions._read_transcript  # pyright: ignore[reportPrivateUsage]
+        clock = 0.0
+
+        def read(path: Path, state: refused_actions.UnitRefusals, member: staff.StaffId, session: str,
+                 deadline: float, cache: Path) -> bool:
+            nonlocal clock
+            if path == first:
+                clock = deadline
+                return False
+            return real(path, state, member, session, deadline, cache)
+
+        def monotonic() -> float:
+            return clock
+
+        with patch.object(refused_actions, "_read_transcript", side_effect=read), patch.object(time, "monotonic", monotonic):
+            self.scan()
+            self.assertEqual(self.questions(), [])
+            self.scan(NOW + MINUTE)
+            self.assertIn("mv next archive", (self.folder / f"{UNIT.id}.json").read_text())
+            self.scan(NOW + 2 * MINUTE)
+            question, = self.questions()
+        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/helper"])
+
+    def test_manual_file_reports_incomplete_discovery_without_a_question(self) -> None:
+        with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output,
+              patch.object(refused_actions, "_discover", return_value=refused_actions.Discovery.INCOMPLETE)):
+            self.assertEqual(refused_actions.main(["file"]), 1)
+        self.assertIn("The scan is incomplete", output.getvalue())
+
+    def test_retry_filing_after_a_busy_lock_within_the_hour(self) -> None:
+        from scripts.lib.file_lock import exclusive
+
+        self.call("reset", "git reset --hard", NOW - 60 * MINUTE)
+        self.scan(NOW - 3 * MINUTE)
+        owner_lock = update_registration.outstanding_path_for_owner(OWNER.id).with_suffix(".lock")
+        owner_lock.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive(owner_lock):
+            self.scan(NOW - 2 * MINUTE)
+            self.assertEqual(self.questions(), [])
+        self.scan(NOW - MINUTE)
+        self.assertEqual(len(self.questions()), 1)
 
     def test_transfer_keeps_the_existing_question(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)
@@ -287,31 +419,11 @@ class RefusedActionTests(unittest.TestCase):
             tick.assert_called_once()
             remind.assert_called_once()
 
-    def test_standalone_unit_files_a_go_ask(self) -> None:
-        self.members = staff.StaffSnapshot((PRODUCER, replace(UNIT, parent=staff.ReportsTo(PRODUCER.id))))
-        with (staff.supplied_snapshot(self.members), patch.object(staff, "authority_snapshot", return_value=self.members),
-              patch.object(the_list, "_send_assignment_notice")):
-            item = the_list.add(PRODUCER.id, "Prepare the report", owner=UNIT.id, source="nate", changes={})
+    def test_standalone_unit_files_to_the_default_review_owner(self) -> None:
+        standalone = replace(UNIT, parent=staff.ReportsTo(PRODUCER.id))
+        self.members = staff.StaffSnapshot((OWNER, PRODUCER, standalone))
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
         self.scan()
-        ask, = the_list.load(PRODUCER.id, item.id).asks
-        self.assertTrue(ask.is_open)
-        self.assertEqual(ask.target, UNIT.id)
-        self.assertEqual(len(ask.permission_refusals), 1)
-        notification, = self.alerts
-        self.assertIn("session.needs_go", notification)
-        self.assertIn(f"item={item.number}", notification)
-
-    def test_standalone_notice_passes_the_real_send_parser(self) -> None:
-        self.members = staff.StaffSnapshot((PRODUCER, replace(UNIT, parent=staff.ReportsTo(PRODUCER.id))))
-        with (staff.supplied_snapshot(self.members), patch.object(staff, "authority_snapshot", return_value=self.members),
-              patch.object(the_list, "_send_assignment_notice"), patch.object(send, "own_session_name", return_value="")):
-            item = the_list.add(PRODUCER.id, "Prepare the report", owner=UNIT.id, source="nate", changes={})
-            self.call("first", "mv old new", NOW - 59 * MINUTE)
-            self.scan()
-            notification, = self.alerts
-            options = send.parse(notification[2:])
-        self.assertEqual(options.sender, "refused-actions")
-        self.assertEqual(options.text_id, "session.needs_go")
-        self.assertIn(f"item={item.number}", options.values)
-        self.assertIn("ask=A1", options.values)
+        question, = self.questions()
+        self.assertEqual((question.owner, question.asker), (OWNER.id, UNIT.id))
+        self.assertIn(f"session:{OWNER.current_session}", self.alerts[0])

@@ -5,11 +5,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from importlib import import_module
 from datetime import datetime, timezone
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
@@ -374,7 +374,20 @@ def action_source_paths() -> tuple[Path, Path, Path]:
 
 def _refusal_question_paths(sources: list[Path]) -> list[Path]:
     paths: list[Path] = []
-    for folder in record_store.owner_state_paths(record_store.state_root(), "questions", strict=True, sources=sources):
+    root = record_store.state_root()
+    sources.append(root)
+    try:
+        owners = list(root.iterdir())
+    except FileNotFoundError:
+        return paths
+    for owner in owners:
+        try:
+            if not stat.S_ISDIR(owner.stat().st_mode):
+                continue
+        except FileNotFoundError:
+            continue
+        folder = owner / "questions"
+        sources.append(folder)
         paths.extend(sorted(folder.glob("question-*-refusal-*.md")))
     sources.extend(paths)
     return paths
@@ -399,24 +412,6 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                               requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
                               question_href=href))
     return rows
-
-
-def _standalone_go_rows(members: staff.StaffSnapshot, sources: list[Path],
-                        unavailable: list[UnavailableSource]) -> list[ForYouRow]:
-    if not any(row.kind == "unit" and ((parent := members.parent_of(row)) is None or parent.kind == "producer")
-               for row in members.rows):
-        return []
-
-    def failed(path: Path, error: Exception) -> None:
-        unavailable.append(UnavailableSource(f"List item {path.name}", str(error), partial=True))
-
-    read = cast(Callable[[list[Path], Callable[[Path, Exception], None]], list[record_store.ListRefusalLink]],
-                import_module("scripts.production.the_list").open_refusal_go_links)
-    return [ForYouRow(link.key, "action", link.title, link.href, "", "", members.page_name(link.target),
-                      link.reason, "", link.opened.isoformat(), "open", "automatic", "",
-                      requester_reference=link.target, card_kind=CardKind(direction="Open the Go ask on the List."),
-                      question_href=link.href)
-            for link in read(sources, failed)]
 
 
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
@@ -659,7 +654,6 @@ def read(config: Path | None = None, *,
     sources: list[Path] = []
     try:
         refusal_rows = _refusal_question_rows(names, sources, unavailable)
-        refusal_rows.extend(_standalone_go_rows(members, sources, unavailable))
     except OSError as error:
         unavailable.append(UnavailableSource("refusal questions", str(error), partial=True))
         refusal_rows = []

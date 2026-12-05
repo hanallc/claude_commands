@@ -306,17 +306,6 @@ def _answerable_go_asks(item: str) -> tuple[the_list.Ask, ...]:
     return tuple(ask for ask in the_list.answerable_asks(record, members) if ask.kind == the_list.AskKind.GO)
 
 
-def refusal_go_values(values: dict[str, str]) -> dict[str, str]:
-    """Resolve the unit named in a saved refusal Go ask."""
-    validate_needs_go_values(values)
-    ask = next((ask for ask in _answerable_go_asks(values["item"])
-                if ask.ask_id == values.get("ask") and ask.permission_refusals), None)
-    member = staff.snapshot().by_current_session(values["session"])
-    if ask is None or member is None or ask.target != member.id:
-        raise GoPushRefused("The refusal notice needs an open Go ask for this session.")
-    return values | {"sender": "refused-actions", "session": member.name}
-
-
 def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:
     validate_needs_go_values({key: value for key, value in values.items() if key != "sender"})
     item, requested = values["item"], values.get("ask")

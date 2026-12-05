@@ -358,6 +358,30 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
 
+    def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
+        producer = fixture_member('producer', name='standalone-producer')
+        unit = replace(self.fixture.unit, parent=staff.ReportsTo(producer.id))
+        rows = tuple(unit if row.id == unit.id else row for row in staff.snapshot().rows)
+        self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot(rows)))
+        owner = next(row for row in rows if row.name == 'page-owner')
+        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
+            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+        words = 'Keep both files.'
+        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+                                         self.status, snapshot=snapshot)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (unit.id,))
+        with patch.object(change_page, 'send_to_staff') as send:
+            change_page.deliver(delivery, self.status)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], unit.id)
+        self.assertIn(words, cast(str, send.call_args.args[2]))
+
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
         _ = self.investigation(False)

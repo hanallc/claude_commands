@@ -109,6 +109,9 @@ class NotifierTests(unittest.TestCase):
         return owner, doc
 
     def test_tick_registers_the_refusal_scan_without_a_showrunner(self) -> None:
+        hostname = self.launcher_dir / "hostname"
+        _ = hostname.write_text("#!/bin/sh\necho natedev\n")
+        hostname.chmod(0o755)
         with mock.patch.dict(os.environ, {"NOTIFIER_REFUSED_ACTIONS": "1"}):
             _ = self.successful("tick")
             folder = self.state_dir / "refused-actions"
@@ -119,6 +122,17 @@ class NotifierTests(unittest.TestCase):
             _ = self.successful("tick", now=MINUTE + 60)
             self.assertIn("ENABLED=0\n", (folder / "state").read_text())
             self.assertEqual((folder / "conf").read_text(), configuration)
+        self.assertFalse(self.launch_pids.exists())
+
+    def test_tick_installs_and_runs_refusals_only_on_natedev(self) -> None:
+        hostname = self.launcher_dir / "hostname"
+        _ = hostname.write_text("#!/bin/sh\necho mac\n")
+        hostname.chmod(0o755)
+        with mock.patch.dict(os.environ, {"NOTIFIER_REFUSED_ACTIONS": "1"}):
+            _ = self.successful("tick")
+            self.assertFalse((self.state_dir / "refused-actions").exists())
+            _ = self.successful("new", "refused-actions", "--every", "1", "--run", "true")
+            _ = self.successful("tick", now=MINUTE + 60)
         self.assertFalse(self.launch_pids.exists())
 
     def test_fixed_timer_delivers_to_current_session_after_clear_without_rewriting_its_target(self) -> None:
