@@ -547,7 +547,9 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    self.assertIn("test: ok — as-built has no package tests", result.process.stdout)
+                    test_line = ("test: ok — as-built has no package tests" if missing_main else
+                                 "test: skipped — docs-only")
+                    self.assertIn(test_line, result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -1552,6 +1554,46 @@ raise SystemExit(1)
         all_args = [arg for event in (self.events("python3") + self.events("basedpyright")) for arg in event]
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
+
+    def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
+        self.promotions = str(self.promote)
+        self.production_doc()
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        checkpoint = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
+        self.assertEqual(output.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.events("verify.sh"), [])
+        self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+        self.assertEqual(self.git("merge-base", checkpoint, tip), checkpoint)
+        self.assertEqual(self.git("merge-base", main, tip), main)
+
+    def test_markdown_outside_plan_and_as_built_folders_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        checkpoint = self.checkpoint("CLAUDE.md", "# Instructions\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/plans/alpha.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
 
     def test_red_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr "
