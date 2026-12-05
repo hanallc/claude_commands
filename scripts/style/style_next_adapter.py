@@ -7,22 +7,45 @@ applies the effects only when the state that the reply observed is still the liv
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from contextlib import redirect_stdout
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import cast
 from pathlib import Path
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue, frontmatter
-from scripts.style import rules, style_ledger, style_proposals
+from scripts.style import rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.unit_plans import PilotCrates, PilotScope
-from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
+from scripts.style.style_reader import json_integer, json_list, json_object, json_text, reader_binary
 
 STATE_SCHEMA = 1
+next_stage_times: ContextVar[style_stage_times.AdapterStageTimes | None] = ContextVar("next_stage_times", default=None)
+
+
+@contextmanager
+def record_next_phase(main_started: float) -> Generator[None]:
+    """Write one adapter report if this next-phase process used Rust."""
+    directory = os.environ.get(style_stage_times.STAGE_DIRECTORY)
+    if not directory:
+        yield
+        return
+    times = style_stage_times.AdapterStageTimes(Path(directory), style_stage_times.process_start(main_started), main_started)
+    token = next_stage_times.set(times)
+    try:
+        yield
+    finally:
+        next_stage_times.reset(token)
+        if times.measured:
+            try:
+                times.write()
+            except OSError as error:
+                print(f"adapter stage times: {error}", file=sys.stderr)
 
 
 class StaleSelection(style_ledger.LedgerError):
@@ -37,6 +60,21 @@ class UnitIdentity:
 
 
 @dataclass(frozen=True)
+class BoardNotRead:
+    """The first selection can finish before it needs the board."""
+
+    def required_by(self, reply: Mapping[str, object]) -> bool:
+        if reply["status"] != "unavailable":
+            return False
+        prerequisite = json_object(reply["prerequisite"])
+        return prerequisite["kind"] == "board" and prerequisite["reason"] == _BOARD_NOT_READ_REASON
+
+
+_BOARD_NOT_READ_REASON = "the adapter has not read the reservation board"
+type SelectionBoard = berth_board.Board | berth_board.BoardUnavailable | BoardNotRead
+
+
+@dataclass(frozen=True)
 class SelectionState:
     """The production inputs that `cargo style next` and `cargo style queue` read from the state file."""
 
@@ -45,7 +83,7 @@ class SelectionState:
     families: tuple[rules.Family, ...]
     first_files: frozenset[str]
     family_pilot_scopes: Mapping[rules.Family, PilotScope]
-    board: berth_board.Board | berth_board.BoardUnavailable
+    board: SelectionBoard
     unit_file_holders: Mapping[str, frozenset[str]]
     open_tickets: int
     worktree: Path
@@ -82,13 +120,28 @@ def _scope_value(scope: PilotScope) -> dict[str, object]:
     return {"kind": "all_crates"}
 
 
-def _board_value(board: berth_board.Board | berth_board.BoardUnavailable) -> dict[str, object]:
+def _board_value(board: SelectionBoard) -> dict[str, object]:
+    if isinstance(board, BoardNotRead):
+        return {"status": "unavailable", "reason": _BOARD_NOT_READ_REASON}
     if isinstance(board, berth_board.BoardUnavailable):
         return {"status": "unavailable", "reason": board.reason}
     return {"status": "available", "reservations": [
         {"scopes": reservation.scopes, "edit_blocking_status": reservation.edit_blocking_status}
         for reservation in board.reservations()
     ]}
+
+
+@dataclass(frozen=True)
+class NoLedgerRevision:
+    """The ledger schema does not store a revision."""
+
+
+@dataclass(frozen=True)
+class PresentLedgerRevision:
+    value: int
+
+
+LedgerRevision = NoLedgerRevision | PresentLedgerRevision
 
 
 @dataclass(frozen=True)
@@ -99,21 +152,28 @@ class Observation:
     synced_tip: str | None
     unit_tip: str | None
     rule_pins: Mapping[str, str]
-    ledger_revision: Literal["absent"] | int
+    ledger_revision: LedgerRevision
 
 
 def _tip(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _revision(value: object) -> Literal["absent"] | int:
+def _revision_number(value: object) -> PresentLedgerRevision:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 2**64:
+        raise style_ledger.LedgerError("ledger_revision: expected an unsigned 64-bit integer")
+    return PresentLedgerRevision(value)
+
+
+def _revision(value: object) -> LedgerRevision:
     if value == "absent":
-        return "absent"
-    if not isinstance(value, int):
-        value = json_object(value).get("revision")
-    if isinstance(value, bool):
-        raise ReaderError("the reader returned a boolean ledger revision")
-    return json_integer(value)
+        return NoLedgerRevision()
+    if isinstance(value, int):
+        return _revision_number(value)
+    fields = json_object(value)
+    if fields.keys() != {"revision"}:
+        raise style_ledger.LedgerError("ledger_revision: expected a revision field")
+    return _revision_number(fields["revision"])
 
 
 def observation(value: object) -> Observation:
@@ -136,7 +196,9 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
     unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{unit_branch}^{{commit}}"],
                           capture_output=True, text=True, check=False)
     pins = {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}
-    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None, pins, ledger.revision())
+    revision = ledger.selection_revision()
+    return Observation(main, synced, unit.stdout.strip() if unit.returncode == 0 else None,
+                       pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
 def check_current(observed: Observation, live: Observation) -> None:
@@ -156,9 +218,14 @@ def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: Se
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value()), encoding="utf-8")
-        result = subprocess.run([str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
-                                 "--unit", unit, "--state", str(path)],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
+                     "--unit", unit, "--state", str(path)]
+        times = next_stage_times.get() if command == "next" else None
+        if times is None:
+            result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        else:
+            result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False)
     # Exit 4 is the typed unavailable board reply; it still carries a reply object.
     if result.returncode not in (0, 4):
         detail = result.stderr.strip().splitlines()
@@ -267,7 +334,8 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())
         case "close":
-            style_proposals.proposal_command("close", json_text(effect["issue"]), "--reason", json_text(effect["reason"]))
+            issue = Path(json_text(effect["issue"])).expanduser()
+            style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
         case "refresh":
             issue = Path(json_text(effect["issue"]))
             writer = style_proposals.decision_writer(ledger, issue.parent, json_text(effect["parent"]))
@@ -275,7 +343,8 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             with redirect_stdout(sys.stderr):
                 writer.refresh(Issue(issue, frontmatter(issue)))
         case "start":
-            style_proposals.proposal_command("start", json_text(effect["issue"]))
+            issue = Path(json_text(effect["issue"])).expanduser()
+            style_proposals.proposal_command("start", str(issue))
         case "renumber":
             style_proposals.renumber()
         case kind:
@@ -284,4 +353,5 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
 
 def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]]) -> None:
     for effect in effects:
-        apply_effect(context, effect)
+        with context.ledger.selection_effect():
+            apply_effect(context, effect)

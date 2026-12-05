@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest import mock
 
 from scripts.lib import berth_board
-from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_reader
+from scripts.production import staff
+from scripts.style import unit_files
+from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.style.style_next_adapter import Observation, StaleSelection
+from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
+from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
-OBSERVED = Observation("a" * 40, "b" * 40, "c" * 40, {"global:rust/rule.md": "d" * 40}, "absent")
+OBSERVED = Observation("a" * 40, "b" * 40, "c" * 40, {"global:rust/rule.md": "d" * 40}, NoLedgerRevision())
 
 
 def state(board: berth_board.Board | berth_board.BoardUnavailable) -> style_next_adapter.SelectionState:
@@ -37,26 +45,50 @@ def state(board: berth_board.Board | berth_board.BoardUnavailable) -> style_next
 
 class ObservationTests(unittest.TestCase):
     def test_an_equal_observation_passes(self) -> None:
-        style_next_adapter.check_current(OBSERVED, OBSERVED)
+        for revision in ("absent", 3, {"revision": 3}):
+            with self.subTest(revision=revision):
+                observed = style_next_adapter.observation({
+                    "main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+                    "unit_tip": OBSERVED.unit_tip, "rule_pins": dict(OBSERVED.rule_pins),
+                    "ledger_revision": revision,
+                })
+                expected = OBSERVED if revision == "absent" else replace(OBSERVED, ledger_revision=PresentLedgerRevision(3))
+                style_next_adapter.check_current(observed, expected)
+
+    def test_boolean_revisions_are_refused(self) -> None:
+        for revision in (True, {"revision": True}):
+            with self.subTest(revision=revision), self.assertRaisesRegex(
+                style_ledger.LedgerError, "expected an unsigned 64-bit integer"
+            ):
+                _ = style_next_adapter.observation({
+                    "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {},
+                    "ledger_revision": revision,
+                })
 
     def test_each_moved_field_refuses_and_names_the_field(self) -> None:
-        moved = {
-            "main tip": Observation("e" * 40, OBSERVED.synced_tip, OBSERVED.unit_tip, OBSERVED.rule_pins, "absent"),
-            "synced tip": Observation(OBSERVED.main_tip, None, OBSERVED.unit_tip, OBSERVED.rule_pins, "absent"),
-            "unit tip": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, "e" * 40, OBSERVED.rule_pins, "absent"),
-            "rule pins": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, OBSERVED.unit_tip, {}, "absent"),
-            "ledger revision": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, OBSERVED.unit_tip,
-                                           OBSERVED.rule_pins, 3),
-        }
-        for name, live in moved.items():
+        observed_revision = style_next_adapter.observation({
+            "main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+            "unit_tip": OBSERVED.unit_tip, "rule_pins": dict(OBSERVED.rule_pins), "ledger_revision": {"revision": 3},
+        })
+        moved = (
+            ("main tip", OBSERVED, replace(OBSERVED, main_tip="e" * 40)),
+            ("synced tip", OBSERVED, replace(OBSERVED, synced_tip=None)),
+            ("unit tip", OBSERVED, replace(OBSERVED, unit_tip="e" * 40)),
+            ("rule pins", OBSERVED, replace(OBSERVED, rule_pins={})),
+            ("ledger revision", OBSERVED, replace(OBSERVED, ledger_revision=PresentLedgerRevision(3))),
+            ("ledger revision", observed_revision, replace(OBSERVED, ledger_revision=PresentLedgerRevision(4))),
+        )
+        for name, observed, live in moved:
             with self.subTest(name), self.assertRaisesRegex(StaleSelection, f"the {name} changed"):
-                style_next_adapter.check_current(OBSERVED, live)
+                style_next_adapter.check_current(observed, live)
 
     def test_the_reply_observation_reads_unavailable_tips_as_none(self) -> None:
-        value = {"main_tip": "a" * 40, "synced_tip": None, "unit_tip": None, "rule_pins": {"r": "b"},
-                 "ledger_revision": "absent"}
-        self.assertEqual(style_next_adapter.observation(value),
-                         Observation("a" * 40, None, None, {"r": "b"}, "absent"))
+        for value, revision in (("absent", NoLedgerRevision()), ({"revision": 3}, PresentLedgerRevision(3))):
+            with self.subTest(revision=value):
+                reply = {"main_tip": "a" * 40, "synced_tip": None, "unit_tip": None, "rule_pins": {"r": "b"},
+                         "ledger_revision": value}
+                self.assertEqual(style_next_adapter.observation(reply),
+                                 Observation("a" * 40, None, None, {"r": "b"}, revision))
 
 
 class StateTests(unittest.TestCase):
@@ -86,8 +118,38 @@ class CargoStyleRunTests(unittest.TestCase):
                                                   state(berth_board.BoardUnavailable("down")), binary)
 
     def test_one_reply_line_is_the_reply(self) -> None:
-        reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0))
-        self.assertEqual(reply["ticket"], "7")
+        binary = self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0)
+        directory = binary.parent / "timings"
+        variable = style_stage_times.STAGE_DIRECTORY
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ):
+                _ = os.environ.pop(variable, None)
+                if enabled:
+                    os.environ[variable] = str(directory)
+                    with style_next_adapter.record_next_phase(time.monotonic()):
+                        reply = self.run_binary(binary)
+                else:
+                    with mock.patch.object(style_stage_times.AdapterStageTimes, "call", side_effect=AssertionError()):
+                        reply = self.run_binary(binary)
+                self.assertEqual(reply["ticket"], "7")
+                paths = tuple(directory.glob("adapter-*.json"))
+                if not enabled:
+                    self.assertEqual(paths, ())
+                    continue
+                report, = style_stage_times.read_reports(paths, style_stage_times.ADAPTER_STAGES)
+                stages = {row["name"]: row["seconds"] for row in report["stages"]}
+                self.assertEqual(tuple(stages), ("start", "withdrawal", "proposals", "board", "dirty_paths",
+                                                "cargo_style", "publication", "other"))
+                self.assertGreater(stages["cargo_style"], 0.0)
+                self.assertAlmostEqual(sum(stages.values()), report["total_seconds"], places=8)
+        with self.subTest(route="CLI without timings"), mock.patch.dict(os.environ):
+            _ = os.environ.pop(variable, None)
+            with (mock.patch.object(sys, "argv", [style_plan.__file__, "next-phase", "--help"]),
+                  mock.patch.object(style_next_adapter, "record_next_phase",
+                                    side_effect=AssertionError("the untimed CLI entered the timing context")),
+                  redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status):
+                _ = cast(object, runpy.run_path(style_plan.__file__, run_name="__main__"))
+            self.assertEqual(exit_status.exception.code, 0)
 
     def test_the_unavailable_board_exit_still_reads_the_reply(self) -> None:
         reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "unavailable"}) + "\n", 4))
@@ -213,10 +275,6 @@ class EffectTests(LedgerTestCase):
 
 
 INSTALLED_CARGO_STYLE = shutil.which("cargo-style")
-LedgerRows = dict[str, list[tuple[object, ...]]]
-SelectionResult = tuple[str, str, LedgerRows]
-PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_objects", "refill_results", "refill_tables"})
-"""The tables where the Python refill keeps its memo; the Rust reader keeps its own and writes none of them."""
 
 
 def _selects_next(binary: str) -> bool:
@@ -232,28 +290,149 @@ def _installed_protocol(binary: str) -> int:
     return int(line.split()[-1])
 
 
-def ledger_rows(database: Path) -> LedgerRows:
-    """Every ledger table, without the columns that hold the time of the write."""
-    with closing(sqlite3.connect(database)) as connection:
-        tables = cast(list[tuple[str]], connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall())
-        rows: LedgerRows = {}
-        for (table,) in tables:
-            columns = [name for _, name, *_ in cast(list[tuple[object, str]], connection.execute(
-                f"PRAGMA table_info(\"{table}\")").fetchall()) if not name.endswith("_at") and name != "since"]
-            rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(
-                f"SELECT {','.join(f'\"{name}\"' for name in columns)} FROM \"{table}\"").fetchall()), key=repr)
-    return rows
-
-
 class InstalledBinaryTests(StylePlanFixture):
     """The Rust selection through the installed `cargo style next` writes what the Python selection writes."""
 
-    def selection(self, source: style_config.ReaderSource) -> SelectionResult:
+    def ledger_revision_row(self, database: Path) -> tuple[int, int]:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            row, = cast(list[tuple[int, int]], connection.execute("SELECT id,revision FROM ledger_revision").fetchall())
+        return row
+
+    def selection(self, source: style_config.ReaderSource) -> SelectionEffects:
         with mock.patch.object(style_config, "refill_selection", return_value=source):
             code, output, errors = self.run_next()
         self.assertEqual(code, 0, errors)
-        return output, self.plan.read_text(), ledger_rows(style_ledger.ledger_location(self.repo).database)
+        paths = (style_ledger.publication_path(self.unit, "pending-sync"), self.root / "proposals",
+                 self.root / "archive", self.plan.parent.parent / "rules")
+        return SelectionEffects(code, output, self.plan.read_text(),
+                                ledger_rows(style_ledger.ledger_location(self.repo).database),
+                                effect_files((path, path) for path in paths))
+
+    def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        ledger = self.ledger()
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+        revision = observed.ledger_revision
+        self.assertIsInstance(revision, PresentLedgerRevision)
+        assert isinstance(revision, PresentLedgerRevision)
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        pending = style_ledger.publication_path(self.unit, "pending-sync")
+        check_current = style_next_adapter.check_current
+
+        def check(expected: Observation, live: Observation) -> None:
+            check_current(expected, live)
+            with self.assertRaises(sqlite3.OperationalError) as locked:
+                move_revision()
+            self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+
+        def move_revision() -> None:
+            with closing(sqlite3.connect(ledger.database, timeout=0)) as writer, writer:
+                _ = writer.execute("UPDATE ledger_revision SET revision = ? WHERE id=1", (revision.value ^ 1,))
+
+        reply = {
+            "status": "resume", "ticket": "1",
+            "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                         "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                         "ledger_revision": {"revision": revision.value}},
+            "effects": [{"kind": "write_pending_sync", "target": self.tip}],
+        }
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+              mock.patch.object(berth_board, "read_board", side_effect=AssertionError("resume needs no board"))):
+            with mock.patch.object(style_next_adapter, "check_current", side_effect=check):
+                self.assertEqual(next_phase(refill, record, at_capacity=True), style_plan.Resumed("1"))
+            self.assertEqual(pending.read_text(), self.tip + "\n")
+            pending.unlink()
+            move_revision()
+            with self.assertRaisesRegex(StaleSelection, "the ledger revision changed"):
+                _ = next_phase(refill, record, at_capacity=True)
+            self.assertFalse(pending.exists())
+
+    def test_a_ticket_that_leaves_assignment_triggers_the_board_read(self) -> None:
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        ledger = self.ledger()
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        reads: list[style_next_adapter.SelectionBoard] = []
+        result: dict[str, object] = {"status": "no_work", "observed": {
+            "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {}, "ledger_revision": "absent",
+        }}
+        board = self.board()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            reads.append(state.board)
+            if isinstance(state.board, style_next_adapter.BoardNotRead):
+                wire = style_reader.json_object(state.value()["board"])
+                return {"status": "unavailable", "prerequisite": {"kind": "board", "reason": wire["reason"]}}
+            return result
+
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+        outcome = style_plan.WaitingForSync(0)
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
+              mock.patch.object(berth_board, "read_board", return_value=board) as read,
+              mock.patch.object(style_plan, publish.__name__, return_value=outcome) as written):
+            self.assertEqual(next_phase(refill, record, at_capacity=True), outcome)
+        self.assertEqual(reads, [style_next_adapter.BoardNotRead(), board])
+        read.assert_called_once_with(self.repo)
+        written.assert_called_once_with(refill, result, Observation(None, None, None, {}, NoLedgerRevision()))
+
+    def test_a_renumber_failure_keeps_the_proposal_and_ledger_in_agreement(self) -> None:
+        rule = self.rule("read")
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        issue = self.held_proposal(rule, self.sources[0])
+        ledger = self.ledger()
+        finding, = ledger.held_findings(style_ledger.AllHeldFindings())
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+        revision = observed.ledger_revision
+        assert isinstance(revision, PresentLedgerRevision)
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        pending = style_ledger.publication_path(self.unit, "pending-sync")
+        reply = {
+            "status": "resume", "ticket": "1",
+            "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                         "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                         "ledger_revision": {"revision": revision.value}},
+            "effects": [
+                {"kind": "waive", "finding_ids": [finding.finding_id], "reason": "resolved"},
+                {"kind": "close", "issue": str(issue), "reason": "resolved"},
+                {"kind": "renumber"},
+                {"kind": "write_pending_sync", "target": self.tip},
+            ],
+        }
+
+        def fail_renumber() -> None:
+            self.assertIn(b"status: closed\n", issue.read_bytes())
+            changed, = ledger.held_findings(style_ledger.AllHeldFindings())
+            self.assertIsInstance(changed.state, style_ledger.Waived)
+            raise style_ledger.LedgerError("renumber failed")
+
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+              mock.patch.object(style_proposals, "renumber", side_effect=fail_renumber),
+              self.assertRaisesRegex(style_ledger.LedgerError, "renumber failed")):
+            _ = next_phase(refill, record, at_capacity=False)
+        self.assertIn(b"status: closed\n", issue.read_bytes())
+        committed = self.ledger()
+        changed, = committed.named_held([finding.finding_id])
+        self.assertIsInstance(changed.state, style_ledger.Waived)
+        self.assertNotEqual(committed.selection_revision(), revision.value)
+        self.assertFalse(pending.exists())
 
     def test_the_rust_selection_writes_the_python_ledger_rows_and_phase(self) -> None:
         if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
@@ -263,11 +442,12 @@ class InstalledBinaryTests(StylePlanFixture):
         self.sync()
         self.finish_judging()
         database = style_ledger.ledger_location(self.repo).database
-        (revision_id, initial_revision), = ledger_rows(database)["ledger_revision"]
+        revision_id, initial_revision = self.ledger_revision_row(database)
         saved = self.root.parent / "before-selection"
         _ = shutil.copytree(self.root, saved, symlinks=True)
         self.addCleanup(shutil.rmtree, saved)
         python = self.selection(style_config.ReaderSource.PYTHON)
+        python_revision = self.ledger_revision_row(database)
         shutil.rmtree(self.root)
         _ = shutil.copytree(saved, self.root, symlinks=True)
         self.addCleanup(style_reader.reset_reader_cache)
@@ -275,17 +455,13 @@ class InstalledBinaryTests(StylePlanFixture):
         with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
               mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
             rust = self.selection(style_config.ReaderSource.RUST)
-        self.assertEqual(rust[0], python[0])
-        self.assertEqual(rust[1], python[1])
-        for table, rows in python[2].items():
-            if table == "ledger_revision":
-                for selection in (python, rust):
-                    (row_id, revision), = selection[2][table]
-                    self.assertEqual(row_id, revision_id)
-                    self.assertNotEqual(revision, initial_revision)
-            elif table not in PYTHON_REFILL_MEMO:
-                self.assertEqual(rust[2][table], rows, table)
-        self.assertTrue(python[2]["tickets"])
+        rust_revision = self.ledger_revision_row(database)
+        for row_id, revision in (python_revision, rust_revision):
+            self.assertEqual(row_id, revision_id)
+            self.assertNotEqual(revision, initial_revision)
+        changes = tuple(differences(python, rust))
+        self.assertFalse(changes, "".join(changes))
+        self.assertTrue(python.tables["tickets"])
 
 
 if __name__ == "__main__":
