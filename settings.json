@@ -66,6 +66,7 @@
       "Read(~/Library/Application Support/**)",
       "Read(~/rust/**)",
       "Read(//tmp/**)",
+      "Read(//build/**)",
       "Read(//var/folders/rf/twhh0jfd243fpltn5k0w1t980000gn/T/**)",
       "Read(/private/tmp*)",
       "mcp__brp",
