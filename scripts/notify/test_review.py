@@ -1222,6 +1222,28 @@ class LocalReviewTests(unittest.TestCase):
                     else:
                         self.assertEqual(outcome, review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
 
+    def test_console_check_keeps_a_cached_refusal_during_a_model_outage(self) -> None:
+        from scripts.console_text import check as console_text
+
+        draft = review.Draft("demo", "0", "", NoActionRequired(), "In phase 4, the panel opens.", False)
+        failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
+        runner = ConsoleEditingReviewer((verdict(draft, "rewrite", failed_rules=[failure]), "timeout", "timeout"))
+        real_review = review.review_question
+
+        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review(key, text, runner=runner, console_kind=console_kind)
+
+        key = review.QuestionKey("demo", "panel")
+        revised = draft.body + " Both labels fit."
+        with (mock.patch.object(review, "review_question", new=run),
+              mock.patch.object(review, "run_process", new=runner)):
+            self.assertEqual(console_text.check(draft.body, "reply", key=key),
+                             review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
+            self.assertEqual(console_text.check(revised, "reply", key=key),
+                             review.QuestionReviewFailed(revised, (), (review.RuleFailure(**failure),),
+                                                         model_unavailable=True))
+        self.assertEqual(len(runner.prompts), 3)
+
     def test_console_require_suggests_rewrites_for_the_logged_list_825_drafts(self) -> None:
         from scripts.console_text import check as console_text
 

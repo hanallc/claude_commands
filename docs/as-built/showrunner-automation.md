@@ -1057,8 +1057,8 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  After an approval, the check keeps passed sentences across edits.
-  After a refusal, the check reports all new model findings and keeps earlier findings whose quotes still match the draft.
+  The check keeps passed question sentences across edits.
+  After a refusal, the check can keep earlier findings that still match sentences that need review.
   The rewrite request includes those findings. An accepted draft clears the findings for later drafts.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
   It removes the record of a draft inactive for seven days.
@@ -1079,7 +1079,9 @@ New answers mark the navigation entry until the user visits the page.
   If the command cannot file the prepared fields, it shows the original refusal.
   The approval key uses the exact prepared title and body.
   If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
-  An edit to the rewrite follows the normal check. If the rewrite fails or the model is unavailable, the refusal shows the original findings.
+  An edit to the rewrite follows the normal check.
+  If the rewrite fails or the model is unavailable, the refusal shows the original findings.
+  If the check detects a model outage, it skips the rewrite call.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
