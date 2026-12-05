@@ -1168,6 +1168,61 @@ class QuestionIdentityTests(RegistrationFixture):
                 self.assertEqual(outstanding.read_bytes(), before)
                 self.assertFalse(list((notify / "question-verdicts").glob("*.json")))
 
+    def test_questions_records_a_legacy_reference_with_a_reminder(self) -> None:
+        title = "Choose the layout"
+        body = "Keep the layout?"
+        reminder = "Review the labels"
+        legacy = {"since": "2026-10-06T08:00", "text": title, "question": body, "reviewed": body,
+                  "asked_by": str(self.asker_id)}
+        outstanding = self.outstanding()
+        _ = outstanding.write_text(json.dumps([legacy]), encoding="utf-8")
+        state = self.question_state([{"text": title, "question": body}, reminder])
+        with mock.patch.object(review, "review_question", side_effect=AssertionError("The body is already stored")) as reader:
+            result = self.run_command("questions", "--state", str(state))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.question_rows(), [{**legacy, "review_id": "Q1"}])
+        saved = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        self.assertEqual([entry["text"] for entry in saved], [reminder])
+        self.assertNotIn("question", saved[0])
+        reader.assert_not_called()
+
+    def test_questions_reuses_the_title_of_a_closed_legacy_question(self) -> None:
+        title = "Check the panel"
+        old_body = "Keep the old panel?"
+        self.file_question(title, old_body)
+        legacy = self.question_rows()[0]
+        closed = self.run_command("answer", "--item", title)
+        self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+        self.assertEqual(self.question_rows(), [])
+        outstanding = self.outstanding()
+        _ = outstanding.write_text(json.dumps([legacy]), encoding="utf-8")
+        before = outstanding.read_bytes()
+        body = "Both labels fit."
+        full_rewrite = f"## {title}\n\n{body}"
+        runner = ConsoleEditingReviewer((
+            {"title": title, "text": body},
+            {"verdict": "send", "title": "", "action": None, "body": full_rewrite,
+             "questions": [], "failed_rules": [], "preserves_original": True},
+        ))
+        initial = self.question_state([{"text": "Open the panel", "question": "Read /tmp/layout.toml. Both labels fit."}])
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
+              mock.patch.object(review, "review_question", side_effect=AssertionError("Use the saved approval")) as reader,
+              mock.patch.object(review, "GUIDE", self.root),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+              mock.patch.object(review, "run_process", new=runner)):
+            held = self.run_command("questions", "--state", str(initial))
+            self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+            self.assertIn(full_rewrite, held.stdout)
+            self.assertEqual(outstanding.read_bytes(), before)
+            retry = self.question_state([{"text": title, "question": body}])
+            filed = self.run_command("questions", "--state", str(retry))
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        self.assertEqual([(row["text"], row["question"]) for row in self.question_rows()], [(title, body)])
+        self.assertEqual(json.loads(outstanding.read_text(encoding="utf-8")), [])
+        self.assertEqual(len(runner.prompts), 2)
+        reader.assert_not_called()
+
     def test_questions_refuses_a_padded_resend_after_the_title_is_taken(self) -> None:
         title = "Check the panel"
         body = "Both labels fit."

@@ -1043,7 +1043,8 @@ New answers mark the navigation entry until the user visits the page.
   When a title occurs more than once, the command uses its first entry.
   If that entry supplies a body for an open question, the body must match the stored body.
   A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
-  The title check includes questions in the legacy JSON list.
+  The title check includes the legacy questions that the list writer keeps.
+  An exact title and body reference a legacy question without another review.
   The command ignores outer whitespace when it checks for title conflicts in rewrites and resends.
   The `questions` command uses the same fast check and model review as `ask`.
 
