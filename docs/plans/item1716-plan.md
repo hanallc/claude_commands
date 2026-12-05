@@ -41,7 +41,7 @@ designer.layout=claude:opus:high
 reviewer.layout=claude:opus:xhigh
 ```
 
-`designer` and `reviewer` are working names. Nate chooses both keys before Phase 9. A named profile such as `reviewer.layout` overrides its role default. The name selects settings for a new job. It does not identify a saved conversation. Encode each name with the component encoder from Phase 1. Ordinary worker exceptions continue to use staff IDs. Preserve catalogs, aliases, compact windows and CLI choices.
+`designer` and `reviewer` are the final keys (Nate, Dec 5 14:20 EST). A call for a designer or a reviewer asks for a high end design or a high end review. The normal code review of a unit stays `worker.review`. A named profile such as `reviewer.layout` overrides its role default. The name selects settings for a new job. It does not identify a saved conversation. Encode each name with the component encoder from Phase 1. Ordinary worker exceptions continue to use staff IDs. Preserve catalogs, aliases, compact windows and CLI choices.
 
 **Unit names.** Keep `unit.NAME` for a globally unique unit, including a first launch. For namesakes, use the existing `SHOWRUNNER/UNIT` address as the instance name. For example, `unit.east/duplicate` and `unit.west/duplicate` select different members. A member selector can use the qualified path or staff ID. Both resolve to the same owner and key. Use the immediate showrunner and unit names from the staff snapshot. Encode each name separately, then join parent and unit with one literal slash. See `scripts/production/staff.py:1039,1747–1752,2403`.
 
@@ -113,7 +113,7 @@ Existing configurations and temporary fixtures supply both formats.
 
 **Spec:**
 
-1. Expose `resolve_profile(role, name, parent, staff_id, task, snapshot)`. Return the triple, selected key, expanded model and revision. Map `impl` to `worker.implement`. Try the worker ID before the pass type. Resolve each ad hoc `role.name` before its role default. Keep both role keys configurable pending Nate’s choice. Resolve them before a job has a staff ID.
+1. Expose `resolve_profile(role, name, parent, staff_id, task, snapshot)`. Return the triple, selected key, expanded model and revision. Map `impl` to `worker.implement`. Try the worker ID before the pass type. Resolve each ad hoc `role.name` before its role default. Use the final keys `designer` and `reviewer`. Resolve them before a job has a staff ID.
 2. Add one shared component encoder to `scripts/lib/registry_rows.py` for reading, writing, lookup, removal and rename. Shell callers consume its encoded keys. Use the unit key rules in Delegation Context. Resolve the staff owner for a continuing member. For an ad hoc role, edit the exact profile key even before a job exists. Include the parent and enrollment revision for a new unit without a staff ID. Reject an ambiguous bare name without writing.
 3. Read the installed format and the approved format in isolated fixtures. Adapt shell, CLI, launch, quota and Accounts readers. Bind both configuration files to one launch snapshot, including child processes. Read CLI family, model, effort and service tier from that snapshot. Read Codex role tiers from `[role_service_tiers]` in `config/models.conf`. Use canonical role and pass keys. Preserve aliases, native effort, CLI choices and compact windows. Keep the installed configuration intact during this phase.
 4. Provide a conditional row-edit API for named settings and deletion. Accept a prospective unit address comprising its verified parent and unclaimed name before its staff ID exists. Bind it to the launch intent. Check expected value or absence, fallbacks, alias, catalog and ownership revision. Reuse the registry lock and publication receipts. Test it against temporary repositories.
@@ -460,7 +460,7 @@ Existing native account identities support standalone claim and pin tests.
 
 1. Exercise the quota refusal call and both registry writes at `scripts/whoami/quota_alert.py:3685,1240,1381`. Disable automatic family edits on refusal, credits-off exhaustion, scheduled fallback and recovery. Close pending legacy switches and restorations once. Record their original IDs or state identity and disposition. Suppress replay of their family edits. Preserve the currently saved family, including an operator edit since the fallback.
 2. Before publication, deploy the compatible quota handler on natedev and the Mac. Verify each active timer and refusal route uses it. Drain in-flight quota writers before taking the base snapshot. Keep the manual-family policy active through migration recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
-3. Build `[roles]` with the four continuing role types and two ad hoc role defaults. Use Nate’s final keys and retain `role.name` overrides. Preserve each effective family, model and effort during conversion. Keep catalogs, compact windows and unrelated settings. Move CLI-only choices into `config/cli.conf`. Use example overrides only in fixtures.
+3. Build `[roles]` with the four continuing role types and two ad hoc role defaults. Use the final keys `designer` and `reviewer` and retain `role.name` overrides. The config comment above the two rows says: A call for a designer or a reviewer asks for a high end design or a high end review. Preserve each effective family, model and effort during conversion. Keep catalogs, compact windows and unrelated settings. Move CLI-only choices into `config/cli.conf`. Use example overrides only in fixtures.
 4. Map role Codex tiers into `[role_service_tiers]` in `config/models.conf`. Map each old function default to its corresponding role defaults. Map each task override to its canonical role key. For example, `[direct.options] codex_service_tier=flex` becomes `worker=flex`. Its `codex_service_tier.impl=fast` becomes `worker.implement=fast`. Try the worker pass tier, then the worker default, then the native setting. Preserve explicit `default`, `pace` and dormant Codex tiers on Claude roles. The old reader uses `scripts/agents/models_config.sh:610–641`.
 5. Compare current and candidate settings offline for every installed profile, worker pass, exception and CLI task. Verify named launch, rename and transfer on both hosts. Preserve the ordinary unit default, unrelated drafts and staged files. Build both files against the same base. Move CLI family overrides and CLI tiers to `config/cli.conf`. Show both diffs and effective settings in the preview.
 6. Before publishing, run the real quota entry points against each private configuration format. Repeat with a pending switch and with a pending restoration. Seed saved Codex and Claude families in separate tests. Reload state between exhaustion and recovery. Compare the saved rows after each event. Require zero family edits and zero cross-family starts. Launch the next authorized worker from a fresh process. Match its native family to the saved row for each case. Record the handler revision and proofs for both hosts. Hold publication if either proof is missing.
@@ -498,19 +498,7 @@ Existing native account identities support standalone claim and pin tests.
 
 **Constraints from prior phases:** Phases 1, 4 and 5 already consume the approved structure. Use Phase 1’s compare-and-swap API and Phase 5’s rename and transfer protection.
 
-**Pending decision: Which two configuration keys name the ad hoc roles?**
-
-Actual problem:
-The published keys select the default profile and each named exception.
-
-What exists now:
-- Phase 1 can test `designer`, `reviewer` and their named overrides in a private configuration.
-
-What should change:
-- Publish Nate’s selected keys. Use those names for both default and named profiles.
-
-Recommendation:
-Use `designer` and `reviewer`. Dwight obtains Nate’s names before Phase 9 publishes the configuration.
+**Decision (Nate, Dec 5 14:20 EST):** the two ad hoc role keys are `designer` and `reviewer`.
 
 **Acceptance gate:** Require both prepublication quota proofs and matching installed migration receipts. Run all launch and interruption trials in the private checkouts. Require one remote commit containing both blobs after two retries. Verify CLI family, model, effort and tier at each interruption. Capture native worker arguments before and after migration. Require `-c service_tier="fast"` for `worker.implement` and `-c service_tier="flex"` for a pass inheriting `worker`. Confirm an absent tier inherits the native setting and Claude receives no Codex tier argument. See `scripts/herdr/worker_panes.py:1542–1554`. Run the listed quota suites, `scripts.lib.test_models_registry`, `scripts.agents.test_models_conf_publish`, `scripts.lib.test_waiting_rows` and the affected gate.
 
@@ -838,7 +826,7 @@ Use `designer` and `reviewer`. Dwight obtains Nate’s names before Phase 9 publ
 
 **Spec:**
 
-1. Expose `assign.sh --role ROLE --request-id ID --prompt BRIEF --cwd CHECKOUT [--profile-name NAME]`. Accept either approved role key. Verify the caller’s staff ID and kind. Admit producers, showrunners and unit directors with or without an open unit phase. Use normal dispatch, staff validation, admission and completion for all six combinations. Keep ordinary worker admission and `--new-worker` name validation.
+1. Expose `assign.sh --role ROLE --request-id ID --prompt BRIEF --cwd CHECKOUT [--profile-name NAME]`. Accept either approved role key. Verify the caller’s staff ID and kind. Admit producers, showrunners and unit directors with or without an open unit phase. Use normal dispatch, staff validation, admission and completion for all six combinations. Keep ordinary worker admission and `--new-worker` name validation. The role text of both jobs says: A call for a designer or a reviewer asks for a high end design or a high end review. The normal code review of a unit stays `worker.review`.
 2. Accept the raw profile name separately from the temporary worker address. Use the Phase 1 encoder for lookup. For `--profile-name 'layout #1'`, try `ROLE.layout%20%231`, then the role default. Generate a valid temporary worker address from the job ID. Keep the ordinary worker name check at `scripts/direct/assign.py:186–188`.
 3. Save one family-neutral brief with the caller, plan or code, prior findings, rulings, Nate’s decisions and allowed plan paths. Record an empty list when there are no earlier findings or decisions. Bind the brief and its document revisions before launch. The caller keeps the brief, reply and acceptance receipt. The trusted recorder saves the reply.
 4. Enforce read-only review on Claude and Codex. Restrict each designer to its canonical plan paths. Allow edits only through a tool that checks the job’s file list at write time. Disable shell and other tools that can bypass that check. Reject symlink escapes and renames outside the list. Verify the native policy before prompt delivery. Test allowed edits and denied writes through both clients. Deny the start if enforcement is unavailable.
@@ -1028,7 +1016,7 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 
 1. Use the existing move entry and member selection on desktop and mobile. Accept an account, a family:model:effort profile, or both where valid. Use a scrollable preview for long member lists. Show actual and desired values, counts, destinations, eligibility and reasons. Show Add, Change and Remove through the same preview. Remove submits `remove_override` with the selected member. Show the inherited source and effective result. Preserve same-family destinations and accumulated move results.
 2. Use one preview path and one submit action for both target types. Send scope, target and request ID through the contract in Delegation Context. Keep one operation ID per member across retries. For a live move, display the approved pending mark until native proof matches the published target. Count continuing members with pending moves. For ad hoc profiles, show the saved setting for the next job. A saved setting, stale peer or stopped role cannot clear it.
-3. Use fixture adapters for profile previews until Phase 19 connects the server. Keep the existing account submission working through the same form. Use the existing HTTP route for both target types after integration. Verify Models, Tokens, Moves, Faults, quota badges and counts of active ad hoc jobs. Use List 2400’s account baseline and revised mockup. See `~/rust/hanadocs/dwight/open-for-nate.md:5508–5515`.
+3. Use fixture adapters for profile previews until Phase 19 connects the server. Keep the existing account submission working through the same form. Use the existing HTTP route for both target types after integration. Verify Models, Tokens, Moves, Faults, quota badges and counts of active ad hoc jobs. Use List 2400’s account baseline and revised mockup. The two ad hoc rows read `designer` and `reviewer`, with no word "held". See `~/rust/hanadocs/dwight/open-for-nate.md:5508–5515`.
 
 **Files:**
 
@@ -1218,7 +1206,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 
 1. Start **1, 2, 3, 6, 7, 8 and 17** together. Prioritize 1, 2 and 3 for the first unit.
 2. Start **4, 5 and 18** when their own inputs finish. Their write sets are disjoint.
-3. Start **9** after 4, 5 and Nate’s choice of role keys. Gate publication on quota and tier proofs. Start **10** after both hosts confirm publication.
+3. Start **9** after 4 and 5. Gate publication on quota and tier proofs. Start **10** after both hosts confirm publication.
 4. Start **11** after the all-host migration receipts and Phase 10’s last shared-file change. It can overlap Phase 8.
 5. Start **12** after 6, 7, 8 and 11. Start **13, 14, 16 and 19** as their inputs finish. Start **15** after 13. Its live cutover can overlap 14.
 6. Start **20** after 14, both Phase 15 cutover receipts, 16, 18 and 19. Start **21** when the pilot passes and both window schedules are ready.
@@ -1289,6 +1277,6 @@ For half the unit work, the Codex estimate ranges from 8.780B to 10.465B per day
 
 Compare equal accepted work over both windows. Report actual quota, credits, token categories, retries, physical disk growth, CPU, memory and AWS charges. Use `scripts/usage/weights.py:74–83` only for models with a coefficient.
 
-## Open question for Nate
+## Open questions
 
-Which two `[roles]` keys should Phase 9 publish for ad hoc design and review jobs? Dwight will obtain Nate’s choice. The working names are `designer` and `reviewer`.
+None. Nate chose the keys `designer` and `reviewer` on Dec 5 14:20 EST.
