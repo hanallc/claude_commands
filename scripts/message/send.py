@@ -6099,6 +6099,7 @@ def parse(argv: list[str]) -> Options:
                             default=review_hold.SessionMessageKind.ORDINARY, help=argparse.SUPPRESS)
     _ = parser.add_argument("--skip-closed", action="store_true", help="return CLOSED for a closed Codex worker or ABSENT for a confirmed missing Codex thread")
     _ = parser.add_argument("--text-id", default="", help="registered script push")
+    _ = parser.add_argument("--refusal-go", action="store_true", help="send a saved refusal Go ask from the notifier")
     _ = parser.add_argument("--value", action="append", default=[], help="registry template key=value")
     _ = parser.add_argument("--answerable", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--through-silence", action="store_true", help="to `user`: send during silence with the same review and priority")
@@ -6160,6 +6161,9 @@ def parse(argv: list[str]) -> Options:
             parser.error(str(error))
     to = as_str(attr(args, "to"))
     text_id = as_str(attr(args, "text_id"))
+    refusal_go = attr(args, "refusal_go") is True
+    if refusal_go and text_id != NEEDS_GO_TEXT:
+        parser.error("--refusal-go requires --text-id " + NEEDS_GO_TEXT)
     try:
         reference = push_reference.admission_reference(text_id, as_str(attr(args, "question")), as_str(attr(args, "push_reference")),
             remote_forward=isinstance(origin, ForwardedSender))
@@ -6187,9 +6191,17 @@ def parse(argv: list[str]) -> Options:
             if text_id in (AUTO_MODE_TEXT, NEEDS_GO_TEXT):
                 if attr(args, "sender") is not None or attr(args, "machine") is not None:
                     parser.error(text_id + " takes no --from or --machine: it goes from this session's own name and machine")
-                sender = own_session_name()
-                values = (auto_mode_values(values, commands, sender) if text_id == AUTO_MODE_TEXT
-                          else needs_go_values(values, sender))
+                if refusal_go:
+                    from scripts.notify.pushover import GoListReadFailed, refusal_go_values
+
+                    try:
+                        values = refusal_go_values(values)
+                    except GoListReadFailed as error:
+                        parser.error(str(error))
+                else:
+                    sender = own_session_name()
+                    values = (auto_mode_values(values, commands, sender) if text_id == AUTO_MODE_TEXT
+                              else needs_go_values(values, sender))
                 raw_values = [f"{key}={item}" for key, item in values.items()]
             elif text_id in (PAID_CREDITS_TEXT, PAID_CREDITS_QUEUED_TEXT):
                 values = paid_credits_values(text_id, values, own_session_name(), optional_str(attr(args, "sender")))

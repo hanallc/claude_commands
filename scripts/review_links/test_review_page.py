@@ -344,6 +344,20 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
 
+    def test_refusal_question_keeps_its_native_review_answer(self) -> None:
+        members = staff.snapshot()
+        owner = next(row for row in members.rows if row.name == 'page-owner')
+        unit = self.fixture.unit
+        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
+            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
+        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
         _ = self.investigation(False)

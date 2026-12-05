@@ -312,10 +312,12 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
-                            "permission_refusals"}, where)
+                            "permission_refusals", "permission_refusal_reopened_by"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
+        if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
+            raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -448,6 +450,7 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 class OutstandingItem(TypedDict):
     permission_refusals: NotRequired[list[str]]
+    permission_refusal_reopened_by: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
     review_log: NotRequired[str]
@@ -939,9 +942,6 @@ def register(production: Production) -> None:
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"
         _ = notifier(["new", "stall-watch", "--every", str(STALL_WATCH_INTERVAL_MINUTES), "--run", run])
-    if isinstance(instance("refused-actions"), InstanceAbsent):
-        run = f"{Path.home()}/.claude/scripts/lib/py -m scripts.production.refused_actions scan"
-        _ = notifier(["new", "refused-actions", "--every", str(REFUSAL_SCAN_INTERVAL_MINUTES), "--run", run])
     report("register", "ok", f"{updates} registered; automatic reports are off")
 
 
@@ -1495,39 +1495,55 @@ class NoOpenRefusalQuestion(Enum):
 
 
 def file_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
-                          refusals: dict[str, str], *, ready: bool) -> RefusalQuestionRead:
+                          refusals: dict[str, str], *, ready: bool,
+                          prior_owners: tuple[staff.StaffId, ...] = ()) -> RefusalQuestionRead:
     """Read and file refusal coverage under the owner and number locks."""
     def ids(record: QuestionRecord) -> list[str]:
         return [f"{asker.id}/{key}" if key.count("/") == 1 else key
                 for key in record.item.get("permission_refusals", [])]
 
-    document = owner.doc.path if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else None
-    with wrap_question_locks(owner.id, wait=False):
-        records = [record for record in question_records_for_owner(owner.id, strict=True, document=document)
-                   if record.asker == asker.id and "permission_refusals" in record.item]
+    def append(record: QuestionRecord, additions: dict[str, str], *, reopen: bool = False) -> QuestionRecord:
+        item = record.item.copy()
+        lines = item.get("question", "").splitlines()
+        if reopen:
+            lines.extend(("", "The work stopped again.", ""))
+            lines.extend(dict.fromkeys(additions.values()))
+            item["permission_refusal_reopened_by"] = min(additions)
+        else:
+            lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
+        item["question"] = "\n".join(lines)
+        item["permission_refusals"] = [*ids(record), *additions]
+        updated = replace(record, status="open", item=item)
+        _ = _publish_question(updated, wait=False)
+        return updated
+
+    owners = tuple(dict.fromkeys((owner.id, *prior_owners)))
+    prefix = f"question-{asker.id}-refusal-"
+    with wrap_question_locks(*owners, wait=False):
+        records = [read_question_record(path, identity) for identity in owners
+                   for path in record_store.stored_paths((record_store.default_question_folder(identity),), strict=True)
+                   if path.name.startswith(prefix)]
+        records = [record for record in records if record.asker == asker.id and "permission_refusals" in record.item]
         closed = frozenset(key for record in records if record.status == "closed" for key in ids(record))
         remaining = {key: line for key, line in refusals.items() if key not in closed}
         for record in records:
             if record.status != "open":
                 continue
-            item = record.item.copy()
             covered = ids(record)
             additions = {key: line for key, line in remaining.items() if key not in covered}
-            if not additions:
-                return RefusalQuestionRead(closed, record)
-            item["permission_refusals"] = [*covered, *additions]
-            lines = item.get("question", "").splitlines()
-            lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
-            item["question"] = "\n".join(lines)
-            updated = replace(record, item=item)
-            with question_numbers(wait=False) as numbers:
-                _write_question_text(updated, _question_text(updated), numbers)
-            return RefusalQuestionRead(closed, updated)
+            return RefusalQuestionRead(closed, append(record, additions) if additions else record)
         if not ready or not remaining:
             return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
-        sessions_today = {key.rsplit("/", 1)[0] for record in records
-                          if record.item["since"][:10] == now.date().isoformat()
-                          for key in ids(record)}
+        daily = [record for record in records if record.item["since"][:10] == now.date().isoformat()]
+        sessions = {key.rsplit("/", 1)[0] for key in remaining}
+        for record in daily:
+            if not sessions.intersection(key.rsplit("/", 1)[0] for key in ids(record)):
+                continue
+            answered = record.item.get("answered_at") or any(event.words.lower().startswith("answer: ")
+                       for event in review_events.decode(record.item.get("review_log", "")))
+            if answered and "list_withdrawal" not in record.item:
+                return RefusalQuestionRead(closed, append(record, remaining, reopen=True))
+        sessions_today = {key.rsplit("/", 1)[0] for record in daily for key in ids(record)}
         remaining = {key: line for key, line in remaining.items() if key.rsplit("/", 1)[0] not in sessions_today}
         if not remaining:
             return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
@@ -2617,6 +2633,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
             match action:
                 case "answer":
                     record_asker(item)
+                    if "permission_refusals" in item:
+                        item["answered_at"] = now.isoformat()
                 case "mark-important":
                     mark_item_important(item, now)
                 case "followup":

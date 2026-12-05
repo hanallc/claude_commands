@@ -11,14 +11,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import override
+from typing import BinaryIO, override
 from unittest.mock import patch
 
 from scripts.lib import transcripts
-from scripts.message import rca
+from scripts.message import rca, send
 from scripts.production import refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import review_items
+from scripts.review_links import review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -52,6 +52,7 @@ class RefusedActionTests(unittest.TestCase):
         _ = (config / "stall_watch.conf").write_text(
             "# whole: 1..\nrefusal_question_minutes=60\n# range: 0.001..\nrefusal_scan_seconds=10\n")
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
+        _ = (config / "send.conf").write_text("# range: 0.001..\ndelivery_timeout=10\n")
         _ = (config / "console.conf").write_text(f"page.list.owner={PRODUCER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
             "SHOWRUNNER_STATE_DIR": str(self.root / "production"), "NOTIFY_STATE_DIR": str(self.root / "notify"),
@@ -113,6 +114,46 @@ class RefusedActionTests(unittest.TestCase):
         self.assertEqual(self.questions(), [])
         self.assertEqual(self.alerts, [])
 
+    def test_resume_all_covers_unread_refusals_through_the_cutoff(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        with patch.object(refused_actions, "_discover", side_effect=AssertionError("The scan could time out.")):
+            self.run_command("resumed", "--all")
+        self.scan()
+        self.assertEqual(self.questions(), [])
+        self.call("second", "mv next archive", NOW + 1)
+        self.scan(NOW + 60 * MINUTE)
+        question, = self.questions()
+        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/second"])
+
+    def test_resumed_id_survives_later_transcript_compression(self) -> None:
+        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
+        self.run_command("resumed", f"{UNIT.id}/{UNIT.current_session}/reset")
+        compressed = self.path.with_suffix(".jsonl.zst")
+        _ = self.path.rename(compressed)
+        def decode(path: Path, stream: BinaryIO, *, timeout: float) -> None:
+            self.assertGreater(timeout, 0)
+            _ = stream.write(path.read_bytes())
+
+        with patch.object(transcripts, "decompress_transcript", side_effect=decode):
+            self.scan(NOW + 2 * 86400)
+        self.assertEqual(self.questions(), [])
+
+    def test_scan_prunes_missing_transcripts_and_expired_decoded_files(self) -> None:
+        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
+        self.run_command("resumed", f"{UNIT.id}/{UNIT.current_session}/reset")
+        self.path.unlink()
+        newer = staff.StaffId(fixture_runtime_id("new-session"))
+        self.members = staff.StaffSnapshot((OWNER, replace(UNIT, current_session=newer)))
+        cache = self.folder / "decoded" / "unused"
+        cache.parent.mkdir()
+        cache.touch()
+        os.utime(cache, (NOW, NOW))
+        self.scan(NOW + 2 * 86400)
+        saved = (self.folder / f"{UNIT.id}.json").read_text()
+        self.assertNotIn(UNIT.current_session, saved)
+        self.assertNotIn(str(self.path), saved)
+        self.assertFalse(cache.exists())
+
     def test_a_successful_retry_and_a_failed_notice_keep_one_question(self) -> None:
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
         self.call("retry", "git reset --hard", NOW - 58 * MINUTE, refused=False)
@@ -170,6 +211,37 @@ class RefusedActionTests(unittest.TestCase):
         self.assertEqual(only.status, "closed")
         path = self.folder / f"{UNIT.id}.json"
         self.assertNotIn("git reset --hard", path.read_text())
+
+    def test_second_stop_reopens_todays_answered_question(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan()
+        first, = self.questions()
+        answer = review_events.ReviewLog(datetime.fromtimestamp(NOW, timezone.utc), "nate", "answer: Keep both files.")
+        log = review_events.encode((answer,))
+        update_registration.write_question_record(replace(first, status="closed", item={**first.item, "review_log": log}))
+        self.call("second", "mv next archive", NOW + MINUTE)
+        self.scan(NOW + 60 * MINUTE)
+        reopened, = self.questions()
+        self.assertEqual(reopened.path, first.path)
+        self.assertEqual(reopened.item.get("review_id"), first.item.get("review_id"))
+        self.assertEqual(reopened.item.get("review_log"), log)
+        self.assertEqual(reopened.status, "open")
+        self.assertEqual(len(reopened.item.get("permission_refusals", [])), 2)
+        self.assertIn("answer", review_items.question_item(reopened, self.members).actions)
+        self.assertNotEqual(self.alerts[0][-1], self.alerts[1][-1])
+
+    def test_transfer_keeps_the_existing_question(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan()
+        first, = self.questions()
+        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="another showrunner")
+        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id))))
+        self.call("second", "mv next archive", NOW + MINUTE)
+        self.scan(NOW + MINUTE)
+        question, = self.questions()
+        self.assertEqual(question.path, first.path)
+        self.assertEqual(len(question.item.get("permission_refusals", [])), 2)
+        self.assertEqual(update_registration.question_records_for_owner(other.id, strict=True), [])
 
     def test_helper_and_pre_resume_refusals_share_one_question(self) -> None:
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
@@ -229,3 +301,17 @@ class RefusedActionTests(unittest.TestCase):
         notification, = self.alerts
         self.assertIn("session.needs_go", notification)
         self.assertIn(f"item={item.number}", notification)
+
+    def test_standalone_notice_passes_the_real_send_parser(self) -> None:
+        self.members = staff.StaffSnapshot((PRODUCER, replace(UNIT, parent=staff.ReportsTo(PRODUCER.id))))
+        with (staff.supplied_snapshot(self.members), patch.object(staff, "authority_snapshot", return_value=self.members),
+              patch.object(the_list, "_send_assignment_notice"), patch.object(send, "own_session_name", return_value="")):
+            item = the_list.add(PRODUCER.id, "Prepare the report", owner=UNIT.id, source="nate", changes={})
+            self.call("first", "mv old new", NOW - 59 * MINUTE)
+            self.scan()
+            notification, = self.alerts
+            options = send.parse(notification[2:])
+        self.assertEqual(options.sender, "refused-actions")
+        self.assertEqual(options.text_id, "session.needs_go")
+        self.assertIn(f"item={item.number}", options.values)
+        self.assertIn("ask=A1", options.values)

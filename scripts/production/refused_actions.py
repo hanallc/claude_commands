@@ -13,18 +13,19 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.message import rca, session_send
-from scripts.production import staff, the_list, update_registration
+from scripts.production import record_store, staff, the_list, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
-_REMEMBER_RESUMES_SECONDS = 86400
+_MISSING_TRANSCRIPT_GRACE = 86400
 
 
 class PendingRefusal(TypedDict):
@@ -42,6 +43,8 @@ class TranscriptPosition(TypedDict):
 
 class UnitRefusals(TypedDict):
     sessions: list[str]
+    last_seen: NotRequired[dict[str, float]]
+    resumed_through: NotRequired[float]
     positions: dict[str, TranscriptPosition]
     refusals: dict[str, PendingRefusal]
     resumed: dict[str, float]
@@ -58,6 +61,19 @@ class RefusalScan:
     now: float
     deadline: float
     delay: float
+
+    @cached_property
+    def list_items(self) -> tuple[the_list.ScannedListRow, ...]:
+        return the_list.scan_list_records()
+
+    @cached_property
+    def question_owners(self) -> dict[str, tuple[staff.StaffId, ...]]:
+        owners: dict[str, set[staff.StaffId]] = {}
+        for folder in record_store.owner_state_paths(record_store.state_root(), "questions", strict=True):
+            for path in folder.glob("question-*-refusal-*.md"):
+                unit = path.name.removeprefix("question-").rsplit("-refusal-", 1)[0]
+                owners.setdefault(unit, set()).add(staff.StaffId(folder.parent.name))
+        return {unit: tuple(sorted(rows)) for unit, rows in owners.items()}
 
 
 def _read_state(path: Path) -> UnitRefusals:
@@ -134,6 +150,8 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         if stamp.tzinfo is None:
             continue
         at = stamp.timestamp()
+        if at <= state.get("resumed_through", 0):
+            continue
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
             state["first_at"] = min(state["first_at"] or at, at)
@@ -192,9 +210,25 @@ def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) ->
     session = member.current_session
     if session and session not in state["sessions"]:
         state["sessions"].append(session)
-    for session in state["sessions"]:
+    seen = state.setdefault("last_seen", {})
+    for session in list(state["sessions"]):
+        if time.monotonic() >= scan.deadline:
+            return
         sources = (*transcripts.transcript_paths(scan.projects, f"*/{session}.jsonl"),
                    *transcripts.claude_helper_transcripts(scan.projects, session))
+        if sources or session == member.current_session:
+            if seen.get(session, 0) + 3600 <= scan.now:
+                seen[session] = scan.now
+        elif seen.setdefault(session, scan.now) + _MISSING_TRANSCRIPT_GRACE <= scan.now:
+            state["sessions"].remove(session)
+            del seen[session]
+            prefix = f"{member.id}/{session}/"
+            state["resumed"] = {key: at for key, at in state["resumed"].items() if not key.startswith(prefix)}
+        active = {str(transcripts.uncompressed_path(path)) for path in sources}
+        for saved in state["positions"].keys() - active:
+            logical = Path(saved)
+            if logical.stem == session or (logical.parent.name == "subagents" and logical.parent.parent.name == session):
+                del state["positions"][saved]
         for path in sources:
             if time.monotonic() >= scan.deadline:
                 return
@@ -202,6 +236,17 @@ def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) ->
                 _ = _read_transcript(path, state, member.id, session, scan.deadline, scan.folder / "decoded")
             except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
                 print(f"refused-actions: {path}: {error}", file=sys.stderr)
+
+
+def _prune_decoded(scan: RefusalScan) -> None:
+    for path in (scan.folder / "decoded").glob("*"):
+        if time.monotonic() >= scan.deadline:
+            return
+        try:
+            if path.stat().st_mtime + _MISSING_TRANSCRIPT_GRACE <= scan.now:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"refused-actions: {path}: {error}", file=sys.stderr)
 
 
 def _showrunner(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -228,14 +273,17 @@ def _notify(state: UnitRefusals, scan: RefusalScan, key: str, args: list[str]) -
     budget = min(rca.send_seconds(), scan.deadline - time.monotonic())
     if budget <= 0:
         return
-    command = session_send.send_argv(*args, "--from", "refused-actions", "--key", key, send_script=scan.send)
-    if subprocess.run(command, capture_output=True, check=False, timeout=budget).returncode == 0:
+    command = session_send.send_argv(*args, "--key", key, send_script=scan.send)
+    result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
+    if result.returncode == 0:
         state["announced"] = key
+    elif result.stderr:
+        print(f"refused-actions: {result.stderr.decode(errors='replace').strip()}", file=sys.stderr)
 
 
 def _standalone(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan, now: datetime,
                 reasons: dict[str, str], *, ready: bool) -> None:
-    items = the_list.scan_list_records()
+    items = scan.list_items
     prior = [row for row in items if any(ask.target == member.id and ask.permission_refusals for ask in row.item.asks)]
     closed = frozenset(key for row in prior for ask in row.item.asks
                        if ask.target == member.id and (not ask.is_open or row.item.state is the_list.ItemState.CLOSED)
@@ -266,7 +314,7 @@ def _standalone(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan, 
     _discard(state, saved.closed_refusals)
     if isinstance(saved.ask, the_list.Ask) and member.current_session:
         _notify(state, scan, f"permission-refusal:{target.item.id}/{saved.ask.ask_id}",
-                ["--to", "user", "--text-id", "session.needs_go", "--value", f"session={member.current_session}",
+                ["--to", "user", "--text-id", "session.needs_go", "--refusal-go", "--value", f"session={member.current_session}",
                  "--value", f"item={target.item.number}", "--value", f"ask={saved.ask.ask_id}"])
 
 
@@ -277,16 +325,32 @@ def _settle(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSna
     ready = manual or state["first_at"] + scan.delay <= scan.now
     now = datetime.fromtimestamp(scan.now, user_zone())
     reasons = {key: f"- {refusal['label']}. {refusal['reason']}" for key, refusal in state["refusals"].items()}
-    owner = _showrunner(member, members)
+    prior_owners = scan.question_owners.get(member.id, ())
+    current_owner = _showrunner(member, members)
+    owner = current_owner
+    if owner is None:
+        owner = next((row for prior in prior_owners if (row := members.by_id(prior)) is not None), None)
     if owner is None:
         _standalone(state, member, scan, now, reasons, ready=ready)
         return
-    saved = update_registration.file_refusal_question(owner, member, now, reasons, ready=ready)
+    saved = update_registration.file_refusal_question(owner, member, now, reasons,
+                                                      ready=ready and current_owner is not None, prior_owners=prior_owners)
+    state["resumed"].update(dict.fromkeys(saved.closed_refusals & state["refusals"].keys(), scan.now))
     _discard(state, saved.closed_refusals)
+    if current_owner is None and isinstance(saved.open_question, update_registration.NoOpenRefusalQuestion):
+        remaining = {key: reason for key, reason in reasons.items() if key not in saved.closed_refusals}
+        if remaining:
+            _standalone(state, member, scan, now, remaining, ready=ready)
+        return
     if isinstance(saved.open_question, update_registration.QuestionRecord) and owner.current_session:
         number = saved.open_question.item.get("review_id", "")
-        _notify(state, scan, f"permission-refusal:{owner.id}/{number}",
-                ["--to", f"session:{owner.current_session}", "--once-per-key", "--text",
+        question = saved.open_question
+        reopened_by = question.item.get("permission_refusal_reopened_by", "")
+        key = f"permission-refusal:{question.owner}/{number}"
+        if reopened_by:
+            key += "/" + hashlib.sha256(reopened_by.encode()).hexdigest()
+        _notify(state, scan, key,
+                ["--to", f"session:{owner.current_session}", "--from", "refused-actions", "--once-per-key", "--text",
                  f"For you has question {number} about a permission refusal in {member.name}."])
 
 
@@ -320,13 +384,12 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             continue
         try:
             with _locked_state(job.folder, member.id) as state:
-                state["resumed"] = {key: at for key, at in state["resumed"].items()
-                                    if at + _REMEMBER_RESUMES_SECONDS > job.now}
                 _settle(state, member, members, job)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                 update_registration.RegistrationFailure) as error:
             _log_member_error(member, error)
 
+    _prune_decoded(job)
     for offset, member in enumerate(ordered):
         if staff.member_machine(member) not in ("", job.machine):
             continue
@@ -388,6 +451,11 @@ def main(argv: list[str] | None = None) -> int:
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
         with _locked_state(job.folder, member.id) as state:
+            if command == "resumed" and options.all:
+                cutoff = max(job.now, state.get("resumed_through", 0))
+                state["resumed_through"] = cutoff
+                _discard(state, frozenset(key for key, refusal in state["refusals"].items() if refusal["at"] <= cutoff))
+                return 0
             _discover(state, member, job)
             if command == "pending":
                 for identity, refusal in state["refusals"].items():
@@ -395,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
             elif command == "file":
                 _settle(state, member, members, job, manual=True)
             else:
-                targets = frozenset(state["refusals"]) if options.all is True else frozenset((options.identity,))
+                targets = frozenset((options.identity,))
                 if targets - state["refusals"].keys() - state["resumed"].keys():
                     raise ValueError("Use pending to find a refusal ID for this session.")
                 state["resumed"].update(dict.fromkeys(targets, job.now))

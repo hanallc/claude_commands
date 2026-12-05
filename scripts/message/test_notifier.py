@@ -108,6 +108,19 @@ class NotifierTests(unittest.TestCase):
         self.record(owner.current_session)
         return owner, doc
 
+    def test_tick_registers_the_refusal_scan_without_a_showrunner(self) -> None:
+        with mock.patch.dict(os.environ, {"NOTIFIER_REFUSED_ACTIONS": "1"}):
+            _ = self.successful("tick")
+            folder = self.state_dir / "refused-actions"
+            configuration = (folder / "conf").read_text()
+            self.assertIn("EVERY=1\n", configuration)
+            self.assertIn("-m scripts.production.refused_actions scan\n", configuration)
+            _ = self.successful("stop", "refused-actions")
+            _ = self.successful("tick", now=MINUTE + 60)
+            self.assertIn("ENABLED=0\n", (folder / "state").read_text())
+            self.assertEqual((folder / "conf").read_text(), configuration)
+        self.assertFalse(self.launch_pids.exists())
+
     def test_fixed_timer_delivers_to_current_session_after_clear_without_rewriting_its_target(self) -> None:
         owner, doc = self.scheduled_owner()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root / "home")})))
